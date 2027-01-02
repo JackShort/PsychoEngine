@@ -1,20 +1,20 @@
 # Light profiles
 
-A spot light can take its distribution from a photometric file or project an image. Import an IESNA LM-63 `.ies` file, or a PNG or JPEG gobo, as a `profile` asset. Then name it in the light's `profile`:
+A spot light can take its distribution from a photometric file or project an image. Import an IESNA LM-63 `.ies` file, or a PNG or JPEG gobo, as a `profile` asset. Then name it in the light's `profile` in the [code of the scene](scene-recipes.md):
 
 ```sh
 pe --session "$SID" asset.import --base "$REV" --id batwing --path assets/source/batwing.ies \
   --author "Studio" --license "CC0-1.0" --distribute true --settings '{"kind":"profile"}' --key batwing
-pe --session "$SID" scene.patch --base "$REV" --key downlight --ops '[
-  {"op":"create","id":"downlight","at":[0,4.5,0],"components":{"Light":{
-    "shadow":"map","color":"#ffffff","lumens":1826,"radius":12,
-    "spot":{"direction":[0,-1,0],"inner":66,"outer":75},
-    "profile":{"asset":"batwing","roll":30}}}}]'
 ```
 
-`REV` is the `revision` of `session.attach`, and later the `revision` that the edit before returned.
+```venom
+place("downlight", light("#ffffff", 1826.0, 12.0)
+    .with(r#"{"shadow":"map","spot":{"direction":[0,-1,0],"inner":66,"outer":75},"profile":{"asset":"batwing","roll":30}}"#), [0.0, 4.5, 0.0])
+```
 
-The [complete project](../tests/fixtures/light-profile.venom) places an asymmetric batwing twice and a gobo once. Its assets are in `tests/fixtures/light-profile.assets`.
+`REV` is the `revision` of `session.attach`.
+
+The [test project](../tests/fixtures/light-profile.venom) places an asymmetric batwing twice and a gobo once. Its assets are in `tests/fixtures/light-profile.assets`.
 
 ## The frame
 
@@ -94,7 +94,7 @@ With proxy visibility the mapped spot's floor changes by 0 percent. On the gobo,
 
 - Only spot lights take a profile. Point lights, and type C files meant for a full sphere, are not supported.
 - Plugins that read lights through `oe_source_power` see the plain cone and the plain cone normalisation.
-- Lights that a camera override, a plugin light stream or a film light replace have no profile.
+- Lights that a camera override or a film light replace have no profile, and neither have the lights that plugins bring.
 - The cone clips the profile, and the multiplier stops at 256, about a profile narrower than 0.05 sr.
 - The map resolves 1.4° (2.8° in the compact and mobile profiles). A file with finer detail, such as a cut-off a degree wide, is smoothed.
 - The photometric map is grey. Colour comes only from a projected image.

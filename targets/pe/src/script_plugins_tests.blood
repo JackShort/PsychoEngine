@@ -160,14 +160,18 @@ pub fn step(mut s: State, mut f: pe.Frame) {
 }
 
 test "the navigation fixture makes a crossing that its courier walks" {
-    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.GameDlRaw, std.Unsafe, engine.Errands.Folderless } {
+    provide {
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.GameDlRaw, std.Unsafe, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, pe_script.LibraryScripts.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw
+        engine.Errands.Folder(script_libraries())
+    } {
         let program = std.sys.Fs.read_text("tests/fixtures/navigation_sdk.venom") catch { _ => "" }
         assert !program.is_empty()
         let .Some((svc, sid)) = heard_service(engine.Project.blank("heard", "Heard")) else { assert false; return }
+        let bundle = StockPluginBundle.new(PluginFilter.all_compiled())
         let made = svc.run_script_hosted("{\"session\":\"${sid}\",\"source\":${std.json.encode<str>(program)},\"requestKey\":\"cross\"}",
             |mut s: engine.EngineService, op: str, args: str| -> Result<str, engine.EngineFault> {
                 // The host sends the commands of plugins past the service. The play below shows the way that the courier finds
-                if op == "navigation.route" { .Ok("{\"status\":\"ready\"}") } else { s.call(op, args) }
+                if op == "navigation.route" { .Ok("{\"status\":\"ready\"}") } else if op == "scene.build" { run_plugin_op(mut s, bundle, op, args) } else { s.call(op, args) }
             }) catch { why => "script.run: ${why.message}" }
         std.test.assert_eq(made, made.contains("\"status\":\"ready\""), true)
         let state = played_state(mut svc, sid, 360u32)

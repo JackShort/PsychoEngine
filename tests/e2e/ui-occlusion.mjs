@@ -66,7 +66,7 @@ try{
   delete env.ENGINE_SOCKET
   let session
   function call(op,data={}){
-    const input=JSON.stringify({session,...data})
+    const input=JSON.stringify({session,byHand:true,...data})
     try{
       return JSON.parse(execFileSync(engineFile(home),[op,'-'],{cwd:home,input,env,encoding:'utf8'}))
     }catch(e){throw Error(op+': '+(e.stdout||e.message))}

@@ -28,6 +28,7 @@ struct OpenProject {
     db: Option<engine.SqliteProjectStore>
     jobs: ServiceJobs
     games: LiveHost
+    recipe: RecipeWatch
     /// When it was last used, on the clock of `std.perf.now_ns`.
     used_ns: u64
 }
@@ -39,12 +40,12 @@ needs { std.sys.Fs } {
     let root = match db { .Some(d) => d.root.clone(), .None => "" }
     let jobs = ServiceJobs.new(root, mut own, opts.job_worker)
     let games = LiveHost.new(mut own, opts)
-    OpenProject { number, folder: folder.clone(), svc: move own, db: move db, jobs: move jobs, games: move games, used_ns: std.perf.now_ns() }
+    OpenProject { number, folder: folder.clone(), svc: move own, db: move db, jobs: move jobs, games: move games, recipe: RecipeWatch.begin(folder), used_ns: std.perf.now_ns() }
 }
 
 /// How long the service may sleep, at most, without keeping a job or a game of this project waiting.
 fn OpenProject.may_sleep_ns(p: OpenProject, now_ns: u64) -> u64 {
-    p.games.may_sleep_ns(p.svc, now_ns, p.jobs.may_sleep_ns())
+    p.recipe.may_sleep_ns(now_ns, p.games.may_sleep_ns(p.svc, now_ns, p.jobs.may_sleep_ns()))
 }
 
 /// One look at its jobs and live games. No more than `room` jobs begin.
@@ -80,7 +81,7 @@ priv fn OpenProject.is_there(p: OpenProject) -> bool needs { std.sys.Fs } { p.fo
 /// Returns why something is not saved.
 fn OpenProject.end(move p: OpenProject, mut poller: std.sys.Poller) -> Option<engine.EngineFault>
 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
-    let OpenProject { number: _, folder: _, svc, db, jobs, games, used_ns: _ } = move p
+    let OpenProject { number: _, folder: _, svc, db, jobs, games, recipe: _, used_ns: _ } = move p
     let own = move svc
     let players = move games
     players.stop(mut own, mut poller)
@@ -150,6 +151,25 @@ needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.
         all.list[i].turn(mut poller, now_ns, engine.MAX_RUNNING_JOBS - std.num.min(running, engine.MAX_RUNNING_JOBS), ends)
         running = running - before + all.list[i].jobs.runner.count()
     }
+}
+
+/// Builds the scenes whose recipe somebody has saved meanwhile, and shows them in the games that run.
+fn OpenProjects.watch_recipes(mut all: OpenProjects, bundle: StockPluginBundle, now_ns: u64)
+needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, pe.ffi.sqlite.SqliteRaw } {
+    for i in 0u64..all.list.len() { if all.list[i].watch_recipe(bundle, now_ns) is .Some(why) { std.sys.Stdio.eprintln(why) } }
+}
+
+/// Looks at the recipe, and tells what went wrong.
+priv fn OpenProject.watch_recipe(mut p: OpenProject, bundle: StockPluginBundle, now_ns: u64) -> Option<str>
+needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, pe.ffi.sqlite.SqliteRaw } {
+    if !p.recipe.changed(p.folder, now_ns, p.svc.live.games.count_running() > 0u64) { return .None }
+    let wrong: Option<str> = .None
+    if build_saved_recipe(mut p.svc, bundle, p.folder) is .Err(f) {
+        let why = unbuilt_text(f)
+        p.svc.note_unbuilt(why)
+        wrong = .Some(why)
+    }
+    if save_changes(p.db, mut p.svc) is .Some(f) { .Some(f.message.clone()) } else { wrong }
 }
 
 /// Closes the projects that nobody uses any more. One that is at work is in use without any request, and
@@ -270,6 +290,11 @@ fn OpenProjects.answer(
                 if opts.once || c.closed || c.kind is .Http { return (count, opts.once) }
                 continue
             }
+        }
+        // Whoever saves the recipe and then asks something gets an answer about the new scene
+        if !waited && !all.list[at].recipe.seen.is_empty() && asks_about_scene(c.next_text()) {
+            all.list[at].recipe.look_at_ns = 0u64
+            let _ = all.list[at].watch_recipe(bundle, std.perf.now_ns())
         }
         c.project = all.list[at].number
         all.list[at].used_ns = std.perf.now_ns()
@@ -438,7 +463,7 @@ priv fn OpenProject.try_answer_host_envelope(
             .Some(enqueue_host_background_job(mut p, cli_op, cli_payload))
         } else if p.svc.plugins.commands.contains(cli_op) {
             read_named_builds(cli_payload, mut p.svc)
-            .Some(execute_plugin_author_loop(mut p.svc, bundle, cli_op, cli_payload))
+            .Some(run_plugin_op(mut p.svc, bundle, cli_op, cli_payload))
         } else {
             .None
         }
@@ -472,7 +497,7 @@ priv fn OpenProject.try_answer_host_envelope(
             .Some(import_model_asset_host(mut p.svc, args_json))
         } else if p.svc.plugins.commands.contains(op_name) {
             read_named_builds(trimmed, mut p.svc)
-            .Some(execute_plugin_author_loop(mut p.svc, bundle, op_name, args_json))
+            .Some(run_plugin_op(mut p.svc, bundle, op_name, args_json))
         } else {
             .None
         }
@@ -572,7 +597,7 @@ priv fn OpenProject.answer(
 
 /// The place of the project that a request wants. One that is not open is opened for it.
 fn OpenProjects.place_for(mut all: OpenProjects, wanted: Wanted, mut poller: std.sys.Poller, opts: DaemonOptions, bundle: StockPluginBundle) -> Result<u64, engine.EngineFault>
-needs { std.os.Libc, engine.Errands, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, pe.ffi.net_tls.NetTlsRaw } {
+needs { std.os.Libc, std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, pe.ffi.net_tls.NetTlsRaw } {
     match wanted {
         .Any => .Ok(0u64)
         .Page { path } => {
@@ -595,7 +620,7 @@ needs { std.os.Libc, engine.Errands, std.sys.Fs, std.sys.Process, std.sys.Net, s
 
 /// The project of a session. For one that nobody knows it is the first, whose answer says so.
 priv fn OpenProjects.of_session(mut all: OpenProjects, id: str, mut poller: std.sys.Poller, opts: DaemonOptions, bundle: StockPluginBundle) -> Result<u64, engine.EngineFault>
-needs { std.os.Libc, engine.Errands, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, pe.ffi.net_tls.NetTlsRaw } {
+needs { std.os.Libc, std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, pe.ffi.net_tls.NetTlsRaw } {
     let known: Option<str> = match all.folders.get_view(id) { .Some(folder) => .Some(folder.to_owned()), .None => .None }
     if known is .Some(folder) { return all.reopen(folder, id, mut poller, opts, bundle) }
     if engine.read_session_note(all.list[0u64].svc.library.home, id)? is .Some(note) {
@@ -616,7 +641,7 @@ needs { std.os.Libc, engine.Errands, std.sys.Fs, std.sys.Process, std.sys.Net, s
 
 /// The same for a session that is known to be on this project.
 priv fn OpenProjects.reopen(mut all: OpenProjects, folder: str, id: str, mut poller: std.sys.Poller, opts: DaemonOptions, bundle: StockPluginBundle) -> Result<u64, engine.EngineFault>
-needs { std.os.Libc, engine.Errands, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, pe.ffi.net_tls.NetTlsRaw } {
+needs { std.os.Libc, std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, pe.ffi.net_tls.NetTlsRaw } {
     if !folder.is_empty() && !engine.has_history(folder) {
         // Nothing can be saved there any more
         if all.place_of_folder(folder) is .Some(at) && at != 0u64 { let _ = all.close(at, mut poller) }
@@ -633,7 +658,7 @@ fn OpenProjects.place_of_folder(all: OpenProjects, folder: str) -> Option<u64> {
 
 /// The project in this folder, whose path is in full. So no folder is ever open twice.
 fn OpenProjects.open(mut all: OpenProjects, folder: str, mut poller: std.sys.Poller, opts: DaemonOptions, bundle: StockPluginBundle) -> Result<u64, engine.EngineFault>
-needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, pe.ffi.net_tls.NetTlsRaw } {
+needs { std.os.Libc, std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, pe.ffi.net_tls.NetTlsRaw } {
     if all.place_of_folder(folder) is .Some(at) {
         if at == 0u64 || all.list[at].is_there() { return .Ok(at) }
         // Another project may be there now
@@ -645,11 +670,13 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std
     }
     all.make_room(mut poller)?
     let svc = service_like(all.list[0u64].svc, bundle)?
+    let unbuilt = bring_scene_up(folder, svc.actor)?
     tell_time(mut svc)
     let db = match open_project_database(folder, mut svc) {
         .Ok(d) => move d
         .Err(f) => return .Err(engine.EngineFault.with_detail(f.code, "The project in `${folder}` cannot be opened: ${f.message}", f.detail_json))
     }
+    if unbuilt is .Some(f) { svc.note_unbuilt(unbuilt_text(f)) }
     let number = all.next
     all.next += 1u64
     all.list.push(OpenProject.begin(number, folder, move svc, .Some(move db), opts))

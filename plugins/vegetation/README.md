@@ -6,9 +6,23 @@ Plants that live. Each plant is a plot with a species, an age and its share of l
 
 ## Use it
 
-- `vegetation.configure` turns the plugin on for a project and `vegetation.clear` removes it. `vegetation.create` resolves the recipe of a species or a biome, and `vegetation.compile` turns it into a growth profile or a scatter of plants. `vegetation.site` tells how well a place suits each kind of plant.
+- The word `vegetation` in the [code of the scene](../../docs/scene-recipes.md) turns the plugin on and sets the climate and the season. The others are below. `vegetation.create` resolves the recipe of a species or a biome, and `vegetation.compile` turns it into a growth profile or a scatter of plants. `vegetation.site` tells how well a place suits each kind of plant.
 - Every command is listed by `./pe api`. `sdk.types` lists the methods of the game script with their arguments.
 - In the game script, `f.plugin("vegetation")` has the queries and commands. `query` answers at once with the state of the tick before. `call` takes a unique key first, and the answer is in `f.result(key)` on the next tick.
+
+```venom
+vegetation(day: 110.0, every_ticks: 60.0, days: 1.0, warmth: 9.0, rain: 3.0)
+plant_wind(wind: [2.0, 0.0, 1.0], air: 0.5)
+trampling(recover_ticks: 90.0)
+species(1.0, 101.0, guild: "broadleaf", mature_days: 9000.0, height: 16.0, radius: 8.0, leaf_on: [80.0, 120.0], leaf_off: [255.0, 315.0])
+grove("wood", "woodland", [-30.0, -30.0, 30.0, -10.0], density: 1.4)
+grass(density: 1.5, height: [0.1, 0.4])
+place("oak", plant("broadleaf", species: 1.0, grown: 0.6, number: 1.0), [4.0, 0.0, 2.0])
+place("clearing", stand("meadow", 6.0), [0.0, 0.0, -6.0])
+place("hero", steered(capsule(0.35, 1.0)), [0.0, 1.0, 0.0], with: [tramples(0.5)])
+```
+
+`treetop` is the crown of a tree that stands there already. A `species:` of a plant needs the `species` with that slot, or the game stops at its first tick. A field without a word is a setting of its own, such as `setting("pluginConfigs.vegetation.wind.enabled", "false")`, and `setting("pluginConfigs.vegetation", "false")` turns the plugin off.
 
 ## Examples
 
@@ -39,7 +53,7 @@ Any model of a tree works for the picture. Make one with `model.build` or import
 
 Plots sample at most 12 neighbours within reach each time they update. Up to 128 plots are active at once, and another 128 can sleep: their age, seeds and soil stay as they are until they return. The plugin remembers 128 plants that were removed for good.
 
-Assign a nonzero stable project integer and set `patch:true` for a colony. Up to 128 plots can be active. Four seed guilds cover deciduous trees, conifers, meadow plants and marsh plants. A project can define 16 species profiles with arbitrary IDs from 5 upward. Define them on the initial tick. Set the corresponding `profile` slot on each plot. Reusing an occupied ID, changing the guild of an occupied slot or providing non-monotonic growth knots fails.
+Give a plant a `number:` of its own if the script or a save has to know it again, and `patch: true` for a colony. Up to 128 plots can be active. Four seed guilds cover deciduous trees, conifers, meadow plants and marsh plants. A project can define 16 species profiles with arbitrary IDs from 5 upward. Define them on the initial tick. Set the corresponding `profile` slot on each plot. Reusing an occupied ID, changing the guild of an occupied slot or providing non-monotonic growth knots fails.
 
 | Method | Meaning |
 | --- | --- |

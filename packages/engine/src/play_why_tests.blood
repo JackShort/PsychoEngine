@@ -1,0 +1,88 @@
+namespace engine
+
+priv fn thinking(_bits: u64, _p: world.Project) -> Vec<str> { ["npc", "navigation"] }
+
+priv fn watcher_mind(_bits: u64, _p: world.Project, _states: str, id: str) -> Option<str> {
+    if id != "crate" { return .None }
+    .Some("{\"policy\":{\"mode\":\"guard\",\"ticksInMode\":7},\"probes\":[{\"id\":\"player\",\"status\":\"occluded\",\"blocker\":\"wall\",\"distance\":4}],\"traces\":[{\"tick\":1,\"selected\":\"patrol\"},{\"tick\":2,\"selected\":\"hold\",\"reason\":\"nobody seen\"}]}")
+}
+
+/// A crate that fell on the floor beside a wall.
+priv fn crate_at_wall() -> (EngineService, str, str) needs { std.sys.Fs, std.test.Asserts } {
+    let all = [
+        solid("floor", "[0,-0.5,0]", LEVEL_TURN, "static", block("[10,0.5,10]")),
+        solid("crate", "[-4,1,0]", LEVEL_TURN, "dynamic", block("[0.5,0.5,0.5]")),
+        solid("wall", "[0,1,0]", LEVEL_TURN, "static", block("[0.1,1,2]")),
+    ]
+    let (svc, sid) = service_playing(yard_with(all))
+    let id = part_of(ask_service(mut svc, "run.start", sid, ",\"requestKey\":\"a\""), "run")
+    let _ = ask_run(mut svc, "run.step", sid, id, "b", ",\"ticks\":60")
+    (move svc, sid, id)
+}
+
+test "why tells what an actor stands on, touches and cannot see" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid, id) = crate_at_wall()
+        let told = ask_run(mut svc, "play.why", sid, id, "", ",\"id\":\"crate\",\"target\":[4,0.5,0]")
+        has_all(told, [
+            "\"tick\":60", "\"summary\":[\"body 'crate' (dynamic) is", "\"physics\":{\"present\":true,\"kind\":\"dynamic\"",
+            "\"contacts\":[{\"other\":\"floor\",\"phase\":", "1 contact(s): 'floor' (", "\"navigation\":null,\"npc\":null",
+            "\"blockers\":[{\"source\":\"sightline\"", "\"targetProbes\":[{\"target\":[4,0.5,0]", "blocked by 'wall' at 3.9",
+            // What the answer was before
+            "\"sightlines\":[{\"target\":\"point\"", "\"occludedBy\":\"wall\"", "\"translation\":[", "\"velocity\":[", "\"grounded\":", "\"enabled\":true",
+        ])
+        // The floor holds the crate up, so its push points up
+        let .Ok(v) = parse_json_obj(told) else { assert false; return }
+        assert v.get_view("contacts") is .Some(.List { items }) && wr_vec3(value_member(items[0u64], "normal")) is .Some(n) && n[1u64] > 0.9f32
+        // Nobody asked for a target
+        assert !ask_run(mut svc, "play.why", sid, id, "", ",\"id\":\"crate\"").contains("targetProbes")
+        assert ask_run(mut svc, "play.why", sid, id, "", ",\"id\":\"nobody\"").starts_with("not_found")
+        assert ask_run(mut svc, "play.why", sid, id, "", ",\"id\":\"crate\",\"history\":17").starts_with("invalid_request")
+    }
+}
+
+test "why tells what a computer player decided and where its way ends" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid, id) = crate_at_wall()
+        let hooks = WorldPluginHooks.noop()
+        hooks.active_plugins = thinking
+        hooks.inspect_actor = watcher_mind
+        hooks.ask_query = short_ground
+        svc.plugins.set_world_hooks(hooks)
+        svc.sync_world_hooks()
+        let told = ask_run(mut svc, "play.why", sid, id, "", ",\"id\":\"crate\",\"history\":1")
+        has_all(told, [
+            "npc policy mode is 'guard' (7 ticks)", "latest npc decision at tick 2: 'hold' (nobody seen)",
+            "npc cannot see 'player': occluded by 'wall' at 4.00m", "\"source\":\"npc.sight\",\"target\":\"player\",\"id\":\"wall\"",
+            "navigation is 'blocked' (blocked: gate)", "\"source\":\"navigation\",\"detail\":\"gate\"",
+            "\"traces\":[{\"tick\":2", "\"latestDecision\":{\"tick\":2",
+        ])
+        // The last decision is there without the older ones, too
+        has_all(ask_run(mut svc, "play.why", sid, id, "", ",\"id\":\"crate\",\"history\":0"), ["\"traces\":[]", "\"latestDecision\":{\"tick\":2"])
+        assert ask_run(mut svc, "play.why", sid, id, "", ",\"id\":\"floor\"").contains("\"npc\":null")
+    }
+}
+
+test "a run without its compiled program is refused instead of shown at its start" {
+    provide { std.sys.SystemFs } {
+        let p = yard_with([solid("crate", "[0,0,0]", LEVEL_TURN, "static", block("[0.5,0.5,0.5]"))])
+        let game = object_value(p.record("game.json") ?? "")
+        let .Some(play) = take_member(mut game, "play") else { assert false; return }
+        set_member(mut play, "sdk", object_value("{\"version\":1}"))
+        set_member(mut game, "play", move play)
+        assert p.put_record("game.json", .Some(std.json.encode<std.json.Value>(game))) is .Ok(_)
+        assert p.put_record("scripts/game.venom", .Some("@derive(std.Json)\npub struct State { n: i64 = 0i64 }\npub fn step(mut s: State, mut f: pe.Frame) { s.n += 1i64 }\n")) is .Ok(_)
+        let (svc, sid) = service_playing(p)
+        let id = part_of(ask_service(mut svc, "run.start", sid, ",\"requestKey\":\"a\""), "run")
+        assert !id.is_empty()
+        for (op, more) in [("play.why", ",\"id\":\"crate\""), ("scene.audit", "")] {
+            let said = ask_run(mut svc, op, sid, id, "", more)
+            std.test.assert_eq("${op}: ${said}", said.starts_with("host_dispatch_required\n") && said.contains("compiled program"), true)
+        }
+        let .Some(mr) = svc.runner.run_of(sid, id) else { assert false; return }
+        let rev = mr.revision.clone()
+        let shown = game_with_screen("function view(ui) { return <screen></screen> }", "{\"version\":1}", "")
+        let cooked = match cook_project_interface_pui_mem(shown, pe_codec.SortedMap.new<Vec<u8>>(), false) { .Ok(c) => move c, .Err(f) => { std.test.assert_eq("cook", f.message, ""); return } }
+        assert svc.play_ui_trial(rev, p, "{}", move cooked, object_value("{\"session\":\"${sid}\",\"run\":\"${id}\"}")) is .Err(f) && f.code == "host_dispatch_required"
+    }
+}

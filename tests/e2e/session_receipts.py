@@ -17,7 +17,7 @@ def verify(engine, parent):
     started = int(time.time())
 
     def call(op, data, error=None):
-        proc = subprocess.run([engine, op, json.dumps(data)], env=env, timeout=120,
+        proc = subprocess.run([engine, op, json.dumps(dict(data, byHand=True))], env=env, timeout=120,
                               capture_output=True, text=True)
         if error:
             assert proc.returncode and error in proc.stdout + proc.stderr, (op, proc.stdout[:700], proc.stderr[-500:])

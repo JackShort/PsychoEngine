@@ -24,32 +24,25 @@ The [color and focus guide](grading.md) covers project grades, shot overrides an
 
 ## First shot
 
-Use the same operation names through the CLI, MCP or a Venom script. Obtain a session with execute access to a project and its completed browser build. For direct MCP schemas, select the `sequence` and `film` domains with `pe mcp --session "$SID" --tools sequence,film`. Authoring a persistent timeline also requires editing access. Save this timeline as `arrival.json`.
+Use the same operation names through the CLI, MCP or a Venom script. Obtain a session with execute access to a project and its completed browser build. For direct MCP schemas, select the `sequence` and `film` domains with `pe mcp --session "$SID" --tools sequence,film`. A film is a part of the game's [code](scene-recipes.md). Write this into `scene()` and build it with `scene.build`, which needs a session that may edit:
 
-```json
-{
-  "version": 1,
-  "title": "Arrival",
-  "sensorMm": 36, "aspect": [16, 9], "fps": [24, 1], "shutter": 180,
-  "shots": [
-    { "id": "follow", "range": [0, 24], "camera": "game" },
-    { "id": "wide", "range": [24, 48], "tracks": {
-      "eye": { "interpolation": "cubic", "keys": [
-        { "frame": 24, "value": [0, 3, 12] },
-        { "frame": 48, "value": [7, 5, 9] }
-      ] },
-      "target": [0, 1, 0],
-      "focalMm": 35, "aperture": 4.0
-    } }
-  ]
-}
+```venom
+film("arrival", [
+    shot("follow", 0.0, 24.0, [], camera: "game")
+    shot("wide", 24.0, 48.0, [
+        moves("eye", [key(24.0, [0.0, 3.0, 12.0]), key(48.0, [7.0, 5.0, 9.0])], way: "cubic")
+        holds("target", [0.0, 1.0, 0.0]), holds("focalMm", [35.0]), holds("aperture", [4.0])
+    ])
+], aspect: [16.0, 9.0], more: fields().text("title", "Arrival").number("sensorMm", 36.0).number("shutter", 180.0))
 ```
+
+That makes the file `routes/film.arrival.json`, and the commands take the film by its name. The words are those of a [cutscene](cutscenes.md#what-is-seen). No player ever sees a film.
 
 `BUILD` is the ID of the build and `RECORDING` the inner `recording` object that `run.recording` returns. For a project with a saved route, replace `--recording "$RECORDING"` with `--take route-name`.
 
 ```sh
-pe --session "$SID" sequence.validate --build "$BUILD" --recording "$RECORDING" --sequence "$(cat arrival.json)"
-pe --session "$SID" film.preview --build "$BUILD" --recording "$RECORDING" --sequence "$(cat arrival.json)" \
+pe --session "$SID" sequence.validate --build "$BUILD" --recording "$RECORDING" --sequence arrival
+pe --session "$SID" film.preview --build "$BUILD" --recording "$RECORDING" --sequence arrival \
   --frames '[0,23,24,47]' --key arrival-proof \
   --contact-sheet '{"columns":2,"width":320,"labels":["shot","frame","timecode"]}'
 ```
@@ -58,7 +51,7 @@ This example assumes a take spanning at least two seconds and a subject near the
 
 Pin `revision` alongside `build` when reopening a project. With no explicit revision, the sequence and named take come from the current session head. The engine checks actor, lamp and camera references against that source and the sealed build. A reference that exists in the build alone can fail validation on a different branch. A camera-only revision may be newer than the game build. The answers name both as `sourceRevision` and `buildRevision`. If the sequence names something that the build does not have, the engine answers `not_in_build`. A build that does not exist is `unknown_build`.
 
-The command line accepts a JSON object on standard input, including the session and source. For example, `pe sequence.sample - < sample.json`. A stored sequence can be referenced by its name and revision instead of an inline object. Use `sequence.create` with `base`, `sequence`, `timeline` and a stable `requestKey`. Read it with `sequence.read`. Change it through `sequence.patch` on a new base revision. Keep the source revision explicit when comparing alternatives.
+The command line accepts a JSON object on standard input, including the session and source. For example, `pe sequence.sample - < sample.json`. `sequence.read` gives the finished timeline of a film. To try another version without changing the game, give `sequence` such a timeline as an object in place of the name. Keep the source revision explicit when comparing alternatives.
 
 A multiplayer authority can provide the same film source. Ask `network.recording` for `lossless: true` and give `sequence.validate`, `sequence.sample`, `film.preview` or `film.plan` its `recordingText` alongside the original sealed build. Use one of `take`, `recording` or `recordingText`. Passing the exact text avoids a JavaScript conversion of a numeric token such as `1.0` to `1` that could otherwise change the command digest. New recordings never hold `1.0`, and the engine restores the spelling of an older player recording when that gives back its recorded digest, so only other sources need the exact text. The engine still verifies the entire replay.
 
@@ -89,7 +82,7 @@ pe --session "$SID" script.run examples/programs/cinema-focus.venom --input '{"s
 
 | Program | What it does |
 | --- | --- |
-| [cinema-arch](../examples/programs/cinema-arch.venom) | Builds the stage, the take and a timeline of four shots, and compares a frame before and after a jump. |
+| [cinema-arch](../examples/programs/cinema-arch.venom) | Builds the stage, the take and a film of four shots, and compares a frame before and after a jump. |
 | [cinema-review](../examples/programs/cinema-review.venom) | Fits two people into a safe frame with a free and a locked camera, and sends a camera into the arch to see the collision. |
 | [cinema-focus](../examples/programs/cinema-focus.venom) | Finds one focus and f-number for several subjects. See [Focus in output pixels](cinema-focus.md). |
 | [cinema-lighting](../examples/programs/cinema-lighting.venom) | Adds a portrait light that follows somebody. See [Lighting a shot](cinema-lighting.md). |
@@ -105,6 +98,8 @@ pe --session "$SID" script.run examples/programs/cinema-focus.venom --input '{"s
 ## Time and tracks
 
 A running game can play sequences of the same format as [cutscenes](cutscenes.md).
+
+The names below are those of the finished timeline. In code `local` is `turns_along`, `lookAt` is `look_at`, `focusOn` and `focusFrom` are `focus_on` and `focus_from`, `dampingFrames` is `smooth`, `interpolation` is `way`, and `framing`, `stabilization`, `grade`, `actors` and `lights` are `.framed`, `.upright`, `.graded`, `.actor` and `.light`. Fields of a shot without a word go into `.with(r#"{"startTick":220,"speed":0.5}"#)`, and those of the whole film into `more`.
 
 [Named sound instances](sound-cursors.md) follow the shot's source clock across cuts, seeks, pauses and rate curves. The mixer selects the dominant listener during a dissolve. Use `film.audio` with `view:"cues"` to inspect the scheduled intervals after delivery.
 
@@ -141,22 +136,14 @@ Choose a single `frame`, explicit `frames`, a named `shot` or a half-open `range
 
 Supply up to 16 distinct `subjects` and the required `measures`. An interval summary records the worst frame, first violation, duration and whether measurement was exhaustive. Sparse sampling only establishes what happened at those samples.
 
-For a two-person rail, add the following to the shot. This example locks a 50 mm lens and allows 4 m of lateral travel, 3 m of pedestal and 12 m of dolly.
+For a two-person rail, add `.framed` to the shot. This example locks a 50 mm lens and allows 4 m of lateral travel, 3 m of pedestal and 12 m of dolly.
 
-```json
-{
-  "tracks": { "eye": [3, 2, 5], "target": [0, 1, 0], "focalMm": 50 },
-  "framing": {
-    "subjects": ["lead", "partner"],
-    "safe": [0.05, 0.05, 0.95, 0.95],
-    "locks": ["lens"],
-    "offsets": [4, 3, 12],
-    "dampingFrames": 4
-  }
-}
+```venom
+shot("rail", 0.0, 48.0, [holds("eye", [3.0, 2.0, 5.0]), holds("target", [0.0, 1.0, 0.0]), holds("focalMm", [50.0])])
+    .framed("lead", "partner", safe: [0.05, 0.05, 0.95, 0.95], locks: ["lens"], offsets: [4.0, 3.0, 12.0], smooth: 4.0)
 ```
 
-The solver projects eight shape corners per subject. It preserves orientation, respects position locks, tests permitted lens limits from `lensMm` when unlocked, then checks that damping still obeys the constraints. An impossible fit reports the offending frame, subject and limit. Actors remain on the recorded path. Fitting two silhouettes inside a rectangle does not ensure both faces are unobstructed.
+The solver projects eight shape corners per subject. It preserves orientation, respects position locks, tests permitted lens limits from `lens` when unlocked, then checks that damping still obeys the constraints. An impossible fit reports the offending frame, subject and limit. Actors remain on the recorded path. Fitting two silhouettes inside a rectangle does not ensure both faces are unobstructed.
 
 A `contactSheet` accepts 1–8 columns, tile `width` from 128 to 720, up to 64 selected `frames`, and `labels` from `shot`, `frame`, `timecode`, `lens` or `index`. Set `overlays` to any of `safe`, `bounds`, `anchors` and `thirds`. Labels and overlays are drawn only on the sheet. The `tiles` index links each tile to a clean image and measurement.
 
@@ -165,7 +152,7 @@ A `contactSheet` accepts 1–8 columns, tile `width` from 128 to 720, up to 64 s
 The same source can be passed to the following operations. `PLAN` is the `id` that `film.plan` returns and `JOB` the `id` that `film.render` returns. Leave long jobs in the engine's queue and collect them with `job.wait`.
 
 ```sh
-pe --session "$SID" film.plan --build "$BUILD" --recording "$RECORDING" --sequence "$(cat arrival.json)" \
+pe --session "$SID" film.plan --build "$BUILD" --recording "$RECORDING" --sequence arrival \
   --preset review --graph '{"id":"film-v1","stems":["music"]}' --outputs '["png","exr","wav"]' \
   --passes '["direct","indirect","depth","motion","objectId"]' --key arrival-plan
 pe --session "$SID" film.render --plan "$PLAN" --key arrival-render
@@ -322,9 +309,9 @@ Use `samplingSeed` on `film.plan`, `film.preview` or `film.direct`. Choose an in
 To see that two recordings of one build get the same sampling, plan both with one seed and compare their schedules. `FIRST` and `SECOND` are two recordings from `run.recording`, and `PLAN` is the `id` of one plan. This does not start a renderer.
 
 ```sh
-pe --session "$SID" film.plan --build "$BUILD" --recording "$FIRST" --sequence "$(cat arrival.json)" \
+pe --session "$SID" film.plan --build "$BUILD" --recording "$FIRST" --sequence arrival \
   --preset preview --temporal 3 --spatial 1 --sampling-seed 0 --key seed-first
-pe --session "$SID" film.plan --build "$BUILD" --recording "$SECOND" --sequence "$(cat arrival.json)" \
+pe --session "$SID" film.plan --build "$BUILD" --recording "$SECOND" --sequence arrival \
   --preset preview --temporal 3 --spatial 1 --sampling-seed 0 --key seed-second
 pe --session "$SID" film.schedule --plan "$PLAN" --frame 3 --limit 1
 ```

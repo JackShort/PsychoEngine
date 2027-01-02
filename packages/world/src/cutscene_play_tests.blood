@@ -1,0 +1,260 @@
+/// How a cutscene runs in the ticks of a world: when it starts, what it takes over, what a skip, a
+/// stop and the end leave behind, and that saves and recordings go on with it.
+namespace world
+
+test "a sequence runs in the ticks of the world" {
+    let p = stage_project(stage_texts())
+    let .Ok(r) = stage_run(p, StageRules.of([said(2u32, r#"{"play":"intro"}"#)])) else { assert false; return }
+    stage_to(mut r, 2u32)
+    assert r.module.seen == "" && r.state.play.camera.eye == [0.0f32, 4.0f32, 7.0f32]
+    stage_to(mut r, 3u32)
+    let .Ok(seen) = json_parse(r.module.seen) else { assert false; return }
+    assert word_of(seen, "name") == "intro" && word_of(seen, "shot") == "wide"
+    assert amount_of(seen, "frame") == 0.0 && amount_of(seen, "duration") == 1.0
+    assert r.state.play.camera.eye == [0.0f32, 20.0f32, 1.0f32] && r.state.play.camera.cut
+    assert r.state.play.weather.fog == 0.5f32
+    stage_to(mut r, 4u32)
+    assert !r.state.play.camera.cut
+    // The dissolve from frame 26 to 30 is a cut at 28.
+    stage_to(mut r, 30u32)
+    assert r.state.play.camera.fov == 60.0f32
+    stage_to(mut r, 31u32)
+    assert r.state.play.camera.fov == 30.0f32 && r.state.play.camera.cut
+    // The camera moves from (2, 2, 2) at frame 26 to (4, 2, 2) at 60.
+    assert apart(r.state.play.camera.eye, [2.0f32 + 2.0f32 * 2.0f32 / 34.0f32, 2.0f32, 2.0f32]) < 1e-5f32
+    let .Some(mover) = r.state.play.poses.get_view("mover") else { assert false; return }
+    assert mover.at.translation == [3.0f32, 1.0f32, 0.0f32] && mover.look.emission == 2.0f32
+    assert mover.look.clip is .Some(clip) && clip == "wave"
+    assert std.f32.abs(r.state.play.poses.clock_of("mover") - 2.0f32 / 60.0f32) < 1e-6f32
+    stage_to(mut r, 62u32)
+    assert r.state.play.camera.fov == 30.0f32
+    stage_to(mut r, 63u32)
+    assert r.state.play.camera.eye == [0.0f32, 4.0f32, 7.0f32] && r.state.play.camera.cut
+    assert r.state.play.runtime.sequences.state_json() == "null" && r.module.seen == ""
+    same_text("heard", r.module.log, " 3:start 3:door 13:marker=early 23:boom1 48:boom2 53:marker=late 63:marker=last 63:end")
+    // The picture between the two last ticks still takes the lights along.
+    stage_to(mut r, 64u32)
+    assert StageRules.rests(r)
+    same_text("events", stage_events(r), " 3:start 13:marker 53:marker 63:marker 63:end")
+}
+
+/// What is left of the sequence once it is over.
+fn stage_left(r: Run<StageRules, NoPlugins>) -> str {
+    let a: view Arcade = r.state.play
+    let .Some(mover) = a.poses.get_view("mover") else { return "" }
+    let .Some(lamp) = a.poses.get_view("lamp") else { return "" }
+    let out = "${a.params.get("glow")} ${a.params.get("heat")} ${a.weather.fog} ${point_text(a.camera.eye)} ${lamp.look.opacity}"
+    for name in ["boom", "door"] { if a.params.history.get_view(name) is .Some(h) { out = "${out} ${name}=${h.count}" } }
+    let q = mover.at.rotation
+    "${out} ${point_text(mover.at.translation)} ${q[0]} ${q[1]} ${q[2]} ${q[3]} ${mover.look.emission} ${mover.look.clip ?? ""} ${a.poses.clock_of("mover")}"
+}
+
+/// The triggers and the rest of what was heard, each in its order.
+fn stage_order(log: str) -> str {
+    let triggers = ""
+    let rest = ""
+    for row in log.split(" ") {
+        let .Ok(at) = try row.find(":") else { continue }
+        let word = "${row[at + 1u64..row.len()]}"
+        if word == "skip" { continue }
+        if word.starts_with("boom") || word == "door" { triggers = "${triggers} ${word}" } else { rest = "${rest} ${word.replace("!", "")}" }
+    }
+    "${triggers} |${rest}"
+}
+
+test "a skip leaves what watching leaves" {
+    let p = stage_project(stage_texts())
+    // A clip goes on after the end, so both are looked at in the tick after it.
+    let finish = |mut r: Run<StageRules, NoPlugins>| {
+        for _ in 0u32..1400u32 { if r.module.log.contains(":end") { break } else { stage_to(mut r, r.state.tick + 1u32) } }
+        stage_to(mut r, r.state.tick + 1u32)
+        assert StageRules.rests(r)
+    }
+    for speed in ["1", "0.37", "2.5", "8"] {
+        let .Ok(watched) = stage_run(p, StageRules.of([said(1u32, "{\"play\":\"intro\",\"speed\":${speed}}")])) else { assert false; return }
+        finish(mut watched)
+        for at in [2u32, 3u32, 9u32, 12u32, 20u32, 28u32, 30u32, 31u32, 33u32, 60u32, 61u32, 140u32] {
+            let .Ok(r) = stage_run(p, StageRules.of([said(1u32, "{\"play\":\"intro\",\"speed\":${speed},\"skip\":true}"), said(at, r#"{"skip":true}"#)])) else { assert false; return }
+            finish(mut r)
+            same_text("speed ${speed}, skipped in tick ${at}", stage_left(r), stage_left(watched))
+            same_text("speed ${speed}, skipped in tick ${at}", stage_order(r.module.log), stage_order(watched.module.log))
+        }
+    }
+    let .Ok(r) = stage_run(p, StageRules.of([said(1u32, r#"{"play":"intro","skip":true}"#), said(20u32, r#"{"skip":true}"#)])) else { assert false; return }
+    stage_to(mut r, 30u32)
+    same_text("skip", r.module.log, " 2:start 2:door 12:marker=early 21:skip 21:marker=late! 21:marker=last! 21:end! 21:boom1 21:boom2")
+    assert r.state.play.params.get("glow") == .Some(.Number { v: 1.0f32 })
+}
+
+test "only what may be skipped is, and a stop always works" {
+    let p = stage_project(stage_texts())
+    let .Ok(r) = stage_run(p, StageRules.of([said(1u32, r#"{"play":"intro"}"#), said(20u32, r#"{"skip":true}"#)])) else { assert false; return }
+    stage_to(mut r, 40u32)
+    assert r.state.play.runtime.sequences.playing_id is .Some(_)
+    // A stop writes nothing more and says so.
+    let .Ok(stopped) = stage_run(p, StageRules.of([said(1u32, r#"{"play":"intro"}"#), said(20u32, r#"{"stop":true}"#), said(25u32, r#"{"stop":true}"#)])) else { assert false; return }
+    stage_to(mut stopped, 40u32)
+    assert StageRules.rests(stopped)
+    same_text("stop", stopped.module.log, " 2:start 2:door 12:marker=early 21:stop")
+    assert stopped.state.play.params.history.get_view("boom") is .None
+    // Nothing plays, and nothing remains.
+    let .Ok(idle) = stage_run(p, StageRules.of([said(3u32, r#"{"skip":true}"#), said(4u32, r#"{"stop":true}"#)])) else { assert false; return }
+    stage_to(mut idle, 5u32)
+    assert !idle.snapshot_json().contains("\"cutscene\"")
+    for wrong in [r#"{"play":"none"}"#, "{}", r#"{"skip":false}"#, r#"{"skip":true,"stop":true}"#, r#"{"play":"intro","speed":0}"#,
+        r#"{"play":"intro","blendIn":601}"#, r#"{"play":"intro","skip":"a b"}"#, r#"{"stop":true,"speed":2}"#, r#"{"play":"intro","sped":2}"#] {
+        let .Ok(bad) = stage_run(p, StageRules.of([said(1u32, wrong)])) else { assert false; return }
+        std.test.assert_eq(wrong, bad.step() is .Err(_), true)
+    }
+}
+
+test "the camera blends in and back over the game's own" {
+    let p = stage_project(stage_texts())
+    // The game's own camera moves on below.
+    let .Ok(r) = stage_run(p, StageRules.of([does(0u32, "camera", "moves"), said(1u32, r#"{"play":"glide","blendIn":9,"blendOut":4}"#)])) else { assert false; return }
+    stage_to(mut r, 1u32)
+    let last = 4.0f32
+    for _ in 0u32..9u32 {
+        stage_to(mut r, r.state.tick + 1u32)
+        let y = r.state.play.camera.eye[1]
+        assert !r.state.play.camera.cut && y > last && y < 20.0f32
+        last = y
+        assert r.state.play.own_camera().eye[0] == r.state.tick.to_f32() / 10.0f32
+    }
+    stage_to(mut r, 11u32)
+    assert r.state.play.camera.eye == [0.0f32, 20.0f32, 1.0f32] && r.state.play.camera.fov == 60.0f32 && !r.state.play.camera.cut
+    // 60 frames of 1/30 s from tick 2.
+    stage_to(mut r, 121u32)
+    assert r.state.play.camera.eye == [0.0f32, 20.0f32, 1.0f32]
+    last = 20.0f32
+    for _ in 0u32..4u32 {
+        stage_to(mut r, r.state.tick + 1u32)
+        let y = r.state.play.camera.eye[1]
+        assert !r.state.play.camera.cut && y < last && y > 4.0f32
+        last = y
+    }
+    assert !StageRules.rests(r)
+    stage_to(mut r, 126u32)
+    assert r.state.play.camera.eye[1] == 4.0f32 && !r.state.play.camera.cut && StageRules.rests(r)
+    same_text("log", r.module.log, " 2:start 122:end")
+}
+
+test "a sequence takes over from another" {
+    let p = stage_project(stage_texts())
+    let .Ok(r) = stage_run(p, StageRules.of([said(1u32, r#"{"play":"glide"}"#), said(10u32, r#"{"play":"intro","blendIn":5}"#)])) else { assert false; return }
+    stage_to(mut r, 10u32)
+    let high = r.state.play.camera.eye
+    stage_to(mut r, 11u32)
+    assert r.state.play.camera.eye == high && !r.state.play.camera.cut
+    same_text("log", r.module.log, " 2:start 11:stop 11:start 11:door")
+}
+
+test "a skip stops the sounds of the sequence" {
+    let p = stage_project(stage_texts())
+    let .Ok(r) = stage_run(p, StageRules.of([said(1u32, r#"{"play":"intro","skip":true}"#), said(45u32, r#"{"skip":true}"#)])) else { assert false; return }
+    stage_to(mut r, 60u32)
+    let rows = ""
+    for e in r.events.view_of() {
+        if e.kind != "audio" { continue }
+        let .Ok(v) = json_parse(e.detail) else { assert false; return }
+        let instance = match v.get_view("cursor") { .Some(c) => word_of(c, "instance"), .None => "" }
+        rows = "${rows} ${e.tick} ${instance} ${word_of(v, "action")};"
+    }
+    // The short one has ended by itself, and the one after the skip never starts.
+    assert r.state.tick == 60u32
+    same_text("sounds", rows, " 5 sequence.0 play; 42 sequence.1 play; 46 sequence.0 stop;")
+}
+
+/// Plays, blends, is skipped by a control, plays again and is followed by one that frames two things.
+fn stage_long_orders() -> Vec<StageOrder> {
+    [
+        said(3u32, r#"{"play":"intro","blendIn":6,"blendOut":8,"holdInput":true,"skip":"menu"}"#), said(55u32, r#"{"play":"tail"}"#)
+        said(90u32, r#"{"play":"intro","skip":true}"#), said(100u32, r#"{"skip":true}"#)
+    ]
+}
+
+test "saves, seeks and recordings go on with a sequence" {
+    let p = stage_project(stage_texts())
+    let .Ok(r) = stage_run(p, StageRules.of(stage_long_orders(), 1u32)) else { assert false; return }
+    press(mut r, 8u32, r#"{"right":1}"#)
+    press(mut r, 40u32, r#"{"right":1,"menu":1}"#)
+    let digests = Vec.new<str>()
+    digests.push(r.digest())
+    for t in 1u32..121u32 { stage_to(mut r, t); digests.push(r.digest()) }
+    same_text("log", r.module.log, " 4:start 4:door 14:marker=early 24:boom1 40:skip 40:marker=late! 40:marker=last! 40:end! 40:boom2 56:start 86:end 91:start 91:door 101:skip 101:marker=early 101:marker=late! 101:marker=last! 101:end! 101:boom1 101:boom2")
+    for tick in [0u32, 3u32, 4u32, 7u32, 12u32, 31u32, 39u32, 40u32, 41u32, 45u32, 56u32, 70u32, 95u32, 101u32] {
+        if r.seek(tick) is .Err(why) { same_text("seek to ${tick}", why, ""); return }
+        same_text("tick ${tick}", r.digest(), digests[tick.to_u64()])
+        for t in (tick + 1u32)..121u32 { stage_to(mut r, t); same_text("tick ${t} from ${tick}", r.digest(), digests[t.to_u64()]) }
+    }
+    let .Ok(again) = stage_run(p, StageRules.of(stage_long_orders(), 1u32)) else { assert false; return }
+    if again.restore(r.saved_recording()) is .Err(why) { same_text("restored", why, ""); return }
+    assert again.digest() == r.digest() && again.events.len() == r.events.len()
+}
+
+test "a frozen game holds the sequence" {
+    let p = stage_project(stage_texts())
+    let .Ok(r) = stage_run(p, StageRules.of([said(1u32, r#"{"play":"intro"}"#)])) else { assert false; return }
+    stage_to(mut r, 10u32)
+    let before = r.state.play.runtime.sequences.state_json()
+    let eye = r.state.play.camera.eye
+    r.state.play.runtime.locks = .Some(ExperimentLocks { systems: ["scripts"] })
+    stage_to(mut r, 60u32)
+    same_text("it stands still", r.state.play.runtime.sequences.state_json(), before)
+    assert r.state.play.camera.eye == eye
+    same_text("log", r.module.log, " 2:start 2:door")
+    r.state.play.runtime.locks = .None
+    stage_to(mut r, 64u32)
+    same_text("and goes on", r.module.log, " 2:start 2:door 62:marker=early")
+}
+
+test "a start that waits can be called off" {
+    let p = stage_project(stage_texts())
+    let .Ok(r) = stage_run(p, StageRules.of([
+        said(1u32, r#"{"play":"glide"}"#), said(5u32, r#"{"play":"intro","prepare":10}"#), said(8u32, r#"{"skip":true}"#)
+        said(20u32, r#"{"play":"glide","prepare":5}"#), said(22u32, r#"{"stop":true}"#)
+    ])) else { assert false; return }
+    stage_to(mut r, 60u32)
+    same_text("log", r.module.log, " 2:start 16:stop 16:start 16:door 23:stop")
+    assert StageRules.rests(r)
+}
+
+test "a cut carries nothing over" {
+    let p = stage_project(stage_texts(r#","two":{"version":1,"fps":[60,1],"shots":[
+        {"id":"a","range":[0,10],"camera":"high","actors":{"lamp":{"tracks":{"opacity":1,"tint":[1,0,0],"translation":[0,0,0]}},"mover":{"tracks":{"opacity":1}}}},
+        {"id":"b","range":[10,20],"tracks":{"eye":[5,1,4],"target":[0,1,0]},
+            "actors":{"lamp":{"tracks":{"opacity":0.25,"tint":[0,0,1],"translation":[9,0,0]}},"mover":{"tracks":{"opacity":0.25,"emission":3}}}}]}"#))
+    let .Ok(r) = stage_run(p, StageRules.of([said(1u32, r#"{"play":"two"}"#)])) else { assert false; return }
+    stage_to(mut r, 12u32)
+    for id in ["lamp", "mover"] {
+        let .Some(now) = r.state.play.poses.get_view(id) else { assert false; return }
+        let .Some(old) = r.state.play.poses.before_of(id) else { assert false; return }
+        assert now.look.opacity == 0.25f32 && old.look.opacity == 0.25f32
+        assert now.look.tint == old.look.tint && now.look.emission == old.look.emission && now.at.translation == old.at.translation
+    }
+    // Halfway between two ticks the picture is wholly in the new shot.
+    assert r.state.play.camera.cut && r.state.play.camera.interpolated(r.state.play.previous_camera, 0.1f32).eye == [5.0f32, 1.0f32, 4.0f32]
+    // A player that draws once in several ticks learns of the cut as well.
+    stage_to(mut r, 15u32)
+    assert r.state.play.runtime.missed_camera_cut(11u32, 15u32) && !r.state.play.runtime.missed_camera_cut(12u32, 15u32)
+}
+
+test "a live edit ends a sequence that is gone" {
+    let .Ok(r) = stage_run(stage_project(stage_texts()), StageRules.of([said(1u32, r#"{"play":"intro","holdInput":true}"#)])) else { assert false; return }
+    stage_to(mut r, 20u32)
+    let texts = stage_texts()
+    texts.game = texts.game.replace("\"intro\":", "\"other\":")
+    if r.swap_scene(stage_project(move texts), .Preserve) is .Err(why) { same_text("swapped", why, ""); return }
+    stage_to(mut r, 23u32)
+    assert StageRules.rests(r) && r.state.play.camera.eye == [0.0f32, 4.0f32, 7.0f32]
+    assert r.module.log.ends_with(" 21:stop")
+}
+
+test "a game without sequences has no trace of them" {
+    let texts = stage_texts()
+    let .Ok(at) = try texts.game.find("\"sequences\"") else { assert false; return }
+    texts.game = "${texts.game[0u64..at]}\"sequences\":{}}}"
+    let .Ok(r) = stage_run(stage_project(move texts), StageRules.of([])) else { assert false; return }
+    stage_to(mut r, 2u32)
+    assert !r.snapshot_json().contains("\"cutscene\"") && r.state.play.runtime.sequences.sequences.is_empty()
+}

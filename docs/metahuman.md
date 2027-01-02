@@ -39,16 +39,11 @@ pe --session "$SID" asset.import --base "$REV" --id aria --path assets/character
 
 The engine drives faces with blend shapes. Name them after the 52 ARKit shapes, so the same names work for `profile.expressions` in [characters](characters.md) and the speech bindings of `plugins/character-animation`. A MetaHuman's own shapes, named `head_lod0_mesh__<name>`, are correctives and not expressions.
 
-The `character-animation` plugin also has a facial rig that turns 52 ARKit controls into shapes, bone movement and wrinkle weights while the game runs. Turn the plugin on and put the rig on the character:
+The `character-animation` plugin also has a facial rig that turns 52 ARKit controls into shapes, bone movement and wrinkle weights while the game runs. Turn the plugin on and put the rig on the character in the [code of the scene](scene-recipes.md):
 
-```json
-[
-  {"op":"game.set","field":"pluginConfigs","value":{"character-animation":{}}},
-  {"op":"create","id":"hero","at":[0,0,0],"components":{
-    "Driver":{},
-    "Visual":{"kind":"model","asset":"hero-actor","clip":"idle"},
-    "PluginData":{"character-animation.RigLogic":{"preset":"metahuman_arkit52","headJoint":3}}}}
-]
+```venom
+setting("pluginConfigs.character-animation", "{}")
+place("hero", model("hero-actor", clip: "idle"), [0.0, 0.0, 0.0], with: [driver(), component("PluginData", r#"{"character-animation.RigLogic":{"preset":"metahuman_arkit52","headJoint":3}}"#)])
 ```
 
 `headJoint` is the index of the head in the model's skeleton. A game script sets the controls with the plugin's command `attachRigLogic`.

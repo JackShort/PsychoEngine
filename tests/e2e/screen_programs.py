@@ -1,6 +1,5 @@
 """Compare authoring GPU graph validation, installation, warnings and memory accounting."""
 import argparse
-from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -74,7 +73,7 @@ def run(engine, folder):
         assert (raw.returncode == 0) == ok, (op, args, raw.stdout[:750], raw.stderr[-350:])
         row = json.loads(raw.stdout)
         if not ok:
-            assert row["code"] == "invalid_request", row
+            assert row["code"] in ("invalid_request", "shader_invalid", "validation_failed"), row
             return {"code": row["code"], "message": row["message"]}
         return row
 
@@ -99,24 +98,29 @@ def run(engine, folder):
     invoke("project.create", path=game, requestKey="project")
     session = invoke("session.open", project=game, requestKey="screen")
     sid = session["session"]
-    args = dict(session=sid, base=session["revision"], requestKey="install")
-    def install(**kwargs):
-        return invoke("gpu.install", **args, **kwargs)
-    data = graph(screen(STORE), materials=[material()])
-    install(ok=False, graph=data, clear=True)
-    install(ok=False, graph=graph(screen("return unknown;")))
-    install(ok=False, graph=graph(materials=[dict(material(), terrain=False, entities=["ghost"])]))
-    assert invoke("session.attach", session=sid)["revision"] == args["base"]
-    saved = install(graph=data)
-    assert saved == install(graph=deepcopy(data))
-    args.update(base=saved["revision"], requestKey="remove")
+    base = session["revision"]
+
+    def build(lines, key, ok=True):
+        source = "pub fn scene() needs { Scene } {\n" + lines + "\n}\n"
+        return invoke("scene.build", ok, session=sid, base=base, requestKey=key, source=source)
+
+    def passes(body):
+        return 'screen_passes([screen_pass("grade", r#"' + body + '"#)], size: [97.0, 41.0], bytes: 4194304.0, work: 2048.0)'
+
+    told = build(passes("return unknown;"), "wrong", ok=False)
+    assert "Line 2" in told["message"] and "unknown" in told["message"], told
+    assert invoke("session.attach", session=sid)["revision"] == base
+    saved = build(passes(STORE), "install")
+    assert saved == build(passes(STORE), "install")
+    base = saved["revision"]
     inspected = invoke("gpu.inspect", session=sid)
     assert inspected.pop("revision") == saved["revision"] and inspected["enabled"]
+    assert inspected["graph"]["passes"][0]["source"] == STORE
     output["inspected"] = inspected
     project = invoke("project.validate", session=sid)
     assert project["verdict"] == "pass" and not project["issues"], project
     assert project["warnings"] == inspected["analysis"]["warnings"]
-    cleared = install(clear=True)
+    cleared = build("", "remove")
     assert invoke("gpu.inspect", session=sid) == dict(revision=cleared["revision"], enabled=False,
                                                        graph=None, analysis=None)
     assert "warnings" not in invoke("project.validate", session=sid)

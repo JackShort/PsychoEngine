@@ -1,0 +1,309 @@
+/// The keyed pose of an actor in a shot. Its names are looked up in the model once, when the game
+/// opens, so a tick only samples curves.
+namespace world
+
+pub struct SequenceLayerTrack {
+    pub clip: str
+    pub mask: Option<str>
+    pub seconds: Option<SequenceCurve>
+    pub weight: Option<SequenceCurve>
+    pub looping: bool
+    pub additive: bool
+}
+
+pub struct SequenceJointTrack {
+    pub node: str
+    /// The number of the bone.
+    index: u32 = 0u32
+    pub translation: Option<SequenceCurve>
+    pub rotation: Option<SequenceCurve>
+    pub scale: Option<SequenceCurve>
+    pub weight: Option<SequenceCurve>
+    pub additive: bool
+    pub after_ik: bool
+}
+
+pub struct SequenceLookTrack {
+    pub node: str
+    pub target: SequenceCurve
+    pub axis: [f32; 3]
+    pub limit: f32
+    pub weight: Option<SequenceCurve>
+}
+
+pub struct SequenceLimbTrack {
+    pub root: str
+    pub joint: str
+    pub end: str
+    pub target: SequenceCurve
+    pub pole: Option<SequenceCurve>
+    pub weight: Option<SequenceCurve>
+}
+
+pub struct SequenceMorphTrack {
+    pub node: str
+    pub target: str
+    pub weight: SequenceCurve
+    pub mix: Option<SequenceCurve>
+}
+
+pub struct SequencePose {
+    /// The model that it was made for. Empty until `settle` has found its bones.
+    asset: str = ""
+    pub inherit: bool
+    pub layers: Vec<SequenceLayerTrack>
+    pub joints: Vec<SequenceJointTrack>
+    pub look: Vec<SequenceLookTrack>
+    pub ik: Vec<SequenceLimbTrack>
+    pub morphs: Vec<SequenceMorphTrack>
+}
+
+/// How many rows a list has, if each is an object without a field that nobody reads.
+priv fn pose_rows(raw: std.json.Value, key: str, most: u64, known: [str]) -> Result<u64, str> {
+    let .Some(list) = raw.get_view(key) else { return .Ok(0u64) }
+    let .List { items } = list else { return .Err("${key} needs a list") }
+    if items.len() > most { return .Err("oversized pose track") }
+    for i in 0u64..items.len() {
+        if !items[i].is_object() { return .Err("${key} needs a list of objects") }
+        if seq_stray(items[i], known) is .Some(k) { return .Err("${key}: unknown field ${k}") }
+    }
+    .Ok(items.len())
+}
+
+priv fn pose_row(raw: std.json.Value, key: str, i: u64) -> Option<view std.json.Value> from { raw } {
+    match raw.get_view(key) { .Some(list) => list.at_view(i), .None => .None }
+}
+
+priv fn pose_label(row: std.json.Value, key: str) -> Result<str, str> {
+    let label = seq_text(row, key)? ?? ""
+    if label.is_empty() || label.len() > 256u64 { return .Err("empty or oversized rig label") }
+    .Ok(move label)
+}
+
+priv fn pose_curve(row: std.json.Value, key: str, start: f64, end: f64, size: u8) -> Result<Option<SequenceCurve>, str> {
+    let .Some(raw) = seq_field(row, key) else { return .Ok(.None) }
+    match SequenceCurve.read(raw, start, end, size, size == 4u8) {
+        .Ok(curve) => .Ok(.Some(move curve))
+        .Err(why) => .Err("${key}: ${why}")
+    }
+}
+
+priv fn pose_needs(row: std.json.Value, key: str, start: f64, end: f64, size: u8) -> Result<SequenceCurve, str> {
+    match pose_curve(row, key, start, end, size)? { .Some(curve) => .Ok(move curve), .None => .Err("it needs ${key}") }
+}
+
+fn SequencePose.read(raw: std.json.Value, start: f64, end: f64) -> Result<SequencePose, str> {
+    if !raw.is_object() { return .Err("it needs an object") }
+    if seq_stray(raw, ["part", "inherit", "layers", "joints", "look", "ik", "morphs"]) is .Some(k) { return .Err("unknown field ${k}") }
+    let part = seq_text(raw, "part")? ?? "Visual"
+    if part != "Visual" { return .Err("only a film poses the part ${part}. Make the part an entity of its own, and pose that") }
+    let pose = SequencePose { inherit: seq_flag(raw, "inherit", true)?, layers: [], joints: [], look: [], ik: [], morphs: [] }
+    for i in 0u64..pose_rows(raw, "layers", 8u64, ["clip", "mask", "seconds", "weight", "looping", "additive"])? {
+        let .Some(row) = pose_row(raw, "layers", i) else { break }
+        let mask = seq_text(row, "mask")?
+        if mask is .Some(m) && (m.is_empty() || m.len() > 256u64) { return .Err("empty or oversized rig label") }
+        pose.layers.push(SequenceLayerTrack {
+            clip: pose_label(row, "clip")?, mask: move mask
+            seconds: pose_curve(row, "seconds", start, end, 1u8)?, weight: pose_curve(row, "weight", start, end, 1u8)?
+            looping: seq_flag(row, "looping", true)?, additive: seq_flag(row, "additive", false)?
+        })
+    }
+    for i in 0u64..pose_rows(raw, "joints", 128u64, ["node", "translation", "rotation", "scale", "weight", "additive", "afterIk"])? {
+        let .Some(row) = pose_row(raw, "joints", i) else { break }
+        let joint = SequenceJointTrack {
+            node: pose_label(row, "node")?
+            translation: pose_curve(row, "translation", start, end, 3u8)?, rotation: pose_curve(row, "rotation", start, end, 4u8)?
+            scale: pose_curve(row, "scale", start, end, 3u8)?, weight: pose_curve(row, "weight", start, end, 1u8)?
+            additive: seq_flag(row, "additive", false)?, after_ik: seq_flag(row, "afterIk", true)?
+        }
+        if joint.translation is .None && joint.rotation is .None && joint.scale is .None { return .Err("joint ${joint.node} has no transform") }
+        pose.joints.push(move joint)
+    }
+    for i in 0u64..pose_rows(raw, "look", 8u64, ["node", "target", "axis", "limit", "weight"])? {
+        let .Some(row) = pose_row(raw, "look", i) else { break }
+        let axis = [0.0f64, 0.0f64, 1.0f64]
+        let _ = seq_numbers(row, "axis", mut axis)?
+        let long = pe_math.DVec3.from_array(axis).length_squared()
+        if !(long >= 0.99 && long <= 1.01) { return .Err("the axis of a look needs the length 1") }
+        let limit = if seq_field(row, "limit") is .Some(_) { seq_number(row, "limit", 0.0)? } else { pe_math.PI_F32.to_f64() }
+        if !(limit >= 0.0 && limit.to_f32() <= pe_math.PI_F32) { return .Err("the limit of a look is an angle from 0 to pi") }
+        pose.look.push(SequenceLookTrack {
+            node: pose_label(row, "node")?, target: pose_needs(row, "target", start, end, 3u8)?
+            axis: [axis[0].to_f32(), axis[1].to_f32(), axis[2].to_f32()], limit: limit.to_f32()
+            weight: pose_curve(row, "weight", start, end, 1u8)?
+        })
+    }
+    for i in 0u64..pose_rows(raw, "ik", 8u64, ["root", "joint", "end", "target", "pole", "weight"])? {
+        let .Some(row) = pose_row(raw, "ik", i) else { break }
+        pose.ik.push(SequenceLimbTrack {
+            root: pose_label(row, "root")?, joint: pose_label(row, "joint")?, end: pose_label(row, "end")?
+            target: pose_needs(row, "target", start, end, 3u8)?, pole: pose_curve(row, "pole", start, end, 3u8)?
+            weight: pose_curve(row, "weight", start, end, 1u8)?
+        })
+    }
+    for i in 0u64..pose_rows(raw, "morphs", 64u64, ["node", "target", "weight", "mix"])? {
+        let .Some(row) = pose_row(raw, "morphs", i) else { break }
+        pose.morphs.push(SequenceMorphTrack {
+            node: pose_label(row, "node")?, target: pose_label(row, "target")?
+            weight: pose_needs(row, "weight", start, end, 1u8)?, mix: pose_curve(row, "mix", start, end, 1u8)?
+        })
+    }
+    if pose.inherit && pose.layers.is_empty() && pose.joints.is_empty() && pose.look.is_empty() && pose.ik.is_empty() && pose.morphs.is_empty() {
+        return .Err("empty pose track")
+    }
+    .Ok(move pose)
+}
+
+priv fn pose_bone(model: BoundAsset, label: str, moves: bool) -> Result<u64, str> {
+    let .Some(i) = model.resolve_node(label) else {
+        if label.starts_with("role:") { return .Err("unknown prepared role ${label[5u64..label.len()]}") }
+        return .Err("unknown or ambiguous rig node ${label}")
+    }
+    if moves && model.rig.nodes[i].matrix is .Some(_) {
+        return .Err("node ${label} uses a fixed matrix and cannot receive TRS controls")
+    }
+    .Ok(i)
+}
+
+fn no_bones(id: str) -> str { "${id} has no model with bones (run plugin.animation.bind on its model, or import or replace it with rebind: true)" }
+
+/// Find everything that the pose names in the model of its actor.
+fn SequencePose.settle(mut pose: SequencePose, actor: str, catalog: AnimatedCatalog) -> Result<(), str> {
+    let missing = no_bones(actor)
+    let .Some(shown) = catalog.actors.get_view(actor) else { return .Err(missing) }
+    let .Some(model) = catalog.assets.get_view(shown.asset_id) else { return .Err(missing) }
+    for v in mut pose.layers {
+        if model.rig.clip(v.clip) is .None { return .Err("unknown animation layer clip ${v.clip}") }
+        if v.mask is .Some(mask) { v.mask = .Some("#${pose_bone(model, mask, false)?}") }
+    }
+    for v in mut pose.joints { v.index = pose_bone(model, v.node, true)?.to_u32() }
+    for v in mut pose.look { v.node = "#${pose_bone(model, v.node, true)?}" }
+    for v in mut pose.ik {
+        let root = pose_bone(model, v.root, true)?
+        let joint = pose_bone(model, v.joint, true)?
+        let end = pose_bone(model, v.end, false)?
+        if model.rig.nodes[joint].parent != .Some(root) || model.rig.nodes[end].parent != .Some(joint) {
+            return .Err("IK needs a consecutive root, joint and end chain")
+        }
+        v.root = "#${root}"
+        v.joint = "#${joint}"
+        v.end = "#${end}"
+    }
+    for v in mut pose.morphs {
+        let node = pose_bone(model, v.node, false)?
+        let found = 0u32
+        for shape in model.rig.morphs.view_of() {
+            if shape.node != node { continue }
+            for target in shape.targets.view_of() { if target.name == v.target { found += 1u32 } }
+        }
+        if found != 1u32 { return .Err("unknown or ambiguous morph ${v.target} on ${v.node}") }
+        v.node = "#${node}"
+    }
+    pose.asset = shown.asset_id.clone()
+    .Ok(())
+}
+
+/// A curve can swing past its keys between them, so a tick takes the nearest value that is allowed.
+@deterministic
+priv fn pose_weight(curve: Option<SequenceCurve>, at: f64) -> f32 {
+    match curve { .Some(c) => pe_math.f64_clamp(c.value(at)[0], 0.0, 1.0).to_f32(), .None => 1.0f32 }
+}
+
+@deterministic
+priv fn pose_point(curve: SequenceCurve, at: f64, by: pe_math.DVec3, least: f64, most: f64) -> [f32; 3] {
+    let v = curve_point(curve, at).add(by)
+    [pe_math.f64_clamp(v.x, least, most).to_f32(), pe_math.f64_clamp(v.y, least, most).to_f32(), pe_math.f64_clamp(v.z, least, most).to_f32()]
+}
+
+/// The pose at a frame, `elapsed` seconds after the shot began. `shift` moves its places in the world.
+fn SequencePose.sample(pose: SequencePose, at: f64, elapsed: f64, shift: pe_math.DVec3) -> StagedPose {
+    let out = StagedPose { part: "Visual", asset: pose.asset.clone(), inherit: pose.inherit }
+    for v in pose.layers.view_of() {
+        let seconds = match v.seconds { .Some(c) => c.value(at)[0], .None => elapsed }
+        out.layers.push(ClipLayer {
+            clip: v.clip.clone(), seconds: pe_math.f64_clamp(seconds, -1e6, 1e6).to_f32(), looping: v.looping, additive: v.additive
+            mask: v.mask.clone(), weight: pose_weight(v.weight, at)
+        })
+    }
+    let still = pe_math.DVec3.zero()
+    for v in pose.joints.view_of() {
+        out.joints.push(StagedJoint {
+            node: v.index, weight: pose_weight(v.weight, at), after_ik: v.after_ik, additive: v.additive
+            translation: match v.translation { .Some(c) => .Some(pose_point(c, at, still, -1e5, 1e5)), .None => .None }
+            rotation: match v.rotation { .Some(c) => .Some(sequence_quat(c.value(at, true)).as_quat().normalize().to_array()), .None => .None }
+            scale: match v.scale { .Some(c) => .Some(pose_point(c, at, still, 0.0001, 1000.0)), .None => .None }
+        })
+    }
+    for v in pose.look.view_of() {
+        out.look.push(LookTarget {
+            node: v.node.clone(), axis: v.axis, limit: v.limit, weight: pose_weight(v.weight, at)
+            target: pose_point(v.target, at, shift, -1e5, 1e5)
+        })
+    }
+    for v in pose.ik.view_of() {
+        out.ik.push(LimbTarget {
+            root: v.root.clone(), joint: v.joint.clone(), end: v.end.clone(), weight: pose_weight(v.weight, at)
+            target: pose_point(v.target, at, shift, -1e5, 1e5)
+            pole: match v.pole { .Some(c) => .Some(pose_point(c, at, shift, -1e5, 1e5)), .None => .None }
+        })
+    }
+    for v in pose.morphs.view_of() {
+        out.morphs.push(MorphControl {
+            node: v.node.clone(), target: v.target.clone(), mix: pose_weight(v.mix, at)
+            weight: pe_math.f64_clamp(v.weight.value(at)[0], -32.0, 32.0).to_f32()
+        })
+    }
+    move out
+}
+
+priv fn outside(curve: Option<SequenceCurve>, at: f64, size: u64, lo: f64, hi: f64) -> bool {
+    let .Some(c) = curve else { return false }
+    let v = c.value(at)
+    for i in 0u64..size { if !(v[i] >= lo && v[i] <= hi) { return true } }
+    false
+}
+
+priv fn out_of_reach(curve: SequenceCurve, at: f64) -> bool {
+    let v = curve.value(at)
+    for i in 0u64..3u64 { if !(std.f64.abs(v[i]) <= 1e5) { return true } }
+    false
+}
+
+/// What is out of range at a frame, where a tick takes the nearest value instead.
+fn SequencePose.check(pose: SequencePose, at: f64) -> Result<(), str> {
+    for v in pose.joints.view_of() {
+        if outside(v.weight, at, 1u64, 0.0, 1.0) || outside(v.scale, at, 3u64, 0.0001, 1000.0) || outside(v.translation, at, 3u64, -1e5, 1e5) {
+            return .Err("invalid joint layer on ${v.node}: weight is 0 to 1, scale 0.0001 to 1000 and translation within 100000 m")
+        }
+    }
+    let wrong = false
+    for v in pose.layers.view_of() { wrong = wrong || outside(v.weight, at, 1u64, 0.0, 1.0) || outside(v.seconds, at, 1u64, -1e6, 1e6) }
+    for v in pose.look.view_of() { wrong = wrong || outside(v.weight, at, 1u64, 0.0, 1.0) || out_of_reach(v.target, at) }
+    for v in pose.ik.view_of() {
+        wrong = wrong || outside(v.weight, at, 1u64, 0.0, 1.0) || out_of_reach(v.target, at) || outside(v.pole, at, 3u64, -1e5, 1e5)
+    }
+    for v in pose.morphs.view_of() {
+        let w = v.weight.value(at)[0]
+        wrong = wrong || outside(v.mix, at, 1u64, 0.0, 1.0) || !(w >= -32.0 && w <= 32.0)
+    }
+    if wrong { return .Err("invalid clip, aim, IK or morph contribution: weights are 0 to 1, a morph is -32 to 32 and places are within 100000 m") }
+    .Ok(())
+}
+
+/// Every frame that has a key.
+fn SequencePose.key_frames(pose: SequencePose, mut out: Vec<f64>) {
+    for v in pose.layers.view_of() { add_keys(v.seconds, mut out); add_keys(v.weight, mut out) }
+    for v in pose.joints.view_of() {
+        add_keys(v.translation, mut out)
+        add_keys(v.rotation, mut out)
+        add_keys(v.scale, mut out)
+        add_keys(v.weight, mut out)
+    }
+    for v in pose.look.view_of() { v.target.key_frames(mut out); add_keys(v.weight, mut out) }
+    for v in pose.ik.view_of() { v.target.key_frames(mut out); add_keys(v.pole, mut out); add_keys(v.weight, mut out) }
+    for v in pose.morphs.view_of() { v.weight.key_frames(mut out); add_keys(v.mix, mut out) }
+}
+
+priv fn add_keys(curve: Option<SequenceCurve>, mut out: Vec<f64>) {
+    if curve is .Some(c) { c.key_frames(mut out) }
+}

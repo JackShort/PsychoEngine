@@ -1,0 +1,44 @@
+/// What a running game and the shot on screen do with the mix. Every player asks here, so a game sounds the same in all.
+namespace sound
+
+priv const PARTS: [str; 6] = ["music", "ambient", "effects", "dialogue", "ui", "master"]
+
+/// `gains` are for music, ambient, effects, dialogue, ui and the whole. `tension` is none if the game says nothing of it.
+pub struct GameMix { pub gains: [f64; 6], pub tension: Option<f64> }
+
+/// `hud` is what the script shows (`ui`), or null. A script sets the mix there or with the parameters `tension` and
+/// `gain.<part>` of its sounds. A shot multiplies that.
+pub fn mix_of_game(a: world.Arcade, hud: std.json.Value) -> GameMix {
+    let out = GameMix { gains: [1.0f64; 6], tension: .None }
+    let told = a.runtime.sound_rt.parameters
+    let own = hud.get_view("gains")
+    if hud.get_view("camera") is .Some(c) && c.get_view("gains") is .Some(g) { own = .Some(g) }
+    for i in 0u64..6u64 {
+        if own is .Some(g) && g.get_view(PARTS[i]) is .Some(v) && v.as_f64() is .Some(x) && std.f64.is_finite(x) { out.gains[i] = x }
+        if !told.is_empty() && told.get_cloned("gain.${PARTS[i]}") is .Some(x) && std.f32.is_finite(x) { out.gains[i] = x.to_f64() }
+    }
+    if a.sequence_gains(1.0f32) is .Some(shot) { for i in 0u64..6u64 { out.gains[i] *= shot[i].to_f64() } }
+    for i in 0u64..6u64 { out.gains[i] = within(out.gains[i], 0.0f64, 4.0f64) }
+    let tension: Option<f64> = match told.get_cloned("tension") {
+        .Some(v) => .Some(v.to_f64())
+        .None => match a.params.get("tension") { .Some(.Number { v }) => .Some(v.to_f64()), _ => .None }
+    }
+    if tension is .None && hud.get_view("play") is .Some(p) && p.get_view("tension") is .Some(v) { tension = v.as_f64() }
+    if tension is .None && hud.get_view("tension") is .Some(v) { tension = v.as_f64() }
+    if tension is .Some(t) && std.f64.is_finite(t) { out.tension = .Some(within(t, 0.0f64, 1.0f64)) }
+    out
+}
+
+/// The mix as the members `gains` of a camera. Nothing if it changes nothing.
+pub fn GameMix.gains_json(m: GameMix) -> str {
+    if m.gains == [1.0f64; 6] { return "" }
+    let jb = world.JsonBuf.with_capacity(128u64)
+    jb.push_byte(123u8)
+    for i in 0u64..6u64 {
+        if i != 0u64 { jb.push_byte(44u8) }
+        jb.push_key(PARTS[i])
+        jb.push_f64(m.gains[i])
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}

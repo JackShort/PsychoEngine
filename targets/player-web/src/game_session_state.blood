@@ -222,7 +222,11 @@ priv fn WebGameSession.write_play_hud(g: WebGameSession, mut jb: world.JsonBuf, 
         jb.push_raw(text.encode())
         first_play = false
     }
-    if (try std.json.Value.parse(ui_raw)) is .Ok(.Object { keys, values }) {
+    let ui = std.json.Value.Null
+    if (try std.json.Value.parse(ui_raw)) is .Ok(v) { ui = v.clone() }
+    let mix = sound.mix_of_game(g.run.state.play, ui)
+    let sets_tension = mix.tension is .Some(_) && ui.get_view("tension") is .None
+    if ui is .Object { keys, values } {
         let n = if keys.len() < values.len() { keys.len() } else { values.len() }
         for i in 0u64..n {
             let k = keys[i]
@@ -264,8 +268,15 @@ priv fn WebGameSession.write_play_hud(g: WebGameSession, mut jb: world.JsonBuf, 
         jb.push_raw(lv.summary_json())
     }
     if !first_play { jb.push_byte(44u8) }
+    if sets_tension {
+        jb.push_raw("\"tension\":")
+        jb.push_f64(mix.tension ?? 0.0f64)
+        jb.push_byte(44u8)
+    }
     jb.push_raw("\"camera\":")
-    jb.push_raw(g.run.state.play.camera_json())
+    let (camera, gains) = (g.run.state.play.camera_json(), mix.gains_json())
+    if gains.is_empty() || !camera.ends_with("}") { jb.push_raw(camera) }
+    else { jb.push_raw(camera[..camera.len() - 1u64]); jb.push_raw(",\"gains\":"); jb.push_raw(gains); jb.push_byte(125u8) }
     jb.push_byte(125u8)
 }
 

@@ -4,22 +4,15 @@ The engine installs local, versioned SDK packages through `kit.apply`. Start a b
 
 ## Place content through public tools
 
-The following is a `script.run` program for a project with Cadence installed.
+A generator of a kit proposes things for the scene. This call is for a project with Cadence installed:
 
-```venom
-@deterministic
-pub fn run(_state: str, _input: str) -> Result<str, str> {
-    .Ok(r##"{
-        "calls": [
-            {"op":"kit.generate","args":{"id":"cadence","generator":"line","params":{"count":3,"space":1.5}}},
-            {"op":"scene.patch","args":{"ops":"$calls.0.ops","base":"$calls.0.base"}}
-        ],
-        "return":"$calls.1"
-    }"##)
-}
+```sh
+pe --session "$SID" kit.generate --id cadence --generator line --params '{"count":3,"space":1.5}'
 ```
 
-A generator receives only its checked `params`, `seed` and the entities explicitly selected by the caller. `scene.read` must be declared to request entity data. The generator has no authoring host calls. `scene.stage` allows it to propose up to 512 creation, component, placement, instancing, tagging and geometry operations. A temporary project validates the result. The reply includes a digest and operations for review. Only a caller with edit permission can apply them.
+The answer has a line for each thing under `code`. Write those into the [code of the scene](scene-recipes.md). A library of your own in `recipes` can do the same with a loop.
+
+A generator receives only its checked `params`, `seed` and the entities explicitly selected by the caller. `scene.read` must be declared to request entity data. The generator has no authoring host calls. `scene.stage` allows it to propose up to 512 creation, component, placement, instancing, tagging and geometry operations. A temporary project validates the result. The answer has those as `ops` too, and a digest.
 
 Use `kit.describe` to find the parameter schemas and examples. `kit.bundle` returns the manifest, digest and pinned transitive dependencies for a kit. Pass that object along with the target revision and a fresh key to `kit.apply` in a second project. The resolver accepts an exact version or a major range in `requires`. It rejects cycles, conflicts, unrelated entries and changed digests. `game.lock` pins installed content when a main branch syncs. Bundles include package JSON and embedded script sources. Acquire licensed assets separately in the receiving project. A bundle carries no account grant or publishing permission.
 

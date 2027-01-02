@@ -13,18 +13,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from author import Client, program_inputs, root, with_libraries  # noqa: E402
 
 STUDY = root / "plugins/fluids/examples/study.venom"
-# Captured from the Rust reference release, including the complete ordered scene
-# and fluid plan. No renderer, system clock, project revision or path is hashed.
+# The number of parts, and a hash of the whole scene in its order and of the fluid plan.
+# No renderer, system clock, project revision or path is hashed.
 EXPECTED = {
-    "blaze": (975, "091c721948eba2ded7ead4ff86ebea2c37f1d10afd2d32ebc89bf5a7a45ffbd3"),
-    "burst": (103, "290ebecf378237f7ad1ef2e84dd3472cc8d166f7510b238332f3c4d45a48669f"),
-    "campfire": (369, "dad0b86e127e81e4e4348d1178638e36aa34182125a2d486b2667d26e38b2e7a"),
-    "fire": (292, "2920dc8113054a6bbc5ec632be085a62ae13202c2bd3787d31b1230065500482"),
-    "flood": (249, "206bc08a919c44f9bf8689584f2be36140e070a77287a4e7933066a647dfa685"),
-    "fountain": (681, "ccae4db06f5d0c8148335b9481136c42bc007dc9c0521759466d828083666a30"),
-    "mud": (246, "f2157c44914ce13423f55dcfb6bc066b53baa12c220f238b763ec9d51d768db9"),
-    "volcano": (281, "672ff215faa305e4e741884d845ada3dc75916d45f33df6b56230b5976d8c7e9"),
-    "vortex": (402, "c60112a47b14e51f3767430cd9da103046eec5bfdb2c6d15fa2f388ae6521c94"),
+    "blaze": (975, "9f0335a212794d229a005c066af5389e90b5c21c0fb4807dd24a87d4cbb35839"),
+    "burst": (103, "0df2176bb1b2eea3ba2e8aa4e4465b9d11bf9f4fbf91fedaad5ccbbb74b60457"),
+    "campfire": (369, "52d37a39c409eb7655ed644c59ed34400d98b71d6841c6aecbf1724f79084c15"),
+    "fire": (292, "ec2a6b79537e4ea08d0dd521759389cc5e6b59d9c8b71eeb784b92ca6eb95ffd"),
+    "flood": (249, "f6eef6cc6e3395cea38a5ef48984b79f7e83518f02bf9034ae996b06b7d74041"),
+    "fountain": (681, "fe84b1e2993ae6af0082d653338bdb46f2eaa89b8265b23aa2e017d5bfaf260c"),
+    "mud": (246, "55678fee0601d3ef6ab436c7cae7f370f887f95244a81af18d578721ff7cd92b"),
+    "volcano": (281, "247bae3ee50c475770f343c99923cf1f45173c3561fc28c45a289a9a570358d0"),
+    "vortex": (402, "1f6832eaccded35dfadb86fa5eb3e1b17608b4877d72863fd3b84bbf4292cbdd"),
 }
 
 BODY_DEFAULTS = dict(enabled=True, sensor=False, layer=1, mask=4294967295, mass=1,

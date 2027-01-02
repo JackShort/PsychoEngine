@@ -136,7 +136,7 @@ def author(p):
            dict(op="game.set", field="play.controls", value=CONTROLS),
            dict(op="game.set", field="play.sdk", value=dict(version=1, actorView="none")),
            dict(op="script.set", id="game", source=SCRIPT)]
-    return p.mcp("scene.patch", base=rev, ops=ops, requestKey="author")["revision"]
+    return p.call("scene.patch", base=rev, ops=ops, requestKey="author")["revision"]
 
 
 def icon_png(w, h):
@@ -452,7 +452,7 @@ def windowed(p, folder, binary):
 def spatial(p, rev):
     """A positional continuous voice under graphMix.spatial plays through the stream's 3D lanes."""
     ops = [dict(op="game.set", field="play.audio", value=SPATIAL), dict(op="script.set", id="game", source=SPATIAL_SCRIPT)]
-    rev = p.mcp("scene.patch", base=rev, ops=ops, requestKey="spatial")["revision"]
+    rev = p.call("scene.patch", base=rev, ops=ops, requestKey="spatial")["revision"]
     job = p.call("build.create", revision=rev, requestKey="spatial-build")
     build = p.wait_job(job["id"])["build"]
     out = p.call("export.native", build=build, path="dist/desktop-spatial", requestKey="native-spatial")
@@ -516,7 +516,7 @@ pub fn step(_state: str, _input: str) -> Result<str, str> {
 """
     ops = [dict(op="game.set", field="play.audio", value={"music": {"file": "song", "pitch": 1.5}}),
            dict(op="script.set", id="game", source=streamed_script)]
-    rev = p.mcp("scene.patch", base=rev, ops=ops, requestKey="streamed")["revision"]
+    rev = p.call("scene.patch", base=rev, ops=ops, requestKey="streamed")["revision"]
     build, work, samples = play_native(p, rev, "streamed", [{"wait": {"tick": 240}}, {"inspect": "streamed.json"}])
     audio = json.loads((work/"streamed.json").read_text())["audio"]
     assert not audio["errors"], audio["errors"]
@@ -546,12 +546,12 @@ pub fn step(_state: str, input: str) -> Result<str, str> {
     glow = {"glow": {"type": "number", "default": 1, "min": 0, "max": 10}}
     play = {"state": {}, "sdk": {"version": 1}, "controls": {"move": False, "actions": []}}
     ops = [dict(op="game.set", field="play", value=play), dict(op="script.set", id="game", source=source)]
-    plain = p.mcp("scene.patch", base=rev, ops=ops, requestKey="edited-plain")["revision"]
+    plain = p.call("scene.patch", base=rev, ops=ops, requestKey="edited-plain")["revision"]
     job = p.call("build.create", revision=plain, requestKey="edited-plain-build")
     without = p.wait_job(job["id"])["build"]
     target = p.call("export.native", build=without, path="dist/desktop-edited-plain", requestKey="native-edited-plain")["path"]
     ops = [dict(op="game.set", field="play.params", value=glow)]
-    rev = p.mcp("scene.patch", base=plain, ops=ops, requestKey="edited")["revision"]
+    rev = p.call("scene.patch", base=plain, ops=ops, requestKey="edited")["revision"]
     steps, names = [{"swap": "SELF", "params": {"glow": 2.5}}], ["set", "gone", "back", "again", "last"]
     for name, step in zip(names, [None, {"swap": target}, {"rollback": True}, {"redo": True}, {"rollback": True}]):
         steps += [step] if step else []

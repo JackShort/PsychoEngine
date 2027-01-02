@@ -2,7 +2,7 @@
 
 # Psycho Engine
 
-An agent-first **Venom and WebGPU** engine for **games, real-time simulation, and film**. Agents author scenes and gameplay in confined pure-Venom scripts (`pe run *.venom`). Psycho Engine compiles, simulates, and renders the rest.
+An agent-first **Venom and WebGPU** engine for **games, real-time simulation, and film**. Agents write everything as [code in Venom](docs/scene-recipes.md): the scene, its sounds, effects and materials, and the rules of the game. Psycho Engine compiles, simulates, and renders the rest.
 
 [Try the interactive bunker demo at psychoengine.ai](https://psychoengine.ai/) or [explore the source and run it locally](landing/bunker/).
 
@@ -132,11 +132,12 @@ pub fn run(state: str, input: str) -> Result<str, str> {
 
 `pe-script` compiles `.venom` scripts into a **BLAKE3-cached native `cdylib`** (`.dylib` / `.so` / `.dll`), verifies layout compatibility via `world.ScriptAbiTag` / `--state-type`, hot-loads in-place with `dlopen` (sub-20 ms on warm cache hit), enforces deterministic **`--fuel` step budgets** (default 10M steps / 64 MiB heap interactive, up to 500M steps / 512 MiB for background `script.submit` jobs), and executes against an atomic `ProjectStore.checkpoint()` with automatic rollback on failure.
 
-For visual review inside a session, combine `scene.patch`, `render.capture`, `view.compare`, and `revision.revert` (or `script.run` / `script.submit`):
+For visual review inside a session, take a picture, change the code of the scene, and take another (`render.capture`, `scene.build`, `view.compare`, `revision.revert`):
 
 ```sh
 ./pe --session "$SID" render.capture --camera camera --tick 160 --resolution '[960,540]' --key before-1
-./pe --session "$SID" scene.patch --base "$REV" --ops '[{"op":"game.set","field":"environment.sunStrength","value":4.7}]' --key light-1
+# environment(weather(sun_strength: 4.7)) in recipes/main.scene.venom
+./pe --session "$SID" scene.build --base "$REV" --source "$(cat passage/recipes/main.scene.venom)" --key light-1
 ./pe --session "$SID" render.capture --camera camera --tick 160 --resolution '[960,540]' --key after-1
 ```
 
@@ -155,7 +156,7 @@ For direct CLI authoring:
 ```sh
 ./pe guide start
 ./pe search "trigger a door"
-./pe describe scene.patch
+./pe guide "scene recipe"
 ./pe project.create --path "$PWD/passage" --id passage --template blank --key create-passage
 ./pe session.open --project "$PWD/passage" --key open-passage
 # Set SID from the returned session field.

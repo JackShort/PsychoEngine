@@ -1,78 +1,116 @@
-// Pure-Venom authoring script converted from `tests/fixtures/custom-materials.psy` (`caps: []`, `@deterministic`).
-// @use scene
-// Phase 1-3 Custom Material System browser WebGPU E2E fixture.
-// Places 6 clearly separated procedural panels (driven by 5 programmable Master
-// Materials and 2 zero-compile MaterialInstances) in front of a fixed camera
+// Custom materials in a row before a still camera, without any assets. For the browser test:
+//
+//   python3 scripts/author.py tests/fixtures/custom-materials.venom --out target/custom-materials --browser
+//   node tests/e2e/custom-materials.mjs target/custom-materials
+//
+// 1. browser_pbr: an opaque surface with noise, bumps, a coat and sheen
+// 2. browser_mask: a checkerboard of holes, seen from both sides, before a blue board
+// 3. browser_wpo: a panel that the code of the material moves up and down
+// 4. browser_unlit: a surface without light, with the instances browser_unlit_black and browser_unlit_cyan
+// 5. browser_glass: magenta glass before a green board
 
-@derive(Copy, Eq, Show)
-pub struct SceneRig {
-    pub eye: Vec3
-    pub target: Vec3
-    pub fov: f32
-    pub sun: Vec3
+priv const SCENE: str = r###"/// A flat square with a picture on it, for a material that has a hole or lets light through.
+fn quad(id: str, half: [f64; 2], material: str, at: [f64; 3]) needs { Scene } {
+    let (w, h) = (half[0], half[1])
+    let front = r#""normals":[[0,0,1],[0,0,1],[0,0,1],[0,0,1]],"uv":[[0,0],[1,0],[1,1],[0,1]],"indices":[0,1,2,0,2,3]"#
+    let corners = "[[-$w,-$h,0],[$w,-$h,0],[$w,$h,0],[-$w,$h,0]]"
+    place(id, component("Visual", "{\"kind\":\"mesh\",\"positions\":$corners,$front,\"material\":\"$material\"}"), at, tags: ["staged"])
 }
+
+/// A plain board behind a panel.
+fn board(id: str, size: [f64; 3], at: [f64; 3], color: str, roughness: f64, glow: f64) needs { Scene } {
+    let look = shape(box(size), color: color.clone(), roughness: roughness, emission: glow).with(r#"{"castsShadow":false}"#)
+    place(id, look, at, tags: ["staged"])
+}
+
+fn panel(id: str, size: [f64; 3], material: str, at: [f64; 3]) needs { Scene } {
+    place(id, shape(box(size), material: material.clone()), at, tags: ["staged"])
+}
+
+pub fn scene() needs { Scene } {
+    game("Custom materials", about: "Verify deferred PBR, masked cutout, WPO animation, true-unlit parity and translucent custom materials in browser WebGPU.")
+    setting("play.ui.title", r#""Custom materials""#)
+    camera([0.0, 1.2, 7.6], [0.0, 1.2, 0.0], fov: 42.0)
+    environment(weather(sun: [0.25, 0.55, 0.8], sun_strength: 2.8, clouds: 0.0, fog: 0.0, vegetation: 0.0, wind: 0.0, exposure: 1.0))
+    terrain(land("flat", elevation: 0.0, relief: 0.0, water: "dry"))
+
+    material("browser_pbr", blend: "opaque", roughness: 0.35, metallic: 0.0,
+        params: [color_param("tint", "#d84828"), scalar_param("scale", 3.5, range: [0.1, 32.0]), scalar_param("bump_strength", 0.35, range: [0.0, 2.0])],
+        surface_code: r#"var o = oe_surface(p);
+let h = oe_fbm3(p.position * params.scale, 4u);
+o.base = clamp(params.tint * (0.78 + 0.38 * h), vec3f(0.0), vec3f(1.0));
+o.roughness = clamp(0.24 + 0.22 * (1.0 - h), 0.08, 0.92);
+o.metallic = 0.0;
+o.coat_weight = 0.85;
+o.coat_roughness = 0.10;
+o.sheen_weight = 0.40;
+o.sheen_roughness = 0.50;
+o.normal_tangent = oe_bump_height(h, p.uv, params.bump_strength);
+return o;"#)
+    material("browser_mask", blend: "masked", cutoff: 0.5, two_sided: true, roughness: 0.42, metallic: 0.0,
+        params: [scalar_param("cells", 2.0, range: [1.0, 16.0]), color_param("solid_color", "#f2b824")],
+        mask_code: "return oe_checker(p.uv, params.cells);", surface_code: r#"var o = oe_surface(p);
+let alpha = oe_checker(p.uv, params.cells);
+o.base = params.solid_color;
+o.roughness = 0.42;
+o.metallic = 0.0;
+o.emission = params.solid_color * 0.35;
+o.opacity = alpha;
+return o;"#)
+    material("browser_wpo", blend: "opaque", roughness: 0.42, metallic: 0.0, max_displacement: 0.6,
+        params: [color_param("tint", "#22e055"), scalar_param("amplitude", 0.45, range: [0.0, 0.6])], vertex_code: r#"var o = oe_vertex(v);
+o.offset = vec3f(0.0, sin(v.seconds * 3.14159265) * params.amplitude, 0.0);
+return o;"#, surface_code: r#"var o = oe_surface(p);
+o.base = params.tint;
+o.roughness = 0.42;
+o.metallic = 0.0;
+o.emission = params.tint * 0.35;
+return o;"#)
+    material("browser_unlit", blend: "opaque", unlit: true, roughness: 0.05, metallic: 0.0,
+        params: [color_param("tint", "#ffffff").with(r#"{"default":[0.1,0.9,1.0]}"#)], surface_code: r#"var o = oe_surface(p);
+o.base = params.tint;
+o.roughness = 0.05;
+o.metallic = 0.0;
+return o;"#)
+    material("browser_glass", blend: "translucent", two_sided: true, roughness: 0.14, metallic: 0.0, opacity: 0.45,
+        params: [color_param("tint", "#f018c8"), scalar_param("alpha", 0.45, range: [0.05, 0.95])], surface_code: r#"var o = oe_surface(p);
+let shimmer = 0.92 + 0.08 * oe_fbm2(p.uv * 6.0, 3u);
+o.base = clamp(params.tint * shimmer, vec3f(0.0), vec3f(1.0));
+o.roughness = 0.14;
+o.metallic = 0.0;
+o.emission = params.tint * 0.65;
+o.opacity = params.alpha;
+return o;"#)
+    material_instance("browser_unlit_black", "browser_unlit", params: fields().numbers("tint", [0.0, 0.0, 0.0]))
+    material_instance("browser_unlit_cyan", "browser_unlit", params: fields().numbers("tint", [0.1, 0.9, 1.0]))
+
+    panel("pbr_panel", [1.0, 1.1, 0.16], "browser_pbr", [-3.6, 1.2, 0.0])
+    board("mask_backdrop", [1.3, 1.35, 0.1], [-2.25, 1.2, -0.4], "#1840d8", 0.9, 1.2)
+    quad("mask_panel", [0.5, 0.55], "browser_mask", [-2.15, 1.2, 0.0])
+    // At 0.5 s the panel is 0.45 m higher
+    board("wpo_backdrop", [1.25, 1.9, 0.1], [-0.74, 1.15, -0.45], "#141824", 0.95, UNSET)
+    panel("wpo_panel", [1.0, 0.72, 0.16], "browser_wpo", [-0.7, 0.85, 0.0])
+    place("unlit_black_panel", shape(box([0.95, 1.1, 0.16]), material: "browser_unlit_black"), [0.72, 1.2, 0.0], with: [driver()], tags: ["staged"])
+    panel("unlit_cyan_panel", [0.95, 1.1, 0.16], "browser_unlit_cyan", [2.02, 1.2, 0.0])
+    // The board is wider than the glass, so a pixel beside the glass sees it without the glass
+    board("glass_backdrop", [1.75, 1.45, 0.1], [3.75, 1.2, -0.45], "#10e848", 0.9, 0.9)
+    quad("glass_panel", [0.475, 0.5], "browser_glass", [3.4, 1.2, 0.1])
+}
+"###
+
+priv const CALLS: str = r##"{"calls": [
+    {"op": "scene.patch", "args": {"ops": [
+      {"op": "script.set", "id": "game", "source": "GAME"},
+      {"op": "route.set", "id": "still", "route": {"ticks": 30, "seat": 0, "commands": [], "expect": {"state/ticks": 30}}}]}},
+    {"op": "scene.build", "args": {"source": "SCENE"}}
+  ]}"##
+
+@derive(std.Json)
+struct Ask { gameplay: str = "" }
 
 @deterministic
-pub fn default_rig() -> SceneRig {
-    SceneRig {
-        eye: Vec3.new(0.0f32, 1.2f32, 7.6f32)
-        target: Vec3.new(0.0f32, 1.2f32, 0.0f32)
-        fov: 42.0f32
-        sun: Vec3.new(0.25f32, 0.55f32, 0.8f32)
-    }
-}
-
-priv fn push_payload(mut out: std.bytes.Bytes) {
-    out.push_str("{\"script\":\"tests/fixtures/custom-materials.venom\",\"name\":\"Custom materials\",\"opCount\":2,\"entityCount\":9,\"routes\":[\"still\"],\"calls\":[{\"op\":\"scene.query\",\"args\":{\"tag\":\"staged\",\"fields\":[\"id\"],\"limit\":1")
-    out.push_str("28}},{\"op\":\"scene.patch\",\"args\":{\"base\":\"rev_0\",\"ops\":[{\"op\":\"game.set\",\"field\":\"name\",\"value\":\"Custom materials\"},{\"op\":\"game.set\",\"field\":\"description\",\"value\":\"Verify deferred PBR, masked cutout, W")
-    out.push_str("PO animation, true-unlit parity and translucent custom materials in browser WebGPU.\"},{\"op\":\"game.set\",\"field\":\"environment\",\"value\":{\"sun\":[0.25,0.55,0.8],\"sunStrength\":2.8,\"clouds\":0,\"fog\":0,\"vegeta")
-    out.push_str("tion\":0,\"wind\":0,\"exposure\":1}},{\"op\":\"game.set\",\"field\":\"play\",\"value\":{\"state\":{},\"controls\":{\"move\":false},\"sdk\":{\"version\":1},\"ui\":{\"title\":\"Custom materials\"}}},{\"op\":\"game.set\",\"field\":\"rules\",\"")
-    out.push_str("value\":\"game\"},{\"op\":\"set\",\"entity\":\"camera\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[0,1.2,7.6]},{\"op\":\"set\",\"entity\":\"camera\",\"component\":\"Camera\",\"field\":\"target\",\"value\":[0,1.2,0]},{")
-    out.push_str("\"op\":\"set\",\"entity\":\"camera\",\"component\":\"Camera\",\"field\":\"fov\",\"value\":42},{\"op\":\"terrain.configure\",\"value\":{\"form\":\"flat\",\"elevation\":0,\"relief\":0,\"water\":\"dry\"}},{\"op\":\"script.set\",\"id\":\"game\",\"so")
-    out.push_str("urce\":\"@deterministic\\npub fn step(state: str, input: str) -> Result<str, str> {\\n    let _ = state\\n    let ci = std.json.Cursor.new(input)\\n    let ticks = ci.u64_or(\\\"tick\\\", 0u64) catch { _ => 0u6")
-    out.push_str("4 }\\n    if ticks == 1u64 { return .Ok(\\\"{\\\\\\\"state\\\\\\\":{\\\\\\\"ticks\\\\\\\":$${ticks}},\\\\\\\"materialParams\\\\\\\":{\\\\\\\"browser_unlit_cyan\\\\\\\":{\\\\\\\"tint\\\\\\\":[1,0,0]},\\\\\\\"browser_wpo\\\\\\\":{\\\\\\\"amplitude\\\\\\\":0.0}},")
-    out.push_str("\\\\\\\"actors\\\\\\\":{\\\\\\\"unlit_black_panel\\\\\\\":{\\\\\\\"materials\\\\\\\":{\\\\\\\"*\\\\\\\":{\\\\\\\"params\\\\\\\":{\\\\\\\"tint\\\\\\\":[0,1,0]}}}}}}\\\") }\\n    if ticks == 3u64 { return .Ok(\\\"{\\\\\\\"state\\\\\\\":{\\\\\\\"ticks\\\\\\\":$${ticks}},\\\\")
-    out.push_str("\\\"materialParams\\\\\\\":{\\\\\\\"browser_unlit_cyan\\\\\\\":{\\\\\\\"tint\\\\\\\":null},\\\\\\\"browser_wpo\\\\\\\":{\\\\\\\"amplitude\\\\\\\":null}},\\\\\\\"actors\\\\\\\":{\\\\\\\"unlit_black_panel\\\\\\\":{\\\\\\\"materials\\\\\\\":{\\\\\\\"*\\\\\\\":null}}}}\\\") }")
-    out.push_str("\\n    .Ok(\\\"{\\\\\\\"state\\\\\\\":{\\\\\\\"ticks\\\\\\\":$${ticks}}}\\\")\\n}\"},{\"op\":\"material.set\",\"id\":\"browser_pbr\",\"material\":{\"blend\":\"opaque\",\"roughness\":0.35,\"metallic\":0,\"params\":{\"tint\":{\"kind\":\"color\",\"def")
-    out.push_str("ault\":\"#d84828\"},\"scale\":{\"kind\":\"scalar\",\"default\":3.5,\"min\":0.1,\"max\":32},\"bump_strength\":{\"kind\":\"scalar\",\"default\":0.35,\"min\":0,\"max\":2}},\"surface\":\"var o = oe_surface(p);\\nlet h = oe_fbm3(p.posit")
-    out.push_str("ion * params.scale, 4u);\\no.base = clamp(params.tint * (0.78 + 0.38 * h), vec3f(0.0), vec3f(1.0));\\no.roughness = clamp(0.24 + 0.22 * (1.0 - h), 0.08, 0.92);\\no.metallic = 0.0;\\no.coat_weight = 0.85;\\")
-    out.push_str("no.coat_roughness = 0.10;\\no.sheen_weight = 0.40;\\no.sheen_roughness = 0.50;\\no.normal_tangent = oe_bump_height(h, p.uv, params.bump_strength);\\nreturn o;\"}},{\"op\":\"material.set\",\"id\":\"browser_mask\",\"")
-    out.push_str("material\":{\"blend\":\"masked\",\"cutoff\":0.5,\"twoSided\":true,\"roughness\":0.42,\"metallic\":0,\"params\":{\"cells\":{\"kind\":\"scalar\",\"default\":2,\"min\":1,\"max\":16},\"solid_color\":{\"kind\":\"color\",\"default\":\"#f2b824")
-    out.push_str("\"}},\"mask\":\"return oe_checker(p.uv, params.cells);\",\"surface\":\"var o = oe_surface(p);\\nlet alpha = oe_checker(p.uv, params.cells);\\no.base = params.solid_color;\\no.roughness = 0.42;\\no.metallic = 0.0;")
-    out.push_str("\\no.emission = params.solid_color * 0.35;\\no.opacity = alpha;\\nreturn o;\"}},{\"op\":\"material.set\",\"id\":\"browser_wpo\",\"material\":{\"blend\":\"opaque\",\"roughness\":0.42,\"metallic\":0,\"maxDisplacementMeters\":0")
-    out.push_str(".6,\"params\":{\"tint\":{\"kind\":\"color\",\"default\":\"#22e055\"},\"amplitude\":{\"kind\":\"scalar\",\"default\":0.45,\"min\":0,\"max\":0.6}},\"vertex\":\"var o = oe_vertex(v);\\no.offset = vec3f(0.0, sin(v.seconds * 3.141592")
-    out.push_str("65) * params.amplitude, 0.0);\\nreturn o;\",\"surface\":\"var o = oe_surface(p);\\no.base = params.tint;\\no.roughness = 0.42;\\no.metallic = 0.0;\\no.emission = params.tint * 0.35;\\nreturn o;\"}},{\"op\":\"materi")
-    out.push_str("al.set\",\"id\":\"browser_unlit\",\"material\":{\"blend\":\"opaque\",\"unlit\":true,\"roughness\":0.05,\"metallic\":0,\"params\":{\"tint\":{\"kind\":\"color\",\"default\":[0.1,0.9,1]}},\"surface\":\"var o = oe_surface(p);\\no.base ")
-    out.push_str("= params.tint;\\no.roughness = 0.05;\\no.metallic = 0.0;\\nreturn o;\"}},{\"op\":\"material.set\",\"id\":\"browser_glass\",\"material\":{\"blend\":\"translucent\",\"twoSided\":true,\"roughness\":0.14,\"metallic\":0,\"opacity\"")
-    out.push_str(":0.45,\"params\":{\"tint\":{\"kind\":\"color\",\"default\":\"#f018c8\"},\"alpha\":{\"kind\":\"scalar\",\"default\":0.45,\"min\":0.05,\"max\":0.95}},\"surface\":\"var o = oe_surface(p);\\nlet shimmer = 0.92 + 0.08 * oe_fbm2(p.uv ")
-    out.push_str("* 6.0, 3u);\\no.base = clamp(params.tint * shimmer, vec3f(0.0), vec3f(1.0));\\no.roughness = 0.14;\\no.metallic = 0.0;\\no.emission = params.tint * 0.65;\\no.opacity = params.alpha;\\nreturn o;\"}},{\"op\":\"ma")
-    out.push_str("terial.instance\",\"id\":\"browser_unlit_black\",\"instance\":{\"parent\":\"browser_unlit\",\"params\":{\"tint\":[0,0,0]}}},{\"op\":\"material.instance\",\"id\":\"browser_unlit_cyan\",\"instance\":{\"parent\":\"browser_unlit\",\"p")
-    out.push_str("arams\":{\"tint\":[0.1,0.9,1]}}},{\"op\":\"create\",\"id\":\"pbr_panel\",\"tags\":[\"staged\"],\"at\":[-3.6,1.2,0],\"components\":{\"Visual\":{\"kind\":\"box\",\"size\":[1,1.1,0.16],\"material\":\"browser_pbr\"}}},{\"op\":\"create\",\"i")
-    out.push_str("d\":\"mask_backdrop\",\"tags\":[\"staged\"],\"at\":[-2.25,1.2,-0.4],\"components\":{\"Visual\":{\"kind\":\"box\",\"size\":[1.3,1.35,0.1],\"color\":\"#1840d8\",\"roughness\":0.9,\"emission\":1.2,\"castsShadow\":false}}},{\"op\":\"cre")
-    out.push_str("ate\",\"id\":\"mask_panel\",\"tags\":[\"staged\"],\"at\":[-2.15,1.2,0],\"components\":{\"Visual\":{\"kind\":\"mesh\",\"positions\":[[-0.5,-0.55,0],[0.5,-0.55,0],[0.5,0.55,0],[-0.5,0.55,0]],\"normals\":[[0,0,1],[0,0,1],[0,0,")
-    out.push_str("1],[0,0,1]],\"uv\":[[0,0],[1,0],[1,1],[0,1]],\"indices\":[0,1,2,0,2,3],\"material\":\"browser_mask\"}}},{\"op\":\"create\",\"id\":\"wpo_backdrop\",\"tags\":[\"staged\"],\"at\":[-0.74,1.15,-0.45],\"components\":{\"Visual\":{\"ki")
-    out.push_str("nd\":\"box\",\"size\":[1.25,1.9,0.1],\"color\":\"#141824\",\"roughness\":0.95,\"castsShadow\":false}}},{\"op\":\"create\",\"id\":\"wpo_panel\",\"tags\":[\"staged\"],\"at\":[-0.7,0.85,0],\"components\":{\"Visual\":{\"kind\":\"box\",\"siz")
-    out.push_str("e\":[1,0.72,0.16],\"material\":\"browser_wpo\"}}},{\"op\":\"create\",\"id\":\"unlit_black_panel\",\"tags\":[\"staged\"],\"at\":[0.72,1.2,0],\"components\":{\"Driver\":{},\"Visual\":{\"kind\":\"box\",\"size\":[0.95,1.1,0.16],\"material\":\"browser")
-    out.push_str("_unlit_black\"}}},{\"op\":\"create\",\"id\":\"unlit_cyan_panel\",\"tags\":[\"staged\"],\"at\":[2.02,1.2,0],\"components\":{\"Visual\":{\"kind\":\"box\",\"size\":[0.95,1.1,0.16],\"material\":\"browser_unlit_cyan\"}}},{\"op\":\"create")
-    out.push_str("\",\"id\":\"glass_backdrop\",\"tags\":[\"staged\"],\"at\":[3.75,1.2,-0.45],\"components\":{\"Visual\":{\"kind\":\"box\",\"size\":[1.75,1.45,0.1],\"color\":\"#10e848\",\"roughness\":0.9,\"emission\":0.9,\"castsShadow\":false}}},{\"op")
-    out.push_str("\":\"create\",\"id\":\"glass_panel\",\"tags\":[\"staged\"],\"at\":[3.4,1.2,0.1],\"components\":{\"Visual\":{\"kind\":\"mesh\",\"positions\":[[-0.475,-0.5,0],[0.475,-0.5,0],[0.475,0.5,0],[-0.475,0.5,0]],\"normals\":[[0,0,1],[0")
-    out.push_str(",0,1],[0,0,1],[0,0,1]],\"uv\":[[0,0],[1,0],[1,1],[0,1]],\"indices\":[0,1,2,0,2,3],\"material\":\"browser_glass\"}}},{\"op\":\"route.set\",\"id\":\"still\",\"route\":{\"ticks\":30,\"seat\":0,\"commands\":[],\"expect\":{\"state/t")
-    out.push_str("icks\":30}}}],\"requestKey\":\"custom-materials/edit\"}}]}")
-}
-
-@deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let seed = cur.u64_or("seed", 0u64) catch { _ => 0u64 }
-    let rig = default_rig()
-    let look = rig.target - rig.eye
-    let look_dist = look.length()
-    let sun_len = rig.sun.length()
-    let sun_dir = if sun_len > 0.0001f32 { rig.sun * (1.0f32 / sun_len) } else { Vec3.UP }
-    let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("{\"seed\":${seed},\"hasCamera\":true,\"camera\":{\"eye\":[${rig.eye.x},${rig.eye.y},${rig.eye.z}],\"target\":[${rig.target.x},${rig.target.y},${rig.target.z}],\"fov\":${rig.fov},\"distance\":${look_dist}},\"sunDir\":[${sun_dir.x},${sun_dir.y},${sun_dir.z}],\"plan\":")
-    push_payload(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+pub fn run(_state: str, input: str) -> Result<str, str> {
+    let ask = std.json.decode<Ask>(input) catch { e => return .Err("Invalid input: ${e}") }
+    if ask.gameplay.is_empty() { return .Err("Run this with scripts/author.py, which gives it the game script beside it") }
+    .Ok(CALLS.replace("\"GAME\"", std.json.encode(ask.gameplay)).replace("\"SCENE\"", std.json.encode(SCENE)))
 }

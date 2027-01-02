@@ -1,0 +1,131 @@
+/// A game is written in code. `recipes/<scene>.scene.venom`, and the files beside it, are the one place where somebody
+/// describes what stands in the scene, its weather and ground, the sounds, effects, materials and every other setting. A
+/// command that would change one of these is refused. The hand in Studio is the exception. What it changes goes into
+/// the list beside the program.
+namespace engine
+
+/// What the code makes, and a kit with the prefabs that it brings along.
+priv const CODE_OR_KITS: [str; 3] = ["scene.build", "kit.apply", "kit.remove"]
+
+/// How many changes a refusal names.
+priv const MOST_TOLD: u64 = 40u64
+
+/// Studio says with this that somebody has made the edit by hand. It is in no description of a command.
+pub const BY_HAND: str = "byHand"
+
+/// What a command of a plugin has made beside the scene, such as a baked fluid, and what the recipe has to say
+/// so that the scene shows it.
+pub struct BesideScene { pub next: Project, pub code: Vec<str> }
+
+/// Refuses a command that would change the scene beside its recipe. `next` is the project after it. If a plugin
+/// has made something else as well, that is kept: then there is an answer, with the project to save instead.
+pub fn EngineService.keep_scene_in_code(svc: EngineService, old: Project, next: Project, op: str, args: std.json.Value) -> Result<Option<BesideScene>, EngineFault> {
+    if any_is(CODE_OR_KITS, op) || svc.by_hand || j_opt_bool(args, BY_HAND, false) { return .Ok(.None) }
+    let at = scene_edits.recipe_files(old.game.scene)
+    let .Some(program) = program_of(old.files, at.source) else { return .Ok(.None) }
+    if next.game.scene != old.game.scene { return .Err(in_code(op, at.source, ["game.json/scene"], [])) }
+    let own: Vec<str> = [at.source.clone(), at.built.clone(), at.edits.clone()]
+    for files in [old.files.clone(), next.files.clone()] { for path in paths_under(files, "recipes") { if scene_edits.is_more_program(path) && !own.contains(path) { own.push(path.clone()) } } }
+    for path in own {
+        if text_of_file(old.files, path) != text_of_file(next.files, path) { return .Err(in_code(op, at.source, [path.clone()], [])) }
+    }
+    let (scene, now) = (text_of_file(old.files, at.scene) ?? "", text_of_file(next.files, at.scene) ?? "")
+    let (game, after) = (text_of_file(old.files, "game.json") ?? "", text_of_file(next.files, "game.json") ?? "")
+    // An importer brings materials along with its model. They are files like the model itself
+    let by_plugin = find_core_command(op) is .None
+    let (files, files_now) = (made_files_of(old, by_plugin), made_files_of(next, by_plugin))
+    let was = scene_edits.RecipeTexts { source: .Some(program.main), built: .None, edits: .None, scene, game, files }
+    let changes = scene_edits.changes_of_scene(was, now, after, files_now)
+    if changes.is_empty() { return .Ok(.None) }
+    let code = [c.code.clone() for c in changes]
+    if by_plugin && !files_differ(was.files, files_now) {
+        let (kept_scene, kept_game) = scene_edits.without_scene_changes(was, now, after)
+        let rest = next.clone_project()
+        rest.put_record(at.scene, .Some(kept_scene))?
+        rest.put_record("game.json", .Some(kept_game))?
+        if !diff_projects(old, rest)?.is_empty() {
+            rest.validate_since_with_host(old, svc.plugins)?
+            return .Ok(.Some(BesideScene { next: move rest, code }))
+        }
+    }
+    .Err(in_code(op, at.source, [c.what.clone() for c in changes], code))
+}
+
+/// Refuses a command whose work is a word of the code now, before it does anything. `at` is the revision.
+pub fn EngineService.keep_geometry_in_code(mut svc: EngineService, at: str, op: str, args: std.json.Value) -> Result<(), EngineFault> {
+    let .Some(words) = word_of_geometry(op) else { return .Ok(()) }
+    if svc.by_hand || j_opt_bool(args, BY_HAND, false) { return .Ok(()) }
+    let source = scene_edits.recipe_files(svc.store.read_revision(at)?.game.scene).source
+    let detail = empty_object()
+    set_member(mut detail, "recipe", text_value(source))
+    set_member(mut detail, "fix", text_value("Write it into $source: $words. guide(\"scene forms\") and guide(\"scene copies\") show them."))
+    .Err(EngineFault.with_detail("scene_in_code", "This game is written in code, in `$source`, and `$op` would change it beside that.", std.json.encode<std.json.Value>(detail)))
+}
+
+/// What the recipe would say for `next`, such as the proposal of a kit: a line for each thing, setting and file.
+/// Which prefab a thing came from is left out, because the line has all of the thing.
+fn code_between(old: Project, next: Project) -> Vec<str> {
+    let scene = scene_edits.recipe_files(old.game.scene).scene
+    let was = scene_edits.RecipeTexts {
+        source: .None, built: .None, edits: .None, scene: text_of_file(old.files, scene) ?? "", game: text_of_file(old.files, "game.json") ?? "", files: made_files_of(old, false)
+    }
+    let out: Vec<str> = []
+    for c in scene_edits.changes_of_scene(was, text_of_file(next.files, scene) ?? "", text_of_file(next.files, "game.json") ?? "", made_files_of(next, false)) {
+        if !c.what.starts_with("scene/instances") { out.push(c.code.clone()) }
+    }
+    out
+}
+
+/// The materials, films and plans of ground that the code makes.
+priv fn made_files_of(p: Project, without_materials: bool) -> scene_edits.Row {
+    let all = all_made_files(p.files)
+    if without_materials { for path in all.keys.clone() { if path.starts_with("material") { all.drop(path) } } }
+    all
+}
+
+priv fn files_differ(a: scene_edits.Row, b: scene_edits.Row) -> bool { std.json.encode(a.value()) != std.json.encode(b.value()) }
+
+/// The answer of a command with what the recipe has to say: `forRecipe`.
+pub fn BesideScene.told_in(b: BesideScene, answer: str) -> str {
+    let .Ok(v) = parse_json_obj(answer) else { return answer.clone() }
+    // The command may know shorter words for it, such as `built("door")` for a model with its bodies
+    if v.get_view("forRecipe") is .Some(_) { return answer.clone() }
+    set_member(mut v, "forRecipe", texts_value(b.code))
+    std.json.encode<std.json.Value>(v)
+}
+
+priv fn any_is(all: [str], name: str) -> bool {
+    for one in all { if one == name { return true } }
+    false
+}
+
+/// The first of them that an answer can hold.
+priv fn few_of(all: [str]) -> std.json.Value { texts_value(if all.len() > MOST_TOLD { all[..MOST_TOLD] } else { all }) }
+
+priv fn in_code(op: str, source: str, changes: [str], code: [str]) -> EngineFault {
+    let detail = empty_object()
+    set_member(mut detail, "recipe", text_value(source))
+    set_member(mut detail, "changes", few_of(changes))
+    set_member(mut detail, "count", std.json.Value.from_u64(changes.len()))
+    if code.len() != 0u64 { set_member(mut detail, "code", few_of(code)) }
+    set_member(mut detail, "fix", text_value("Write it into ${source}. The engine builds the scene when the file is saved, or with scene.build. guide(\"scene recipe\") shows the words."))
+    let first = if changes.len() > 0u64 { changes[0u64] } else { "" }
+    EngineFault.with_detail("scene_in_code", "This game is written in code, in `${source}`. `${op}` would change it beside that: ${first}", std.json.encode<std.json.Value>(detail))
+}
+
+/// Whether a project folder has a scene that no code describes. Such a folder is from before scenes were code.
+pub fn code_missing_in(root: str) -> Option<EngineFault> needs { std.sys.Fs } {
+    let .Some(text) = text_at("$root/game.json") else { return .None }
+    let .Some(game) = scene_edits.json_object(text) else { return .None }
+    let .Some(id) = j_opt_str(game, "scene") else { return .None }
+    if check_id(id) is .Err(_) { return .None }
+    let source = scene_edits.recipe_files(id).source
+    if is_in_folder("$root/$source") { .None } else { .Some(no_code(source)) }
+}
+
+fn no_code(source: str) -> EngineFault {
+    let detail = empty_object()
+    set_member(mut detail, "recipe", text_value(source))
+    set_member(mut detail, "fix", text_value("Write ${source}, a program with `pub fn scene() needs { Scene }` that places everything. `pe guide \"scene recipe\"` shows the words. The old scene is still in scenes/: read the places from there, and keep the IDs that scripts speak of. The engine replaces that file with what the program makes."))
+    EngineFault.with_detail("scene_without_code", "Scenes are written in code, and this project has no `${source}` yet.", std.json.encode<std.json.Value>(detail))
+}

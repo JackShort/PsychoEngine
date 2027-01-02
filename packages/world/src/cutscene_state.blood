@@ -1,0 +1,288 @@
+/// The state of a sequence beside its tick: how it goes on in the next level and in a world whose
+/// origin moves, and its part of the text of the state.
+namespace world
+
+/// The same lens where everything stands `by` further.
+priv fn Lens.carried(l: Lens, by: [f32; 3]) -> Lens {
+    let lens = l
+    lens.translate_opening(by)
+    if lens.probe_target is .Some(p) { lens.probe_target = .Some([p[0] + by[0], p[1] + by[1], p[2] + by[2]]) }
+    lens.shift_subjects([-by[0], -by[1], -by[2]])
+    lens
+}
+
+priv fn SequenceLens.carry(mut l: SequenceLens, by: [f32; 3]) {
+    l.lens = l.lens.carried(by)
+    for i in 0u64..l.lights.len() { l.lights[i].shift([-by[0], -by[1], -by[2]]) }
+}
+
+priv fn SequenceMark.carried(m: Option<SequenceMark>, by: [f32; 3]) -> Option<SequenceMark> {
+    let .Some(mark) = m else { return .None }
+    for i in 0u64..3u64 {
+        mark.at[i] += by[i]
+        mark.seen[i] += by[i]
+    }
+    .Some(mark)
+}
+
+priv fn carry_glow(mut glow: Option<std.Cow<SequenceGlow>>, by: [f32; 3]) {
+    let .Some(g) = glow.take() else { return }
+    if !g.view().lights.is_empty() {
+        let own = g.edit()
+        for i in 0u64..own[0u64].lights.len() { own[0u64].lights[i].shift([-by[0], -by[1], -by[2]]) }
+    }
+    glow = .Some(move g)
+}
+
+/// Everything that it remembers stands `by` further, as the origin of the world moved.
+fn CutsceneRuntime.carry(mut rt: CutsceneRuntime, by: [f32; 3]) {
+    if rt.rests() { return }
+    if rt.from.take() is .Some(lens) {
+        let own = lens.edit()
+        own[0u64].carry(by)
+        rt.from = .Some(move lens)
+    }
+    if rt.leaving.take() is .Some(l) {
+        let own = l.edit()
+        own[0u64].from.carry(by)
+        rt.leaving = .Some(move l)
+    }
+    if rt.own.take() is .Some(own) {
+        let o = own.edit()
+        o[0u64].camera = o[0u64].camera.carried(by)
+        for i in 0u64..o[0u64].views.len() {
+            o[0u64].views[i].lens = o[0u64].views[i].lens.carried(by)
+            o[0u64].views[i].lens.cut = true
+        }
+        rt.own = .Some(move own)
+    }
+    if rt.trail.take() is .Some(trail) {
+        let t = trail.edit()
+        t[0u64].follow = SequenceMark.carried(t[0u64].follow, by)
+        t[0u64].look_at = SequenceMark.carried(t[0u64].look_at, by)
+        rt.trail = .Some(move trail)
+    }
+    carry_glow(mut rt.glow, by)
+    carry_glow(mut rt.glow_before, by)
+    for i in 0u64..rt.places.len() { for j in 0u64..3u64 { rt.places[i][j] += by[j] } }
+}
+
+/// It goes on in the next level. `camera` is the one there, if the game's old one stays behind.
+fn CutsceneRuntime.enter_level(mut rt: CutsceneRuntime, camera: Option<Lens>) {
+    if rt.rests() { return }
+    // As in a film, the horizon starts anew where a level does.
+    if rt.trail.take() is .Some(trail) {
+        let t = trail.edit()
+        t[0u64].horizon = .None
+        t[0u64].fit = .None
+        rt.trail = .Some(move trail)
+    }
+    rt.votes_cast.clear()
+    if camera is .Some(lens) && rt.own is .Some(_) { rt.own = .Some(std.Cow.new(SequenceOwn { camera: lens })) }
+}
+
+priv fn push_triple_field(mut jb: JsonBuf, key: str, v: [f32; 3]) {
+    jb.push_key(key)
+    jb.push_f32_3(v)
+}
+
+priv fn SequenceLight.write(light: SequenceLight, mut jb: JsonBuf) {
+    jb.push_raw("{\"id\":")
+    match light {
+        .Dim { id, source, dimmer } => {
+            jb.push_str(id)
+            jb.push_raw(",\"source\":")
+            jb.push_str(source)
+            jb.push_raw(",\"dimmer\":")
+            jb.push_f32(dimmer)
+        }
+        .Add { id, lamp } => {
+            jb.push_str(id)
+            jb.push_byte(44u8)
+            push_triple_field(mut jb, "position", lamp.position)
+            jb.push_byte(44u8)
+            push_triple_field(mut jb, "linearRgb", lamp.linear_rgb)
+            jb.push_raw(",\"lumens\":")
+            jb.push_f32(lamp.lumens)
+            jb.push_raw(",\"radius\":")
+            jb.push_f32(lamp.radius)
+        }
+    }
+    jb.push_byte(125u8)
+}
+
+priv fn SequenceLens.write(l: SequenceLens, mut jb: JsonBuf) {
+    jb.push_raw("{\"camera\":")
+    push_lens_json(mut jb, l.lens)
+    if l.gains is .Some(gains) {
+        jb.push_raw(",\"gains\":[")
+        for i in 0u64..6u64 {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_f32(gains[i])
+        }
+        jb.push_byte(93u8)
+    }
+    if !l.lights.is_empty() {
+        jb.push_raw(",\"lights\":[")
+        for i in 0u64..l.lights.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            l.lights[i].write(mut jb)
+        }
+        jb.push_byte(93u8)
+    }
+    jb.push_byte(125u8)
+}
+
+priv fn SequenceMark.write(m: SequenceMark, mut jb: JsonBuf) {
+    jb.push_byte(123u8)
+    push_triple_field(mut jb, "at", m.at)
+    jb.push_raw(",\"turn\":")
+    jb.push_f32_4(m.turn)
+    jb.push_byte(44u8)
+    push_triple_field(mut jb, "seen", m.seen)
+    jb.push_byte(125u8)
+}
+
+priv fn SequenceTrail.write(t: SequenceTrail, mut jb: JsonBuf) {
+    jb.push_raw("{\"shot\":")
+    jb.push_u64(t.shot)
+    if t.follow is .Some(m) {
+        jb.push_raw(",\"follow\":")
+        m.write(mut jb)
+    }
+    if t.look_at is .Some(m) {
+        jb.push_raw(",\"lookAt\":")
+        m.write(mut jb)
+    }
+    if t.horizon is .Some(h) {
+        jb.push_raw(",\"horizon\":{")
+        push_triple_field(mut jb, "forward", h.forward)
+        jb.push_byte(44u8)
+        push_triple_field(mut jb, "right", h.right)
+        jb.push_byte(125u8)
+    }
+    if t.fit is .Some(by) {
+        jb.push_byte(44u8)
+        push_triple_field(mut jb, "fit", by)
+    }
+    jb.push_byte(125u8)
+}
+
+priv fn write_seat_numbers(mut jb: JsonBuf, seats: [u32]) {
+    jb.push_byte(91u8)
+    for i in 0u64..seats.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_u32(seats[i])
+    }
+    jb.push_byte(93u8)
+}
+
+priv fn write_play_options(mut jb: JsonBuf, rate: f64, blend_in: u32, blend_out: u32, hold: bool, skippable: bool, control: Option<str>, by: str) {
+    jb.push_raw(",\"options\":{\"speed\":")
+    jb.push_f64(rate)
+    jb.push_raw(",\"blendIn\":")
+    jb.push_u32(blend_in)
+    jb.push_raw(",\"blendOut\":")
+    jb.push_u32(blend_out)
+    jb.push_raw(",\"holdInput\":")
+    jb.push_bool(hold)
+    jb.push_raw(",\"skip\":")
+    match control { .Some(name) => jb.push_str(name), .None => jb.push_bool(skippable) }
+    jb.push_raw(",\"skipBy\":")
+    jb.push_str(by)
+    jb.push_byte(125u8)
+}
+
+/// Whether the text of the state names it.
+@inline
+fn CutsceneRuntime.has_state(rt: CutsceneRuntime) -> bool {
+    rt.playing_id is .Some(_) || rt.pending_play is .Some(_) || rt.pending_request is .Some(_) || rt.leaving is .Some(_) || rt.own is .Some(_) || !rt.posed.is_empty()
+}
+
+@cold
+fn CutsceneRuntime.write_state(rt: CutsceneRuntime, mut jb: JsonBuf) {
+    jb.push_raw("\"cutscene\":{")
+    let first = true
+    let next = |mut out: JsonBuf, key: str| {
+        if !first { out.push_byte(44u8) }
+        first = false
+        out.push_key(key)
+    }
+    if rt.playing_id is .Some(id) {
+        next(mut jb, "playing")
+        jb.push_raw("{\"name\":")
+        jb.push_str(id)
+        jb.push_raw(",\"began\":")
+        jb.push_u32(rt.began_tick)
+        write_play_options(mut jb, rt.rate, rt.blend_in, rt.blend_out, rt.hold_input, rt.active_skippable, rt.active_skip_control, rt.skip_by)
+        if rt.from is .Some(from) {
+            jb.push_raw(",\"from\":")
+            from.view().write(mut jb)
+        }
+        if rt.trail is .Some(trail) {
+            jb.push_raw(",\"trail\":")
+            trail.view().write(mut jb)
+        }
+        if rt.voters is .Some(seats) {
+            jb.push_raw(",\"voters\":")
+            write_seat_numbers(mut jb, seats.view_of())
+        }
+        if !rt.votes_cast.is_empty() {
+            jb.push_raw(",\"votes\":")
+            write_seat_numbers(mut jb, rt.votes_cast.view_of())
+        }
+        jb.push_byte(125u8)
+    }
+    if rt.leaving is .Some(l) {
+        next(mut jb, "leaving")
+        jb.push_raw("{\"since\":")
+        jb.push_u32(l.view().since)
+        jb.push_raw(",\"ticks\":")
+        jb.push_u32(l.view().ticks)
+        jb.push_raw(",\"from\":")
+        l.view().from.write(mut jb)
+        jb.push_byte(125u8)
+    }
+    if rt.own is .Some(own) {
+        next(mut jb, "own")
+        jb.push_raw("{\"camera\":")
+        push_lens_json(mut jb, own.view().camera)
+        if !own.view().views.is_empty() {
+            jb.push_raw(",\"views\":")
+            write_seats(mut jb, own.view().views.view_of(), false, false)
+        }
+        jb.push_byte(125u8)
+    }
+    if rt.pending_request is .Some(request) {
+        next(mut jb, "request")
+        jb.push_str(request)
+    }
+    if rt.pending_play is .Some(p) {
+        next(mut jb, "next")
+        jb.push_raw("{\"name\":")
+        jb.push_str(p.id)
+        jb.push_raw(",\"at\":")
+        jb.push_u32(p.at_tick)
+        write_play_options(mut jb, p.rate, p.blend_in, p.blend_out, p.hold_input, p.active_skippable, p.active_skip_control, p.skip_by)
+        jb.push_byte(125u8)
+    }
+    if !rt.places.is_empty() {
+        next(mut jb, "places")
+        jb.push_byte(91u8)
+        for i in 0u64..rt.places.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_f32_3(rt.places[i])
+        }
+        jb.push_byte(93u8)
+    }
+    if !rt.posed.is_empty() {
+        next(mut jb, "posed")
+        jb.push_byte(91u8)
+        for i in 0u64..rt.posed.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_str(rt.posed[i])
+        }
+        jb.push_byte(93u8)
+    }
+    jb.push_raw("},")
+}

@@ -281,6 +281,36 @@ priv fn str_in_slice(xs: [str], needle: str) -> bool {
     false
 }
 
+/// Where the code of the game writes what the ground should be like.
+priv fn plan_path(id: str) -> str { "documents/terrain.plan.$id.json" }
+
+/// `id` of a plan in the code becomes the `spec` that it stands for.
+priv fn args_with_plan(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value, args_json: str) -> (std.json.Value, str) fails { pe_plugin.PluginError } {
+    if jget(args, "spec") is .None && jget(args, "value") is .None && jget(args, "id") is .Some(.Str { value: id }) && ctx.record(plan_path(id))? is .Some(text) {
+        let spec = std.json.Value.parse(text) catch { _ => fail pe_plugin.refused("bad_json", "`${plan_path(id)}` is not valid JSON.", "{}") }
+        let whole = jset_obj_key(args, "spec", move spec)
+        let told = jencode(whole)
+        return (move whole, told)
+    }
+    (args.clone(), args_json.clone())
+}
+
+/// What to make: the plan that the code has written for an `id`, with its digest, or a `spec` in the request. The
+/// tag on the pieces says to the engine that they belong to the plan and nobody has placed them.
+priv fn spec_to_build(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> (TerrainSpec, Option<str>) fails { pe_plugin.PluginError } {
+    if jget(args, "id") is .Some(.Str { value: id }) {
+        let .Some(text) = ctx.record(plan_path(id))? else {
+            fail pe_plugin.refused("no_plan", "The code of the game has no sculpted ground `$id`.", "{\"fix\":\"sculpted(\\\"$id\\\", …) in the scene code. guide(\\\"terrain\\\") shows the words.\"}")
+        }
+        let spec = TerrainSpec.from_json_str(text) catch { TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message } }
+        spec.validate() catch { TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message } }
+        spec.tags.push("made.terrain.$id")
+        return (spec, .Some(pe_codec.digest_str(text)))
+    }
+    let spec = parse_spec_arg(args) catch { TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message } }
+    (spec, .None)
+}
+
 impl pe_plugin.AuthorPlugin for TerrainAuthorDesc {
     fn id(_p: Self) -> pe_plugin.PluginId {
         pe_plugin.PluginId { raw: "terrain" }
@@ -321,6 +351,8 @@ impl pe_plugin.AuthorPlugin for TerrainAuthorDesc {
         // -------------------------------------------------------------------
         if cmd == "terrain.plan" {
             ctx.require_grant(.Read, cmd)?
+            // The plan that the code has written counts before the one of what was made
+            let (args, args_json) = args_with_plan(mut ctx, args, args_json)?
             let has_inline = (jget(args, "spec") is .Some(_)) || (jget(args, "value") is .Some(_))
             let spec_id = if has_inline {
                 let sp = parse_spec_arg(args) catch {
@@ -354,9 +386,7 @@ impl pe_plugin.AuthorPlugin for TerrainAuthorDesc {
         // -------------------------------------------------------------------
         if cmd == "terrain.build" {
             ctx.require_grant(.Stage, cmd)?
-            let spec = parse_spec_arg(args) catch {
-                TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
-            }
+            let (spec, plan) = spec_to_build(mut ctx, args)?
 
             // Ask for ALL project records upfront before heavy evaluation/cooking!
             let .Some(game_txt) = ctx.record("game.json")? else {
@@ -503,7 +533,7 @@ impl pe_plugin.AuthorPlugin for TerrainAuthorDesc {
 
             // 4. Write `documents/terrain.mesh.<id>.json`
             if author.project.documents.get_view(doc_key(spec.id)) is .Some(doc_v) {
-                let doc_str = jencode(doc_v)
+                let doc_str = jencode(if plan is .Some(digest) { jset_obj_key(doc_v, "plan", jstr(digest)) } else { doc_v.to_owned() })
                 ctx.write(doc_path, doc_str)
                 let _ = ctx.plugin_configs.insert(doc_key(spec.id), move doc_str)
             }

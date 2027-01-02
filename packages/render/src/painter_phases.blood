@@ -63,6 +63,13 @@ struct DrawFrameState {
     ext_bloom_view_id: u32
 }
 
+/// Pictures that are drawn as in play after something in a still view was put elsewhere. They drop what the
+/// pictures before showed there, which a plain average would keep for a hundred more.
+const UNREST: u32 = 8u32
+
+/// Something in the scene was put elsewhere while the level may stand still, as by an edit behind a menu.
+pub fn Painter.disturb(mut t: Painter) { t.unrest = UNREST }
+
 @inline(never)
 fn Painter.draw_phase_begin(
     mut t: Painter,
@@ -104,7 +111,8 @@ fn Painter.draw_phase_begin(
         else if how.jitter && t.smooth.is_temporal() && p.debug == 0u32 { place_of(t.settled, scale, t.drawn[0u64], t.drawn[1u64]) }
         else { pe_math.Vec2.new(0.0f32, 0.0f32) }
     let effective_bounce = if toggles.ddgi { p.bounce } else { 3u32 }
-    let rests = p.lens.still && !secondary && !q.offline && how.jitter && t.settled >= tsr_jitter_phases(scale)
+    let rests = p.lens.still && !secondary && !q.offline && how.jitter && t.settled >= tsr_jitter_phases(scale) && t.unrest == 0u32
+    if t.unrest != 0u32 { t.unrest -= 1u32 }
     t.stood = if rests { t.stood.saturating_add(1u32) } else { 0u32 }
     let f = next_frame(p.lens, p.sky, p.now, Onward { fresh, settled: t.settled, stood: t.stood, lit: t.lit, aside, scale, shown: t.shown, bounce: effective_bounce, compact, debug: p.debug }, t.last)
     if !secondary && t.rescaled {
@@ -233,7 +241,7 @@ fn Painter.draw_phase_prepare(
     if shadow_primary && t.light.lamps.shadows.resize(mut k, mut ds.e)? {
         t.rebind_lamp_resources(mut k)?
     }
-    let (lamp_rows, lamp_feats) = if toggles.lamps { t.prepare_frame_lamps(p, aside) } else { (Vec.new<art.RadianceLight>(), 0u32) }
+    let (lamp_rows, lamp_feats) = if toggles.lamps { t.prepare_frame_lamps(p) } else { (Vec.new<art.RadianceLight>(), 0u32) }
     if toggles.lamps && (lamp_feats & FWD_ABSENT_LOCAL_DEPTH) != 0u32 && t.light.lamps.shadows.plan.faces == 0u64 {
         t.light.lamps.shadows.first_maps(mut k)?
         let worn = worn_of(t.reads.view_of())
@@ -342,7 +350,8 @@ fn Painter.draw_phase_prepare(
         } else if moves && !t.scene[0u64].living.is_empty() {
             t.scene[0u64].look_around(mut k, mut t.light, mut ds.f, p, relit, traces_on)?
         } else {
-            look_around_with_lamps(mut k, mut t.light, mut ds.f, p, lamp_rows.view_of(), relit, traces_on)?
+            let own = lamp_rows.len() - std.num.min(t.extras.lamps.guests.shown, lamp_rows.len())
+            look_around_with_lamps(mut k, mut t.light, mut ds.f, p, lamp_rows.view_of()[0u64..own], relit, traces_on)?
         }
     }
     if !secondary {

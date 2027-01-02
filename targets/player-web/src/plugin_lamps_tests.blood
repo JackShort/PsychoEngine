@@ -1,0 +1,114 @@
+/// Lamps that plugins bring, in the browser player: from the effect to the picture.
+namespace pe_player_web
+
+// #if pe-vfx
+/// One particle that flies to the right with a lamp on it, for a second.
+priv fn web_torch_world(renderer: str) -> str {
+    """
+    {"game":{"schema":1,"id":"torch","name":"Torch","scene":"main","seed":7,"tickLimit":600,"rules":"game",
+        "environment":{"waterY":-10},"terrain":{"form":"flat","water":"dry"},"play":{"state":{},"controls":{"move":false}},
+        "pluginConfigs":{"vfx":{"enabled":true,"instances":[{}],"effect":{"schema":1,"id":"torch","seed":7,"emitters":[
+            {"id":"flame","capacity":4,"spawn":{"rate":0,"bursts":[{"time":0.1,"count":1}]},
+             "init":{"life":1.0,"width":0.1,"velocity":[2,0,0]},"render":[RENDERER]}]}}}},
+    "scene":{"schema":1,"scene":"main","entities":[
+        {"id":"eye","name":"Eye","components":{"Transform":{"translation":[0,3,8]},"Camera":{"target":[0,0,0],"fov":50}}}
+    ]},"scripts":{"game":""},"assets":{}}
+    """.replace("RENDERER", renderer)
+}
+
+priv const TORCH_LAMP: str = r#"{"type":"light","transport":"native","lumens":1200,"radius":4}"#
+
+priv fn web_lamp_rows(sp: WebScenePainter) -> Vec<art.RadianceLight> {
+    let rows: Vec<art.RadianceLight> = []
+    let _ = sp.running.view_of()[0u64].painter.extras.lamps.guests.seat(mut rows)
+    rows
+}
+
+test "a lamp of an effect is in the picture, flies with it, and is right after a seek and in a paused picture" {
+    let .Ok(g) = WebGameSession.open(web_torch_world(TORCH_LAMP), []) else { assert false; return }
+    let .Ok((sp, _)) = WebScenePainter.open(
+        g, "", [], [], [], 160u32, 90u32, 160u32, 90u32, true, 0u32, 134_217_728u64, false, "{}",
+    ) else { assert false; return }
+    let ui = WebUiSession.new(160u32, 90u32)
+    // The code for lamps is there before the first lamp is.
+    let absent = sp.running.view_of()[0u64].painter.surfaces.absent
+    assert absent & pe_render.FWD_ABSENT_LAMPS == 0u32
+    assert sp.draw_frame(g, mut ui, 1.0f32, "{}") is .Ok(_)
+    assert web_lamp_rows(sp).is_empty()
+
+    assert g.advance(20u32) is .Ok(_)
+    assert sp.draw_frame(g, mut ui, 1.0f32, "{}") is .Ok(_)
+    let early = web_lamp_rows(sp)
+    assert early.len() == 1u64 && sp.running.view_of()[0u64].painter.plugin_lamps_shown() == 1u64
+    assert early[0u64].pos_radius[3u64] == 4.0f32
+    assert sp.running.view_of()[0u64].painter.surfaces.absent == absent
+
+    // Between two ticks it is between their places, and a paused picture stays where it is.
+    assert sp.draw_frame(g, mut ui, 0.5f32, "{}") is .Ok(_)
+    let half = web_lamp_rows(sp)
+    assert half[0u64].pos_radius[0u64] < early[0u64].pos_radius[0u64]
+    assert sp.draw_frame(g, mut ui, 0.5f32, "{}") is .Ok(_)
+    assert web_lamp_rows(sp)[0u64].pos_radius == half[0u64].pos_radius
+
+    assert g.advance(20u32) is .Ok(_)
+    assert sp.draw_frame(g, mut ui, 1.0f32, "{}") is .Ok(_)
+    assert web_lamp_rows(sp)[0u64].pos_radius[0u64] > early[0u64].pos_radius[0u64] + 0.5f32
+
+    assert g.seek(20u32) == .Ok(20u32)
+    assert sp.draw_frame(g, mut ui, 1.0f32, "{}") is .Ok(_)
+    let again = web_lamp_rows(sp)
+    assert again.len() == 1u64 && again[0u64].pos_radius == early[0u64].pos_radius && again[0u64].color_watts == early[0u64].color_watts
+
+    assert g.advance(60u32) is .Ok(_)
+    assert sp.draw_frame(g, mut ui, 1.0f32, "{}") is .Ok(_)
+    assert web_lamp_rows(sp).is_empty() && sp.running.view_of()[0u64].painter.plugin_lamps_shown() == 0u64
+}
+
+test "a game whose effects have no lamps leaves their code out and holds no room for them" {
+    let .Ok(g) = WebGameSession.open(web_torch_world(r#"{"type":"sprite"}"#), []) else { assert false; return }
+    let .Ok((sp, _)) = WebScenePainter.open(
+        g, "", [], [], [], 160u32, 90u32, 160u32, 90u32, true, 0u32, 134_217_728u64, false, "{}",
+    ) else { assert false; return }
+    let ui = WebUiSession.new(160u32, 90u32)
+    let .Some(project) = g.run.template else { assert false; return }
+    assert web_plugin_lamps(g.run.plugins, project) == 0u32
+    assert g.advance(20u32) is .Ok(_)
+    assert sp.draw_frame(g, mut ui, 1.0f32, "{}") is .Ok(_)
+    let painter: view pe_render.Painter = sp.running.view_of()[0u64].painter
+    assert painter.surfaces.absent & pe_render.FWD_ABSENT_LAMPS != 0u32
+    assert painter.extras.lamps.guests.rows.cap() == 0u64 && painter.plugin_lamps_shown() == 0u64
+}
+// #endif pe-vfx
+
+/// A flat world with settings of plugins and a script, opened as a game.
+priv fn web_lamp_need(configs: str, script: str) -> u32 {
+    let world_text = """
+    {"game":{"schema":1,"id":"need","name":"Need","scene":"main","seed":7,"tickLimit":600,"rules":"game",
+        "environment":{"waterY":-10},"terrain":{"form":"flat","water":"dry"},"play":{"state":{},"controls":{"move":false}},
+        "pluginConfigs":{CONFIGS}},
+    "scene":{"schema":1,"scene":"main","entities":[
+        {"id":"eye","name":"Eye","components":{"Transform":{"translation":[0,3,8]},"Camera":{"target":[0,0,0],"fov":50}}}
+    ]},"scripts":{"game":"SCRIPT"},"assets":{}}
+    """.replace("CONFIGS", configs).replace("SCRIPT", script)
+    let .Ok(g) = WebGameSession.open(world_text, []) else { assert false; return 99u32 }
+    let .Some(project) = g.run.template else { assert false; return 99u32 }
+    web_plugin_lamps(g.run.plugins, project)
+}
+
+test "the lamps of lightning and of fire are foreseen from the settings and from the script" {
+    let none = 0u32
+    let lamps = pe_render.FWD_ABSENT_LAMPS
+    assert web_lamp_need("", "// lightLumens radiator") == none
+    // #if pe-atmosphere
+    let strike = r#""atmosphere":{"strikes":[{"id":1,"startTick":120,"point":[0,1,-2]LIGHT}]}"#
+    assert web_lamp_need(strike.replace("LIGHT", r#","lightLumens":90000,"lightRadius":20"#), "") == lamps
+    assert web_lamp_need(strike.replace("LIGHT", ""), "") == none
+    assert web_lamp_need(strike.replace("LIGHT", ""), "// lightLumens") == lamps
+    // #endif pe-atmosphere
+    // #if pe-fluids
+    let fire = r#""fluids":{"regions":[{"id":"fire","solver":"gas3d","material":"fire","center":[0,1.6,0],"size":[2.2,3.2,2.2],"resolution":[5,6,5]RADIATOR}]}"#
+    assert web_lamp_need(fire.replace("RADIATOR", r#","radiator":{"enabled":true}"#), "") == lamps
+    assert web_lamp_need(fire.replace("RADIATOR", ""), "") == none
+    assert web_lamp_need(fire.replace("RADIATOR", ""), "// radiator") == lamps
+    // #endif pe-fluids
+}

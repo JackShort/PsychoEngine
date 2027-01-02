@@ -1,6 +1,6 @@
 # Animation graphs
 
-An animation graph is an authored state machine that chooses and blends a character's clips from gameplay parameters. It lives in the project under `play.animation.graphs`, next to the game's other authored data.
+An animation graph is an authored state machine that chooses and blends a character's clips from gameplay parameters. The [code of the scene](scene-recipes.md) makes it with `animation`, and the project keeps it under `play.animation.graphs`.
 
 The engine stores graphs and checks them against models. The simulation does not play them yet. A script that sets `animation.graph` or `animation.graphParams` stops the tick with a message, and so does `animation.ragdoll`. What this page says about a running graph and about the blend of a ragdoll is how they are meant to work.
 
@@ -8,33 +8,22 @@ What works for every clip that a script plays: [fades and inertialization](#iner
 
 ## Author a state machine
 
-A graph works with any model that has the clips it names. Inspect the clip names first with `models.inspect` and `table:"clips"`. This `scene.patch` adds a graph called `hero` to a project that already has `game.play`.
+A graph works with any model that has the clips it names. Inspect the clip names first with `models.inspect` and `table:"clips"`. This code makes a graph called `hero`, which starts in `idle`.
 
-```json
-[
-  {"op":"animation.set","id":"hero","value":{
-    "parameters":{
-      "speed":{"type":"float"},
-      "grounded":{"type":"bool","default":true},
-      "jump":{"type":"trigger"}
-    },
-    "entry":"idle",
-    "states":{
-      "idle":{"clip":"idle"},
-      "walk":{"clip":"walk"},
-      "jump":{"clip":"jump","looping":false}
-    },
-    "transitions":[
-      {"from":"*","to":"jump","when":[{"parameter":"jump"},{"parameter":"grounded"}],"blend":0.1},
-      {"from":"jump","to":"idle","exit":1,"blend":0.2},
-      {"from":"idle","to":"walk","when":[{"parameter":"speed","op":">","value":0.1}],"blend":0.2},
-      {"from":"walk","to":"idle","when":[{"parameter":"speed","op":"<=","value":0.1}],"blend":0.2}
-    ]
-  }}
-]
+```venom
+animation("hero", "idle", [
+    state("idle", "idle"),
+    state("walk", "walk"),
+    state("jump", "jump", once: true)
+], [
+    transition("*", "jump", when: [fired("jump"), param("grounded").is_on()], blend: 0.1),
+    transition("jump", "idle", exit: 1.0, blend: 0.2),
+    transition("idle", "walk", when: [param("speed").above(0.1)], blend: 0.2),
+    transition("walk", "idle", when: [param("speed").at_most(0.1)], blend: 0.2)
+], params: fields().number("speed", 0.0).flag("grounded", true), triggers: ["jump"])
 ```
 
-`animation.set` creates or replaces one graph and `animation.remove` deletes it. Both are ordinary staged edits with `base`, `dryRun` and revision history. An invalid graph leaves the stored one unchanged, and the error names the state or transition at fault. `game.set` on `play.animation` replaces the whole library.
+A graph that the code no longer names goes away with the next build. An error names the state or transition at fault and the line of the graph.
 
 `animation.inspect` lists stored graphs, or checks an inline `value` without storing it. Add `model` to verify a graph against one model's clips.
 
@@ -46,9 +35,9 @@ pe --session "$SID" animation.inspect --id hero --model walker
 
 | Graph field | Meaning |
 |---|---|
-| `parameters` | Up to 512 named inputs. `float` takes a number within ±1e6 and an optional `default`. `bool` takes true or false. `trigger` is a bool that a transition consumes. |
+| `parameters` | Up to 512 named inputs, in code `params:` and `triggers:`. `float` takes a number within ±1e6 and an optional `default`. `bool` takes true or false. `trigger` is a bool that a transition consumes. |
 | `entry` | The state a newly bound actor starts in. |
-| `states` | 1 to 512 states by name. Each plays one `clip` or one `blend`. `speed` from 0 to 32 scales playback, default 1. `speedParameter` names a float that multiplies it every tick. `looping` defaults to true. A finite state holds its last frame. |
+| `states` | 1 to 512 states by name. Each plays one `clip` or one `blend`. `speed` from 0 to 32 scales playback, default 1. `speedParameter`, in code `.paced("speed")`, names a float that multiplies it every tick. `looping` defaults to true, and `once: true` turns it off. A finite state holds its last frame. |
 | `blends` | Up to 512 named [blend trees](#blend-trees) that states can play. |
 | `events` | Extra [markers](#animation-events) by clip name, as arrays of `{name, time}` in clip seconds. |
 | `transitions` | Up to 4,096, in priority order. |
@@ -56,11 +45,11 @@ pe --session "$SID" animation.inspect --id hero --model walker
 | Transition field | Meaning and default |
 |---|---|
 | `from`, `to` | State names. `from:"*"` applies in every state except `to`. |
-| `when` | Up to eight conditions, all of which must hold. A float needs `op` (`>`, `>=`, `<`, `<=`, `==`, `!=`) and a number. A bool compares with `value`, default true. A trigger takes only its name. |
+| `when` | Up to 64 conditions, all of which must hold. A float takes `param("speed")` with `above`, `at_least`, `below`, `at_most`, `equals` or `differs` and a number, stored as `op` (`>`, `>=`, `<`, `<=`, `==`, `!=`). A bool takes `is_on()` or `is_off()`. A trigger takes `fired("jump")`. |
 | `exit` | Earliest progress of the source state, counted in plays of its clip. A finite state reaches 1 on its last frame. A looping state keeps counting, so 2.5 means half way through the third loop. Omit it to leave at any time. |
 | `blend` | Crossfade or inertialization decay duration in seconds, 0 to 60, default 0. In `blend` mode the source keeps playing while it fades out. |
-| `mode` | `blend` (two-pose crossfade, the default) or `inertialize` (single-pose velocity-preserving C² quintic decay after the cut without double clip evaluation). |
-| `curve` | `smooth` (smoothstep, the default) or `linear` (used by `blend` mode). |
+| `mode` | `blend` (two-pose crossfade, the default) or `inertialize` (single-pose velocity-preserving C² quintic decay after the cut without double clip evaluation), in code `inertial: true`. |
+| `curve` | `smooth` (smoothstep, the default) or `linear` (used by `blend` mode), in code `linear: true`. |
 | `offset` | Where the destination starts, as a share of one play from 0 to 1. Default 0. |
 
 A transition needs at least one condition or an exit time. The first listed transition that qualifies is taken, and at most one is taken per tick.
@@ -140,26 +129,18 @@ The existing actor fields keep working. `clip`, `clipTime`, `clipDuration` and `
 
 ## Blend trees
 
-A state can play a blend tree in place of a single clip. The tree weights its clips by one or two float parameters, so a gait can follow the character's speed without a transition per pace. Declare trees under `blends` and reference one with `blend` on a state.
+A state can play a blend tree in place of a single clip. The tree weights its clips by one or two float parameters, so a gait can follow the character's speed without a transition per pace. `blend_space` makes a state that follows one parameter, and `blend_space_2d` one that follows two. They are stored under `blends`, with the name of the state.
 
-```json
-{"op":"animation.set","id":"mover","value":{
-  "parameters":{"speed":{"type":"float"},"x":{"type":"float"},"z":{"type":"float"},"aim":{"type":"bool"}},
-  "entry":"travel",
-  "states":{"travel":{"blend":"gait"},"aim":{"blend":"strafe"}},
-  "blends":{
-    "gait":{"kind":"1d","parameter":"speed","children":[
-      {"clip":"idle","at":0},{"clip":"walk","at":1.2},{"clip":"run","at":3.1}]},
-    "strafe":{"kind":"2d","parameters":["x","z"],"children":[
-      {"clip":"idle","at":[0,0]},
-      {"clip":"forward","at":[0,1.2]},{"clip":"back","at":[0,-1]},
-      {"clip":"left","at":[-1,0]},{"clip":"right","at":[1,0]}]}
-  },
-  "transitions":[
-    {"from":"travel","to":"aim","when":[{"parameter":"aim"}],"blend":0.2},
-    {"from":"aim","to":"travel","when":[{"parameter":"aim","value":false}],"blend":0.2}
-  ]
-}}
+```venom
+animation("mover", "travel", [
+    blend_space("travel", "speed", [(0.0, "idle"), (1.2, "walk"), (3.1, "run")]),
+    blend_space_2d("aim", ["x", "z"], [
+        ([0.0, 0.0], "idle"), ([0.0, 1.2], "forward"), ([0.0, -1.0], "back"), ([-1.0, 0.0], "left"), ([1.0, 0.0], "right")
+    ])
+], [
+    transition("travel", "aim", when: [param("aim").is_on()], blend: 0.2),
+    transition("aim", "travel", when: [param("aim").is_off()], blend: 0.2)
+], params: fields().number("speed", 0.0).number("x", 0.0).number("z", 0.0).flag("aim", false))
 ```
 
 | Kind | Fields | Weights |
@@ -178,13 +159,12 @@ The children of a tree stay in phase. The state clock counts plays instead of se
 An event is a named marker on a clip. It fires into the simulation on the tick whose clock interval contains it. Markers come from two places and are treated alike:
 
 - `settings.markers` when a model is imported or prepared, as described under [cues and displacement](models.md#cues-and-displacement). These travel with the model.
-- `events` on the graph, keyed by clip name. Use this for markers that belong to one character's logic, or on models you cannot re-import.
+- `marks` on the graph, by clip name, stored as `events`. Use this for markers that belong to one character's logic, or on models you cannot re-import.
 
-```json
-"events":{
-  "walk":[{"name":"footL","time":0.25},{"name":"footR","time":0.75}],
-  "attack":[{"name":"hit","time":0.3}]
-}
+```venom
+animation("fighter", "walk", [state("walk", "walk"), state("attack", "attack", once: true)], [
+    transition("walk", "attack", when: [fired("attack")], blend: 0.1), transition("attack", "walk", exit: 1.0, blend: 0.2)
+], triggers: ["attack"], marks: [marks("walk", [("footL", 0.25), ("footR", 0.75)]), marks("attack", [("hit", 0.3)])])
 ```
 
 A graph event must name a clip that some state plays. A time past the end of the clip is rejected when the graph first binds to a model. Each clip takes up to 512 graph events.
@@ -210,7 +190,7 @@ Under blending the rule is that only clips the character is committed to can fir
 - The current state fires. A source that is fading out keeps animating but never fires, like the outgoing clip of a plain crossfade. Put an exit time after any marker that must fire before a state is left.
 - On the tick a transition is taken, the state that played through the tick still reports what it passed, and the state entered reports a marker that sits exactly on its starting time.
 - `enter`, a transition `offset` and `reset` jump the clock. Markers in the skipped range do not fire. A marker exactly on the entry point does.
-- In a blend tree the child with the largest share fires, and the first of equals. Set `"events":"all"` on the tree to report every child with a share, each with its `weight`, or `"none"` to silence the tree. With the default, a stride of walk and run markers is reported once per step and not once per clip. When the largest share passes from one child to another between their two marker times, that marker can fire from both or from neither. Use `all` and filter by weight where that matters.
+- In a blend tree the child with the largest share fires, and the first of equals. Put `.tells("all")` on the tree to report every child with a share, each with its `weight`, or `.tells("none")` to silence the tree. With the default, a stride of walk and run markers is reported once per step and not once per clip. When the largest share passes from one child to another between their two marker times, that marker can fire from both or from neither. Use `all` and filter by weight where that matters.
 
 Events are part of the saved cursor for one tick. A seek or a restored snapshot replays them on the same ticks with the same `at`. Freezing animation holds the cursor, and gameplay sees each event only on the tick after it fired.
 
@@ -257,12 +237,13 @@ Gameplay controls the blend under `animation.ragdoll`.
 
 On the tick gameplay lets go, the last physics pose is frozen, the graph enters the chosen state at its start with no fade, and the frozen pose eases out over `blendOut`. The get-up clip therefore plays from its first frame underneath the blend, and the graph's own transitions carry on from there, for example with an exit time back to `idle`.
 
-```json
-"states":{"rise":{"clip":"getUpBack","looping":false},"roll":{"clip":"getUpFront","looping":false}},
-"transitions":[
-  {"from":"rise","to":"idle","exit":1,"blend":0.2},
-  {"from":"roll","to":"idle","exit":1,"blend":0.2}
-]
+```venom
+animation("faller", "idle", [
+    state("idle", "idle"), state("rise", "getUpBack", once: true), state("roll", "getUpFront", once: true)
+], [
+    transition("rise", "idle", exit: 1.0, blend: 0.2),
+    transition("roll", "idle", exit: 1.0, blend: 0.2)
+])
 ```
 
 Gameplay reads the blend in `f.actors.<id>.animation.ragdoll`. The bones themselves stay out of the frame.
@@ -298,11 +279,11 @@ The pose that physics hands over follows these rules.
 4. The bodies go when the ragdoll's `phase` becomes `recovering` or the ragdoll is gone. The animation side holds the last pose by itself.
 5. The bones are a deterministic result of the physics step. They are stored in state and hashed with it.
 
-Model scale must be uniform, and bone scale is never driven. `components.Ragdoll` of an entity is stored for the defaults of a ragdoll and has no effect yet.
+Model scale must be uniform, and bone scale is never driven. The component `Ragdoll` of an entity is stored for the defaults of a ragdoll and has no effect yet.
 
 ## Inertialization transitions
 
-Setting `mode:"inertialize"` on a graph transition or `enter` request, `transitionMode:"inertialize"` on `animation.locomotion` (motion matching), or `fadeMode:"inertialize"` on plain clip changes replaces two-pose crossfading with velocity-preserving C² quintic inertialization. A plain clip change can set `seconds` in the same tick, and the blend then leads to that time in the new clip.
+Setting `inertial: true` on a `transition` or `mode:"inertialize"` on an `enter` request, `transitionMode:"inertialize"` on `animation.locomotion` (motion matching), or `fadeMode:"inertialize"` on plain clip changes replaces two-pose crossfading with velocity-preserving C² quintic inertialization. A plain clip change can set `seconds` in the same tick, and the blend then leads to that time in the new clip.
 
 At the cut tick the simulation records the outgoing and incoming cut-boundary clip descriptors (`serial`, `elapsed`, `duration`, `from`, `to`, and up to two chained `prior` cuts for rapid interruptions). After the cut, only the destination clip evaluates each frame. The evaluator computes the initial local translation, rotation (via portable `glam` log/exp axis-angle maps), scale and morph offsets plus velocities once per cut boundary, caches them keyed by the cut signature, and decays them smoothly to zero over `duration` with zero overshoot on approach. Because the cut boundary and elapsed time live in serializable actor state, seeking, restoring snapshots and native vs WebAssembly runs produce bit-identical poses.
 

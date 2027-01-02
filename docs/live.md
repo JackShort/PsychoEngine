@@ -144,7 +144,7 @@ While you pull, the object follows the mouse with all that hangs on it, and a ye
 
 Only the picture knows of this. The game, its physics, the project and a playtest have the object where it was, and a picture that somebody asks for (`runtime.capture`, `hdrPoints`) shows the project. For it, the object leaves the picture on the page for a moment. The poses travel with each frame that needs them, so a game that nobody edits does no work for this.
 
-When you let go, the change goes through `scene.patch` like an agent's. It is a revision with a line that says what was done, such as `Moved Desk 1 (desk-1) by 2 m along X`, so `revision.list` tells an agent what a hand has changed. If the running game can't take the change, the project gives it back.
+When you let go, it is a revision and one of the [edits by hand](scene-recipes.md#how-a-build-works) that lie on top of the code. It comes with a line that says what was done, such as `Moved Desk 1 (desk-1) by 2 m along X`, so `revision.list` tells an agent what a hand has changed. If the running game can't take the change, the project gives it back.
 
 The object stays where the hand let it go, with a dashed outline until the game itself has the change. In a large scene that can take a moment, and the objects can be moved on meanwhile. The project gets every change at once, and the game then shows the newest state.
 
@@ -153,6 +153,8 @@ If physics or a script has moved an object, its handles stand where the picture 
 `runtime.selection` tells an agent about the hand as well. `hand.objects` are the ones chosen, `hand.handles` says where on the page each handle is, `hand.busy` stays true until the last change is in the picture, and `hand.notice` is the last line the editor has shown, with `error` if something went wrong.
 
 The arithmetic is in `tools/live/hand.mjs`, the handles and keys are in `tools/live/handles.mjs`, and the list is in `tools/live/place.mjs`. Verified by [the arithmetic](../tests/unit/hand.test.mjs), [the broker](../tests/unit/studio-broker.test.mjs) and [a mouse and a keyboard in a live game](../tests/e2e/hand-editing.test.mjs).
+
+In a project whose scene is made by a [recipe](scene-recipes.md), each change by hand is also kept in the list beside it, and the next build of the recipe leaves it alone.
 
 ### A change shows before its build is finished
 

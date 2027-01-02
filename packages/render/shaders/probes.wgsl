@@ -582,6 +582,20 @@ fn sun_on_leaves(x:f32)->vec3f{
    let forward=sq(sq(.5-.5*x));
    return vec3f(lit)+vec3f(.96,1.,.64)*(.52+.47*forward)*far;
 }
+// `lamps` without those of plugins, whose rows have a `cone.w` below zero (guest_lamps.blood). A probe or a
+// picture of the surroundings that comes to rest would keep a flash which is long over.
+fn lasting_lamps(p:vec3f,n:vec3f)->vec3f{
+    if !oe_has(oe_lamps)||f.counts.z==0u{return vec3f(0.);}
+    var total=vec3f(0.);
+    let list=lamp_list(p);
+    for(var i=0u;i<list.count;i++){
+        let index=lamp_at(list,i);
+        if lights[index].cone.w<0.{continue;}
+        let sample=lamp_sample(index,p,n,n,8u);
+        total+=sample.radiance*sample.cosine;
+    }
+    return total;
+}
 fn ray_color(o:vec3f,d:vec3f,h:Hit,max_dist:f32)->vec3f{
     if h.d>=max_dist{return sky_light(d);}
     if h.inside{return vec3f(0.);}
@@ -592,7 +606,7 @@ fn ray_color(o:vec3f,d:vec3f,h:Hit,max_dist:f32)->vec3f{
     if h.leafy{share=sun_on_leaves(-dot(f.sun.xyz,d));facing=f.sun.xyz;}
     var sun=vec3f(0.);
     if share.y>0.{sun=sunlight()*share*umbra_on(p,facing,facing,false,vec2f(0.))*sun_glass_near(sun_pair,p)*cloud_shadow(p);}
-    var incident=(sun+lamps(p,h.n))*.31831;
+    var incident=(sun+lasting_lamps(p,h.n))*.31831;
     if f.settings.w!=1u&&f.counts.w>0u{
         // A mesh hit can lie a wall's width from probes on the far side, so
         // it reads the visibility-weighted field rather than the nearest probe.

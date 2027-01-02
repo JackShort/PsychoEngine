@@ -23,6 +23,17 @@ fn no_such_run(run_id: str) -> EngineFault {
     EngineFault.new("unknown_run", "run '${run_id}' is unknown, stopped or belongs to a different session")
 }
 
+/// A game with a compiled program knows its state only with that program. Without it nothing but the
+/// start can be shown, and that would pass for the state of the run.
+fn EngineService.check_program_loaded<M: world.GameplayModule>(svc: EngineService, mr: ManagedRun<M>) -> Result<(), EngineFault> {
+    let .Some(project) = mr.run.template else { return .Ok(()) }
+    if !project_uses_compiled_pe_frame(project) || svc.runner.compiled.contains(mr.id) { return .Ok(()) }
+    .Err(EngineFault.with_detail(
+        "host_dispatch_required", "run '${mr.id}' belongs to a game with a compiled program, which is not loaded here. So its state at tick ${mr.run.state.tick} is not known",
+        "{\"run\":${std.json.encode(mr.id)}}",
+    ))
+}
+
 /// The answer to one of `RUN_READS`
 fn RunnerHost.read<M: world.GameplayModule + std.Storable>(host: RunnerHost<M>, session_id: str, op: str, args: std.json.Value) -> Result<str, EngineFault> {
     if op == "run.snapshots" { return host.list_snapshots(session_id, args) }
@@ -366,6 +377,32 @@ priv fn latest_events<M: world.GameplayModule>(r: world.Run<M, world.NoPlugins>,
     json_rows(rows.view_of())
 }
 
+/// The run once more at its start, with its inputs and with what was changed in it: every new program
+/// and every intervention comes in again at the tick in which it came first.
+priv fn replayed<M: world.GameplayModule + std.Storable>(r: world.Run<M, world.NoPlugins>) -> Result<world.Run<M, world.NoPlugins>, EngineFault> {
+    let run = match r.fork_empty() { .Ok(own) => move own, .Err(why) => return .Err(EngineFault.new("sim_error", why)) }
+    run.inputs = r.inputs.clone_tape()
+    run.horizon = r.horizon
+    .Ok(move run)
+}
+
+/// What is there at the start of a run that is played again: the session of its plugins, and a change
+/// made before the first tick.
+priv fn open_replay<M: world.GameplayModule + std.Storable>(
+    mut run: world.Run<M, world.NoPlugins>, hooks: Option<WorldPluginHooks>, mut handle: u64, mut guests: Vec<EngineCompiledSession>,
+) -> Result<(), EngineFault> {
+    let failed = |why: str| EngineFault.new("sim_error", why)
+    if !guests.is_empty() { svc_sync_compiled_initial_state(mut run, mut guests[0u64]) }
+    if run.cross_program() is .Err(why) { return .Err(failed(why)) }
+    if hooks is .Some(h) && run.template() is .Some(project) && h.has_active(project) {
+        match h.call_open_session(project, run.state.seed, run.state.play) {
+            .Ok((opened, _)) => handle = opened
+            .Err(why) => return .Err(failed(why))
+        }
+    }
+    .Ok(())
+}
+
 /// Plays both from their start and tells the first tick in which they are not the same, and where.
 priv fn compare_runs<M: world.GameplayModule + std.Storable>(
     a: world.Run<M, world.NoPlugins>,
@@ -375,8 +412,8 @@ priv fn compare_runs<M: world.GameplayModule + std.Storable>(
     right_guest: Option<view EngineCompiledSession>,
 ) -> Result<str, EngineFault> {
     let failed = |why: str| EngineFault.new("sim_error", why)
-    let left = match a.at_start() { .Ok(r) => move r, .Err(why) => return .Err(failed(why)) }
-    let right = match b.at_start() { .Ok(r) => move r, .Err(why) => return .Err(failed(why)) }
+    let left = replayed(a)?
+    let right = replayed(b)?
     let left_guests = Vec.new<EngineCompiledSession>()
     let right_guests = Vec.new<EngineCompiledSession>()
     defer {
@@ -397,14 +434,8 @@ priv fn compare_runs<M: world.GameplayModule + std.Storable>(
             if right_handle != 0u64 { h.call_close_session(right_handle) }
         }
     }
-    if hooks is .Some(h) {
-        if left.template() is .Some(lp) && h.has_active(lp) {
-            if h.call_open_session(lp, left.state.seed, left.state.play) is .Ok((lh, _)) { left_handle = lh }
-        }
-        if right.template() is .Some(rp) && h.has_active(rp) {
-            if h.call_open_session(rp, right.state.seed, right.state.play) is .Ok((rh, _)) { right_handle = rh }
-        }
-    }
+    open_replay(mut left, hooks, mut left_handle, mut left_guests)?
+    open_replay(mut right, hooks, mut right_handle, mut right_guests)?
     let end = std.num.min(a.state.tick, b.state.tick)
     for t in 0u32..end + 1u32 {
         let (x, y) = (left.snapshot_json(), right.snapshot_json())

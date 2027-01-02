@@ -1,0 +1,315 @@
+/// What a shot follows, looks at, focuses on and lights. A name is that of an entity, or of one of
+/// the `bindings` of the sequence. An entity without a pose of its own rides on the nearest one above
+/// it that has one.
+namespace world
+
+/// A name for a point on an entity.
+pub struct SequenceBinding {
+    pub entity: str
+    /// In metres along the axes of the entity, or of the bone.
+    pub offset: [f64; 3]
+    /// The point of the box around the entity that `offset` counts from: `root`, `center` or `top`.
+    pub socket: Option<str>
+    /// The box itself, if it isn't the one around what the entity shows.
+    pub center: Option<[f64; 3]>
+    pub size: Option<[f64; 3]>
+    /// A point in the model: a bone, a role that its prepared skeleton names, or one of its sockets.
+    pub node: Option<str>
+    pub role: Option<str>
+    pub grip: Option<str>
+}
+
+priv fn within_km(v: Option<[f64; 3]>) -> bool {
+    if v is .Some(list) { for x in list { if !(std.f64.abs(x) <= 1000.0) { return false } } }
+    true
+}
+
+priv fn SequenceBinding.read(raw: std.json.Value) -> Result<SequenceBinding, str> {
+    if !raw.is_object() { return .Err("it needs an object") }
+    // `screen` is what a review of a film compares with. It moves nothing.
+    if seq_stray(raw, ["entity", "offset", "rig", "socket", "center", "size", "part", "screen"]) is .Some(k) {
+        return .Err("a running game doesn't read the field ${k}")
+    }
+    if seq_field(raw, "part") is .Some(part) && !((part.as_str() ?? "") == "full") {
+        return .Err("part is \"full\". Name the point with offset, socket or rig")
+    }
+    let b = SequenceBinding {
+        entity: seq_text(raw, "entity")? ?? ""
+        offset: seq_triple(raw, "offset")? ?? [0.0f64; 3]
+        socket: seq_text(raw, "socket")?
+        center: seq_triple(raw, "center")?
+        size: seq_triple(raw, "size")?
+        node: .None, role: .None, grip: .None
+    }
+    if !valid_id(b.entity) || !within_km(.Some(b.offset)) || !within_km(b.center) {
+        return .Err("it needs a name, an entity, and an offset and a center within 1000 m")
+    }
+    if b.size is .Some(size) {
+        for x in size { if !(x >= 0.001 && x <= 2000.0) { return .Err("its size is 0.001 to 2000 m each way") } }
+    }
+    if b.socket is .Some(s) && s != "root" && s != "center" && s != "top" {
+        return .Err("its socket is root, center or top. Name a socket of the model as rig: {socket: \"grip\"}")
+    }
+    let .Some(rig) = seq_field(raw, "rig") else { return .Ok(move b) }
+    if !rig.is_object() { return .Err("rig needs an object") }
+    if seq_stray(rig, ["node", "role", "socket", "part"]) is .Some(k) { return .Err("a running game doesn't read the field ${k}") }
+    if b.socket is .Some(_) { return .Err("it takes either rig or socket") }
+    if seq_text(rig, "part")? is .Some(part) && part != "Visual" {
+        return .Err("only a film finds the bones of the part ${part}. Make the part an entity of its own, and bind to that")
+    }
+    b.node = seq_text(rig, "node")?
+    b.role = seq_text(rig, "role")?
+    b.grip = seq_text(rig, "socket")?
+    let named = 0u32
+    for name in [b.node.clone(), b.role.clone(), b.grip.clone()] {
+        if name is .Some(n) { named += if n.is_empty() || n.len() > 256u64 { 2u32 } else { 1u32 } }
+    }
+    if named != 1u32 { return .Err("its rig needs exactly one of node, role and socket") }
+    .Ok(move b)
+}
+
+fn read_bindings(raw: std.json.Value) -> Result<pe_codec.SortedMap<SequenceBinding>, str> {
+    let out = pe_codec.SortedMap.new<SequenceBinding>()
+    let .Some(.Object { keys, values }) = seq_members(raw, "bindings")? else { return .Ok(move out) }
+    for i in 0u64..keys.len() {
+        if !valid_id(keys[i]) { return .Err("binding ${keys[i]}: it needs a valid name") }
+        match SequenceBinding.read(values[i]) {
+            .Ok(b) => { let _ = out.insert(keys[i].clone(), move b) }
+            .Err(why) => return .Err("binding ${keys[i]}: ${why}")
+        }
+    }
+    .Ok(move out)
+}
+
+/// Where a named point is, and how its entity is turned.
+@derive(Copy, Eq, Show)
+struct SequenceSpot {
+    at: pe_math.DVec3
+    turn: pe_math.DQuat
+}
+
+/// How an entity gets its place.
+struct SequenceMount {
+    /// Whose pose it rides on. Without one the scene alone says where it is.
+    on: Option<str>
+    local: pe_math.Mat4
+}
+
+/// What a sequence needs of the scene that it plays in: the cameras and the things that it names.
+/// A level has its own, so this is made anew when one opens, and shared by all ticks in it.
+pub struct SequenceScene {
+    cameras: pe_codec.SortedMap<Lens> = pe_codec.SortedMap.new<Lens>()
+    mounts: pe_codec.SortedMap<SequenceMount> = pe_codec.SortedMap.new<SequenceMount>()
+    /// By the names that the shots use, as two bindings of an entity can have boxes of their own.
+    boxes: pe_codec.SortedMap<SequenceBounds> = pe_codec.SortedMap.new<SequenceBounds>()
+    bones: pe_codec.SortedMap<str> = pe_codec.SortedMap.new<str>()
+}
+
+/// From the axes of a thing to the world.
+@deterministic
+fn sequence_matrix(scale: [f32; 3], turn: [f32; 4], at: [f32; 3]) -> pe_math.Mat4 {
+    pe_math.Mat4.from_scale_rotation_translation(
+        pe_math.Vec3.from_array(scale), pe_math.Quat.from_array(turn).normalize(), pe_math.Vec3.from_array(at),
+    )
+}
+
+fn SequenceSpec.entity_of(spec: SequenceSpec, name: str) -> str {
+    match spec.bindings.get_view(name) { .Some(b) => b.entity.clone(), .None => name.clone() }
+}
+
+/// Everything that a shot names, from entities and bindings.
+fn SequenceShotSpec.binds(shot: SequenceShotSpec) -> Vec<str> {
+    let out = Vec.new<str>()
+    if shot.follow is .Some(id) { out.push(id.clone()) }
+    if shot.look_at is .Some(id) { out.push(id.clone()) }
+    if shot.focus_on is .Some(id) { out.push(id.clone()) }
+    if shot.focus_from is .Some(id) { out.push(id.clone()) }
+    if shot.framing is .Some(f) { for id in f.subjects.view_of() { out.push(id.clone()) } }
+    for light in shot.lights.vals_view() {
+        if light.follow is .Some(id) { out.push(id.clone()) }
+        if light.look_at is .Some(id) { out.push(id.clone()) }
+    }
+    out
+}
+
+/// Whether its picture depends on where something is.
+fn SequenceShotSpec.bound(shot: SequenceShotSpec) -> bool {
+    if shot.follow is .Some(_) || shot.look_at is .Some(_) || shot.focus_on is .Some(_) || shot.framing is .Some(_) { return true }
+    for light in shot.lights.vals_view() { if light.follow is .Some(_) || light.look_at is .Some(_) { return true } }
+    false
+}
+
+/// What the scenes of all sequences are made from. `present` are the entities that the level has.
+struct SequenceStage {
+    places: std.Map<str, u64>
+    roster: ActorRoster
+    placement: SharedPlacement
+    /// How far the origin of the world has moved all of it since.
+    moved: pe_math.DVec3
+}
+
+fn SequenceStage.of(p: Project, indices: [u64], move placement: SharedPlacement, moved: pe_math.DVec3) -> SequenceStage {
+    let places = std.Map.with_capacity<str, u64>(indices.len())
+    for i in indices { let _ = places.insert(p.scene.entities[i].id.clone(), i) }
+    SequenceStage { places: move places, roster: ActorRoster.of(p), placement: move placement, moved }
+}
+
+priv fn SequenceStage.mount(
+    stage: SequenceStage, p: Project, terrain: Terrain, live: Option<StreamLive>, grid: Option<CellGrid>, id: str,
+) -> Result<Option<SequenceMount>, str> {
+    let .Some(start) = stage.places.lookup(id) else { return .Ok(.None) }
+    let current = start
+    let local = pe_math.Mat4.identity()
+    // No way up is longer than the scene, unless it is a loop.
+    for _ in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[current]
+        if stage.roster.poses(e) { return .Ok(.Some(SequenceMount { on: .Some(e.id.clone()), local })) }
+        let above: Option<u64> = match e.parent { .Some(parent) => stage.places.lookup(parent), .None => .None }
+        let .Some(next) = above else {
+            let top = stream_member_pose(p, terrain, live, grid, current, .None, stage.placement.offset(current))?
+            let at = arr_f32(vec3_d(top.translation).sub(stage.moved))
+            return .Ok(.Some(SequenceMount { on: .None, local: sequence_matrix(top.scale, top.rotation, at).mul_mat4(local) }))
+        }
+        local = sequence_matrix(e.transform.scale, e.transform.rotation, e.transform.translation).mul_mat4(local)
+        current = next
+    }
+    .Ok(.None)
+}
+
+/// The name of the bone that a binding stands for, or `#` and its number.
+priv fn SequenceBinding.bone(b: SequenceBinding, catalog: AnimatedCatalog) -> Option<str> {
+    if b.grip is .Some(name) {
+        if catalog.actors.get_view(b.entity) is .Some(actor) && catalog.assets.get_view(actor.asset_id) is .Some(model)
+            && model.sockets.contains(name) { return .Some(name.clone()) }
+        return .Some("socket.${name}")
+    }
+    let .Some(role) = b.role else { return b.node.clone() }
+    if catalog.actors.get_view(b.entity) is .Some(actor) && catalog.assets.get_view(actor.asset_id) is .Some(model) {
+        if model.roles.get_view(role) is .Some(i) { return .Some("#${i}") }
+    }
+    // Without the role nothing is found, and the check says so.
+    .Some("role ${role}")
+}
+
+priv fn Lens.of_scene(p: Project, e: Entity, c: CameraSpec, offset: [f32; 3]) -> Lens {
+    let lens = Lens.opening(p.position(e), c.target, pe_math.f32_clamp(c.fov, 5.0f32, 155.0f32))
+    lens.translate_opening(offset)
+    lens.cut = false
+    lens.near_meters = c.near_meters
+    lens.far_meters = c.far_meters
+    lens.viewmodel_fov = c.viewmodel_fov
+    lens.viewmodel_near_meters = c.viewmodel_near_meters
+    lens.viewmodel = c.viewmodel
+    lens.grade = c.grade
+    lens.optics = c.optics
+    lens.reference_aspect = c.reference_aspect
+    lens
+}
+
+fn SequenceSpec.scene(
+    spec: SequenceSpec, p: Project, stage: SequenceStage, terrain: Terrain,
+    live: Option<StreamLive>, grid: Option<CellGrid>, catalog: AnimatedCatalog,
+) -> Result<SequenceScene, str> {
+    let out = SequenceScene {}
+    for shot in spec.shots.view_of() {
+        if shot.camera is .Some(id) && id != "game" && !out.cameras.contains(id) && stage.places.lookup(id) is .Some(i) {
+            let e = p.scene.entities[i]
+            if e.camera is .Some(c) { let _ = out.cameras.insert(id.clone(), Lens.of_scene(p, e, c, stage.placement.offset(i))) }
+        }
+        for name in shot.binds() {
+            let id = spec.entity_of(name)
+            if !out.mounts.contains(id) && stage.mount(p, terrain, live, grid, id)? is .Some(mount) {
+                let _ = out.mounts.insert(id.clone(), move mount)
+            }
+            let .Some(b) = spec.bindings.get_view(name) else {
+                if shot.frames(name) && !out.boxes.contains(name) {
+                    let _ = out.boxes.insert(name.clone(), SequenceBounds.of(p, stage.places, id, .None, .None))
+                }
+                continue
+            }
+            if !out.bones.contains(name) && b.bone(catalog) is .Some(bone) { let _ = out.bones.insert(name.clone(), move bone) }
+            let boxed = b.socket is .Some(s) && s != "root"
+            if (boxed || shot.frames(name)) && !out.boxes.contains(name) {
+                let _ = out.boxes.insert(name.clone(), SequenceBounds.of(p, stage.places, id, b.center, b.size))
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+/// Whether it keeps this thing in the picture.
+fn SequenceShotSpec.frames(shot: SequenceShotSpec, name: str) -> bool {
+    shot.framing is .Some(f) && (f.subjects[0u64] == name || f.subjects[1u64] == name)
+}
+
+/// Where the things that a shot names are in a tick. Looked up once, as a bone takes the whole pose
+/// of its model. `None` is a thing that isn't there.
+struct SequenceSpots {
+    follow: Option<SequenceSpot> = .None
+    look_at: Option<SequenceSpot> = .None
+    focus_on: Option<SequenceSpot> = .None
+    focus_from: Option<SequenceSpot> = .None
+    subjects: [Option<pe_math.Mat4>; 2] = [.None, .None]
+    /// What each light follows and looks at, in the order of the lights. Empty if none does.
+    lights: Vec<[Option<SequenceSpot>; 2]> = []
+    /// How far the origin of the world has moved since the level opened.
+    shift: pe_math.DVec3 = pe_math.DVec3.zero()
+}
+
+/// The places of entities and bones by their names.
+trait SequenceWorld {
+    fn body(w: Self, id: str) -> Option<pe_math.Mat4>
+    fn bone(w: Self, id: str, label: str) -> Option<pe_math.Mat4>
+    fn moved(w: Self) -> pe_math.DVec3
+}
+
+/// Where an entity is and how it is turned and scaled.
+priv fn SequenceScene.body<W: SequenceWorld>(scene: SequenceScene, id: str, world: W) -> Option<pe_math.Mat4> {
+    match scene.mounts.get_view(id) {
+        .Some(m) => match m.on {
+            .Some(on) => match world.body(on) { .Some(top) => .Some(top.mul_mat4(m.local)), .None => .None }
+            .None => .Some(pe_math.Mat4.from_translation(world.moved().as_vec3()).mul_mat4(m.local))
+        }
+        // It came while the game ran.
+        .None => world.body(id)
+    }
+}
+
+/// Where a named point is now, if its entity is there.
+priv fn SequenceSpec.spot<W: SequenceWorld>(spec: SequenceSpec, scene: SequenceScene, name: Option<str>, world: W) -> Option<SequenceSpot> {
+    let .Some(key) = name else { return .None }
+    let offset = [0.0f64; 3]
+    let socket = pe_math.DVec3.zero()
+    let id = key
+    if spec.bindings.get_view(key) is .Some(b) {
+        id = b.entity
+        offset = b.offset
+        if b.socket is .Some(s) && scene.boxes.get_view(key) is .Some(area) { socket = area.socket(s) }
+    }
+    let found = match scene.bones.get_view(key) {
+        .Some(bone) => world.bone(id, bone)
+        .None => scene.body(id, world)
+    }
+    let .Some(m) = found else { return .None }
+    let (_, turn, _) = m.to_scale_rotation_translation()
+    let at = vec3_d(m.transform_point3(pe_math.DVec3.from_array(offset).add(socket).as_vec3()).to_array())
+    let q = turn.as_dquat().normalize()
+    if !at.is_finite() || !std.f64.is_finite(q.length_squared()) { return .None }
+    .Some(SequenceSpot { at, turn: q })
+}
+
+fn SequenceSpec.spots<W: SequenceWorld>(spec: SequenceSpec, scene: SequenceScene, shot: SequenceShotSpec, world: W) -> SequenceSpots {
+    let out = SequenceSpots { shift: world.moved() }
+    if !shot.bound() { return move out }
+    out.follow = spec.spot(scene, shot.follow, world)
+    out.look_at = spec.spot(scene, shot.look_at, world)
+    out.focus_on = spec.spot(scene, shot.focus_on, world)
+    out.focus_from = spec.spot(scene, shot.focus_from, world)
+    if shot.framing is .Some(f) {
+        for i in 0u64..2u64 { out.subjects[i] = scene.body(spec.entity_of(f.subjects[i]), world) }
+    }
+    for light in shot.lights.vals_view() {
+        out.lights.push([spec.spot(scene, light.follow, world), spec.spot(scene, light.look_at, world)])
+    }
+    move out
+}

@@ -42,7 +42,11 @@ def workplace(out, prefix, keep=False):
 
 
 class Client:
-    def __init__(self, binary, state=None):
+    """Runs commands for tests and test programs. They change scenes beside the code, as the hand in Studio does.
+    A game's own scene is written in `recipes/<scene>.scene.venom`. `by_hand=False` asks as an agent does."""
+
+    def __init__(self, binary, state=None, by_hand=True):
+        self.by_hand = by_hand
         self.binary = program_file(binary)
         self.env = os.environ.copy()
         if state is not None:
@@ -55,6 +59,8 @@ class Client:
     def __call__(self, operation, **arguments):
         if self.session:
             arguments["session"] = self.session
+        if self.by_hand:
+            arguments.setdefault("byHand", True)
         data = json.dumps(arguments, separators=(",", ":"))
         # Windows limits a command line to 32,767 characters. A bare "-" would name the source of
         # script.run, so long arguments go through --args.
@@ -166,7 +172,10 @@ def author(args):
         project = deep(opened["project"])
     else:
         project = base/slug
-        client("project.create", template="blank", id=slug, path=str(project), requestKey="project")
+        if source.is_dir():
+            shutil.copytree(source, project, ignore=shutil.ignore_patterns(".engine", "dist"))
+        else:
+            client("project.create", template="blank", id=slug, path=str(project), requestKey="project")
         opened = client("session.open", project=str(project), branch="main", requestKey="author")
         client.session = opened["session"]
     print("Authoring", project, "key", key, flush=True)
@@ -214,10 +223,18 @@ def author(args):
                 path.write_bytes(content)
             client("asset.import", path=str(path), base=client("session.attach")["revision"], **asset,
                    requestKey=key+"/asset/"+asset["id"])
-    program = with_libraries(source)
-    parameters = program_inputs(source)
-    edit = client("script.run", source=program, input=parameters,
-                  requestKey=key+"/assemble")["result"]
+    if source.is_dir():
+        # A finished game. Its scene is code that the engine has run when it opened the project.
+        told = client("scene.recipe")
+        if not told["built"]:
+            raise RuntimeError("The scene is not built, see workspace.status")
+        scripts = {path.stem: path.read_text() for path in sorted((project/"scripts").glob("*.venom"))}
+        program, parameters = told["source"], {"gameplay": scripts.pop("game", ""), "modules": scripts}
+        edit = dict(revision=client("session.attach")["revision"])
+    else:
+        program, parameters = with_libraries(source), program_inputs(source)
+        edit = client("script.run", source=program, input=parameters,
+                      requestKey=key+"/assemble")["result"]
     rev = edit["revision"]
     if ui is not None:
         rev = client("ui.set", base=rev, source=ui, requestKey=key+"/ui")["revision"]
@@ -281,7 +298,7 @@ def author(args):
 
 if __name__ == "__main__":
     flags = argparse.ArgumentParser(description=__doc__)
-    flags.add_argument("program", type=Path, help="authoring program, such as examples/programs/after-hours.venom")
+    flags.add_argument("program", type=Path, help="folder of a game, such as examples/periastron, or a program that makes one")
     flags.add_argument("--out", type=Path, help="output directory for the test report and new projects")
     flags.add_argument("--id", help="project id, defaults to program name")
     flags.add_argument("--engine", type=Path, default=root/"target/release/engine")

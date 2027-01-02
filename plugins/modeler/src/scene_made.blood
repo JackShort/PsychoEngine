@@ -1,0 +1,316 @@
+/// What the code of a scene only describes and another plugin works out: forms along a line, copies that are spread over
+/// the ground, and buildings. They are made on a copy of the project, so the project keeps no second description.
+namespace pe_modeler
+
+/// A form of `swept`, `facets`, `repeated` or `plate`. `key` is its description as a text.
+priv struct Shaped { key: str, recipe: std.json.Value, solid: bool, on_ground: bool, line: Option<u32> }
+
+/// A finished one. `look` are the members for a `Visual`, `hull` the shape of a body, `skin` what else a body says of its
+/// surface, and `at` its place on the ground.
+priv struct Finished { look: scene_edits.Row, hull: std.json.Value, skin: scene_edits.Row, at: std.json.Value }
+
+/// The report with the finished forms in their places.
+priv fn with_forms(mut cache: kernel.eval.Cache, mut ctx: pe_plugin.AuthorCtx, r: scene_recipe.Report, files: scene_edits.RecipeFiles, game: std.json.Value) -> scene_recipe.Report fails { pe_plugin.PluginError } {
+    let out = r.clone()
+    let ready: Vec<ReadyModel> = []
+    for i in 0u64..out.spreads.len() {
+        let s = out.spreads[i].clone()
+        s.components = at_rest(mut cache, mut ctx, mut ready, s, s.components)?
+        for k in 0u64..s.others.len() { s.others[k] = at_rest(mut cache, mut ctx, mut ready, s, s.others[k])? }
+        out.spreads[i] = s
+    }
+    let all: Vec<Shaped> = []
+    for t in r.things { for c in t.components { find_forms(c.value, c.name == "Body", t.line, mut all) } }
+    for s in r.spreads {
+        for c in s.components { find_forms(c.value, c.name == "Body", s.line, mut all) }
+        for own in s.others { for c in own { find_forms(c.value, c.name == "Body", s.line, mut all) } }
+    }
+    if all.is_empty() { return out }
+    let done = Map.new<str, Finished>()
+    finish_forms(mut ctx, [s.clone() for s in all if !s.on_ground], [], files, game, r, mut done)?
+    finish_forms(mut ctx, [s.clone() for s in all if s.on_ground], [s.clone() for s in r.settings if s.field == "terrain"], files, game, r, mut done)?
+    for i in 0u64..out.things.len() {
+        let t = out.things[i].clone()
+        let said = r.things[i]
+        for k in 0u64..t.components.len() {
+            let c = t.components[k].clone()
+            let place = ground_place(c, done)
+            if !(place is .Null) {
+                if said.at != [0.0, 0.0, 0.0] || said.parent is .Some(_) || said.scale != [1.0, 1.0, 1.0] || said.rotation[3u64] != 1.0 { fail formed_wrong(t.line, "`${t.id}` lies on the ground, so its points are places in the world.", "Place it at [0.0, 0.0, 0.0], without turn, scale and on.") }
+                for a in 0u64..3u64 { t.at[a] = match place.at_view(a) { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 } }
+            }
+            t.components[k] = scene_recipe.Component { name: c.name.clone(), value: with_finished(c.value, c.name == "Body", done) }
+        }
+        out.things[i] = t
+    }
+    for i in 0u64..out.spreads.len() {
+        let s = out.spreads[i].clone()
+        s.components = copies_finished(s, s.components, done)?
+        for k in 0u64..s.others.len() { s.others[k] = copies_finished(s, s.others[k], done)? }
+        out.spreads[i] = s
+    }
+    out
+}
+
+priv fn copies_finished(s: scene_recipe.Spread, all: [scene_recipe.Component], done: Map<str, Finished>) -> Vec<scene_recipe.Component> fails { pe_plugin.PluginError } {
+    let out: Vec<scene_recipe.Component> = []
+    for c in all {
+        if !(ground_place(c, done) is .Null) { fail formed_wrong(s.line, "`${s.id}` are copies, so their form cannot lie on the ground itself.", "Leave on_ground out. Each copy stands on the ground anyway.") }
+        out.push(scene_recipe.Component { name: c.name.clone(), value: with_finished(c.value, c.name == "Body", done) })
+    }
+    out
+}
+
+/// The same with each model of `built` as it stands at rest, with the colliders of its parts as one body.
+priv fn at_rest(mut cache: kernel.eval.Cache, mut ctx: pe_plugin.AuthorCtx, mut ready: Vec<ReadyModel>, s: scene_recipe.Spread, all: [scene_recipe.Component]) -> Vec<scene_recipe.Component> fails { pe_plugin.PluginError } {
+    let out: Vec<scene_recipe.Component> = []
+    for c in all {
+        if c.name != "Visual" { out.push(c.clone()); continue }
+        let .Some(how) = c.value.get_view(scene_recipe.BUILT) else { out.push(c.clone()); continue }
+        let it = Standing { id: s.id.clone(), asset: text_arg(c.value, "asset") ?? "", line: s.line, request: std.json.Value.Null, body: std.json.Value.Null }
+        let at = for i in 0u64..ready.len() { if ready[i].asset == it.asset { break i } } else { ready.len() }
+        if at == ready.len() { ready.push(at_thing(it, try ready_model(mut cache, mut ctx, it.asset))?) }
+        let notices: Vec<str> = []
+        let stands = at_thing(it, try resting(it.asset, ready[at].model, ready[at].fits.view_of(), mut notices))?
+        let look = scene_edits.Row.of(place_child(stands, "Visual"))
+        match how.get_view("clip") { .Some(.Str { value }) => look.put("clip", scene_edits.json_text(value.clone())), .Some(.Bool { .. }) => look.drop("clip"), _ => () }
+        out.push(scene_recipe.Component { name: "Visual", value: look.value() })
+        if all.any({ c => c.name == "Body" }) { continue }
+        let .Some(own) = stands.get_view("Body") else { continue }
+        let body = scene_edits.Row.of(own)
+        if how.get_view("fixed") is .Some(.Bool { value }) && !value { body.put("kind", scene_edits.json_text("dynamic")) }
+        let said = scene_edits.Row.of(place_child(how, "body"))
+        for i in 0u64..said.keys.len() { body.put(said.keys[i], said.values[i]) }
+        out.push(scene_recipe.Component { name: "Body", value: body.value() })
+    }
+    out
+}
+
+/// The copies, and the things whose form lies on the ground.
+priv fn on_ground_in(r: scene_recipe.Report) -> Vec<str> {
+    let out = [s.id.clone() for s in r.spreads if s.op == "geometry.instance"]
+    for t in r.things {
+        let found: Vec<Shaped> = []
+        for c in t.components { find_forms(c.value, false, .None, mut found) }
+        if found.any({ s => s.on_ground }) { out.push(t.id.clone()) }
+    }
+    out
+}
+
+priv fn formed_wrong(line: Option<u32>, message: str, fix: str) -> pe_plugin.PluginError {
+    let told = scene_edits.Row.new()
+    told.put("fix", scene_edits.json_text(fix))
+    if line is .Some(l) { told.put("line", std.json.Value.from_u64(l.to_u64())) }
+    pe_plugin.refused("wrong_form", "${match line { .Some(l) => "Line $l: ", .None => "" }}$message", std.json.encode(told.value()))
+}
+
+/// The forms in a component, each once.
+priv fn find_forms(v: std.json.Value, solid: bool, line: Option<u32>, mut all: Vec<Shaped>) {
+    match v {
+        .Object { keys, values } => for i in 0u64..keys.len() {
+            if keys[i] != scene_recipe.MADE { find_forms(values[i], solid, line, mut all); continue }
+            let key = std.json.encode(values[i])
+            let known = false
+            for k in 0u64..all.len() { if all[k].key == key { known = true; if solid { all[k].solid = true } } }
+            if !known { all.push(Shaped { key, recipe: values[i].clone(), solid, on_ground: lies_on_ground(values[i]), line }) }
+        }
+        .List { items } => for i in 0u64..items.len() { find_forms(items[i], solid, line, mut all) }
+        _ => ()
+    }
+}
+
+priv fn lies_on_ground(recipe: std.json.Value) -> bool {
+    let .Object { values, .. } = recipe else { return false }
+    for i in 0u64..values.len() {
+        for own in [values[i].get_view("conform"), (match values[i].get_view("curve") { .Some(c) => c.get_view("conform"), .None => .None })] {
+            if own is .Some(.Bool { value }) && value { return true }
+        }
+    }
+    false
+}
+
+/// Without ground the plugin places a form by its own middle alone, so that is added again.
+priv fn finish_forms(mut ctx: pe_plugin.AuthorCtx, all: Vec<Shaped>, ground: Vec<scene_recipe.Setting>, files: scene_edits.RecipeFiles, game: std.json.Value, r: scene_recipe.Report, mut done: Map<str, Finished>) fails { pe_plugin.PluginError } {
+    if all.is_empty() { return }
+    let on_ground = all[0u64].on_ground
+    let (records, commands, lines): (scene_edits.Row, Vec<std.json.Value>, Vec<Option<u32>>) = (scene_edits.Row.new(), [], [])
+    records.put(files.scene, scene_edits.json_text(scene_edits.blank_scene(text_arg(game, "scene") ?? "main")))
+    records.put("game.json", scene_edits.json_text(std.json.encode(scene_edits.bare_game(game))))
+    for i in 0u64..all.len() {
+        let recipe = scene_edits.Row.of(all[i].recipe)
+        if recipe.get(FIT) is .Some(fit) {
+            if !all[i].solid { fail formed_wrong(all[i].line, "`fitted` is the form of a body.", "Show the model itself with model(\"…\"), and write solid(fitted(\"…\")) into `with`.") }
+            commands.push(command("geometry.fit", "made-$i", [("recipe", fit)]))
+        } else {
+            if all[i].solid { recipe.put("collision", .Bool { value: true }) }
+            commands.push(command("geometry.generate", "made-$i", [("recipe", recipe.value())]))
+        }
+        lines.push(all[i].line)
+    }
+    let ops: Vec<std.json.Value> = [step("terrain.configure", [("value", s.value.clone())]) for s in ground]
+    if !on_ground { ops = [step("terrain.configure", [("value", scene_edits.json_object("{\"form\":\"void\",\"water\":\"dry\"}") ?? std.json.Value.Null)])] }
+    let got = commands_at_lines(mut ctx, records, move ops, move commands, lines, [scene_edits.json_text(files.scene)], r)?
+    let made = scene_edits.living(parsed_json((got.get(files.scene) ?? std.json.Value.Null).as_str() ?? "", files.scene)?)
+    for i in 0u64..all.len() {
+        let fitted = all[i].recipe.get_view(FIT) is .Some(_)
+        if fitted && made.things.contains("made-$i--1") { fail formed_wrong(all[i].line, "`fitted` came out as several bodies.", "Its kinds are `compound`, `convex` and `mesh`.") }
+        let .Some(it) = made.things.lookup(if fitted { "made-$i--0" } else { "made-$i" }) else { fail formed_wrong(all[i].line, "A form came out empty.", "Give its line at least two points that differ.") }
+        let parts = place_child(it, "components")
+        let (place, body) = (place_child(parts, "Transform"), place_child(parts, "Body"))
+        let (at, look, hull) = (place_child(place, "translation"), scene_edits.Row.of(place_child(parts, "Visual")), place_child(body, "shape"))
+        let kept = scene_edits.Row.new()
+        for name in ["kind", "positions", "normals", "indices", "uv"] { if look.get(name) is .Some(v) { kept.put(name, v) } }
+        if !on_ground {
+            if kept.get("positions") is .Some(v) { kept.put("positions", moved(v, at)) }
+            if fitted && numbers_in(place, "rotation", [0.0, 0.0, 0.0, 1.0])[3u64] != 1.0 { fail formed_wrong(all[i].line, "`fitted` came out turned, which the form of a body cannot be.", "Its kinds are `compound`, `convex` and `mesh`.") }
+            hull = hull_moved(hull, at)
+        }
+        if fitted && !hull_has_corners(hull) { fail formed_wrong(all[i].line, "`fitted` has no such kind.", "Its kinds are `compound`, `convex` and `mesh`. box, ball and capsule are words of their own.") }
+        let skin = scene_edits.Row.new()
+        for name in ["surfaces", "triangleSurfaces", "triangleSections", "uvs"] { if fitted && body.get_view(name) is .Some(v) { skin.put(name, v.to_owned()) } }
+        let _ = done.insert(all[i].key.clone(), Finished { look: kept, hull, skin, at: if on_ground { at } else { std.json.Value.Null } })
+    }
+}
+
+priv const FIT: str = "fit"
+
+/// The shape of a body further by `by`, with every part of a compound one.
+priv fn hull_moved(hull: std.json.Value, by: std.json.Value) -> std.json.Value {
+    let row = scene_edits.Row.of(hull)
+    if row.get("vertices") is .Some(v) { row.put("vertices", moved(v, by)) }
+    if row.get("parts") is .Some(.List { items }) { row.put("parts", scene_edits.json_list([hull_moved(items[i], by) for i in 0u64..items.len()])) }
+    row.value()
+}
+
+priv fn hull_has_corners(hull: std.json.Value) -> bool { hull.get_view("vertices") is .Some(_) || hull.get_view("parts") is .Some(_) }
+
+/// Every point further by `by`, to a hundredth of a millimetre.
+priv fn moved(points: std.json.Value, by: std.json.Value) -> std.json.Value {
+    let .List { items } = points else { return points.clone() }
+    let step: [f64; 3] = [0.0, 0.0, 0.0]
+    for a in 0u64..3u64 { step[a] = match by.at_view(a) { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 } }
+    let out: Vec<std.json.Value> = []
+    for i in 0u64..items.len() {
+        out.push(scene_edits.json_list([std.json.Value.from_f64(std.f64.round(((match items[i].at_view(a) { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }) + step[a]) * 100000.0) / 100000.0 + 0.0) for a in 0u64..3u64]))
+    }
+    scene_edits.json_list(out)
+}
+
+/// Where the engine has put a form that lies on the ground. Null for a component without one.
+priv fn ground_place(c: scene_recipe.Component, done: Map<str, Finished>) -> std.json.Value {
+    let found: Vec<Shaped> = []
+    find_forms(c.value, false, .None, mut found)
+    for s in found { if done.lookup(s.key) is .Some(f) && !(f.at is .Null) { return f.at } }
+    .Null
+}
+
+priv fn with_finished(v: std.json.Value, in_body: bool, done: Map<str, Finished>) -> std.json.Value {
+    match v {
+        .Object { .. } => {
+            let row = scene_edits.Row.of(v)
+            if row.get(scene_recipe.MADE) is .Some(m) && done.lookup(std.json.encode(m)) is .Some(f) {
+                if in_body { return f.hull }
+                row.drop(scene_recipe.MADE)
+                for i in 0u64..f.look.keys.len() { row.put(f.look.keys[i], f.look.values[i]) }
+                return row.value()
+            }
+            if in_body && v.get_view("shape") is .Some(s) && s.get_view(scene_recipe.MADE) is .Some(m) && done.lookup(std.json.encode(m.to_owned())) is .Some(f) {
+                for i in 0u64..f.skin.keys.len() { row.put(f.skin.keys[i], f.skin.values[i]) }
+            }
+            for i in 0u64..row.keys.len() { row.values[i] = with_finished(row.values[i], in_body, done) }
+            row.value()
+        }
+        .List { items } => scene_edits.json_list([with_finished(items[i], in_body, done) for i in 0u64..items.len()])
+        _ => v.clone()
+    }
+}
+
+priv fn command(op: str, id: str, members: [(str, std.json.Value)]) -> std.json.Value {
+    let (row, args) = (scene_edits.Row.new(), scene_edits.Row.new())
+    args.put("id", scene_edits.json_text(id))
+    for (name, value) in members { args.put(name, value) }
+    row.put("op", scene_edits.json_text(op)); row.put("args", args.value())
+    row.value()
+}
+
+/// Operations and then commands on a copy. A refusal tells the line of the command.
+priv fn commands_at_lines(mut ctx: pe_plugin.AuthorCtx, records: scene_edits.Row, move ops: Vec<std.json.Value>, move commands: Vec<std.json.Value>, lines: [Option<u32>], want: [std.json.Value], r: scene_recipe.Report) -> scene_edits.Row fails { pe_plugin.PluginError } {
+    match try host_steps(mut ctx, [("records", records.value()), ("ops", scene_edits.json_list(move ops)), ("commands", scene_edits.json_list(move commands)), ("want", scene_edits.json_list([w.clone() for w in want]))]) {
+        .Ok(row) => row.clone()
+        .Err(.Refused { code, message, details }) => fail at_line(code, message, details, lines, r, [])
+        .Err(e) => fail e
+    }
+}
+
+/// The things that come of the copies and buildings, in a scene where everything else stands already.
+priv fn spread_things(mut ctx: pe_plugin.AuthorCtx, r: scene_recipe.Report, records: scene_edits.Row, path: str) -> Vec<scene_recipe.Thing> fails { pe_plugin.PluginError } {
+    let commands = [(if s.op == "geometry.instance" { command(s.op, s.id, [("recipe", s.value.clone())]) } else {
+        let args = scene_edits.Row.of(s.value)
+        command(s.op, s.id, [(args.keys[i].clone(), args.values[i].clone()) for i in 0u64..args.keys.len()])
+    }) for s in r.spreads]
+    let got = commands_at_lines(mut ctx, records, [], move commands, [s.line for s in r.spreads], [scene_edits.json_text(path)], r)?
+    let before = scene_edits.living(parsed_json((records.get(path) ?? std.json.Value.Null).as_str() ?? "", path)?)
+    let after = scene_edits.living(parsed_json((got.get(path) ?? std.json.Value.Null).as_str() ?? "", path)?)
+    let out: Vec<scene_recipe.Thing> = []
+    for id in after.ids {
+        if before.things.contains(id) { continue }
+        let .Some(it) = after.things.lookup(id) else { continue }
+        for s in r.spreads { if id == s.id || id.starts_with("${s.id}--") { out.push(spread_thing(it, s)); break } }
+    }
+    out
+}
+
+/// One of them as if the code had placed it. A copy has what the code says of it. Only its place, and the size of its
+/// body, come from the engine.
+priv fn spread_thing(it: std.json.Value, s: scene_recipe.Spread) -> scene_recipe.Thing {
+    let (parts, place) = (scene_edits.Row.of(place_child(it, "components")), place_child(place_child(it, "components"), "Transform"))
+    let id = text_arg(it, "id") ?? ""
+    let size = numbers_in(place, "scale", [1.0, 1.0, 1.0])
+    let components: Vec<scene_recipe.Component> = []
+    for c in if s.others.is_empty() { s.components.view_of() } else { chosen(s, id) } {
+        let value = c.value.clone()
+        if c.name == "Body" && size != [1.0, 1.0, 1.0] && value.get_view("shape") is .Some(v) { value = scene_edits.json_with(value, ["shape"], .Some(hull_scaled(v.to_owned(), size[0u64]))) }
+        components.push(scene_recipe.Component { name: c.name.clone(), value })
+    }
+    if s.components.is_empty() { for i in 0u64..parts.keys.len() { if parts.keys[i] != "Transform" { components.push(scene_recipe.Component { name: parts.keys[i].clone(), value: parts.values[i].clone() }) } } }
+    let tags: Vec<str> = []
+    if it.get_view("tags") is .Some(.List { items }) { for i in 0u64..items.len() { tags.push(items[i].as_str() ?? "") } }
+    for t in s.tags { if !tags.contains(t) { tags.push(t.clone()) } }
+    let (at, turn) = (numbers_in(place, "translation", [0.0, 0.0, 0.0]), numbers_in(place, "rotation", [0.0, 0.0, 0.0, 1.0]))
+    scene_recipe.Thing {
+        id, name: text_arg(it, "name") ?? "", tags, parent: text_arg(it, "parent")
+        at: [at[0u64], at[1u64], at[2u64]], rotation: [turn[0u64], turn[1u64], turn[2u64], turn[3u64]], scale: [size[0u64], size[1u64], size[2u64]], components, line: s.line
+    }
+}
+
+/// What this copy is. It goes by its ID alone, so it stays the same when others come or go.
+priv fn chosen(s: scene_recipe.Spread, id: str) -> [scene_recipe.Component] from s {
+    let sum = 2166136261u64
+    let letters: [u8] = id
+    for b in letters { sum = ((sum ^ b.to_u64()) * 16777619u64) % 4294967296u64 }
+    sum = (sum ^ (sum >> 15u64)) * 2654435761u64 % 4294967296u64
+    let at = (sum >> 8u64) % (s.others.len() + 1u64)
+    if at == 0u64 { s.components.view_of() } else { s.others[at - 1u64].view_of() }
+}
+
+/// The shape of a body that is this many times as large.
+priv fn hull_scaled(hull: std.json.Value, by: f64) -> std.json.Value {
+    let row = scene_edits.Row.of(hull)
+    for i in 0u64..row.keys.len() {
+        row.values[i] = match row.keys[i] {
+            "halfExtents" | "vertices" | "radius" | "halfHeight" | "center" => scaled(row.values[i], by)
+            "parts" => scene_edits.json_list(match row.values[i] { .List { items } => [hull_scaled(items[k], by) for k in 0u64..items.len()], _ => [] })
+            _ => row.values[i].clone()
+        }
+    }
+    row.value()
+}
+
+priv fn scaled(v: std.json.Value, by: f64) -> std.json.Value {
+    if v is .List { items } { return scene_edits.json_list([scaled(items[i], by) for i in 0u64..items.len()]) }
+    std.json.Value.from_f64(std.f64.round((v.as_f64() ?? 0.0) * by * 1.0e6) / 1.0e6)
+}
+
+priv fn numbers_in(v: std.json.Value, name: str, otherwise: Vec<f64>) -> Vec<f64> {
+    match v.get_view(name) { .Some(.List { items }) => [items[i].as_f64() ?? 0.0 for i in 0u64..items.len()], _ => otherwise.clone() }
+}

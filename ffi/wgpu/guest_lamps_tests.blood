@@ -1,0 +1,80 @@
+/// Lamps that plugins bring, on the real card.
+namespace pe.ffi.wgpu
+
+/// The flash of a shot over the floor
+priv fn flash(x: f32) -> pe_plugin.PluginLight {
+    let at = pe_math.vec3(x, 1.5f32, 1.0f32)
+    pe_plugin.PluginLight {
+        id: 1u32, priority: 1u32, position: at, previous_position: at, radius: 4.0f32, color: pe_math.vec3(1.0f32, 0.9f32, 0.8f32)
+        lumens: 4000.0f32, previous_lumens: 4000.0f32, scattering: 0.0f32
+    }
+}
+
+/// Mean green of the pixels around a place in the world
+priv fn green_at(pixels: Vec<u32>, lens: pe_render.Lens, at: pe_math.Vec3) -> f32 {
+    let q = lens.sight().clip.mul_vec4(at.extend(1.0f32))
+    let (x, y) = (((q.x / q.w) * 0.5f32 + 0.5f32) * lens.width.to_f32(), (0.5f32 - (q.y / q.w) * 0.5f32) * lens.height.to_f32())
+    let sum = 0u32
+    for j in 0u64..5u64 { for i in 0u64..5u64 {
+        sum += pixels[(y.to_u64() + j - 2u64) * lens.width.to_u64() + x.to_u64() + i - 2u64] >> 8u32 & 255u32
+    } }
+    sum.to_f32() / 25.0f32
+}
+
+/// A view at rest, then a flash on its left, one on its right, and none any more. `lit` is false for a game
+/// without the plugin. The last picture of each.
+priv fn flashes(ctx: u64, p: pe_render.Picture, lit: bool) -> Vec<Vec<u32>> needs { WgpuRaw, std.test.Asserts } {
+    let k = pe_render.Keeper.new(p.lens.width, p.lens.height, 1u64 << 30u64)
+    let painter = match pe_render.Painter.open(mut k, p, pe_render.PainterOptions {}) { .Ok(one) => one, .Err(why) => { std.test.assert_eq("painter", why, ""); return [] } }
+    let out = [drawn(ctx, mut k, mut painter, p, 60u32, true)]
+    for x in [-4.0f32, 4.0f32] {
+        if lit { painter.set_plugin_lamps([flash(x)], 1.0f32, p.lens.eye) }
+        out.push(drawn(ctx, mut k, mut painter, p, 12u32, false))
+    }
+    painter.set_plugin_lamps([], 1.0f32, p.lens.eye)
+    out.push(drawn(ctx, mut k, mut painter, p, 24u32, false))
+    WgpuRaw.clear_resources(ctx)
+    out
+}
+
+test "a lamp of a plugin lights the floor below it, goes with it and leaves nothing behind" {
+    provide { WgpuRaw, card_turn.Shared } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let p = { let .Some(one) = shaded(false, true, pe_math.vec3(0.0f32, 6.0f32, 9.0f32), pe_math.vec3(0.0f32, 0.0f32, 1.0f32)) else { assert false; return }; one }
+        let (left, right) = (pe_math.vec3(-4.0f32, 0.0f32, 1.0f32), pe_math.vec3(4.0f32, 0.0f32, 1.0f32))
+        for tier in [pe_render.QualityTier.Compact, pe_render.QualityTier.Standard] {
+            p.tier = tier
+            let (dark, lit) = (flashes(ctx, p, false), flashes(ctx, p, true))
+            if dark.len() != 4u64 || lit.len() != 4u64 { assert false; return }
+            std.test.assert_eq("before", unlike(dark[0u64], lit[0u64], 1u32), 0u64)
+            for (i, near, far) in [(1u64, left, right), (2u64, right, left)] {
+                assert green_at(lit[i], p.lens, near) > green_at(dark[i], p.lens, near) + 40.0f32
+                assert std.f32.abs(green_at(lit[i], p.lens, far) - green_at(dark[i], p.lens, far)) < 2.0f32
+            }
+            // Probes took rays all the while, and have kept none of the flash.
+            let wrong = unlike(dark[3u64], lit[3u64], 2u32)
+            if wrong > 0u64 { std.test.assert_eq("${wrong} pixels still show a lamp that is gone", "none", "") }
+        }
+    }
+}
+
+test "a lamp of a plugin lights as one of the scene without a shadow" {
+    provide { WgpuRaw, card_turn.Shared } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let p = { let .Some(one) = shaded(false, true, pe_math.vec3(0.0f32, 6.0f32, 9.0f32), pe_math.vec3(0.0f32, 0.0f32, 1.0f32)) else { assert false; return }; one }
+        p.bounce = 3u32
+        let pictures: Vec<Vec<u32>> = []
+        for own in [true, false] {
+            let one = flash(-1.0f32)
+            p.lamps = if own { [pe_render.Lamp { id: "own", light: art.RadianceLight.point(one.position, one.radius, one.color, one.lumens, 0.0f32), shadow: .None }] } else { [] }
+            let k = pe_render.Keeper.new(p.lens.width, p.lens.height, 1u64 << 30u64)
+            let painter = match pe_render.Painter.open(mut k, p, pe_render.PainterOptions {}) { .Ok(one) => one, .Err(why) => { std.test.assert_eq("painter", why, ""); return } }
+            if !own { painter.set_plugin_lamps([one], 1.0f32, p.lens.eye) }
+            pictures.push(drawn(ctx, mut k, mut painter, p, 24u32, true))
+            WgpuRaw.clear_resources(ctx)
+        }
+        std.test.assert_eq("pixels apart", unlike(pictures[0u64], pictures[1u64], 1u32), 0u64)
+    }
+}

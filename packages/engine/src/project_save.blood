@@ -48,6 +48,7 @@ pub fn save_into_folder(
 ) -> Result<FilesSaved, EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
     let texts = revision_texts(st, to, revision)?
     let plan = match texts.plan_save(to.root) { .Ok(plan) => move plan, .Err(faults) => return .Err(plan_fault(to.root, faults)) }
+    let saved = st.read_revision(revision)?
 
     // The digests of the last save are what the next start compares with
     let differing = changed_files(st.checkout_files, plan.before)
@@ -56,6 +57,8 @@ pub fn save_into_folder(
     for i in 0u64..differing.len() {
         let path = differing[i].clone()
         if plan.unknown.contains(path) { continue }
+        // Nothing is lost with a scene that somebody deleted if its recipe is there
+        if !plan.before.contains(path) && is_made_again(saved, path) { continue }
         let have = plan.before.get_cloned(path)
         if to.unfinished is .Some(save) && save.files.get_cloned(path) == have {
             if have != plan.after.get_cloned(path) { half_saved = true }
@@ -64,7 +67,7 @@ pub fn save_into_folder(
         }
     }
     if !foreign.is_empty() { return .Err(conflict(foreign, plan.before)) }
-    place_asset_files(to.root, st.read_revision(revision)?, plan.write)?
+    place_asset_files(to.root, saved, plan.write)?
     if plan.is_empty() && differing.is_empty() && to.unfinished is .None && st.checkout_revision == revision {
         return .Ok(FilesSaved { written: Vec.new<str>(), removed: Vec.new<str>() })
     }

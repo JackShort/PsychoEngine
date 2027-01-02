@@ -1,0 +1,285 @@
+/// `play.why`: why an actor of a run stopped, hit something, found no way, saw nobody or decided what
+/// it did, from everything that is known about it at the tick where the run stands.
+namespace engine
+
+priv const WHY_TARGETS: u64 = 256u64
+priv const WHY_HISTORY: u64 = 16u64
+
+/// The answer while it is put together.
+priv struct Explanation {
+    summary: Vec<str> = Vec.new<str>()
+    blockers: Vec<std.json.Value> = Vec.new<std.json.Value>()
+}
+
+fn Explanation.say(mut x: Explanation, move line: str) { x.summary.push(move line) }
+
+/// A count, or a word in quotes, for a sentence
+priv fn spoken(v: std.json.Value) -> str {
+    match v { .Str { value } => value.clone(), _ => std.json.encode<std.json.Value>(v) }
+}
+
+/// What the physics knows about the body, and what its last own step ran into.
+priv fn explain_body(p: ProbedWorld, id: str, at: u64, mut x: Explanation) -> std.json.Value {
+    let e: view world.BodyEntry = p.play.physics.entries[at].view()
+    let b = e.body.view()
+    let pose: view world.Pose = e.pose
+    let state = Vec.new<str>()
+    if !pose.enabled { state.push("disabled") }
+    else if pose.sleeping { state.push("sleeping") }
+    else if pose.support is .Some(under) { state.push("grounded on '${under}'") }
+    else if pose.grounded { state.push("grounded") }
+    else if b.kind is .Static { state.push("fixed in its place") }
+    else { state.push("airborne") }
+    if pose.frame is .Some(frame) { state.push("in local frame '${frame}'") }
+    x.say("body '${id}' (${kind_word(b.kind)}) is ${std.text.join(state, ", ")}")
+
+    let movement = std.json.Value.Null
+    if pose.movement is .Some(m) {
+        let names = Vec.new<str>()
+        for i in 0u64..m.hits.len() {
+            let h = m.hits[i]
+            if among(names.view_of(), h.id) { continue }
+            names.push(h.id.clone())
+            let row = empty_object()
+            set_member(mut row, "source", text_value("movement"))
+            set_member(mut row, "id", text_value(h.id))
+            set_member(mut row, "distance", metres(h.distance))
+            set_member(mut row, "normal", numbers_value(h.normal))
+            set_member(mut row, "point", numbers_value(h.point))
+            set_member(mut row, "penetration", metres(h.penetration))
+            x.blockers.push(move row)
+        }
+        if m.blocked {
+            x.say(if names.is_empty() { "its last own step was blocked" } else { "its last own step was blocked by ${std.text.join(names, ", ")}" })
+        }
+        let row = empty_object()
+        set_member(mut row, "blocked", truth(m.blocked))
+        set_member(mut row, "stepped", truth(m.stepped))
+        set_member(mut row, "grounded", truth(m.grounded))
+        set_member(mut row, "support", text_or_null(m.support))
+        set_member(mut row, "normal", numbers_value(m.normal))
+        set_member(mut row, "displacement", numbers_value(m.displacement))
+        set_member(mut row, "hits", object_value(world.hits_json(m.hits.view_of())))
+        movement = move row
+    }
+    let out = empty_object()
+    set_member(mut out, "present", truth(true))
+    set_member(mut out, "kind", text_value(kind_word(b.kind)))
+    set_member(mut out, "sensor", truth(b.sensor))
+    set_member(mut out, "enabled", truth(pose.enabled))
+    set_member(mut out, "sleeping", truth(pose.sleeping))
+    set_member(mut out, "grounded", truth(pose.grounded))
+    set_member(mut out, "support", text_or_null(pose.support))
+    set_member(mut out, "frame", text_or_null(pose.frame))
+    set_member(mut out, "translation", numbers_value(pose.translation))
+    set_member(mut out, "rotation", numbers_value(pose.rotation))
+    set_member(mut out, "velocity", numbers_value(pose.velocity))
+    set_member(mut out, "angularVelocity", numbers_value(pose.angular_velocity))
+    set_member(mut out, "movement", move movement)
+    out
+}
+
+/// Everything that the actor touched in the last tick, seen from the actor.
+priv fn explain_contacts(w: world.Physics, id: str, mut x: Explanation) -> std.json.Value {
+    let rows = Vec.new<std.json.Value>()
+    let told = Vec.new<str>()
+    for i in 0u64..w.events.len() {
+        let e: view world.ContactEvent = w.events[i]
+        if e.a != id && e.b != id { continue }
+        let turned = e.a != id
+        let other = if turned { e.a.clone() } else { e.b.clone() }
+        let n = e.normal
+        let phase = match e.phase { .Begin => "begin", .Stay => "stay", .End => "end" }
+        let row = empty_object()
+        set_member(mut row, "other", text_value(other))
+        set_member(mut row, "phase", text_value(phase))
+        set_member(mut row, "sensor", truth(e.sensor))
+        set_member(mut row, "impulse", metres(e.impulse))
+        set_member(mut row, "penetration", metres(e.penetration))
+        set_member(mut row, "point", numbers_value(e.point))
+        set_member(mut row, "normal", numbers_value(if turned { [0.0f32 - n[0u64], 0.0f32 - n[1u64], 0.0f32 - n[2u64]] } else { n }))
+        rows.push(move row)
+        if told.len() < 4u64 { told.push("'${other}' (${phase}${if e.sensor { ", sensor" } else { "" }})") }
+    }
+    if !rows.is_empty() { x.say("${rows.len()} contact(s): ${std.text.join(told, ", ")}") }
+    list_value(move rows)
+}
+
+/// Where the actor is on its way, or null if it follows none.
+priv fn explain_navigation(p: ProbedWorld, hooks: WorldPluginHooks, handle: u64, tick: u32, seed: u32, id: str, mut x: Explanation) -> std.json.Value {
+    let query = empty_object()
+    set_member(mut query, "type", text_value("inspect"))
+    set_member(mut query, "actor", text_value(id))
+    let asked = empty_object()
+    set_member(mut asked, "query", move query)
+    let found = match ask_about_world(hooks, handle, p, p.play, tick, seed, "navigation", "live_query", asked) {
+        .Ok(said) => move said
+        .Err(fault) => {
+            // The rest of the answer is as good without it. That it is missing has to be said.
+            x.say("navigation has no answer: ${fault.message}")
+            let out = empty_object()
+            set_member(mut out, "error", text_value(fault.message))
+            return out
+        }
+    }
+    let way = value_member(found, "follower")
+    if way.is_null() { return std.json.Value.Null }
+    let status = j_opt_str(way, "status") ?? "unknown"
+    let blocked = value_member(way, "blocked")
+    if !blocked.is_null() {
+        x.say("navigation is '${status}' (blocked: ${spoken(blocked)})")
+        let row = empty_object()
+        set_member(mut row, "source", text_value("navigation"))
+        set_member(mut row, "detail", move blocked)
+        x.blockers.push(move row)
+    } else if j_opt_bool(way, "stuck", false) { x.say("navigation is '${status}' and marked stuck") }
+    else { x.say("navigation status is '${status}'") }
+    way
+}
+
+/// What a computer player senses and remembers, and its last decisions.
+priv fn explain_npc(move npc: std.json.Value, history: u64, mut x: Explanation) -> std.json.Value {
+    let latest = std.json.Value.Null
+    if npc.get_view("traces") is .Some(.List { items }) {
+        let kept = Vec.new<std.json.Value>()
+        let first = if items.len() > history { items.len() - history } else { 0u64 }
+        for i in first..items.len() { kept.push(items[i].clone()) }
+        if items.len() > 0u64 { latest = items[items.len() - 1u64].clone() }
+        set_member(mut npc, "traces", list_value(move kept))
+    }
+    if given(npc, "policy") is .Some(policy) {
+        x.say("npc policy mode is '${j_opt_str(policy, "mode") ?? "?"}' (${spoken(value_member(policy, "ticksInMode"))} ticks)")
+    }
+    if !latest.is_null() {
+        let why = match j_opt_str(latest, "reason") { .Some(r) => " (${r})", .None => "" }
+        x.say("latest npc decision at tick ${spoken(value_member(latest, "tick"))}: '${j_opt_str(latest, "selected") ?? "?"}'${why}")
+    }
+    if npc.get_view("probes") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let status = j_opt_str(items[i], "status") ?? "?"
+            if status == "visible" { continue }
+            let target = j_opt_str(items[i], "id") ?? "?"
+            let blocker = j_opt_str(items[i], "blocker")
+            let by = match blocker { .Some(b) => " by '${b}'", .None => "" }
+            let far = match given(items[i], "distance") {
+                .Some(d) => match d.as_f64() { .Some(n) => " at ${spoken_metres(n.to_f32(), 2u64)}m", .None => "" }
+                .None => ""
+            }
+            x.say("npc cannot see '${target}': ${status}${by}${far}")
+            if blocker is .Some(b) {
+                let row = empty_object()
+                set_member(mut row, "source", text_value("npc.sight"))
+                set_member(mut row, "target", text_value(target))
+                set_member(mut row, "id", text_value(b))
+                set_member(mut row, "status", text_value(status))
+                x.blockers.push(move row)
+            }
+        }
+    }
+    set_member(mut npc, "latestDecision", move latest)
+    npc
+}
+
+/// Whether the actor's middle has a straight line to each target.
+priv fn explain_targets(p: ProbedWorld, id: str, targets: [std.json.Value], mut x: Explanation) -> Result<(std.json.Value, std.json.Value), EngineFault> {
+    let from = p.place_of(id, "id")?
+    let rows = Vec.new<std.json.Value>()
+    let short = Vec.new<std.json.Value>()
+    for i in 0u64..targets.len() {
+        let (to, other) = p.point_of(targets[i], 0.0f32, "target")?
+        let ignored: Vec<str> = [id.clone()]
+        if other is .Some(name) { ignored.push(name.clone()) }
+        let (length, blocker) = p.look(from, to, ignored.view_of(), true, false)?
+        let label = spoken(targets[i])
+        let row = empty_object()
+        set_member(mut row, "target", targets[i].clone())
+        set_member(mut row, "distance", metres(length))
+        set_member(mut row, "visible", truth(blocker is .None))
+        set_member(mut row, "blocker", hit_or_null(blocker, |h| text_value(h.id)))
+        set_member(mut row, "hitDistance", hit_or_null(blocker, |h| metres(h.distance)))
+        set_member(mut row, "point", hit_or_null(blocker, |h| numbers_value(h.point)))
+        rows.push(move row)
+        let plain = empty_object()
+        set_member(mut plain, "target", text_value(other ?? "point"))
+        set_member(mut plain, "distance", metres(length))
+        set_member(mut plain, "clear", truth(blocker is .None))
+        set_member(mut plain, "occludedBy", hit_or_null(blocker, |h| text_value(h.id)))
+        short.push(move plain)
+        if blocker is .Some(h) {
+            x.say("sightline to '${label}' blocked by '${h.id}' at ${spoken_metres(h.distance, 2u64)}m")
+            let what = empty_object()
+            set_member(mut what, "source", text_value("sightline"))
+            set_member(mut what, "target", text_value(label))
+            set_member(mut what, "id", text_value(h.id))
+            set_member(mut what, "distance", metres(h.distance))
+            set_member(mut what, "point", numbers_value(h.point))
+            x.blockers.push(move what)
+        } else { x.say("sightline to '${label}' is clear (${spoken_metres(length, 2u64)}m)") }
+    }
+    .Ok((list_value(move rows), list_value(move short)))
+}
+
+fn EngineService.dispatch_play_why(svc: EngineService, sid: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let run_id = j_req_str(args, "run")?
+    let id = j_req_str(args, "id")?
+    let history = j_opt_u64(args, "history", 4u64)?
+    if history > WHY_HISTORY { return .Err(probe_fault("history takes 0 to ${WHY_HISTORY} decisions")) }
+    let targets = Vec.new<std.json.Value>()
+    if given(args, "target") is .Some(one) { targets.push(one.to_owned()) }
+    if given(args, "targets") is .Some(more) {
+        let .List { items } = more else { return .Err(probe_fault("targets must be a list of entity IDs or [x,y,z]")) }
+        if items.len() > WHY_TARGETS { return .Err(probe_fault("targets takes at most ${WHY_TARGETS} places")) }
+        for i in 0u64..items.len() { targets.push(items[i].clone()) }
+    }
+    let .Some(mr) = svc.runner.run_of(sid, run_id) else { return .Err(no_such_run(run_id)) }
+    svc.check_program_loaded(mr)?
+    let .Some(project) = mr.run.template() else { return .Err(probe_fault("run '${run_id}' plays no scene")) }
+    let (tick, seed) = (mr.run.state.tick, mr.run.state.seed)
+    let p = ProbedWorld { play: mr.run.state.play.clone(), project: move project, live: true }
+    let body = p.play.physics.find_body_present(id)
+    if body is .None && p.play.poses.get_view(id) is .None {
+        return .Err(EngineFault.new("not_found", "unknown actor '${id}' in run '${run_id}'"))
+    }
+    let x = Explanation {}
+    let physics = match body {
+        .Some(at) => explain_body(p, id, at, mut x)
+        .None => {
+            let out = empty_object()
+            set_member(mut out, "present", truth(false))
+            if p.play.poses.get_view(id) is .Some(shown) {
+                set_member(mut out, "translation", numbers_value(shown.at.translation))
+                set_member(mut out, "rotation", numbers_value(shown.at.rotation))
+            }
+            x.say("actor '${id}' has no physics Body")
+            out
+        }
+    }
+    let contacts = explain_contacts(p.play.physics, id, mut x)
+    let (navigation, npc) = (std.json.Value.Null, std.json.Value.Null)
+    if svc.plugins.world_hooks is .Some(hooks) && hooks.has_active(p.project) {
+        if hooks.has_plugin(p.project, "navigation") { navigation = explain_navigation(p, hooks, mr.plugin_handle, tick, seed, id, mut x) }
+        if hooks.call_npc_inspect_actor(p.project, get_play_world_plugins_json(p.play), id) is .Some(said) {
+            npc = explain_npc(parse_json_any(said)?, history, mut x)
+        }
+    }
+    let (probes, sightlines) = if targets.is_empty() { (std.json.Value.Null, std.json.Value.Null) } else { explain_targets(p, id, targets.view_of(), mut x)? }
+
+    let out = empty_object()
+    set_member(mut out, "run", text_value(run_id))
+    set_member(mut out, "tick", std.json.Value.from_u64(tick.to_u64()))
+    set_member(mut out, "id", text_value(id))
+    set_member(mut out, "summary", texts_value(x.summary.view_of()))
+    for key in ["translation", "velocity", "grounded", "enabled"] {
+        if physics.get_view(key) is .Some(v) { set_member(mut out, key, v.to_owned()) }
+    }
+    set_member(mut out, "physics", move physics)
+    set_member(mut out, "contacts", move contacts)
+    set_member(mut out, "blockers", list_value(move x.blockers))
+    set_member(mut out, "navigation", move navigation)
+    set_member(mut out, "npc", move npc)
+    if !targets.is_empty() {
+        set_member(mut out, "targetProbes", move probes)
+        set_member(mut out, "sightlines", move sightlines)
+    }
+    .Ok(std.json.encode<std.json.Value>(out))
+}

@@ -1,5 +1,5 @@
-/// Variants of one model: its recipe with other values for the parameters that may vary. Each is a model of its own, and a
-/// prefab shows each in the scene, so a placement graph can choose among them.
+/// Variants of one model: its recipe with other values for the parameters that may vary. Each is a model of its own, and
+/// `scattered` in the code of a scene can choose among them.
 namespace pe_modeler
 
 priv const MOST_VARIANTS: u64 = 24
@@ -11,15 +11,13 @@ priv const STRIDES: [f64; 12] = [
     0.358898943541, 0.795831523313, 0.385164807135, 0.567764362830, 0.403124237433, 0.557438524302,
 ]
 
-/// How a tile and a prefab of a model are made when it stands beside its variants.
+/// How the tile of a model is made when it stands beside its variants.
 @derive(Copy)
 struct VariantView {
     /// Pixels along a side of its tile, or 0 for none.
     tile: u32 = 0
     /// Metres that every tile shows, so sizes can be compared.
     wide: f64 = 0.0
-    prefab: bool = false
-    body: bool = true
 }
 
 struct VariantPlan {
@@ -29,7 +27,7 @@ struct VariantPlan {
 }
 
 @derive(Copy)
-priv struct VariantRequest { count: u64, seed: u32 = 1, prefabs: bool = true, body: bool = true }
+priv struct VariantRequest { count: u64, seed: u32 = 1 }
 
 priv fn bad_variants(message: str) -> pe_plugin.PluginError {
     explained(kernel.Fault.new("bad_variants", message).with_fix("variants: 6, or variants: {count: 6, seed: 2}"))
@@ -40,14 +38,12 @@ priv fn read_variants(value: std.json.Value) -> VariantRequest fails { pe_plugin
     let asked = VariantRequest { count: 0 }
     match value {
         .Object { keys, .. } => {
-            let known: Vec<str> = ["count", "seed", "prefabs", "body"]
+            let known: Vec<str> = ["count", "seed"]
             for i in 0u64..keys.len() { if !is_listed(known, keys[i]) { fail bad_variants("`variants` takes ${std.text.join(known, ", ")} and not `${keys[i]}`.") } }
             asked.count = u64_arg(value, "count", 0)
             let seed = u64_arg(value, "seed", 1)
             if seed > 0xffff_ffffu64 { fail bad_variants("The `seed` of variants is a whole number up to 4294967295.") }
             asked.seed = seed.to_u32()
-            asked.prefabs = bool_arg(value, "prefabs", true)
-            asked.body = bool_arg(value, "body", true)
         }
         _ => { asked.count = value.as_u64() ?? 0 }
     }
@@ -72,7 +68,7 @@ fn variant_plan(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value, mut own: Bui
     let count = asked.count + 1
     let shows = !(args.get_view("views") is .Some(.List { items }) && items.len() == 0)
     let edge = if !shows { 0u32 } else if count <= 4 { 480u32 } else if count <= 9 { 400u32 } else { 320u32 }
-    let view = VariantView { tile: edge, prefab: asked.prefabs && !own.dry_run, body: asked.body }
+    let view = VariantView { tile: edge }
     let start = own.before_record.clone() ?? Record {}
     start.source = own.source.clone()
     start.params = own.params.clone()
@@ -121,13 +117,10 @@ fn variant_plan(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value, mut own: Bui
         left.push("`$name`")
     }
     if !left.is_empty() { own.notices.push("${std.text.join(left, ", ")} came from an earlier build with more variants and stay as they were. Remove them if nothing shows them.") }
-    if view.prefab { let _ = scene_of(mut ctx)? }
 
     let mark = Fields.new()
     mark.put("count", asked.count)
     mark.put("seed", asked.seed)
-    mark.put("prefabs", asked.prefabs)
-    mark.put("body", asked.body)
     own.extras.insert("modelerVariants", mark.text())
     own.variant = .Some(view)
     .Some(VariantPlan { view, briefs, values })
@@ -220,11 +213,9 @@ fn build_with_variants(
     }
     view.wide = wide
     let id = own.id.clone()
-    let dry = own.dry_run
     own.variant = .Some(view)
     let built = finish_build(mut cache, mut ctx, move own, mark)?
     let tiles: Vec<Picture> = []
-    let prefabs: Vec<(str, str)> = [(id.clone(), built.prefab.clone())]
     if built.tile.take() is .Some(t) { tiles.push(t) }
     let rows: Vec<str> = []
     let count = briefs.len()
@@ -244,7 +235,6 @@ fn build_with_variants(
         row.put("ms", measured_ms(std.perf.now_ns() - start))
         if one.findings > 0 { if one.out.rows.get_cloned("report") is .Some(r) { row.raw("report", r) } }
         rows.push(row.text())
-        prefabs.push((name, one.prefab.clone()))
         if one.tile.take() is .Some(t) { tiles.push(t) }
         number += 1
     }
@@ -254,10 +244,6 @@ fn build_with_variants(
         let (_, path, thumb) = keep_preview_picture(mut ctx, sheet, "$id and its variants")
         built.previews.push(path)
         built.thumbs.push(thumb)
-    }
-    if view.prefab && !dry {
-        let names = write_prefabs(mut ctx, prefabs, mut built.notices)?
-        built.out.put("prefabs", names)
     }
     built.text()
 }
@@ -276,10 +262,8 @@ fn variant_tile(model: kernel.Model, id: str, view: VariantView) -> Picture {
     render_model_tile(model, shot, view.tile, view.tile, marks)
 }
 
-/// The prefab that shows a model at rest, with the colliders of its parts as one fixed body.
-fn variant_prefab(
-    id: str, model: kernel.Model, fits: [Vec<FitRow>], body: bool, mut notices: Vec<str>,
-) -> str fails { pe_plugin.PluginError } {
+/// The components that show a model at rest, with the colliders of its parts as one fixed body.
+fn resting(id: str, model: kernel.Model, fits: [Vec<FitRow>], mut notices: Vec<str>) -> std.json.Value fails { pe_plugin.PluginError } {
     let visual = Fields.new()
     visual.put("asset", id)
     visual.put("kind", "model")
@@ -288,9 +272,8 @@ fn variant_prefab(
         visual.put("looping", model.clips[0u64].looping)
     }
     let out = Fields.new()
-    out.raw("Transform", "{\"translation\":[0,0,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]}")
     out.raw("Visual", visual.text())
-    if body && fits.any({ f => !f.is_empty() }) {
+    if fits.any({ f => !f.is_empty() }) {
         let all = [i for i in 0u64..model.parts.len()]
         let shape = body_geometry(model, all, fits, model.rest(), DVec3.ZERO, false, mut notices)?
         let fixed = Fields.new()
@@ -298,53 +281,7 @@ fn variant_prefab(
         fixed.raw("shape", shape.to_json().encode())
         out.raw("Body", fixed.text())
     }
-    out.text()
-}
-
-/// The scene that the project starts with: its name, and its record.
-priv fn scene_of(mut ctx: pe_plugin.AuthorCtx) -> (str, std.json.Value) fails { pe_plugin.PluginError } {
-    let game = place_value(ctx.record("game.json")? ?? "{}")?
-    let name = text_arg(game, "scene") ?? "main"
-    let scene = place_value(ctx.record("scenes/${name}.scene.json")? ?? "{\"entities\":[]}")?
-    (name, scene)
-}
-
-/// Write a prefab for each model and tell their names. One that is there keeps what somebody has set on it. Only the shape of
-/// its body follows the model.
-priv fn write_prefabs(mut ctx: pe_plugin.AuthorCtx, made: [(str, str)], mut notices: Vec<str>) -> Vec<str> fails { pe_plugin.PluginError } {
-    let (name, scene) = scene_of(mut ctx)?
-    let there = place_child(scene, "prefabs")
-    let all = place_fields(there)
-    let names: Vec<str> = []
-    let changed = false
-    for (id, text) in made {
-        let next = text.clone()
-        if there.get_view(id) is .Some(old) {
-            if text_arg(place_child(old, "Visual"), "asset") != .Some(id.clone()) {
-                notices.push("The scene has a prefab `$id` that shows something else, so it was left alone. Give the model another name to get prefabs of it.")
-                continue
-            }
-            let kept = place_fields(old)
-            if old.get_view("Body") is .Some(body) && place_child(place_value(text)?, "Body").get_view("shape") is .Some(shape) {
-                let fixed = place_fields(body)
-                fixed.raw("shape", shape.encode())
-                kept.raw("Body", fixed.text())
-            }
-            next = kept.text()
-        }
-        names.push(id.clone())
-        if there.get_view(id) is .Some(old) && old.encode() == place_value(next)?.encode() { continue }
-        all.raw(id, next)
-        changed = true
-    }
-    if changed {
-        let out = place_fields(scene)
-        out.put("scene", name)
-        if scene.get_view("schema") is .None { out.put("schema", 1u32) }
-        out.raw("prefabs", all.text())
-        ctx.write("scenes/${name}.scene.json", out.text())
-    }
-    names
+    place_value(out.text())?
 }
 
 /// Whether the stored asset says the same about variants.

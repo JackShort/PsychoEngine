@@ -1,0 +1,283 @@
+/// The text of `packages/scene-recipe/src/spreads.blood`.
+/// `scripts/recipe_texts.py` writes this file. Change the file it names, then run it.
+namespace pe
+
+const SCENE_RECIPE_SPREADS: str = r##"/// Many copies at once, and whole buildings. The engine finds the places when it builds the scene, because it knows the
+/// ground, the water and what stands there already.
+///
+/// ```
+/// scattered("birch", model("birch"), 60, [-40.0, -40.0, 40.0, 40.0], seed: 7.0, spacing: 3.0, scale: [0.8, 1.3], steepest: 30.0)
+/// in_a_row("post", shape(box([0.1, 1.0, 0.1]), color: "#5b4632"), spline([[-9.0, 0.5, 4.0], [9.0, 0.5, 4.0]], on_ground: true), 12)
+/// building("cottage", [
+///     storey([chamber("hall", [-3.0, -3.0, 3.0, 3.0])], walls: [
+///         house_wall("north", [-3.0, -3.0], [3.0, -3.0], gaps: [door_gap(3.0)])
+///         house_wall("south", [-3.0, 3.0], [3.0, 3.0], gaps: [window_gap(3.0, width: 1.4)])
+///         house_wall("west", [-3.0, -3.0], [-3.0, 3.0]), house_wall("east", [3.0, -3.0], [3.0, 3.0])
+///     ])
+///     storey([chamber("loft", [-3.0, -3.0, 3.0, 3.0])])
+/// ], [20.0, 0.0, 0.0], stairs: [stairway("main", [1.5, -2.0], [1.5, 2.5])], looks: [house_look("wall", color: "#d8d2c6")])
+/// ```
+namespace scene_recipe
+
+/// What the engine works out after all things stand: `op` is the command that does it, `value` what it takes. Each
+/// thing that comes of it gets the components and the tags.
+@derive(std.Json)
+pub struct Spread {
+    pub id: str
+    pub op: str
+    pub value: std.json.Value
+    @std.Json(omit_empty) pub components: Vec<Component> = []
+    /// Other components that some of the copies have in their place.
+    @std.Json(omit_empty) pub others: Vec<Vec<Component>> = []
+    @std.Json(omit_empty) pub tags: Vec<str> = []
+    pub line: Option<u32> = .None
+}
+
+priv fn own_copied(id: str, parts: [Part], line: Option<u32>) -> Vec<Component> needs { Scene } {
+    let out: Vec<Component> = []
+    for p in parts {
+        if Row.of(p.row.value_of(BUILT)).has("drive") { own_refuse("wrong_part", "`$id` cannot be copies of a car that drives.", "Place each of them with built(…) in a loop.", line) }
+        out.push(Component { name: p.name.clone(), value: p.row.value() })
+    }
+    out
+}
+
+priv fn own_spread_out(id: str, op: str, value: Row, components: Vec<Component>, others: Vec<Vec<Component>>, tags: [str], line: Option<u32>) needs { Scene } {
+    if !own_label(id, "A spread", line) { return }
+    let it = Spread { id: id.clone(), op: op.clone(), value: value.value(), components: [c.clone() for c in components], others: [[c.clone() for c in all] for all in others], tags: [t.clone() for t in tags], line }
+    Scene.open { (mut b: Book) -> () =>
+        let taken = b.named.contains(it.id)
+        for s in b.spreads { if s.id == it.id { taken = true } }
+        if taken { b.refuse(Mistake { code: "name_taken", message: "`${it.id}` is already in the scene.", fix: "Give it an ID of its own.", line }) }
+        else { b.note_place(it.id, line); b.note_place("${it.id}--", line); b.spreads.push(it.clone()) }
+    }
+}
+
+/// The copies as `geometry.instance` takes them.
+priv fn own_copies(id: str, parts: [Part], others: [Vec<Part>], source: str, how: Row, tags: [str], line: Option<u32>) needs { Scene } {
+    let row = Row.new()
+    row.put(source, how.value())
+    // The command only finds the places, so it need not know what stands there
+    row.put("visual", shape(box([0.1, 0.1, 0.1])).row.value())
+    own_spread_out(id, "geometry.instance", row, own_copied(id, parts, line), [own_copied(id, all, line) for all in others], tags, line)
+}
+
+pub struct ScatteredMore {
+    /// Another seed gives other places.
+    seed: f64 = 1.0
+    /// The least distance between two of them.
+    spacing: f64 = UNSET
+    /// Only inside of these outlines, by the x and z of their corners.
+    inside: Vec<Vec<[f64; 2]>> = []
+    /// From the smallest to the largest, and the turn in degrees. Without it they turn any way.
+    scale: [f64; 2] = UNSET2
+    turn: [f64; 2] = UNSET2
+    /// Metres above the ground. `leaning` ones stand as the slope does.
+    lift: f64 = UNSET
+    leaning: bool = false
+    /// Only where the ground is this high, at most so many degrees steep and so deep under water.
+    heights: [f64; 2] = UNSET2
+    steepest: f64 = UNSET
+    deepest: f64 = UNSET
+    /// Keeps off the paths of the land, or the roads of sculpted ground.
+    off_paths: bool = false
+    off_roads: bool = false
+    /// Room that has to be free of bodies, in metres around the place.
+    clearance: f64 = UNSET
+    /// How often it looks for another place, 1 to 255.
+    tries: f64 = UNSET
+    /// More rules, such as `fields().text("surfaceMode", "caveFloor")`.
+    more: Data = own_NO_DATA
+    with: Vec<Part> = []
+    /// Other things for some of the places: each copy is the first one or one of these, such as
+    /// `[[built("birch_v1")], [built("birch_v2")]]`. One that is there twice comes twice as often.
+    others: Vec<Vec<Part>> = []
+    tags: Vec<str> = []
+}
+
+/// Copies at places that the engine picks. A model of `built` stands there as one body, with its joints at rest: `count` of them between `[min x, min z, max x, max z]`, or fewer if the rules
+/// leave less room. Their IDs are `birch--0` and so on.
+pub fn scattered(id: str, part: Part, count: u64, bounds: [f64; 4], o: ScatteredMore = ScatteredMore {}, @caller site: std.Site) needs { Scene } {
+    let (row, state) = (Row.new(), Row.new())
+    state.count("seed", o.seed); state.text("stream", id)
+    row.put("state", state.value()); row.numbers("bounds", bounds); row.put("count", std.json.Value.from_u64(count))
+    row.number("spacing", o.spacing); row.numbers("scale", o.scale); row.numbers("yawDegrees", o.turn); row.number("offset", o.lift)
+    if o.leaning { row.flag("alignNormal", true) }
+    row.numbers("heightRange", o.heights); row.number("maxSlopeDegrees", o.steepest); row.number("maxWaterDepth", o.deepest)
+    if o.off_paths { row.flag("clearPaths", true) }
+    if o.off_roads { row.flag("avoidRoads", true) }
+    row.number("clearance", o.clearance); row.count("attempts", o.tries)
+    if o.inside.len() != 0u64 {
+        let all: Vec<std.json.Value> = []
+        for outline in o.inside {
+            let edge = Row.new()
+            edge.put("outer", own_list_of([own_plain_value(p) for p in outline]))
+            all.push(edge.value())
+        }
+        row.put("regions", own_list_of(all))
+    }
+    row.also(o.more)
+    let parts: Vec<Part> = [part.clone()]
+    for p in o.with { parts.push(p.clone()) }
+    own_copies(id, parts, o.others, "scatter", row, o.tags, own_line_of("$site"))
+}
+
+pub struct RowMore {
+    /// Each is as large as the line is wide there.
+    by_width: bool = false
+    with: Vec<Part> = []
+    /// Other things for some of the places, as for [[scattered]].
+    others: Vec<Vec<Part>> = []
+    tags: Vec<str> = []
+}
+
+/// Copies with the same distance between them along a [[spline]], and turned with it: posts, lamps, sleepers.
+pub fn in_a_row(id: str, part: Part, along: Data, count: u64, o: RowMore = RowMore {}, @caller site: std.Site) needs { Scene } {
+    let row = Row.new()
+    row.data("curve", along); row.put("count", std.json.Value.from_u64(count))
+    if o.by_width { row.flag("scaleWidth", true) }
+    let parts: Vec<Part> = [part.clone()]
+    for p in o.with { parts.push(p.clone()) }
+    own_copies(id, parts, o.others, "path", row, o.tags, own_line_of("$site"))
+}
+
+// Buildings that one can walk through.
+
+pub struct BuildingMore {
+    /// Degrees about the upright axis.
+    turn: f64 = UNSET
+    /// From one floor to the next, and how thick walls and floors are.
+    storey_height: f64 = UNSET
+    wall: f64 = UNSET
+    slab: f64 = UNSET
+    open_top: bool = false
+    stairs: Vec<Data> = []
+    /// What stands or hangs in it, each a [[fitting]].
+    fittings: Vec<Data> = []
+    /// What it is made of, each a [[house_look]].
+    looks: Vec<Data> = []
+    tags: Vec<str> = []
+}
+
+/// A building from its floor plans, with floors, walls, doorways, windows and stairs that one can walk on. The plans count from
+/// `at`, in metres. The IDs of its parts are `cottage--f0_wall_north_0` and so on.
+pub fn building(id: str, storeys: Vec<Data>, at: [f64; 3], o: BuildingMore = BuildingMore {}, @caller site: std.Site) needs { Scene } {
+    let (row, plan, stand, looks) = (Row.new(), Row.new(), Row.new(), Row.new())
+    plan.number("storeyHeight", o.storey_height); plan.number("wallThickness", o.wall); plan.number("slabThickness", o.slab)
+    if o.open_top { plan.flag("roof", false) }
+    plan.list("floors", storeys)
+    if o.stairs.len() != 0u64 { plan.list("stairs", o.stairs) }
+    if o.fittings.len() != 0u64 { plan.list("fixtures", o.fittings) }
+    for l in o.looks { looks.put(l.row.keys[0u64], l.row.values[0u64]) }
+    if looks.keys.len() != 0u64 { plan.put("materials", looks.value()) }
+    stand.text("id", id); stand.numbers("at", at)
+    if !std.f64.is_nan(o.turn) { stand.numbers("rotation", own_upright(o.turn)) }
+    row.text("prefab", id); row.put("blueprint", plan.value()); row.put("instantiate", stand.value())
+    own_spread_out(id, "geometry.interior", row, [], [], o.tags, own_line_of("$site"))
+}
+
+pub struct StoreyMore {
+    /// Its walls, each a [[house_wall]]. Without any it gets one on each outer side.
+    walls: Vec<Data> = []
+    /// Outer walls also where the list has none.
+    closed: bool = false
+}
+
+pub fn storey(rooms: Vec<Data>, o: StoreyMore = StoreyMore {}) -> Data {
+    let row = Row.new()
+    row.list("rooms", rooms)
+    if o.walls.len() != 0u64 { row.list("walls", o.walls) }
+    if o.closed { row.flag("autoWalls", true) }
+    Data { row }
+}
+
+/// A room on a floor, `[min x, min z, max x, max z]`. `floor` is a material of its own.
+pub fn chamber(id: str, bounds: [f64; 4], floor: str = "") -> Data {
+    let row = Row.new()
+    row.text("id", id); row.numbers("bounds", bounds); row.text("floorMaterial", floor)
+    Data { row }
+}
+
+pub struct HouseWallMore {
+    /// Its doorways and windows.
+    gaps: Vec<Data> = []
+    thickness: f64 = UNSET
+    height: f64 = UNSET
+    material: str = ""
+}
+
+/// A wall from one corner to another, by x and z.
+pub fn house_wall(id: str, from: [f64; 2], to: [f64; 2], o: HouseWallMore = HouseWallMore {}) -> Data {
+    let row = Row.new()
+    row.text("id", id); row.numbers("from", from); row.numbers("to", to)
+    row.number("thickness", o.thickness); row.number("height", o.height); row.text("material", o.material)
+    if o.gaps.len() != 0u64 { row.list("openings", o.gaps) }
+    Data { row }
+}
+
+@derive(Copy)
+pub struct GapMore {
+    width: f64 = UNSET
+    height: f64 = UNSET
+    /// How high the lower edge of a window is.
+    sill: f64 = UNSET
+}
+
+/// A doorway whose middle is so many metres from the beginning of the wall. Hang a door in it with [[place]].
+pub fn door_gap(at: f64, o: GapMore = GapMore {}) -> Data { own_gap("door", at, o) }
+
+pub fn window_gap(at: f64, o: GapMore = GapMore {}) -> Data { own_gap("window", at, o) }
+
+priv fn own_gap(kind: str, at: f64, o: GapMore) -> Data {
+    let row = Row.new()
+    row.text("kind", kind); row.number("at", at); row.number("width", o.width); row.number("height", o.height); row.number("sillHeight", o.sill)
+    Data { row }
+}
+
+pub struct StairwayMore {
+    /// The floors that it joins, 0 and 1 without it.
+    floors: [f64; 2] = [0.0, 1.0]
+    width: f64 = UNSET
+    step: f64 = UNSET
+    /// The feet feel each step. Else they walk up a slope.
+    stepped: bool = false
+    open_sides: bool = false
+    material: str = ""
+}
+
+/// Stairs from one floor to the next, with the hole for them in the floor above.
+pub fn stairway(id: str, from: [f64; 2], to: [f64; 2], o: StairwayMore = StairwayMore {}) -> Data {
+    let row = Row.new()
+    row.text("id", id); row.count("fromFloor", o.floors[0u64]); row.count("toFloor", o.floors[1u64]); row.numbers("from", from); row.numbers("to", to)
+    row.number("width", o.width); row.number("stepHeight", o.step); row.text("material", o.material)
+    if o.stepped { row.text("collider", "steps") }
+    if o.open_sides { row.flag("railings", false) }
+    Data { row }
+}
+
+pub struct FittingMore {
+    turn: f64 = UNSET
+    with: Vec<Part> = []
+    tags: Vec<str> = []
+}
+
+/// Something in a building, by its place on a floor: `fitting("lamp", 0, [0.0, 2.5, 0.0], light("#ffddaa", 240.0, 8.0))`.
+pub fn fitting(id: str, floor: u64, at: [f64; 3], part: Part, o: FittingMore = FittingMore {}) -> Data {
+    let (row, all) = (Row.new(), Row.new())
+    all.put(part.name, part.row.value())
+    for p in o.with { all.put(p.name, p.row.value()) }
+    row.text("id", id); row.put("floor", std.json.Value.from_u64(floor)); row.numbers("at", at); row.number("yawDegrees", o.turn)
+    row.put("components", all.value())
+    if o.tags.len() != 0u64 { row.put("tags", own_texts(o.tags)) }
+    Data { row }
+}
+
+/// What a part of a building looks like: `wall`, `floor`, `roof`, `stairs`, `railing` or `glass`.
+pub fn house_look(part: str, o: LookMore) -> Data {
+    let (row, look) = (Row.new(), Row.new())
+    look.text("material", o.material); look.text("color", o.color); look.number("roughness", o.roughness); look.number("metallic", o.metallic)
+    look.number("emission", o.emission); look.numbers("uvMeters", o.meters)
+    row.put(part, look.value())
+    Data { row }
+}
+"##

@@ -1,56 +1,41 @@
 # Lighting a shot
 
-Add a `lights` map to any shot in a version 1 sequence. The game still owns its light rigs and their replayed animation. Each view in a cut or dissolve can add temporary point lights or spots and attenuate selected scene lights. These edits exist only in the picture. The [cutscenes of a running game](cutscenes.md#light-a-shot) take the same `lights`, and a film shot with `camera: "game"` shows those of the cutscene that the game played.
+Add `.light` to any shot of a film. The game still owns its light rigs and their replayed animation. Each view in a cut or dissolve can add temporary point lights or spots and attenuate selected scene lights. These edits exist only in the picture. The [cutscenes of a running game](cutscenes.md#light-a-shot) take the same lights, and a film shot with `camera: "game"` shows those of the cutscene that the game played.
 
 ## A moving key and a practical
 
 This example assumes a `hero` entity with an animated `head` node and a separate scene `Light` named `lantern`. The key follows the head. The camera carries a blue fill, and the lantern fades as the key strengthens.
 
-```json
-{
-  "version":1, "fps":[24,1], "aspect":[16,9], "shutter":180,
-  "bindings":{"face":{"entity":"hero", "rig":{"node":"head"}}},
-  "shots":[{
-    "id":"reveal", "range":[0,48], "camera":"game", "focusOn":"face",
-    "lights":{
-      "key":{
-        "follow":"face", "lookAt":"face", "color":"#ffe3cc",
-        "tracks":{
-          "position":[1.25,0.54,1.55], "target":[0,-0.38,0],
-          "lumens":{"keys":[{"frame":0,"value":32},{"frame":47,"value":90}]},
-          "radius":3.8, "inner":17, "outer":32
-        }
-      },
-      "fill":{
-        "cameraRelative":true, "color":"#93baff",
-        "tracks":{"position":[-1.4,1,1.8], "lumens":42, "radius":4}
-      },
-      "fade":{
-        "source":"lantern",
-        "tracks":{"dimmer":{"keys":[{"frame":0,"value":1},{"frame":47,"value":0.25}]}}
-      }
-    }
-  }]
-}
+```venom
+film("reveal", [
+    shot("reveal", 0.0, 48.0, [], camera: "game", focus_on: "face")
+        .light("key", [
+            holds("position", [1.25, 0.54, 1.55]), holds("target", [0.0, -0.38, 0.0])
+            moves("lumens", [key(0.0, [32.0]), key(47.0, [90.0])])
+            holds("radius", [3.8]), holds("inner", [17.0]), holds("outer", [32.0])
+        ], follow: "face", look_at: "face", color: "#ffe3cc")
+        .light("fill", [holds("position", [-1.4, 1.0, 1.8]), holds("lumens", [42.0]), holds("radius", [4.0])], from_camera: true, color: "#93baff")
+        .light("fade", [moves("dimmer", [key(0.0, [1.0]), key(47.0, [0.25])])], lamp: "lantern")
+], aspect: [16.0, 9.0], bindings: [binding("face", "hero", bone: "head")], more: fields().number("shutter", 180.0))
 ```
 
-Save the timeline as `reveal.json`. Sample both ends, then pin a film. Supply `--revision` as well to preserve the exact plan identity when a project head has moved. Submit the `id` of the plan to `film.render` for offline frames.
+Build the scene with this in its code. Sample both ends, then pin a film. Supply `--revision` as well to preserve the exact plan identity when a project head has moved. Submit the `id` of the plan to `film.render` for offline frames.
 
 ```sh
-pe --session "$SID" sequence.sample --build "$BUILD" --take "$TAKE" --sequence "$(cat reveal.json)" --frames '[0,47]'
-pe --session "$SID" film.plan --build "$BUILD" --take "$TAKE" --sequence "$(cat reveal.json)" --preset review --key reveal-plan
+pe --session "$SID" sequence.sample --build "$BUILD" --take "$TAKE" --sequence reveal --frames '[0,47]'
+pe --session "$SID" film.plan --build "$BUILD" --take "$TAKE" --sequence reveal --preset review --key reveal-plan
 ```
 
 ## Coordinates and curves
 
 Each track accepts a constant or the same global frame keys as a lens track, with linear, hold or cubic interpolation. The worker evaluates the light and anchor at each shutter time. Film motion, reverse playback, retiming and actor pose layers all affect a tracked source.
 
-* `tracks.position` is a world point in metres. With `follow`, it is an offset from the entity, socket or rig binding. An omitted offset is zero. Set `local:true` to rotate this offset with the binding.
-* With `cameraRelative:true`, the position is in metres right, up and **forward** from the resolved central eye. Framing, collision correction and roll apply. Individual lens samples cannot shift the light. Choose either `cameraRelative` or `follow`.
-* `lookAt` or `tracks.target` creates a spot. Target is a world point, or a world-axis offset from the `lookAt` binding when present. Keep the target at least 1 mm from the source. `inner` and `outer` are half-angles in degrees from 0 to 89, with a minimum separation of 0.1. Defaults are 15 and 30.
+* The track `position` is a world point in metres. With `follow`, it is an offset from the thing or the binding. An omitted offset is zero. Set `turns_along: true` to rotate this offset with the binding.
+* With `from_camera: true`, the position is in metres right, up and **forward** from the resolved central eye. Framing, collision correction and roll apply. Individual lens samples cannot shift the light. Choose either `from_camera` or `follow`.
+* `look_at` or a track for `target` creates a spot. Target is a world point, or a world-axis offset from the `look_at` binding when present. Keep the target at least 1 mm from the source. `inner` and `outer` are half-angles in degrees from 0 to 89, with a minimum separation of 0.1. Defaults are 15 and 30.
 * The required `lumens` track accepts 0–200,000. `radius` controls cutoff from 0.1 to 100 m, default 8. `scattering` ranges from 0 to 4, default 0. It can light an enabled participating medium.
-* Set `color` to an sRGB hex triplet such as `"#fff5dc"`, or animate `tracks.linearRgb` with three scene-linear values from 0 to 1. Omit both for white.
-* A cue with `source` accepts just `tracks.dimmer`, from 0 to 1. The dimmer multiplies the current simulated intensity. It cannot turn on a hidden or disabled lamp. Each light may have at most one dimmer per shot.
+* Set `color` to an sRGB hex triplet such as `"#fff5dc"`, or animate the track `linearRgb` with three scene-linear values from 0 to 1. Omit both for white.
+* A light with `lamp` accepts just the track `dimmer`, from 0 to 1. The dimmer multiplies the current simulated intensity. It cannot turn on a hidden or disabled lamp. Each light may have at most one dimmer per shot.
 
 ## Capacity and diagnostics
 

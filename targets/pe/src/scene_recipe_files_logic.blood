@@ -1,0 +1,164 @@
+/// The text of `packages/scene-recipe/src/logic.blood`.
+/// `scripts/recipe_texts.py` writes this file. Change the file it names, then run it.
+namespace pe
+
+const SCENE_RECIPE_LOGIC: str = r##"/// How scripts belong to the game: which ones there are, what they hear, what they keep, and on which things they run.
+/// The scripts themselves are files in `scripts`.
+///
+/// ```
+/// module("director", hooks: ["onTrigger", "onSequence"], state: record([yes_no("seen", false), words("last", "")]))
+/// place("threshold", runs("director"), [1.5, 0.0, 0.0])
+/// ```
+namespace scene_recipe
+
+// Values that scripts keep.
+
+/// A value by its name, with its type and how it begins.
+pub struct Field { name: str, row: Row }
+
+priv fn own_field_typed(name: str, kind: str, begin: std.json.Value) -> Field {
+    let row = Row.new()
+    row.text("type", kind)
+    if !(begin is .Null) { row.put("default", begin) }
+    Field { name: name.clone(), row }
+}
+
+pub fn yes_no(name: str, begin: bool) -> Field { own_field_typed(name, "boolean", .Bool { value: begin }) }
+
+pub fn amount(name: str, begin: f64) -> Field { own_field_typed(name, "number", std.json.Value.from_f64(begin + 0.0)) }
+
+/// A whole number.
+pub fn tally(name: str, begin: f64) -> Field {
+    let n = Row.new()
+    n.count("n", begin)
+    own_field_typed(name, "integer", n.value_of("n"))
+}
+
+pub fn words(name: str, begin: str) -> Field { own_field_typed(name, "string", .Str { value: begin.clone() }) }
+
+/// A place or a direction, three numbers.
+pub fn point(name: str, begin: [f64; 3]) -> Field { own_field_typed(name, "vec3", own_list_of([std.json.Value.from_f64(n + 0.0) for n in begin])) }
+
+/// The ID of a thing.
+pub fn reference(name: str) -> Field { own_field_typed(name, "ref", .Null) }
+
+/// Any other type by its schema, such as a list.
+pub fn field_of(name: str, schema: Data) -> Field { Field { name: name.clone(), row: schema.row.clone() } }
+
+/// Several values under their names.
+pub fn record(all: [Field]) -> Data {
+    let (row, inner) = (Row.new(), Row.new())
+    for f in all { inner.put(f.name, f.row.value()) }
+    row.text("type", "object"); row.put("properties", inner.value())
+    Data { row }
+}
+
+/// A component of the game's own, which scripts read and write on things.
+pub fn component_type(name: str, fields: [Field], @caller site: std.Site) needs { Scene } { own_sdk_part("components", name, record(fields).row.value(), own_line_of("$site")) }
+
+/// An event of the game's own, with what it says.
+pub fn event_type(name: str, fields: [Field], @caller site: std.Site) needs { Scene } { own_sdk_part("events", name, record(fields).row.value(), own_line_of("$site")) }
+
+priv fn own_sdk_part(what: str, name: str, value: std.json.Value, line: Option<u32>) needs { Scene } {
+    Scene.open { (mut b: Book) -> () => b.gather("play.sdk.$what", [name.clone()], value, line) }
+}
+
+// Scripts.
+
+pub struct ModuleMore {
+    /// The file in `scripts`, if it has another name.
+    script: str = ""
+    /// What it hears, such as `onTrigger`. Without a list everything that it has a function for.
+    hooks: Vec<str> = []
+    /// Runs at every so many ticks, and before those with a higher number.
+    interval: f64 = UNSET
+    priority: f64 = UNSET
+    /// One call for all things that run it.
+    batch: bool = false
+    budget: f64 = UNSET
+    /// What each thing can set, and what the script keeps for each: `record([…])`.
+    params: Data = own_NO_DATA
+    state: Data = own_NO_DATA
+    /// The components that it reads and writes, and the events that it hears and sends.
+    reads: Vec<str> = []
+    writes: Vec<str> = []
+    hears: Vec<str> = []
+    sends: Vec<str> = []
+    /// The pools that it takes copies from, and the plugins that it asks.
+    spawns: Vec<str> = []
+    plugins: Vec<str> = []
+}
+
+/// A script that runs on things.
+pub fn module(name: str, o: ModuleMore = ModuleMore {}, @caller site: std.Site) needs { Scene } {
+    let (line, row) = (own_line_of("$site"), Row.new())
+    if !own_label(name, "A script", line) { return }
+    row.text("script", if o.script.is_empty() { name } else { o.script })
+    row.count("interval", o.interval)
+    row.whole("priority", o.priority)
+    if o.batch { row.flag("batch", true) }
+    row.count("budget", o.budget); row.data("params", o.params); row.data("state", o.state)
+    for (key, all) in [("hooks", o.hooks.clone()), ("read", o.reads.clone()), ("write", o.writes.clone()), ("subscribe", o.hears.clone()), ("publish", o.sends.clone()), ("spawn", o.spawns.clone()), ("plugins", o.plugins.clone())] {
+        if all.len() != 0u64 { row.put(key, own_texts(all)) }
+    }
+    own_sdk_part("behaviors", name, row.value(), line)
+}
+
+/// What all scripts of a module can read at once.
+pub fn library(name: str, script: str, @caller site: std.Site) needs { Scene } { own_sdk_part("libraries", name, .Str { value: script.clone() }, own_line_of("$site")) }
+
+pub struct RunsMore {
+    /// A name for it, if the thing runs the same one twice.
+    named: str = ""
+    params: Data = own_NO_DATA
+    state: Data = own_NO_DATA
+    /// The controls that wake it, and the things that it watches.
+    controls: Vec<str> = []
+    watch: Vec<str> = []
+    /// Waits until another script turns it on.
+    off: bool = false
+}
+
+/// The thing runs a [[module]]. Scripts can move and change it, as with [[driver]].
+pub fn runs(name: str, o: RunsMore = RunsMore {}) -> Part {
+    let (row, inner, one) = (Row.new(), Row.new(), Row.new())
+    one.text("module", name); one.data("params", o.params); one.data("state", o.state)
+    if o.controls.len() != 0u64 { one.put("controls", own_texts(o.controls)) }
+    if o.watch.len() != 0u64 { one.put("watch", own_texts(o.watch)) }
+    if o.off { one.flag("disabled", true) }
+    inner.put(if o.named.is_empty() { name } else { o.named }, one.value())
+    row.put("bindings", inner.value())
+    Part { name: "Driver", row }
+}
+
+// The title screen.
+
+pub struct TitleMore {
+    /// A small line above the title, and a longer one below.
+    above: str = ""
+    about: str = ""
+    /// What the button says that begins the game.
+    start: str = ""
+    tips: str = ""
+    won: str = ""
+    lost: str = ""
+    /// Two colours, `#rrggbb`.
+    accent: str = ""
+    second: str = ""
+    style: str = ""
+    /// Other words of the menus by their name: `fields().text("paused", "Hold on")`.
+    labels: Data = own_NO_DATA
+    /// Other fields, such as `hud`, `align`, `direction`, `lang` and `text`.
+    more: Data = own_NO_DATA
+}
+
+/// What the menus of the game say. A page of its own in `ui` can look entirely different.
+pub fn title(name: str, o: TitleMore = TitleMore {}, @caller site: std.Site) needs { Scene } {
+    let row = Row.new()
+    row.text("title", name); row.text("eyebrow", o.above); row.text("description", o.about); row.text("start", o.start); row.text("tips", o.tips)
+    row.text("win", o.won); row.text("lose", o.lost); row.text("accent", o.accent); row.text("secondary", o.second); row.text("style", o.style)
+    row.data("strings", o.labels)
+    row.also(o.more)
+    own_put_setting("play.ui", row.value(), own_line_of("$site"))
+}
+"##

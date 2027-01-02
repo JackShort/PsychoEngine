@@ -1,0 +1,366 @@
+/// The text of `packages/scene-recipe/src/cutscenes.blood`.
+/// `scripts/recipe_texts.py` writes this file. Change the file it names, then run it.
+namespace pe
+
+const SCENE_RECIPE_CUTSCENES: str = r##"/// Cutscenes that the game plays, and films that are only rendered. Both are shots one after the other, and every
+/// value in a shot stands still or moves from key to key. Times are frames, 24 in a second.
+///
+/// ```
+/// cutscene("gate", [
+///     shot("approach", 0.0, 48.0, [
+///         moves("eye", [key(0.0, [-2.0, 1.0, 3.0]), key(48.0, [0.0, 1.8, 1.8])], way: "cubic")
+///         holds("target", [3.0, 1.4, 0.0]), holds("fov", [38.0])
+///     ])
+///     shot("opening", 48.0, 120.0, [holds("eye", [6.5, 0.6, 1.4]), holds("target", [3.0, 1.4, 0.0])])
+///         .actor("gate", [moves("translation", [key(54.0, [3.0, 1.0, 0.0]), key(108.0, [3.0, 3.1, 0.0])])])
+/// ], subtitles: [subtitle(8.0, 44.0, "It still works?")], markers: [marker(108.0, "open")])
+/// ```
+///
+/// A script starts it with `f.play_sequence("gate", …)`.
+namespace scene_recipe
+
+// Values over time.
+
+/// A value of a shot, such as `eye`, `fov` or `gain.music`.
+pub struct Track { name: str, value: std.json.Value }
+
+/// One value at one frame.
+pub struct Key { row: Row }
+
+pub struct KeyMore {
+    /// How it goes on from here, if it should be different from the rest: `linear`, `cubic` or `hold`.
+    way: str = ""
+    /// The slopes of the curve before and after this key, for each frame.
+    slope_in: Vec<f64> = []
+    slope_out: Vec<f64> = []
+}
+
+/// A value at a frame: `key(12.0, [0.25])`, or three numbers for a place.
+pub fn key(frame: f64, value: [f64], o: KeyMore = KeyMore {}) -> Key {
+    let row = Row.new()
+    row.count("frame", frame); row.put("value", own_plain_value(value)); row.text("interpolation", o.way)
+    if o.slope_in.len() != 0u64 { row.put("inTangent", own_plain_value(o.slope_in)) }
+    if o.slope_out.len() != 0u64 { row.put("outTangent", own_plain_value(o.slope_out)) }
+    Key { row }
+}
+
+pub struct MovesMore {
+    /// `linear`, `cubic` for a soft start and end, or `hold` to jump at each key.
+    way: str = ""
+}
+
+/// A value that goes from key to key.
+pub fn moves(name: str, keys: Vec<Key>, o: MovesMore = MovesMore {}) -> Track {
+    let row = Row.new()
+    row.text("interpolation", o.way)
+    row.put("keys", own_list_of([k.row.value() for k in keys]))
+    Track { name: name.clone(), value: row.value() }
+}
+
+/// A value that stays the same: `holds("fov", [38.0])`.
+pub fn holds(name: str, value: [f64]) -> Track { Track { name: name.clone(), value: own_plain_value(value) } }
+
+/// One number alone is a number, several are a list.
+priv fn own_plain_value(v: [f64]) -> std.json.Value {
+    if v.len() == 1u64 { return std.json.Value.from_f64(v[0u64] + 0.0) }
+    own_list_of([std.json.Value.from_f64(n + 0.0) for n in v])
+}
+
+priv fn own_tracks_row(all: [Track]) -> Row {
+    let row = Row.new()
+    for t in all { row.put(t.name, t.value) }
+    row
+}
+
+priv fn Row.tracks(mut r: Row, name: str, all: [Track]) { if all.len() != 0u64 { r.put(name, own_tracks_row(all).value()) } }
+
+/// A value over time inside of other fields, such as the `weight` of a turned head.
+pub fn Data.track(d: Data, t: Track) -> Data {
+    let out = d.clone()
+    out.row.put(t.name, t.value)
+    out
+}
+
+// Shots.
+
+pub struct Shot { id: str, from: f64, to: f64, row: Row, actors: Row, lights: Row }
+
+pub struct ShotMore {
+    /// A camera of the scene, or `game` for what the player sees. The tracks go over it.
+    camera: str = ""
+    /// `eye` counts from this thing, and the camera looks at that one. Names of things or of [[binding]]s.
+    follow: str = ""
+    look_at: str = ""
+    /// Both turn with the thing. A chase from behind needs it.
+    turns_along: bool = false
+    /// What is sharp, and from where the change of focus starts. They need a track for `aperture`.
+    focus_on: str = ""
+    focus_from: str = ""
+    /// 0 to 24 frames that smooth the way of a camera that follows.
+    smooth: f64 = UNSET
+    /// For how many frames the shot before shows through.
+    dissolve: f64 = UNSET
+}
+
+/// A shot from one frame to another, the last one not included. Its camera has the tracks `eye`, `target` and `fov`,
+/// and if needed `rotation`, `focalMm`, `roll`, `aperture`, `focusMeters`, `focusMix`, `focusOffset`, `shutter` and
+/// `clearance`. `gain.music` and the like are for the sound, `grade.stops` and the like for the colours, and `sun`,
+/// `strength`, `fog`, `rain`, `wind` and `exposure` for the weather.
+pub fn shot(id: str, from: f64, to: f64, tracks: Vec<Track>, o: ShotMore = ShotMore {}) -> Shot {
+    let row = Row.new()
+    row.text("id", id); row.put("range", own_frames_of(from, to))
+    row.text("camera", o.camera); row.text("follow", o.follow); row.text("lookAt", o.look_at)
+    if o.turns_along { row.flag("local", true) }
+    row.text("focusOn", o.focus_on); row.text("focusFrom", o.focus_from)
+    row.count("dampingFrames", o.smooth); row.count("dissolve", o.dissolve)
+    row.tracks("tracks", tracks)
+    Shot { id: id.clone(), from, to, row, actors: Row.new(), lights: Row.new() }
+}
+
+priv fn own_frames_of(from: f64, to: f64) -> std.json.Value {
+    let (a, b) = (Row.new(), Row.new())
+    a.count("n", from); b.count("n", to)
+    own_list_of([a.value_of("n"), b.value_of("n")])
+}
+
+/// Any other field of a shot, as JSON.
+pub fn Shot.with(s: Shot, json: str, @caller site: std.Site) -> Shot needs { Scene } {
+    let out = s.clone()
+    out.row.fill(json, "the shot `${s.id}`", own_line_of("$site"))
+    out
+}
+
+pub struct ActorMore {
+    /// A clip of its model that plays from the start of the shot.
+    clip: str = ""
+    /// What goes over the clip: `fields().parts("look", …)` with `look`, `ik`, `joints`, `morphs`, `layers`.
+    pose: Data = own_NO_DATA
+}
+
+/// What a thing does in the shot: `translation`, `rotation`, `scale`, `seconds`, `tint`, `emission` or `opacity`.
+/// The thing needs a [[driver]].
+pub fn Shot.actor(s: Shot, thing: str, tracks: Vec<Track>, o: ActorMore = ActorMore {}) -> Shot {
+    let (out, row) = (s.clone(), Row.new())
+    row.text("clip", o.clip); row.tracks("tracks", tracks); row.data("pose", o.pose)
+    out.actors.put(thing, row.value())
+    out
+}
+
+pub struct ShotLightMore {
+    /// `#rrggbb`, white without it.
+    color: str = ""
+    /// `position` counts from this thing, and the light is a spot that points at that one.
+    follow: str = ""
+    look_at: str = ""
+    turns_along: bool = false
+    /// `position` counts from the camera: to the right, up and forward.
+    from_camera: bool = false
+    /// Turns a lamp of the scene down instead. Its only track is `dimmer`, from 0 to 1.
+    lamp: str = ""
+}
+
+/// A light that is only there in this shot, with the tracks `position` and `lumens`, and if needed `target`,
+/// `radius`, `scattering`, `linearRgb`, `inner` and `outer`.
+pub fn Shot.light(s: Shot, name: str, tracks: Vec<Track>, o: ShotLightMore = ShotLightMore {}) -> Shot {
+    let (out, row) = (s.clone(), Row.new())
+    row.text("source", o.lamp); row.text("color", o.color); row.text("follow", o.follow); row.text("lookAt", o.look_at)
+    if o.turns_along { row.flag("local", true) }
+    if o.from_camera { row.flag("cameraRelative", true) }
+    row.tracks("tracks", tracks)
+    out.lights.put(name, row.value())
+    out
+}
+
+pub struct FramedMore {
+    /// The part of the picture for them, from 0 to 1: left, top, right, bottom.
+    safe: Vec<f64> = []
+    /// How many metres the camera may go to the side, up or down, and back.
+    offsets: [f64; 3] = UNSET3
+    /// The shortest and the longest lens that it may take.
+    lens: [f64; 2] = UNSET2
+    /// What stays as written: `lens`, `eye`, `truck`, `pedestal` or `dolly`.
+    locks: Vec<str> = []
+    smooth: f64 = UNSET
+}
+
+/// The camera moves just far enough to keep two things in the picture.
+pub fn Shot.framed(s: Shot, one: str, other: str, o: FramedMore = FramedMore {}) -> Shot {
+    let (out, row) = (s.clone(), Row.new())
+    row.put("subjects", own_texts([one.clone(), other.clone()]))
+    row.numbers("safe", o.safe); row.numbers("offsets", o.offsets); row.numbers("lensMm", o.lens)
+    if o.locks.len() != 0u64 { row.put("locks", own_texts(o.locks)) }
+    row.count("dampingFrames", o.smooth)
+    out.row.put("framing", row.value())
+    out
+}
+
+@derive(Copy)
+pub struct UprightMore { up: [f64; 3] = UNSET3 }
+
+/// What is up in a picture that looks straight down: `transport` lets the horizon go along with the view, and
+/// `worldUp` keeps one axis of the world up, as on a map.
+pub fn Shot.upright(s: Shot, mode: str, o: UprightMore = UprightMore {}) -> Shot {
+    let (out, row) = (s.clone(), Row.new())
+    row.count("version", 1.0); row.text("mode", mode); row.numbers("up", o.up)
+    out.row.put("stabilization", row.value())
+    out
+}
+
+/// The colours of the shot, such as `fields().number("contrast", 1.1)`.
+pub fn Shot.graded(s: Shot, d: Data) -> Shot {
+    let out = s.clone()
+    out.row.data("grade", d)
+    out
+}
+
+/// Values that the game declares for its materials and scripts, over the time of the shot.
+pub fn Shot.params(s: Shot, tracks: Vec<Track>) -> Shot {
+    let out = s.clone()
+    out.row.tracks("params", tracks)
+    out
+}
+
+priv fn Shot.value(s: Shot) -> std.json.Value {
+    let row = s.row.clone()
+    if s.actors.keys.len() != 0u64 { row.put("actors", s.actors.value()) }
+    if s.lights.keys.len() != 0u64 { row.put("lights", s.lights.value()) }
+    row.value()
+}
+
+// What belongs to the whole sequence.
+
+pub struct BindingMore {
+    /// Metres from there along the axes of the thing.
+    offset: [f64; 3] = UNSET3
+    /// `center` or `top` of what it shows, or `root`.
+    socket: str = ""
+    /// The box around it, if it should be another one.
+    center: [f64; 3] = UNSET3
+    size: [f64; 3] = UNSET3
+    /// A bone of its model by its name, by its role such as `hand.L`, or a socket of the model. One of the three.
+    bone: str = ""
+    role: str = ""
+    joint: str = ""
+}
+
+/// A name for a point on a thing, which shots can follow, look at and keep sharp.
+pub fn binding(name: str, thing: str, o: BindingMore = BindingMore {}) -> Binding {
+    let (row, rig) = (Row.new(), Row.new())
+    row.text("entity", thing); row.numbers("offset", o.offset); row.text("socket", o.socket)
+    row.numbers("center", o.center); row.numbers("size", o.size)
+    rig.text("node", o.bone); rig.text("role", o.role); rig.text("socket", o.joint)
+    if rig.keys.len() != 0u64 { row.put("rig", rig.value()) }
+    Binding { name: name.clone(), row }
+}
+
+/// A point on a thing with a name of its own.
+pub struct Binding { name: str, row: Row }
+
+pub struct SubtitleMore {
+    /// The same line in other languages: `fields().text("de", "Das geht noch?")`. The text itself is the English one.
+    others: Data = own_NO_DATA
+}
+
+/// A line that shows from one frame to another.
+pub fn subtitle(from: f64, to: f64, text: str, o: SubtitleMore = SubtitleMore {}) -> Data {
+    let row = Row.new()
+    row.put("range", own_frames_of(from, to))
+    if o.others.row.keys.len() == 0u64 { row.text("text", text) }
+    else {
+        let all = Row.new()
+        all.text("en", text)
+        for i in 0u64..o.others.row.keys.len() { all.put(o.others.row.keys[i], o.others.row.values[i]) }
+        row.put("text", all.value())
+    }
+    Data { row }
+}
+
+/// A frame that the script hears of in `on_sequence`.
+pub fn marker(frame: f64, label: str) -> Data {
+    let row = Row.new()
+    row.count("frame", frame); row.text("label", label)
+    Data { row }
+}
+
+pub struct HeardMore {
+    gain: f64 = UNSET
+    pitch: f64 = UNSET
+    bus: str = ""
+    /// A place in the world that it comes from.
+    at: [f64; 3] = UNSET3
+}
+
+/// A sound of the game that plays at a frame: `heard(54.0, "rumble")`.
+pub fn heard(frame: f64, cue: str, o: HeardMore = HeardMore {}) -> Data {
+    let row = Row.new()
+    row.count("frame", frame); row.text("cue", cue); row.number("gain", o.gain); row.number("pitch", o.pitch); row.text("bus", o.bus)
+    row.numbers("at", o.at)
+    Data { row }
+}
+
+pub struct FiresMore { detail: Data = own_NO_DATA }
+
+/// A trigger that the game declares, at a frame.
+pub fn fires(frame: f64, name: str, o: FiresMore = FiresMore {}) -> Data {
+    let row = Row.new()
+    row.count("frame", frame); row.text("name", name); row.data("detail", o.detail)
+    Data { row }
+}
+
+pub struct SequenceMore {
+    /// Frames in a second, as a fraction: 24 / 1.
+    fps: [f64; 2] = [24.0, 1.0]
+    /// The form of the picture that [[Shot.framed]] reckons with, such as `[16.0, 9.0]`.
+    aspect: [f64; 2] = UNSET2
+    bindings: Vec<Binding> = []
+    subtitles: Vec<Data> = []
+    markers: Vec<Data> = []
+    sounds: Vec<Data> = []
+    triggers: Vec<Data> = []
+    /// For a film: `title`, `sensorMm`, `shutter`, `audio` and what else docs/cinema.md names.
+    more: Data = own_NO_DATA
+}
+
+priv fn own_sequence_row(name: str, shots: [Shot], o: SequenceMore, line: Option<u32>) -> Option<Row> needs { Scene } {
+    if shots.len() == 0u64 {
+        own_refuse("no_shots", "`$name` has no shots.", "shot(\"wide\", 0.0, 48.0, [holds(\"eye\", [0.0, 2.0, 6.0]), holds(\"target\", [0.0, 1.0, 0.0])])", line)
+        return .None
+    }
+    for s in shots {
+        if !own_label(s.id, "A shot", line) { return .None }
+        if s.to > s.from && s.from >= 0.0 { continue }
+        own_refuse("bad_range", "The shot `${s.id}` of `$name` goes from frame ${s.from} to ${s.to}.", "A shot ends after it begins.", line)
+        return .None
+    }
+    let row = Row.new()
+    row.count("version", 1.0); row.put("fps", own_frames_of(o.fps[0u64], o.fps[1u64]))
+    if !std.f64.is_nan(o.aspect[0u64]) { row.put("aspect", own_frames_of(o.aspect[0u64], o.aspect[1u64])) }
+    if o.bindings.len() != 0u64 {
+        let all = Row.new()
+        for b in o.bindings { all.put(b.name, b.row.value()) }
+        row.put("bindings", all.value())
+    }
+    row.put("shots", own_list_of([s.value() for s in shots]))
+    row.list("subtitles", o.subtitles); row.list("markers", o.markers); row.list("cues", o.sounds); row.list("triggers", o.triggers)
+    for i in 0u64..o.more.row.keys.len() { row.put(o.more.row.keys[i], o.more.row.values[i]) }
+    .Some(row)
+}
+
+/// A cutscene of the game, by the name that the script plays it with.
+pub fn cutscene(name: str, shots: Vec<Shot>, o: SequenceMore = SequenceMore {}, @caller site: std.Site) needs { Scene } {
+    let line = own_line_of("$site")
+    if !own_label(name, "A cutscene", line) { return }
+    let .Some(row) = own_sequence_row(name, shots, o, line) else { return }
+    Scene.open { (mut b: Book) -> () => b.gather("play.sequences", [name.clone()], row.value(), line) }
+}
+
+/// A film of the game, which no player sees: `sequence.sample`, `film.plan` and `film.render` take it by its name.
+pub fn film(name: str, shots: Vec<Shot>, o: SequenceMore = SequenceMore {}, @caller site: std.Site) needs { Scene } {
+    let line = own_line_of("$site")
+    if !own_label(name, "A film", line) { return }
+    let .Some(row) = own_sequence_row(name, shots, o, line) else { return }
+    let whole = Row.new()
+    whole.text("kind", "film"); whole.text("id", "film.$name"); whole.put("timeline", row.value())
+    Scene.open { (mut b: Book) -> () => b.put_file("routes/film.$name.json", whole.value(), line) }
+}
+"##

@@ -1,0 +1,72 @@
+/// What cutscenes cost a game: nothing while none plays.
+namespace world
+
+/// 200 actors and a sequence of an hour that moves ten of them, with `more` in its shot. The other sequences stay away.
+fn stage_crowd(sequence: bool, more: str = "", bindings: str = "", tracks: str = "") -> ProjectTexts {
+    let entities = ""
+    let moved = ""
+    for i in 0u32..200u32 {
+        entities = "${entities},{\"id\":\"extra${i}\",\"name\":\"Extra\",\"components\":{\"Transform\":{\"translation\":[${i},0,0]},\"Driver\":{}}}"
+        if i >= 10u32 { continue }
+        moved = "${moved}${if i > 0u32 { "," } else { "" }}\"extra${i}\":{\"tracks\":{\"opacity\":0.5,\"translation\":{\"keys\":[{\"frame\":0,\"value\":[0,0,0]},{\"frame\":7200,\"value\":[9,0,0]}]}}}"
+    }
+    let long = ",\"long\":{\"version\":1,\"fps\":[24,1]${bindings},\"shots\":[{\"id\":\"one\",\"range\":[0,7200]${more},\"tracks\":{\"eye\":{\"keys\":[{\"frame\":0,\"value\":[0,2,5]},{\"frame\":7200,\"value\":[9,2,5]}]},\"target\":[0,1,0],\"fog\":0.4${tracks}},\"actors\":{${moved}}}]}"
+    let texts = stage_texts(if sequence { long } else { "" }, entities)
+    if !sequence { texts.game = texts.game.replace("\"intro\":${STAGE_INTRO},\"tail\":${STAGE_TAIL},\"glide\":${STAGE_GLIDE}", "") }
+    texts
+}
+
+test "sequences that wait take no memory in a tick" {
+    let taken = Vec.new<u64>()
+    for sequence in [false, true] {
+        let texts = stage_crowd(sequence)
+        assert texts.game.contains("\"long\"") == sequence && texts.game.contains("\"intro\"") == sequence
+        let .Ok(r) = stage_run(stage_project(move texts), StageRules.of([])) else { assert false; return }
+        assert r.state.play.runtime.sequences.playing_id is .None
+        stage_to(mut r, 61u32)
+        let before = std.perf.heap_allocs()
+        stage_to(mut r, 91u32)
+        taken.push(std.perf.heap_allocs() - before)
+    }
+    std.test.assert_eq("blocks of 30 ticks", taken[1u64], taken[0u64])
+}
+
+/// A game that has run for 60 ticks, and has played its long sequence since the second one if it `plays`.
+fn stage_warm(move texts: ProjectTexts, plays: bool) -> Result<Run<StageRules, NoPlugins>, str> needs { std.test.Asserts } {
+    let orders: Vec<StageOrder> = if plays { [said(1u32, r#"{"play":"long"}"#)] } else { [] }
+    let r = stage_run(stage_project(move texts), StageRules.of(move orders))?
+    stage_to(mut r, 60u32)
+    .Ok(move r)
+}
+
+test "measured: what a sequence costs in a tick" {
+    let along = r#","follow":"extra3","lookAt":"extra4","focusOn":"extra4","dampingFrames":6"#
+    let held = r#","framing":{"subjects":["a","b"],"dampingFrames":6,"lensMm":[18,50]},"stabilization":{"version":1,"mode":"transport"}"#
+    let both = r#","bindings":{"a":{"entity":"extra3","size":[1,2,1]},"b":{"entity":"extra5","size":[1,2,1]}}"#
+    let names = ["none", "waiting", "playing", "following", "framed"]
+    let games: Vec<ProjectTexts> = [
+        stage_crowd(false), stage_crowd(true), stage_crowd(true)
+        stage_crowd(true, along, "", r#","aperture":2"#)
+        stage_crowd(true, "${along}${held}", both, r#","aperture":2,"gain.music":0.4,"focalMm":50"#)
+    ]
+    let runs = Vec.new<Run<StageRules, NoPlugins>>()
+    for i in 0u64..games.len() {
+        let .Ok(r) = stage_warm(games[i].clone(), i >= 2u64) else { assert false; return }
+        assert (r.state.play.runtime.sequences.playing_id is .Some(_)) == (i >= 2u64)
+        runs.push(move r)
+    }
+    let times: Vec<Vec<u64>> = [[], [], [], [], []]
+    for round in 1u32..=40u32 {
+        for i in 0u64..runs.len() {
+            let from = std.perf.now_ns()
+            stage_to(mut runs[i], 60u32 + round * 30u32)
+            times[i].push((std.perf.now_ns() - from) / 30u64)
+        }
+    }
+    let out = ""
+    for i in 0u64..runs.len() {
+        times[i].sort()
+        out = "${out} ${names[i]} ${times[i][20u64].to_f64() / 1000.0}, least ${times[i][0u64].to_f64() / 1000.0};"
+    }
+    std.test.skip("microseconds in a tick with 200 actors:${out}")
+}

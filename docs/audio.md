@@ -1,53 +1,31 @@
 # Procedural sound
 
-A sound graph synthesizes a stereo source. The same graph produces the same 48 kHz floating point samples in native runs, WebAssembly, exported games and film renders. Give it a stable name under `play.audio.graphs` and trigger it with `f.sound` in a game script. A graph can share the game's buses with WAV files and existing presets.
+A sound graph synthesizes a stereo source. The same graph produces the same 48 kHz floating point samples in native runs, WebAssembly, exported games and film renders. Give it a stable name with `sound` in the [code of the scene](scene-recipes.md) and trigger it with `f.sound` in a game script. A graph can share the game's buses with WAV files and existing presets.
 
 ## A signal and a reply
 
 For pause, seek, rate changes and synchronization to a stable recording or graph instance, see [sound playback cursors](sound-cursors.md).
 
-In a blank project, apply this `scene.patch` with a `script.set` for the `game` module below. A filtered noise bed starts with play. The bell sounds on tick 3, with an extra delay of 120 samples (2.5 ms). Press Space for a higher reply.
+Write this into `recipes/main.scene.venom` of a new project, and the script below it into `scripts/game.venom`. A filtered noise bed starts with play. The bell sounds on tick 3, with an extra delay of 120 samples (2.5 ms). Press Space for a higher reply.
 
-```json
-[
-  {"op":"game.set","field":"play","value":{
-    "state":{},"sdk":{"version":1},
-    "controls":{"move":false,"actions":[{"id":"reply","key":"Space"}]},
-    "audio":{
-      "reverb":0,"graphMix":{"voices":4,"gains":{"music":0.65}},
-      "ambient":{"graph":"air","gain":0.12},
-      "cues":{"answer":{"graph":"bell","gain":0.65,"pitch":1.25,"bus":"ui","caption":"Reply"}}
-    }
-  }},
-  {"op":"game.set","field":"environment.vegetation","value":0},
-  {"op":"terrain.configure","value":{"form":"flat","water":"dry"}},
-  {"op":"create","id":"beacon","at":[2,1,0],"components":{"Driver":{},
-    "Visual":{"kind":"sphere","size":[1,1,1],"color":"#F7AD48"}}},
-  {"op":"audio.set","id":"bell","value":{
-    "duration":0.74,"gain":0.33,"bus":"effects","seed":17,
-    "nodes":[
-      {"id":"mod","type":"oscillator","hz":4.2},
-      {"id":"strike","type":"oscillator","wave":"triangle",
-       "hz":{"keys":[[0,920],[0.018,660],[0.7,630]]},"modulator":"mod","depth":8},
-      {"id":"hiss","type":"noise","color":"pink"},
-      {"id":"soft","type":"gain","input":"hiss","gain":0.07},
-      {"id":"sum","type":"mix","inputs":["strike","soft"]},
-      {"id":"tone","type":"filter","input":"sum","mode":"lowpass","hz":3500},
-      {"id":"v","type":"envelope","input":"tone","attack":0.003,"decay":0.18,
-       "sustain":0.02,"release":0.16,"duration":0.36},
-      {"id":"echo","type":"delay","input":"v","seconds":0.108,
-       "feedback":0.22,"mix":0.23,"pingPong":true},
-      {"id":"room","type":"reverb","input":"echo","mix":0.14}
-    ]
-  }},
-  {"op":"audio.set","id":"air","value":{
-    "duration":1,"gain":0.1,"bus":"ambient","fade":0.022,"seed":23,
-    "nodes":[
-      {"id":"airflow","type":"noise","color":"brown"},
-      {"id":"breeze","type":"filter","mode":"lowpass","input":"airflow","hz":580}
-    ]
-  }}
-]
+```venom
+pub fn scene() needs { Scene } {
+    controls([action("reply", "Reply", "Space")])
+    environment(weather(vegetation: 0.0))
+    terrain(land("flat", water: "dry"))
+    camera([0.0, 2.0, 8.0], [0.0, 1.0, 0.0])
+    place("beacon", shape(ball(0.5), color: "#F7AD48"), [2.0, 1.0, 0.0], with: [driver()])
+
+    let strike = oscillator(920.0, wave: "triangle").keys("hz", [[0.0, 920.0], [0.018, 660.0], [0.7, 630.0]]).modulated(oscillator(4.2), 8.0)
+    let hiss = noise(color: "pink").gain(0.07)
+    sound("bell", 0.74, 0.33, mix([strike, hiss]).filter("lowpass", 3500.0)
+        .envelope(0.003, 0.18, sustain: 0.02, release: 0.16, duration: 0.36)
+        .delay(0.108, feedback: 0.22, mix: 0.23, ping_pong: true).reverb(0.14), bus: "effects", seed: 17.0)
+    sound("air", 1.0, 0.1, noise(color: "brown").filter("lowpass", 580.0), bus: "ambient", fade: 0.022, seed: 23.0)
+    ambient("air", 0.12)
+    cue("answer", "bell", 0.65, pitch: 1.25, bus: "ui", caption: "Reply")
+    mixer(voices: 4.0, music: 0.65, reverb: 0.0)
+}
 ```
 
 ```venom
@@ -69,6 +47,8 @@ pub fn step(mut _s: State, mut f: pe.Frame) {
 A script with `step(state: str, input: str)` can return `"sounds":[{"cue":"answer"}]` in its JSON instead. To alert NPCs to a sound, also call `f.emit_sound(category, intensity, options)`. NPC hearing and sound playback have separate purposes and budgets. A muted player can still play a game with NPC hearing.
 
 ## Build a source
+
+The words for sounds are in `pe guide "scene sounds"`. Each makes a node of the graph that the engine stores under `play.audio.graphs`, and `audio.inspect` shows that graph. This section has the fields of the nodes. Where a word has no option for a field, `.node("reverb", fields().…)` writes a node as it is here.
 
 Set `duration` in seconds, a `nodes` array and optionally an `output` node ID. The last node is the default output. Every edge names an ID, including forward references. All nodes must contribute to the output. The compiler rejects duplicate names, cycles, missing edges, disconnected branches, unknown fields and invalid parameter ranges. Feedback stays inside the delay and reverb processors.
 
@@ -107,12 +87,10 @@ A graph's own ID is a cue. Add aliases in `play.audio.cues` with `graph`, option
 
 ## Agent commands
 
-Use `pe <operation> '<JSON>'`, a call in a Venom script or the corresponding MCP tool with underscores, such as `audio_inspect`. CLI and MCP requests include the session. Edits accept the usual `base`, `requestKey` and optional `dryRun`. Multiple edits can share one `scene.patch` so aliases and their graphs arrive atomically.
+Use `pe <operation> '<JSON>'`, a call in a Venom script or the corresponding MCP tool with underscores, such as `audio_inspect`. CLI and MCP requests include the session. They read and listen. The sounds themselves are changed in the code.
 
 | Operation | Inputs | Output |
 | --- | --- | --- |
-| `audio.set` | `id`, `value` | Add or replace one graph in the current `play.audio`. |
-| `audio.remove` | `id` | Remove a graph. Update any dependent aliases or beds in the same transaction. |
 | `audio.inspect` | Optional `revision`, `id`, `source`, `bake` or a proposed full `value` | Source order, bindings, loops, memory, costs and file budget. Baking adds each clip's peak, RMS, clipped samples and floating point digest. |
 | `audio.render` | `requestKey`, optional `revision`, `mix`, `run`, `fromTick` | A private WAV artifact, schedule, mix and bus meters, drops, active count, first signal, source details and floating point digest. |
 | `artifact.read` | `id`, optional `offset` and `bytes` | Base64 WAV bytes, up to 262144 bytes per call. Continue at `next` until null. |

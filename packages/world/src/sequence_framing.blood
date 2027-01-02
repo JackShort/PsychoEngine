@@ -1,0 +1,347 @@
+/// Keeps two things in the picture of a shot. The camera moves parallel to itself, and may take a
+/// wider lens, until the boxes around both lie in the safe part of the picture. All of it is part of
+/// the state, so it takes nothing that differs between platforms.
+namespace world
+
+/// What a shot says about its framing.
+pub struct SequenceFit {
+    pub subjects: Vec<str>
+    /// Left, top, right and bottom in parts of the picture.
+    pub safe: [f64; 4]
+    /// How far the camera may go to the side, up and back, in metres, after the locks.
+    pub limit: [f64; 3]
+    /// The lens that it may take, if that isn't locked.
+    pub lens_mm: Option<[f64; 2]>
+    pub damping_frames: u32
+}
+
+/// Whether this is a part of the picture as left, top, right and bottom.
+@deterministic
+fn picture_part(r: [f64; 4]) -> bool {
+    r[0] >= 0.0 && r[1] >= 0.0 && r[2] <= 1.0 && r[3] <= 1.0 && r[0] < r[2] && r[1] < r[3]
+}
+
+/// The direction of a vector that has one.
+@deterministic
+fn seq_unit(v: pe_math.DVec3) -> Option<pe_math.DVec3> {
+    let most = 1.0 / v.length()
+    if !(most > 0.0 && std.f64.is_finite(most)) { return .None }
+    .Some(v.scale(most))
+}
+
+fn SequenceFit.read(shot: std.json.Value) -> Result<Option<SequenceFit>, str> {
+    let .Some(raw) = seq_field(shot, "framing") else { return .Ok(.None) }
+    if !raw.is_object() { return .Err("framing needs an object") }
+    if seq_stray(raw, ["subjects", "safe", "offsets", "maxOffset", "lensMm", "locks", "dampingFrames"]) is .Some(k) {
+        return .Err("framing: unknown field ${k}")
+    }
+    let wrong = |move why: str| -> str { "framing: ${why}" }
+    let subjects = Vec.new<str>()
+    if raw.get_view("subjects") is .Some(.List { items }) {
+        for item in items.view_of() { if item is .Str { value } { subjects.push(value.clone()) } }
+        if items.len() != 2u64 { subjects.clear() }
+    }
+    if subjects.len() != 2u64 || subjects[0u64] == subjects[1u64] { return .Err("framing: two distinct subjects required") }
+    for id in subjects.view_of() {
+        if !valid_id(id) { return .Err("framing: a subject is the name of an entity or a binding") }
+    }
+    let safe = [0.05f64, 0.05f64, 0.95f64, 0.95f64]
+    let _ = seq_numbers(raw, "safe", mut safe).map_err(wrong)?
+    if !picture_part(safe) { return .Err("framing: safe must be normalized [left,top,right,bottom]") }
+    if raw.get_view("offsets") is .Some(_) && raw.get_view("maxOffset") is .Some(_) {
+        return .Err("framing: offsets and maxOffset are the same field")
+    }
+    let limit = [4.0f64, 3.0f64, 12.0f64]
+    let _ = seq_numbers(raw, if raw.get_view("maxOffset") is .Some(_) { "maxOffset" } else { "offsets" }, mut limit).map_err(wrong)?
+    for v in limit {
+        if !(v >= 0.0 && v <= 1000.0) { return .Err("framing: offsets must be positive camera limits in metres") }
+    }
+    let damping_frames = seq_whole(raw, "dampingFrames", 0u32).map_err(wrong)?
+    if damping_frames > 24u32 { return .Err("framing: dampingFrames goes up to 24") }
+    let lens = [0.0f64; 2]
+    let ranged = seq_numbers(raw, "lensMm", mut lens).map_err(wrong)?
+    if ranged && !(lens[0] >= 1.0 && lens[1] <= 1000.0 && lens[0] <= lens[1]) { return .Err("framing: invalid permitted lens range") }
+    if seq_field(raw, "locks") is .Some(list) {
+        let .List { items } = list else { return .Err("framing: locks needs a list") }
+        for item in items.view_of() {
+            match item.as_str() ?? "" {
+                "eye" | "target" => { limit = [0.0f64; 3] }
+                "truck" => { limit[0] = 0.0 }
+                "pedestal" => { limit[1] = 0.0 }
+                "dolly" => { limit[2] = 0.0 }
+                "lens" | "focalMm" => { ranged = false }
+                // The camera only ever moves parallel to itself.
+                "orientation" => {}
+                other => return .Err("framing: unknown lock ${other}")
+            }
+        }
+    }
+    .Ok(.Some(SequenceFit { subjects: move subjects, safe, limit, lens_mm: if ranged { .Some(lens) } else { .None }, damping_frames }))
+}
+
+/// The box around an entity and all that moves with it, along its own axes. Half of it is zero if
+/// there is nothing to measure.
+@derive(Copy, Eq, Show)
+pub struct SequenceBounds {
+    pub center: pe_math.DVec3
+    pub half: pe_math.DVec3
+}
+
+/// A point of a thing in the world. Exact enough far from its origin as well.
+@deterministic
+fn sequence_point(m: pe_math.Mat4, p: pe_math.DVec3) -> pe_math.DVec3 {
+    let c = m.to_cols_array()
+    let at = |i: u64| -> f64 { c[i].to_f64() * p.x + c[4u64 + i].to_f64() * p.y + c[8u64 + i].to_f64() * p.z + c[12u64 + i].to_f64() }
+    pe_math.DVec3.new(at(0u64), at(1u64), at(2u64))
+}
+
+@deterministic
+fn SequenceBounds.measured(b: SequenceBounds) -> bool { b.half.x > 0.0 && b.half.y > 0.0 && b.half.z > 0.0 }
+
+@deterministic
+priv fn box_corner(lo: pe_math.DVec3, hi: pe_math.DVec3, i: u64) -> pe_math.DVec3 {
+    pe_math.DVec3.new(
+        if (i & 1u64) == 0u64 { lo.x } else { hi.x },
+        if (i & 2u64) == 0u64 { lo.y } else { hi.y },
+        if (i & 4u64) == 0u64 { lo.z } else { hi.z },
+    )
+}
+
+@deterministic
+fn SequenceBounds.corner(b: SequenceBounds, i: u64) -> pe_math.DVec3 { box_corner(b.center.sub(b.half), b.center.add(b.half), i) }
+
+/// A named point of the box.
+@deterministic
+fn SequenceBounds.socket(b: SequenceBounds, name: str) -> pe_math.DVec3 {
+    match name {
+        "center" => b.center
+        "top" => pe_math.DVec3.new(b.center.x, b.center.y + b.half.y, b.center.z)
+        _ => pe_math.DVec3.zero()
+    }
+}
+
+/// From the axes of a part to those of the whole, without the rounding of an f32 matrix.
+@derive(Copy)
+priv struct BoxFrame {
+    x: pe_math.DVec3
+    y: pe_math.DVec3
+    z: pe_math.DVec3
+    at: pe_math.DVec3
+}
+
+priv fn BoxFrame.of(scale: [f32; 3], turn: [f32; 4], at: [f32; 3]) -> BoxFrame {
+    let q = quat_d(turn).normalize()
+    BoxFrame {
+        x: q.mul_vec3(pe_math.DVec3.new(scale[0].to_f64(), 0.0, 0.0))
+        y: q.mul_vec3(pe_math.DVec3.new(0.0, scale[1].to_f64(), 0.0))
+        z: q.mul_vec3(pe_math.DVec3.new(0.0, 0.0, scale[2].to_f64()))
+        at: vec3_d(at)
+    }
+}
+
+priv fn BoxFrame.whole() -> BoxFrame {
+    BoxFrame { x: pe_math.DVec3.unit_x(), y: pe_math.DVec3.unit_y(), z: pe_math.DVec3.unit_z(), at: pe_math.DVec3.zero() }
+}
+
+priv fn BoxFrame.turn(f: BoxFrame, v: pe_math.DVec3) -> pe_math.DVec3 { f.x.scale(v.x).add(f.y.scale(v.y)).add(f.z.scale(v.z)) }
+priv fn BoxFrame.place(f: BoxFrame, v: pe_math.DVec3) -> pe_math.DVec3 { f.turn(v).add(f.at) }
+priv fn BoxFrame.over(f: BoxFrame, inner: BoxFrame) -> BoxFrame {
+    BoxFrame { x: f.turn(inner.x), y: f.turn(inner.y), z: f.turn(inner.z), at: f.place(inner.at) }
+}
+
+priv fn FramingBox3.add_box(mut b: FramingBox3, f: BoxFrame, lo: pe_math.DVec3, hi: pe_math.DVec3) {
+    for i in 0u64..8u64 { b.add_point(f.place(box_corner(lo, hi, i))) }
+}
+
+priv fn FramingBox3.add_visual(mut b: FramingBox3, v: VisualSpec, parent: BoxFrame) {
+    let local = parent.over(BoxFrame.of(v.scale, v.rotation, v.translation))
+    if v.kind != "group" {
+        let size = vec3_d(v.size)
+        if v.mesh.positions.is_empty() {
+            b.add_box(local, size.scale(-0.5), size.scale(0.5))
+        } else {
+            for p in v.mesh.positions.view_of() { b.add_point(local.place(vec3_d(p).mul(size))) }
+        }
+    }
+    for part in v.parts.view_of() { if part.visible { b.add_visual(part, local) } }
+}
+
+priv fn FramingBox3.add_shape(mut b: FramingBox3, s: Shape) {
+    match s {
+        .Box { half_extents } => { b.add_point(vec3_d(half_extents).neg()); b.add_point(vec3_d(half_extents)) }
+        .Sphere { radius } => {
+            let r = pe_math.DVec3.splat(radius.to_f64())
+            b.add_point(r.neg())
+            b.add_point(r)
+        }
+        .Capsule { radius, half_height } => {
+            let r = pe_math.DVec3.new(radius.to_f64(), radius.to_f64() + half_height.to_f64(), radius.to_f64())
+            b.add_point(r.neg())
+            b.add_point(r)
+        }
+        .Cylinder { .. } | .Cone { .. } => {
+            if s.revolved_bounds() is .Some((lo, hi)) { b.add_point(vec3_d(lo)); b.add_point(vec3_d(hi)) }
+        }
+        .Mesh { vertices, .. } | .Convex { vertices, .. } => { for p in vertices.view_of() { b.add_point(vec3_d(p)) } }
+        .Compound { parts } => { for part in parts.view_of() { b.add_shape(part) } }
+    }
+}
+
+priv fn FramingBox3.is_empty(b: FramingBox3) -> bool { !std.f64.is_finite(b.min.x) }
+
+/// The number in a field of a component that the world keeps as text.
+priv fn component_triple(text: str, key: str, default: f64) -> pe_math.DVec3 {
+    let v = [default; 3]
+    if json_parse(text) is .Ok(raw) {
+        if raw.get_view(key) is .Some(.Number { .. }) && raw.get_view(key) is .Some(n) { v = [n.as_f64() ?? default; 3] }
+        else if raw.get_view(key) is .Some(.List { items }) && items.len() == 3u64 {
+            for i in 0u64..3u64 { v[i] = items[i].as_f64() ?? default }
+        }
+    }
+    pe_math.DVec3.from_array(v)
+}
+
+/// The box around what an entity shows, or around its body.
+priv fn Entity.framed(e: Entity) -> FramingBox3 {
+    let b = FramingBox3.empty()
+    if e.visual is .Some(v) { b.add_visual(v, BoxFrame.whole()) }
+    if !b.is_empty() { return b }
+    if e.body is .Some(body) {
+        b.add_shape(body.shape)
+    } else if e.plugin_data.get_view("world.Prop") is .Some(text) {
+        let size = component_triple(text, "size", 1.0)
+        b.add_point(pe_math.DVec3.new(size.x * -0.5, 0.0, size.z * -0.5))
+        b.add_point(pe_math.DVec3.new(size.x * 0.5, size.y, size.z * 0.5))
+    } else if e.plugin_data.get_view("world.Collider") is .Some(text) {
+        let r = component_triple(text, "radius", 0.0)
+        b.add_point(r.neg())
+        b.add_point(r)
+    }
+    b
+}
+
+/// What stands in the scene, unless the binding has a center or a size of its own. `places` has the
+/// place of each entity by its name.
+fn SequenceBounds.of(p: Project, places: std.Map<str, u64>, id: str, center: Option<[f64; 3]>, size: Option<[f64; 3]>) -> SequenceBounds {
+    let all = FramingBox3.empty()
+    for child in p.scene.entities.view_of() {
+        let shown = child.visual is .Some(_) || child.has_prop
+        if child.id != id && !shown { continue }
+        let m = BoxFrame.whole()
+        let current = places.lookup(child.id) ?? 0u64
+        // No way up is longer than the scene, unless it is a loop.
+        for _ in 0u64..(p.scene.entities.len() + 1u64) {
+            let e = p.scene.entities[current]
+            if e.id == id {
+                let own = child.framed()
+                if !own.is_empty() { all.add_box(m, own.min, own.max) }
+                break
+            }
+            if e.driver is .Some(_) || e.body is .Some(_) { break }
+            let .Some(above) = e.parent else { break }
+            let .Some(next) = places.lookup(above) else { break }
+            m = BoxFrame.of(e.transform.scale, e.transform.rotation, e.transform.translation).over(m)
+            current = next
+        }
+    }
+    let middle = pe_math.DVec3.zero()
+    let extent = pe_math.DVec3.zero()
+    if !all.is_empty() {
+        middle = all.center()
+        extent = all.size().max(pe_math.DVec3.splat(0.001))
+    }
+    if center is .Some(c) { middle = pe_math.DVec3.from_array(c) }
+    if size is .Some(s) { extent = pe_math.DVec3.from_array(s) }
+    SequenceBounds { center: middle, half: extent.scale(0.5) }
+}
+
+/// In the axes of the camera each side of a rectangle in the picture is the edge of a half-space. At
+/// one focal length all corners set parallel limits to the side and up. So these two go first, and
+/// what is left is the interval of ways back that fit. No actor is moved.
+struct FramingProblem {
+    /// The corners of both boxes, to the right of the camera, below it and in front of it.
+    points: [pe_math.DVec3; 16]
+    /// Focal length in widths and heights of the picture.
+    scale: pe_math.DVec2
+    near: f64
+    far: f64
+    limit: [f64; 3]
+    safe: [f64; 4]
+}
+
+@derive(Copy, Eq, Show)
+struct FramingSolution {
+    /// To the right, down and back.
+    delta: pe_math.DVec3
+    focal: f64
+    feasible: bool
+}
+
+/// One limit `a * t >= b` of the way back.
+@deterministic
+priv fn framing_limit(mut range: [f64; 2], a: f64, b: f64) {
+    if a > 1e-12 { range[0] = pe_math.f64_max(range[0], b / a) }
+    else if a < -1e-12 { range[1] = pe_math.f64_min(range[1], b / a) }
+    else if b > 1e-9 { range[1] = -1.0 }
+}
+
+@deterministic
+fn FramingProblem.solve(p: FramingProblem, scale: f64, preferred: pe_math.DVec3, focal: f64) -> FramingSolution {
+    let range = [0.0f64, p.limit[2]]
+    let s = p.scale.scale(scale)
+    // The axis of the lens meets the middle of the picture.
+    let edge0 = [(p.safe[0] - 0.5) / s.x, (p.safe[1] - 0.5) / s.y]
+    let edge1 = [(p.safe[2] - 0.5) / s.x, (p.safe[3] - 0.5) / s.y]
+    let least = std.f64.from_bits(0xfff0_0000_0000_0000u64)
+    let low = [least; 2]
+    let high = [-least; 2]
+    for v in p.points {
+        range[0] = pe_math.f64_max(range[0], p.near - v.z)
+        range[1] = pe_math.f64_min(range[1], p.far - v.z)
+        let at = [v.x, v.y]
+        for i in 0u64..2u64 {
+            low[i] = pe_math.f64_max(low[i], at[i] - edge1[i] * v.z)
+            high[i] = pe_math.f64_min(high[i], at[i] - edge0[i] * v.z)
+        }
+    }
+    for i in 0u64..2u64 {
+        framing_limit(mut range, edge1[i] - edge0[i], low[i] - high[i])
+        framing_limit(mut range, edge1[i], low[i] - p.limit[i])
+        framing_limit(mut range, -edge0[i], -p.limit[i] - high[i])
+    }
+    let feasible = range[0] <= range[1] + 1e-9
+    let z = pe_math.f64_min(pe_math.f64_min(pe_math.f64_max(preferred.z, range[0]), pe_math.f64_max(range[1], 0.0)), p.limit[2])
+    let xy = [preferred.x, preferred.y]
+    for i in 0u64..2u64 {
+        let a = low[i] - edge1[i] * z
+        let b = high[i] - edge0[i] * z
+        let want = if a <= b { pe_math.f64_clamp(xy[i], a, b) } else { (a + b) * 0.5 }
+        xy[i] = pe_math.f64_clamp(want, -p.limit[i], p.limit[i])
+    }
+    FramingSolution { delta: pe_math.DVec3.new(xy[0], xy[1], z), focal, feasible }
+}
+
+/// The smallest change from `preferred` that keeps both in the picture. `focal` is the focal length
+/// that the shot gives.
+@deterministic
+fn FramingProblem.adjust(p: FramingProblem, lens: Option<[f64; 2]>, focal: f64, preferred: pe_math.DVec3) -> FramingSolution {
+    let begin = focal
+    let end = focal
+    if lens is .Some(range) {
+        begin = range[0]
+        end = pe_math.f64_clamp(focal, range[0], range[1])
+    }
+    let proposed = p.solve(end / focal, preferred, end)
+    if proposed.feasible || begin == end { return proposed }
+    let best = p.solve(begin / focal, preferred, begin)
+    if !best.feasible { return best }
+    for _ in 0u64..24u64 {
+        let mid = (begin + end) * 0.5
+        let trial = p.solve(mid / focal, preferred, mid)
+        if trial.feasible {
+            begin = mid
+            best = trial
+        } else { end = mid }
+    }
+    best
+}

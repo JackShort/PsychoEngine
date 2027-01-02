@@ -1,0 +1,348 @@
+/// The people of a game: what an NPC sees and hears, how it decides what to do, and crowds that walk, fly or swim
+/// together. The script moves the NPCs. It reads in `f.npc` what each of them notices and the mode that it is in.
+///
+/// ```
+/// senses("guard", range: 18.0, fov: 110.0, eye: [0.0, 1.6, 0.0], hearing: 14.0)
+/// fact("last-seen", "position", ticks: 600.0)
+/// behavior("sentry", [
+///     mode("patrol", data: fields().number("speed", 1.5)).to("chase", [sees()], why: "spotted").to("search", [hears(what: "step")])
+///     mode("chase", data: fields().number("speed", 4.0), at_least: 30.0).to("search", [sees().not()])
+///     mode("search", data: fields().number("speed", 2.0)).after(180.0, "patrol")
+/// ])
+/// place("watchman", steered(capsule(0.3, 1.8)), [0.0, 0.9, 0.0], with: [driver(), thinks("sentry", senses: "guard", targets: ["player"])])
+/// ```
+namespace scene_recipe
+
+// What NPCs notice.
+
+pub struct SensesMore {
+    /// How far it sees in metres, and its whole angle of view in degrees. 0 is blind. Else 20 and 120.
+    range: f64 = UNSET
+    fov: f64 = UNSET
+    /// Where its eyes are, counted from the actor, and which way they look. Else from its middle along -Z.
+    eye: [f64; 3] = UNSET3
+    forward: [f64; 3] = UNSET3
+    /// How much light something needs to be seen.
+    min_light: f64 = UNSET
+    /// Within so many metres it notices others without seeing them.
+    proximity: f64 = UNSET
+    /// How far it hears in metres, and the quietest sound. Else 20 and 0.001.
+    hearing: f64 = UNSET
+    threshold: f64 = UNSET
+    /// How much of a sound is left behind a wall, 0 to 1.
+    obstruction: f64 = UNSET
+    /// The sounds that it listens for. Without them, all.
+    sounds: Vec<str> = []
+    /// Sees and hears through things, or through hills.
+    through_walls: bool = false
+    through_ground: bool = false
+    layer: f64 = UNSET
+    mask: f64 = UNSET
+    /// It looks and it decides once in so many ticks.
+    sense_every: f64 = UNSET
+    decide_every: f64 = UNSET
+    /// Not all of them in the same tick.
+    stagger: bool = false
+    /// The most things that it notices at once of each kind, up to 32.
+    most: f64 = UNSET
+    /// What it looks for, if the NPC itself does not say.
+    targets: Vec<str> = []
+}
+
+/// A way to see and hear that NPCs share, by its name.
+pub fn senses(name: str, o: SensesMore = SensesMore {}, @caller site: std.Site) needs { Scene } {
+    let row = Row.new()
+    row.number("range", o.range); row.number("fov", o.fov); row.numbers("eye", o.eye); row.numbers("forward", o.forward)
+    row.number("minExposure", o.min_light); row.number("proximity", o.proximity); row.number("hearing", o.hearing)
+    row.number("threshold", o.threshold); row.number("obstruction", o.obstruction)
+    if o.sounds.len() != 0u64 { row.put("categories", texts(o.sounds)) }
+    if o.through_walls { row.flag("occlusion", false) }
+    if o.through_ground { row.flag("terrain", false) }
+    row.count("layer", o.layer); row.count("mask", o.mask); row.count("senseEvery", o.sense_every); row.count("decideEvery", o.decide_every)
+    if o.stagger { row.flag("stagger", true) }
+    row.count("maxSignals", o.most)
+    if o.targets.len() != 0u64 { row.put("targets", texts(o.targets)) }
+    npc_setting("profiles", name, row.value(), line_of("$site"))
+}
+
+priv fn npc_setting(part: str, name: str, value: std.json.Value, line: Option<u32>) needs { Scene } {
+    let way = if name.is_empty() { [part.clone()].to_vec() } else { [part.clone(), name.clone()].to_vec() }
+    Scene.open { (mut b: Book) -> () => b.gather("play.npc", way, value, line) }
+}
+
+pub struct NpcMore {
+    /// The things that it looks for.
+    targets: Vec<str> = []
+    team: str = ""
+    /// The [[behavior]] that it follows. Without one the script decides.
+    behavior: str = ""
+    /// In which tick of its `sense_every` and `decide_every` its turn is.
+    phase: f64 = UNSET
+    /// Other fields, such as `stateTree`.
+    more: Data = NO_DATA
+}
+
+/// Makes a thing with a [[driver]] or a body an NPC with these [[senses]].
+pub fn npc(id: str, senses: str, o: NpcMore = NpcMore {}, @caller site: std.Site) needs { Scene } {
+    let row = Row.new()
+    row.text("profile", senses); row.npc_parts(o.targets, o.team, o.behavior, o.phase); row.also(o.more)
+    npc_setting("agents", id, row.value(), line_of("$site"))
+}
+
+priv fn Row.npc_parts(mut r: Row, targets: [str], team: str, behavior: str, phase: f64) {
+    if targets.len() != 0u64 { r.put("targets", texts(targets)) }
+    r.text("team", team); r.text("policy", behavior); r.count("phase", phase)
+}
+
+pub struct ThinksMore {
+    /// Its [[senses]]. Without them those with the name `default`.
+    senses: str = ""
+    targets: Vec<str> = []
+    team: str = ""
+    /// The mode it begins in, if not the first one.
+    first: str = ""
+    phase: f64 = UNSET
+    /// Does nothing until the script wakes it.
+    asleep: bool = false
+}
+
+/// The same as a part of the thing, for functions that place many of them: it follows this [[behavior]].
+pub fn thinks(behavior: str, o: ThinksMore = ThinksMore {}) -> Part {
+    let row = Row.new()
+    row.text("profile", o.senses); row.npc_parts(o.targets, o.team, behavior, o.phase); row.text("entry", o.first)
+    if o.asleep { row.flag("enabled", false) }
+    Part { name: "Policy", row }
+}
+
+@derive(Copy)
+pub struct TargetMore {
+    /// The point of the thing that NPCs look at, such as the head.
+    at: [f64; 3] = UNSET3
+    /// How well it can be seen, from 0 to 1 and more.
+    exposure: f64 = UNSET
+}
+
+/// Something that all NPCs look for that have no targets of their own.
+pub fn npc_target(id: str, o: TargetMore = TargetMore {}, @caller site: std.Site) needs { Scene } {
+    let row = Row.new()
+    row.numbers("offset", o.at); row.number("exposure", o.exposure)
+    npc_setting("targets", id, row.value(), line_of("$site"))
+}
+
+pub struct NpcLightMore {
+    /// Where it is, or the thing that carries it and where on that thing.
+    at: [f64; 3] = UNSET3
+    on: str = ""
+    strength: f64 = UNSET
+    /// Shines through things.
+    through_walls: bool = false
+    mask: f64 = UNSET
+}
+
+/// A light by which NPCs see, with its reach in metres. They do not notice the lamps of the picture.
+pub fn npc_light(name: str, radius: f64, o: NpcLightMore = NpcLightMore {}, @caller site: std.Site) needs { Scene } {
+    let row = Row.new()
+    row.text("source", o.on); row.numbers(if o.on.is_empty() { "origin" } else { "offset" }, o.at)
+    row.number("radius", radius); row.number("intensity", o.strength)
+    if o.through_walls { row.flag("shadows", false) }
+    row.count("mask", o.mask)
+    npc_setting("lights", name, row.value(), line_of("$site"))
+}
+
+@derive(Copy)
+pub struct NpcsMore {
+    /// The light that is everywhere. Else 1, so that all is bright.
+    ambient: f64 = UNSET
+    /// The way to the sun, its strength, and how far away something still throws a shadow.
+    sun: [f64; 3] = UNSET3
+    sun_strength: f64 = UNSET
+    sun_distance: f64 = UNSET
+    /// How many decisions of each one are kept to look at, up to 16.
+    trace: f64 = UNSET
+}
+
+/// What holds for all NPCs of the game.
+pub fn npcs(o: NpcsMore, @caller site: std.Site) needs { Scene } {
+    let (line, row, sun) = (line_of("$site"), Row.new(), Row.new())
+    sun.numbers("direction", o.sun); sun.number("intensity", o.sun_strength); sun.number("distance", o.sun_distance)
+    row.number("ambient", o.ambient); row.count("traceDepth", o.trace)
+    if sun.keys.len() != 0u64 { row.put("sun", sun.value()) }
+    for i in 0u64..row.keys.len() { npc_setting(row.keys[i], "", row.values[i], line) }
+}
+
+pub struct FactMore {
+    /// Forgotten after so many ticks. There are 60 in a second.
+    ticks: f64 = UNSET
+    /// Who may be told: `team` or `all`. Without it nobody.
+    share: str = ""
+}
+
+/// Something that NPCs remember once the script has told them: a `number`, `integer`, `boolean`, `string`, `position`
+/// or `entity`.
+pub fn fact(name: str, kind: str, o: FactMore = FactMore {}, @caller site: std.Site) needs { Scene } {
+    let row = Row.new()
+    row.text("type", kind); row.count("ttl", o.ticks); row.text("share", o.share)
+    npc_setting("facts", name, row.value(), line_of("$site"))
+}
+
+pub struct SpotMore {
+    at: [f64; 3] = UNSET3
+    /// Which way somebody looks who is there.
+    facing: [f64; 3] = UNSET3
+    /// How many have room, and for how many ticks one may stay.
+    room: f64 = UNSET
+    ticks: f64 = UNSET
+    /// Moves onto the next place where the [[walker]] with this name can stand, at most so many metres away.
+    on_ground: bool = false
+    walker: str = ""
+    within: f64 = UNSET
+    /// Another name than that of its thing.
+    name: str = ""
+    closed: bool = false
+}
+
+/// A place that an NPC can take for itself, such as `cover` or a seat in a car. It moves with its thing.
+pub fn spot(tags: Vec<str>, o: SpotMore = SpotMore {}) -> Part {
+    let row = Row.new()
+    row.text("id", o.name); row.numbers("offset", o.at); row.numbers("facing", o.facing)
+    if tags.len() != 0u64 { row.put("tags", texts(tags)) }
+    row.count("capacity", o.room); row.count("leaseTicks", o.ticks)
+    if o.on_ground { row.flag("snapToNav", true) }
+    row.text("navProfile", o.walker); row.number("snapRadius", o.within)
+    if o.closed { row.flag("enabled", false) }
+    Part { name: "Spot", row }
+}
+
+// Crowds.
+
+pub struct CrowdMore {
+    /// Metres in a second, how fast they change it, radians in a second that they turn, and how close is there.
+    speed: f64 = UNSET
+    acceleration: f64 = UNSET
+    turn: f64 = UNSET
+    arrival: f64 = UNSET
+    /// How much they keep apart, stay together, go the same way and give way to each other, 0 to 10.
+    separation: f64 = UNSET
+    cohesion: f64 = UNSET
+    alignment: f64 = UNSET
+    avoidance: f64 = UNSET
+    /// Metres of air between two, how far they look around, and how many seconds ahead.
+    clearance: f64 = UNSET
+    look: f64 = UNSET
+    ahead: f64 = UNSET
+    /// Birds or fish: they move up and down too, between these two heights, and the current carries them.
+    flies: bool = false
+    heights: [f64; 2] = UNSET2
+    current: [f64; 3] = UNSET3
+    seed: f64 = UNSET
+    /// Each one looks anew in every so many ticks, 1 to 16.
+    stride: f64 = UNSET
+    /// Other fields: `profile`, `style`, `tint` and `scale`.
+    more: Data = NO_DATA
+}
+
+/// How a group of a crowd moves, by its number from 1. Its people are things with the part [[member]]. A group without
+/// this walks as is usual.
+pub fn crowd(number: f64, o: CrowdMore = CrowdMore {}, @caller site: std.Site) needs { Scene } {
+    let row = Row.new()
+    row.count("group", number)
+    if o.flies { row.flag("volume", true) }
+    row.numbers("limits", filled([o.speed, o.acceleration, o.turn, o.arrival], [1.6, 5.0, 6.0, 0.08]))
+    row.numbers("bounds", o.heights)
+    row.numbers("weights", filled([o.separation, o.cohesion, o.alignment, o.avoidance], [0.38, 0.0, 0.0, 0.84]))
+    row.numbers("radii", filled([o.clearance, o.look, o.ahead, UNSET], [0.12, 2.6, 1.05, 1.2]))
+    row.numbers("current", o.current); row.count("seed", o.seed); row.count("stride", o.stride); row.also(o.more)
+    Scene.open { (mut b: Book) -> () => b.gather_item("pluginConfigs.crowds", "groups", row.value(), line_of("$site")) }
+}
+
+/// What was not given is as usual. Nothing if nothing was given.
+priv fn filled(given: [f64; 4], usual: [f64; 4]) -> Vec<f64> {
+    let any = false
+    for v in given { if !std.f64.is_nan(v) { any = true } }
+    if !any { return [] }
+    [if std.f64.is_nan(given[i]) { usual[i] } else { given[i] } for i in 0u64..4u64]
+}
+
+pub struct MemberMore {
+    /// Its place in the formation, and what it is there, as numbers of your own.
+    slot: f64 = UNSET
+    role: f64 = UNSET
+    /// A mask of bits that seats and gates ask for.
+    tags: f64 = UNSET
+    /// Who has less gives way, 0.05 to 20.
+    priority: f64 = UNSET
+    /// Who moves it: the crowd, the `script`, or nobody and it is only `watched`.
+    by: str = ""
+    /// Its radius and half its height, if it has no body.
+    size: [f64; 2] = UNSET2
+}
+
+/// One of a crowd, with a number from 1 that no other has, and the number of its [[crowd]] or 0. The thing needs a loose
+/// or steered body, a ball or a capsule.
+pub fn member(number: f64, crowd: f64, o: MemberMore = MemberMore {}) -> Part {
+    let row = Row.new()
+    row.count("id", number); row.count("group", crowd); row.count("slot", o.slot); row.count("role", o.role); row.count("tags", o.tags)
+    row.number("priority", o.priority); row.numbers("footprint", o.size)
+    if o.by == "script" { row.count("owner", 1.0) } else if o.by == "watched" { row.count("owner", 2.0) } else { row.text("owner", o.by) }
+    plugin_part("crowds.Member", row)
+}
+
+/// Members walk around this thing, with so many metres of room and that much care, 0 to 5.
+pub fn avoided(margin: f64, weight: f64) -> Part {
+    let row = Row.new()
+    row.number("margin", margin); row.number("weight", weight)
+    plugin_part("crowds.Obstacle", row)
+}
+
+pub struct WalkersMore {
+    /// How many walk side by side, and how far apart they are to the side and along the way.
+    columns: f64 = UNSET
+    spacing: [f64; 2] = UNSET2
+    direction: [f64; 3] = UNSET3
+    /// The slowest and the fastest, in metres in a second.
+    speed: [f64; 2] = UNSET2
+    acceleration: f64 = UNSET
+    radius: f64 = UNSET
+    seed: f64 = UNSET
+    stride: f64 = UNSET
+}
+
+/// Passers-by without a body, by the number of their lane: how many, where the first ones start, and how many metres
+/// they walk. The script reads where they are. The players do not draw them yet.
+pub fn walkers(lane: f64, count: f64, start: [f64; 3], distance: f64, o: WalkersMore = WalkersMore {}, @caller site: std.Site) needs { Scene } {
+    let row = Row.new()
+    row.count("stream", lane); row.count("count", count); row.numbers("origin", start); row.number("distance", distance)
+    row.count("columns", o.columns); row.numbers("spacing", o.spacing); row.numbers("direction", o.direction); row.numbers("speed", o.speed)
+    row.number("acceleration", o.acceleration); row.number("radius", o.radius); row.count("seed", o.seed); row.count("stride", o.stride)
+    Scene.open { (mut b: Book) -> () => b.gather_item("pluginConfigs.crowds", "streams", row.value(), line_of("$site")) }
+}
+
+pub struct CrowdsMore {
+    seed: f64 = UNSET
+    /// Goes straight on through walls, or through water. `wade` is how deep they still walk.
+    ignores_ways: bool = false
+    ignores_water: bool = false
+    wade: f64 = UNSET
+    /// How much a current pushes them, 0 to 4.
+    current: f64 = UNSET
+    /// Steps of the search for shared routes in a tick.
+    searches: f64 = UNSET
+    /// Two that meet both step aside.
+    reciprocal: bool = false
+    /// Other limits and details by their fields: `lod`, `budgets`, `audience`, `zoneGraph`.
+    more: Data = NO_DATA
+}
+
+/// What holds for all crowds of the game.
+pub fn crowds(o: CrowdsMore, @caller site: std.Site) needs { Scene } {
+    let (line, row, avoid, flow) = (line_of("$site"), Row.new(), Row.new(), Row.new())
+    if o.ignores_ways { avoid.flag("navCoupling", false) }
+    if o.ignores_water { avoid.flag("waterCoupling", false) }
+    avoid.number("wadeDepth", o.wade); avoid.number("waterCurrentWeight", o.current); flow.count("expansionsPerTick", o.searches)
+    row.count("seed", o.seed)
+    if avoid.keys.len() != 0u64 { row.put("avoidance", avoid.value()) }
+    if flow.keys.len() != 0u64 { row.put("flowField", flow.value()) }
+    if o.reciprocal { row.flag("orca", true) }
+    row.also(o.more)
+    Scene.open { (mut b: Book) -> () => for i in 0u64..row.keys.len() { b.gather("pluginConfigs.crowds", [row.keys[i].clone()], row.values[i], line) } }
+}

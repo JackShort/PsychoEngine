@@ -20,7 +20,7 @@ pub fn modeler_command_defs() -> Vec<pe_plugin.CommandDef> {
             grant: .Some(.Stage)
             effect: .Edit
             signature: "base id source? path? params?:object only?:array restore?:any update?:any views?:array poses?:array look? pass? passes?:any trace?:object background?:boolean reference?:object place?:object variants?:any morphs?:any quality? strict?:boolean author? license? distribute?:boolean"
-            result: "id revision digest size:array triangles:integer partCount:integer report:object texture?:object changes:object placed:object variants?:array prefabs?:array morphs?:array previews:array thumbnails:array passes?:object game?:object traced?:object job? ms:object"
+            result: "id revision digest size:array triangles:integer partCount:integer report:object texture?:object changes:object placed:object variants?:array morphs?:array previews:array thumbnails:array passes?:object game?:object traced?:object job? ms:object"
             summary: "Make a 3D model from a recipe: named parts, real joints and materials. Returns preview pictures, checks and what changed by part. Builds again under the same ID as an ordinary revision. Omit source to rebuild the stored recipe with new params. With variants it makes several models from one recipe, for geometry.pcg to lay out. With morphs it gives a sculpt sliders. Read guide model first."
         }
         pe_plugin.CommandDef {
@@ -105,6 +105,24 @@ pub fn modeler_command_defs() -> Vec<pe_plugin.CommandDef> {
             summary: "Give a stored mesh with bones a slider that puts the skin of a bent joint right, such as an elbow or a knee: name the joint and a sculpt of the bent limb for a few angles. Works with the mesh's own skin weights, and keeps its other sliders, levels and textures. Tells how far the skin is from each sculpt without and with the slider, what the fold hides, and how full the slider is at each bend. The engine fills it from the joint by itself. Recipe models take joint sliders in model.build."
         }
         pe_plugin.CommandDef {
+            name: "scene.build"
+            domain: "scene"
+            grant: .Some(.Stage)
+            effect: .Edit
+            signature: "base source? path? files?:object edits?:object reset?:any"
+            result: "recipe things:integer added?:array changed?:array removed?:array settings?:array edits:integer both?:array dropped?:array own?:integer logs?:array"
+            summary: "Make the game from its program: Venom code that places things and says the weather, ground, water, levels, controls, sounds, effects, materials and every other setting. It is kept in the project as recipes/<scene>.scene.venom, with more files beside it as recipes/<name>.venom. What was changed by hand stays changed, and is listed in recipes/<scene>.edits.json. The engine also builds when the recipe or that list is saved. Omit source and path to build the stored recipe again. See guide scene recipe."
+        }
+        pe_plugin.CommandDef {
+            name: "scene.recipe"
+            domain: "scene"
+            grant: .Some(.Read)
+            effect: .Read
+            signature: "revision?"
+            result: "recipe:any source? files?:object built?:boolean things?:integer edits?:object own?:array fix?"
+            summary: "Read the recipe of the start scene: its source, whether the scene was built from this source, every value that was changed by hand since, and the things that are not from the recipe."
+        }
+        pe_plugin.CommandDef {
             name: "scene.lint"
             domain: "scene"
             grant: .Some(.Read)
@@ -154,7 +172,7 @@ priv fn mod_say(props: std.json.Value, key: str, text: str) -> std.json.Value {
 
 /// Enriches modeler command `inputSchema` matching `origin/main:plugins/modeler/src/guide.rs::schema`.
 pub fn modeler_enrich_input_schema(op: str, schema: std.json.Value) -> std.json.Value {
-    if !(op.starts_with("model.") || op == "scene.lint") { return schema.clone() }
+    if !(op.starts_with("model.") || op == "scene.lint" || op == "scene.build") { return schema.clone() }
     let props = match schema.get_view("properties") {
         .Some(pv) if pv.is_object() => pv.to_owned()
         _ => std.json.object().finish()
@@ -166,6 +184,14 @@ pub fn modeler_enrich_input_schema(op: str, schema: std.json.Value) -> std.json.
                 props = mod_json_obj_set(props, keys[i], values[i])
             }
         }
+        return mod_json_obj_set(schema, "properties", props)
+    }
+    if op == "scene.build" {
+        props = mod_say(props, "source", "The recipe. Omit source and path to build the stored one again.")
+        props = mod_say(props, "path", "A recipe file inside the project, instead of source.")
+        props = mod_say(props, "files", "More files of the program to save with it, such as {\"recipes/sounds.venom\":\"…\"}, or null for one to delete. All files are one program.")
+        props = mod_say(props, "edits", "The list of changes by hand to build with, as in recipes/<scene>.edits.json, instead of the one that the project has.")
+        props = mod_say(props, "reset", "Things and settings whose changes by hand to forget, such as [\"lamp\",\"environment\"], or true for all of them.")
         return mod_json_obj_set(schema, "properties", props)
     }
     if props.get_view("look") is .Some(_) {
@@ -180,7 +206,7 @@ pub fn modeler_enrich_input_schema(op: str, schema: std.json.Value) -> std.json.
         props = mod_say(props, "source", "The recipe. Omit source and path to rebuild the stored one.")
         props = mod_say(props, "path", "A recipe file inside the project, instead of source.")
         props = mod_say(props, "only", "Draw just these parts and save nothing.")
-        props = mod_say(props, "variants", "How many more models to make from the recipe, with other values for the params that have vary. Or {count, seed, prefabs, body}, or true for the stored ones again.")
+        props = mod_say(props, "variants", "How many more models to make from the recipe, with other values for the params that have vary. Or {count, seed}, or true for the stored ones again.")
         props = mod_say(props, "morphs", "Sliders: a name for each, and the params that it changes, as {heavy:{bulk:1.12}}. For a joint that bends, its bone and the param that bends the shape, as {kneeFlex:{joint:\"shin\",bend:\"bend\",angles:[60,100,130]}}. Kept until the next morphs. false removes them. Guide \"model morphs\".")
         props = mod_say(props, "strict", "Refuse to save a model whose checks found a problem.")
     } else if op == "model.bake" {
@@ -275,6 +301,8 @@ fn model_command(
         }
         return mesh_cmd(mut ctx, args_json)?
     }
+    if cmd == "scene.build" { return scene_build_cmd(mut cache, mut ctx, args_json)? }
+    if cmd == "scene.recipe" { return scene_recipe_cmd(mut ctx, args_json)? }
     if cmd == "scene.lint" { return scene_lint_cmd(mut ctx, args_json)? }
     fail pe_plugin.PluginError.UnknownMethod { plugin: MODELER_PLUGIN_ID, method: cmd.clone() }
 }

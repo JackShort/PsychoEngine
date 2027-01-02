@@ -1,7 +1,7 @@
 # Task: Fix Floating Prop and Overlapping Walls
 
-The starter scene contains spatial layout bugs:
-- One prop is floating above the floor.
-- Two static walls intersect each other.
+The starter scene has two mistakes in its layout:
+- One prop floats above the floor.
+- Two walls stand in each other.
 
-Use `scene.audit` to diagnose every floating body and collider overlap, then fix the entity transforms with `scene.patch` while keeping all four solid entities (`floor`, `crate`, `wall_a`, `wall_b`) enabled and present so `scene.audit` reports `ok: true` with `0` floating bodies and `0` overlaps.
+Read the code of the scene with `scene.recipe` and look at the scene with `scene.audit`. Then correct the places in the code and build it again with `scene.build`. Keep all four solid things (`floor`, `crate`, `wall_a`, `wall_b`) with their sizes. At the end nothing floats and nothing overlaps.

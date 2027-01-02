@@ -44,7 +44,7 @@ function workspace(){
   delete env.ENGINE_SOCKET
   let session
   function call(op,args){
-    const input=JSON.stringify({session,...args})
+    const input=JSON.stringify({session,byHand:true,...args})
     try{
       return JSON.parse(execFileSync(engineFile(root),[op,'-'],{cwd:root,input,env,encoding:'utf8'}))
     }catch(e){throw Error(op+': '+(e.stdout||e.message))}

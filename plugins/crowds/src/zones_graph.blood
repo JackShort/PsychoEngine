@@ -463,12 +463,14 @@ priv fn z_bool(v: std.json.Value, key: str, def: bool) -> bool fails { CrowdsErr
 /// `{ "lane": 1, "mode": "catmullRom"|"hermite", "closed": false, "tension": 0.5,
 ///    "nextLane": 0, "substeps": 32, "knots": [{ "pos":[x,y,z], "tangent":[tx,ty,tz], "width":2.0, "speed":1.6 }, ...] }`
 pub fn ZoneGraph.add_lane_json(mut g: ZoneGraph, args: std.json.Value) -> Ack fails { CrowdsError } {
+    reject_unknown_keys(args, ["lane", "mode", "closed", "tension", "nextLane", "substeps", "width", "speed", "knots"], "a lane of zoneGraph")?
     let id = z_u32(args, "lane", 1u32)?
     let mode_str = match jget(args, "mode") {
-        .Some(v) => match j_as_str(v) { .Some(s) => s, .None => "catmullRom" }
+        .Some(v) => match j_as_str(v) { .Some(s) => s, .None => "" }
         .None => "catmullRom"
     }
     let mode = if mode_str == "hermite" { ZONE_SPLINE_HERMITE } else { ZONE_SPLINE_CATMULL_ROM }
+    if mode_str != "hermite" && mode_str != "catmullRom" { fail crowds_err("the mode of lane $id of zoneGraph must be catmullRom or hermite") }
     let closed = z_bool(args, "closed", false)?
     let tension = z_f32(args, "tension", 0.5f32)?
     let next_lane = z_u32(args, "nextLane", 0u32)?
@@ -493,6 +495,7 @@ pub fn ZoneGraph.add_lane_json(mut g: ZoneGraph, args: std.json.Value) -> Ack fa
                         knots.push(SplineKnot.new(p, ZERO, def_w, def_spd))
                     }
                     .Object { .. } => {
+                        reject_unknown_keys(item, ["pos", "tangent", "width", "speed"], "a knot of zoneGraph")?
                         let p = z_vec3(item, "pos", ZERO)?
                         let t = z_vec3(item, "tangent", ZERO)?
                         let w = z_f32(item, "width", def_w)?
@@ -510,6 +513,8 @@ pub fn ZoneGraph.add_lane_json(mut g: ZoneGraph, args: std.json.Value) -> Ack fa
 
 /// Authors a multi-lane corridor from JSON.
 pub fn ZoneGraph.add_corridor_json(mut g: ZoneGraph, args: std.json.Value) -> Ack fails { CrowdsError } {
+    let allowed = ["corridor", "lane", "subLanes", "laneWidth", "bidirectional", "laneChangeRate", "densityCap", "flags"]
+    reject_unknown_keys(args, allowed, "a corridor of zoneGraph")?
     let corr = ZoneCorridor {
         id: z_u32(args, "corridor", 1u32)?
         lane_id: z_u32(args, "lane", 1u32)?
@@ -525,6 +530,7 @@ pub fn ZoneGraph.add_corridor_json(mut g: ZoneGraph, args: std.json.Value) -> Ac
 
 /// Authors an intersection / merge reservation zone from JSON.
 pub fn ZoneGraph.add_merge_json(mut g: ZoneGraph, args: std.json.Value) -> Ack fails { CrowdsError } {
+    reject_unknown_keys(args, ["merge", "center", "radius", "capacity", "quantum", "branches"], "a merge of zoneGraph")?
     let id = z_u32(args, "merge", 1u32)?
     let center = z_vec3(args, "center", ZERO)?
     let radius = z_f32(args, "radius", 2.0f32)?
@@ -536,6 +542,8 @@ pub fn ZoneGraph.add_merge_json(mut g: ZoneGraph, args: std.json.Value) -> Ack f
         .List { items } => {
             for i in 0u64..items.len() {
                 let it = items[i]
+                let allowed = ["lane", "triggerS", "stopS", "exitS", "priority", "nextLane", "nextEntryS", "open"]
+                reject_unknown_keys(it, allowed, "a branch of zoneGraph")?
                 branches.push(MergeBranch {
                     lane_id: z_u32(it, "lane", 0u32)?
                     trigger_s: z_f32(it, "triggerS", 0.0f32)?
@@ -555,6 +563,7 @@ pub fn ZoneGraph.add_merge_json(mut g: ZoneGraph, args: std.json.Value) -> Ack f
 
 /// Builds a complete `ZoneGraph` from a JSON object `{ "lanes": [...], "corridors": [...], "merges": [...] }`.
 pub fn ZoneGraph.from_json(val: std.json.Value) -> ZoneGraph fails { CrowdsError } {
+    reject_unknown_keys(val, ["lanes", "corridors", "merges"], "zoneGraph")?
     let g = ZoneGraph.empty()
     if jget(val, "lanes") is .Some(.List { items }) {
         for i in 0u64..items.len() {

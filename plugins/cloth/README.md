@@ -6,9 +6,19 @@ Flags, sails, curtains and garments. Sheets and panels are simulated on the CPU 
 
 ## Use it
 
-- `cloth.configure` turns the plugin on for a project and `cloth.clear` removes it. `cloth.create` starts a panel from a preset, `cloth.edit` changes it and `cloth.compile` returns the component records to put on an entity.
+- The word `sheet` in the [code of the scene](../../docs/scene-recipes.md) puts a cloth into the scene and turns the plugin on. `cloth.create` starts a panel from a preset, `cloth.edit` changes it and `cloth.compile` returns the component records to put on an entity.
 - Every command is listed by `./pe api`. `sdk.types` lists the methods of the game script with their arguments.
 - In the game script, `f.plugin("cloth")` has the queries and commands. `query` answers at once with the state of the tick before. `call` takes a unique key first, and the answer is in `f.result(key)` on the next tick.
+
+```venom
+cloth(wind: [1.0, 0.0, 0.0], weather: 0.8)
+sheet("sail", [0.0, 6.0, 8.0], fabric(2.0, 3.0, kind: "sail", held: ["top", "bottom"], tears_at: 900.0), turn: 90.0)
+place("pole", model("pole"), [3.0, 0.0, 8.0], with: [hangs(fabric(1.4, 0.9, kind: "banner", held: ["left"]))])
+place("raft", model("raft"), [0.0, 0.0, 8.0], with: [loose(box([2.0, 0.4, 3.0]), 400.0), feels_cloth()])
+cloth_block("yard", [-1.0, 6.0, 8.0], [1.0, 6.0, 8.0], 0.1)
+```
+
+`sheet` and `cloth_block` move with a thing if they have `on:`. Every other field of a cloth goes after it, such as `fabric(2.0, 3.0).number("bend", 0.4)`, and the records of `cloth.compile` into `component("PluginData", r#"{"cloth.Surface":{…}}"#)`. `setting("pluginConfigs.cloth", "false")` turns the plugin off.
 
 ## Examples
 
@@ -74,11 +84,9 @@ Set `Surface.continuous` for a fast prop. A shared support plane moves the inter
 
 The first time a support appears there may be no earlier pose. Attach `SupportStart` to that support if it must cross fabric on that first tick. Supply the tick being integrated and the pre-integration transform in metres, in the same origin as the committed pose. The rotation uses XYZW order. For example, a projectile launched at 24 m/s crosses 40 cm on the first 60 Hz step.
 
-```json
-{
-  "SupportStart": {"tick":1, "translation":[0.125,2.63,-0.2], "rotation":[0,0,0,1]},
-  "ReactionBody": {"accept":true}
-}
+```venom
+place("bolt", model("bolt"), [0.125, 2.63, -0.2], with: [loose(ball(0.05), 1.0), feels_cloth()
+    component("PluginData", r#"{"cloth.SupportStart":{"tick":1,"translation":[0.125,2.63,-0.2],"rotation":[0,0,0,1]}}"#)])
 ```
 
 An expired sample has no effect. Tracked history wins on subsequent steps. A teleport clears the trajectory. Missing history initializes at the current transform to avoid an invented impact. On an authoritative sheet, `Surface.returnImpulse` scales the normal impulse returned to an authorized dynamic support. The host has already committed the rigid position for that step. A cosmetic panel or a support without permission cannot actuate the body.

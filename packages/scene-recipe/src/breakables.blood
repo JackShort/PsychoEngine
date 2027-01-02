@@ -1,0 +1,115 @@
+/// Buildings and other models that break: hits knock pieces out, what has no support falls, and heaps of rubble stay.
+/// `destruction.breakable` cuts the pieces of a model once, with `{"asset":"office","attach":false}`. It makes the asset
+/// `office.broken`.
+///
+/// ```
+/// place("tower", model("office"), [0.0, 0.0, -20.0], with: [solid(box([12.0, 30.0, 12.0])), breakable("office.broken", health: 4000.0)])
+/// breaking(loose_bodies: 300.0)
+/// ```
+/// The script hits it with `f.plugin("destruction")` and the command `strike`.
+namespace scene_recipe
+
+pub struct BreakableMore {
+    /// The damage that wears all of it out. Else 1000.
+    health: f64 = UNSET
+    /// How many times its usual load a join bears. Else 2.5, and lower ones fall sooner.
+    reserve: f64 = UNSET
+    /// The share of the health at which the rest comes down. Else 0.3, and 0 keeps what still has support.
+    collapse: f64 = UNSET
+    /// Things that hit it do no damage. Else `hit_from` is how many newton seconds they need, `hit_damage` the damage for
+    /// each one more, and `hit_radius` how far it goes in metres.
+    safe_from_hits: bool = false
+    hit_from: f64 = UNSET
+    hit_damage: f64 = UNSET
+    hit_radius: f64 = UNSET
+    /// Breaks without dust and shards.
+    clean: bool = false
+    /// What is left keeps the body of the thing.
+    keeps_body: bool = false
+    /// How much of the damage runs on to the next joins, 0 to 1.
+    spread: f64 = UNSET
+    /// How much stronger the joins inside of a cluster are, for pieces that were cut with `levels`.
+    clusters: f64 = UNSET
+    /// Pieces that come loose break once more, or are cut where they are hit ([[breaking]] with `cuts`).
+    shatters: bool = false
+    cuts: bool = false
+    /// Pieces that lie still become rubble after so many ticks.
+    removed: f64 = UNSET
+    /// Things with the same name hold each other up.
+    union: str = ""
+}
+
+/// A thing with a [[model]] breaks into the pieces of this asset.
+pub fn breakable(pieces: str, o: BreakableMore = BreakableMore {}) -> Part {
+    let row = Row.new()
+    row.text("model", pieces); row.number("health", o.health); row.number("reserve", o.reserve); row.number("collapse", o.collapse)
+    if o.safe_from_hits { row.flag("impactDamage", false) }
+    row.number("impactThreshold", o.hit_from); row.number("impactScale", o.hit_damage); row.number("impactRadius", o.hit_radius)
+    if o.clean { row.flag("debris", false) }
+    if o.keeps_body { row.flag("collision", false) }
+    row.number("propagation", o.spread); row.number("clusterStrength", o.clusters)
+    if o.shatters { row.flag("fractureOnRelease", true) }
+    if o.cuts { row.flag("runtimeSlice", true) }
+    row.count("removeAfterTicks", o.removed); row.text("clusterGroup", o.union)
+    plugin_part(BREAKS, row)
+}
+
+priv const BREAKS: str = "destruction.Breakable"
+
+pub struct BreakingMore {
+    /// The most pieces that move at once. Else 160.
+    loose_bodies: f64 = UNSET
+    /// The crumbs hit the ground and the things. `crumbs` is the most of these, up to 32768, which it is without it.
+    solid_crumbs: bool = false
+    crumbs: f64 = UNSET
+    /// The ground under the crumbs, and how much wind they get, 0 to 4.
+    floor: f64 = UNSET
+    wind: f64 = UNSET
+    /// The weather and the water do not move them.
+    no_weather: bool = false
+    no_water: bool = false
+    /// Weaker hits than this do nothing, in newton seconds.
+    least_hit: f64 = UNSET
+    /// Pieces can be cut anew where they are hit. How often one after the other, 1 to 8, and into how many, 2 to 8.
+    cuts: bool = false
+    cut_depth: f64 = UNSET
+    cut_pieces: f64 = UNSET
+    /// The most bursts of dust at once, and the most crumbs in them.
+    bursts: f64 = UNSET
+    burst_crumbs: f64 = UNSET
+}
+
+/// What holds for all things that break.
+pub fn breaking(o: BreakingMore, @caller site: std.Site) needs { Scene } {
+    let (line, row) = (line_of("$site"), Row.new())
+    row.count("looseBodies", o.loose_bodies); row.count("maxDebris", o.crumbs)
+    if o.solid_crumbs { row.flag("gpuDebris32k", true) }
+    row.number("defaultFloor", o.floor); row.number("defaultWind", o.wind)
+    if o.no_weather { row.flag("coupleAtmosphere", false) }
+    if o.no_water { row.flag("coupleOcean", false) }
+    row.number("minImpactFloor", o.least_hit)
+    if o.cuts { row.flag("runtimeSlice", true) }
+    row.count("runtimeSliceMaxDepth", o.cut_depth); row.count("runtimeSliceMaxPieces", o.cut_pieces); row.count("maxDebrisPackets", o.bursts); row.count("maxDebrisFragments", o.burst_crumbs)
+    for i in 0u64..row.keys.len() { Scene.open { (mut b: Book) -> () => b.gather("pluginConfigs.destruction", [row.keys[i].clone()], row.values[i], line) } }
+}
+
+/// A model that breaks is shown whole until the first piece comes off. Then it is shown as its pieces.
+fn Book.close_breakables(mut b: Book) {
+    for t in 0u64..b.things.len() {
+        let pieces = ""
+        for c in b.things[t].components {
+            if c.name == "PluginData" && Row.of(Row.of(c.value).value_of(BREAKS)).value_of("model").as_str() is .Some(asset) { pieces = asset.clone() }
+        }
+        if pieces.is_empty() { continue }
+        for k in 0u64..b.things[t].components.len() {
+            if b.things[t].components[k].name != "Visual" { continue }
+            let whole = Row.of(b.things[t].components[k].value)
+            if whole.value_of("kind").as_str() != .Some("model") || whole.has("form") || whole.has("parts") { continue }
+            let broken = Row.new()
+            broken.text("kind", "model"); broken.text("asset", pieces); broken.text("form", "broken")
+            for name in ["size", "material", "materials"] { if whole.has(name) { broken.put(name, whole.value_of(name)) } }
+            whole.text("form", "whole"); whole.list("parts", [Data { row: broken }])
+            b.things[t].components[k].value = whole.value()
+        }
+    }
+}

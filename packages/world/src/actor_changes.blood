@@ -189,6 +189,12 @@ priv fn TickWishes.add(mut w: TickWishes, actor: u64, move change: ActorChange) 
     w.changes.push(move change)
 }
 
+/// Puts what a sequence says over what the scripts asked for. Who is put somewhere goes nowhere else.
+fn TickWishes.lay(mut w: TickWishes, actor: u64, move change: ActorChange, moves: bool) {
+    w.add(actor, move change)
+    if moves && w.places.lookup(actor) is .Some(at) { w.changes[at].navigate_json = .None }
+}
+
 /// Asks for a change of the actor at this place of `sdk.actors`. More changes of it in the same tick
 /// are one, and the last value of a field counts.
 pub fn Arcade.wish_actor(mut a: Arcade, actor: u64, move change: ActorChange) -> Result<(), str> {
@@ -206,12 +212,14 @@ pub fn Arcade.wish_camera(mut a: Arcade, lens: Lens) -> Result<(), str> {
 
 /// The camera of the last tick becomes the previous one, and the one that was asked for the new one.
 fn Arcade.carry_out_camera(mut a: Arcade) {
-    a.previous_camera = a.camera
+    // While a sequence covers it, the picture before isn't that of the game's own camera.
+    let covered = a.runtime.sequences.uncovered
+    if !covered { a.previous_camera = a.camera }
     a.camera.cut = false
     if !a.runtime.frozen("camera") && a.wishes.camera is .Some(lens) {
         a.camera = lens
         let by = a.wishes.effect_motion
-        if lens.cut || by == [0.0f32; 3] { return }
+        if covered || lens.cut || by == [0.0f32; 3] { return }
         // A script may carry its own camera across a change of effect origin.
         // Only the old lens still belongs to the previous frame. A world-fixed
         // camera, or a camera with an explicit cut, needs no compensation.

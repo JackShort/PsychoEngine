@@ -1,0 +1,541 @@
+/// The pages about the words of game code, from the comments in `packages/scene-recipe/src`.
+/// `scripts/recipe_texts.py` writes this file. Change those, then run it.
+namespace pe_modeler
+
+priv const GUIDE_SCENE_PEOPLE: str = r###"# Scene code: people
+
+The people of a game: what an NPC sees and hears, how it decides what to do, and crowds that walk, fly or swim
+together. The script moves the NPCs. It reads in `f.npc` what each of them notices and the mode that it is in.
+
+```venom
+senses("guard", range: 18.0, fov: 110.0, eye: [0.0, 1.6, 0.0], hearing: 14.0)
+fact("last-seen", "position", ticks: 600.0)
+behavior("sentry", [
+    mode("patrol", data: fields().number("speed", 1.5)).to("chase", [sees()], why: "spotted").to("search", [hears(what: "step")])
+    mode("chase", data: fields().number("speed", 4.0), at_least: 30.0).to("search", [sees().not()])
+    mode("search", data: fields().number("speed", 2.0)).after(180.0, "patrol")
+])
+place("watchman", steered(capsule(0.3, 1.8)), [0.0, 0.9, 0.0], with: [driver(), thinks("sentry", senses: "guard", targets: ["player"])])
+```
+
+## What NPCs notice
+
+`senses(name: str, …)`  
+A way to see and hear that NPCs share, by its name.
+
+```text
+// How far it sees in metres, and its whole angle of view in degrees. 0 is blind. Else 20 and 120.
+range: f64
+fov: f64
+// Where its eyes are, counted from the actor, and which way they look. Else from its middle along -Z.
+eye: [f64; 3]
+forward: [f64; 3]
+// How much light something needs to be seen.
+min_light: f64
+// Within so many metres it notices others without seeing them.
+proximity: f64
+// How far it hears in metres, and the quietest sound. Else 20 and 0.001.
+hearing: f64
+threshold: f64
+// How much of a sound is left behind a wall, 0 to 1.
+obstruction: f64
+// The sounds that it listens for. Without them, all.
+sounds: Vec<str>
+// Sees and hears through things, or through hills.
+through_walls: bool
+through_ground: bool
+layer: f64
+mask: f64
+// It looks and it decides once in so many ticks.
+sense_every: f64
+decide_every: f64
+// Not all of them in the same tick.
+stagger: bool
+// The most things that it notices at once of each kind, up to 32.
+most: f64
+// What it looks for, if the NPC itself does not say.
+targets: Vec<str>
+```
+
+`npc(id: str, senses: str, …)`  
+Makes a thing with a `driver` or a body an NPC with these `senses`.
+
+```text
+// The things that it looks for.
+targets: Vec<str>
+team: str
+// The `behavior` that it follows. Without one the script decides.
+behavior: str
+// In which tick of its `sense_every` and `decide_every` its turn is.
+phase: f64
+// Other fields, such as `stateTree`.
+more: Data
+```
+
+`thinks(behavior: str, …) -> Part`  
+The same as a part of the thing, for functions that place many of them: it follows this `behavior`.
+
+```text
+// Its `senses`. Without them those with the name `default`.
+senses: str
+targets: Vec<str>
+team: str
+// The mode it begins in, if not the first one.
+first: str
+phase: f64
+// Does nothing until the script wakes it.
+asleep: bool
+```
+
+`npc_target(id: str, …)`  
+Something that all NPCs look for that have no targets of their own.
+
+```text
+// The point of the thing that NPCs look at, such as the head.
+at: [f64; 3]
+// How well it can be seen, from 0 to 1 and more.
+exposure: f64
+```
+
+`npc_light(name: str, radius: f64, …)`  
+A light by which NPCs see, with its reach in metres. They do not notice the lamps of the picture.
+
+```text
+// Where it is, or the thing that carries it and where on that thing.
+at: [f64; 3]
+on: str
+strength: f64
+// Shines through things.
+through_walls: bool
+mask: f64
+```
+
+`npcs(…)`  
+What holds for all NPCs of the game.
+
+```text
+// The light that is everywhere. Else 1, so that all is bright.
+ambient: f64
+// The way to the sun, its strength, and how far away something still throws a shadow.
+sun: [f64; 3]
+sun_strength: f64
+sun_distance: f64
+// How many decisions of each one are kept to look at, up to 16.
+trace: f64
+```
+
+`fact(name: str, kind: str, …)`  
+Something that NPCs remember once the script has told them: a `number`, `integer`, `boolean`, `string`, `position` or `entity`.
+
+```text
+// Forgotten after so many ticks. There are 60 in a second.
+ticks: f64
+// Who may be told: `team` or `all`. Without it nobody.
+share: str
+```
+
+`spot(tags: Vec<str>, …) -> Part`  
+A place that an NPC can take for itself, such as `cover` or a seat in a car. It moves with its thing.
+
+```text
+at: [f64; 3]
+// Which way somebody looks who is there.
+facing: [f64; 3]
+// How many have room, and for how many ticks one may stay.
+room: f64
+ticks: f64
+// Moves onto the next place where the `walker` with this name can stand, at most so many metres away.
+on_ground: bool
+walker: str
+within: f64
+// Another name than that of its thing.
+name: str
+closed: bool
+```
+
+## Crowds
+
+`crowd(number: f64, …)`  
+How a group of a crowd moves, by its number from 1. Its people are things with the part `member`. A group without this walks as is usual.
+
+```text
+// Metres in a second, how fast they change it, radians in a second that they turn, and how close is there.
+speed: f64
+acceleration: f64
+turn: f64
+arrival: f64
+// How much they keep apart, stay together, go the same way and give way to each other, 0 to 10.
+separation: f64
+cohesion: f64
+alignment: f64
+avoidance: f64
+// Metres of air between two, how far they look around, and how many seconds ahead.
+clearance: f64
+look: f64
+ahead: f64
+// Birds or fish: they move up and down too, between these two heights, and the current carries them.
+flies: bool
+heights: [f64; 2]
+current: [f64; 3]
+seed: f64
+// Each one looks anew in every so many ticks, 1 to 16.
+stride: f64
+// Other fields: `profile`, `style`, `tint` and `scale`.
+more: Data
+```
+
+`member(number: f64, crowd: f64, …) -> Part`  
+One of a crowd, with a number from 1 that no other has, and the number of its `crowd` or 0. The thing needs a loose or steered body, a ball or a capsule.
+
+```text
+// Its place in the formation, and what it is there, as numbers of your own.
+slot: f64
+role: f64
+// A mask of bits that seats and gates ask for.
+tags: f64
+// Who has less gives way, 0.05 to 20.
+priority: f64
+// Who moves it: the crowd, the `script`, or nobody and it is only `watched`.
+by: str
+// Its radius and half its height, if it has no body.
+size: [f64; 2]
+```
+
+`avoided(margin: f64, weight: f64) -> Part`  
+Members walk around this thing, with so many metres of room and that much care, 0 to 5.
+
+`walkers(lane: f64, count: f64, start: [f64; 3], distance: f64, …)`  
+Passers-by without a body, by the number of their lane: how many, where the first ones start, and how many metres they walk. The script reads where they are. The players do not draw them yet.
+
+```text
+// How many walk side by side, and how far apart they are to the side and along the way.
+columns: f64
+spacing: [f64; 2]
+direction: [f64; 3]
+// The slowest and the fastest, in metres in a second.
+speed: [f64; 2]
+acceleration: f64
+radius: f64
+seed: f64
+stride: f64
+```
+
+`crowds(…)`  
+What holds for all crowds of the game.
+
+```text
+seed: f64
+// Goes straight on through walls, or through water. `wade` is how deep they still walk.
+ignores_ways: bool
+ignores_water: bool
+wade: f64
+// How much a current pushes them, 0 to 4.
+current: f64
+// Steps of the search for shared routes in a tick.
+searches: f64
+// Two that meet both step aside.
+reciprocal: bool
+// Other limits and details by their fields: `lod`, `budgets`, `audience`, `zoneGraph`.
+more: Data
+```"###
+
+priv const GUIDE_SCENE_BEHAVIORS: str = r###"# Scene code: behaviors
+
+How an NPC decides: its modes, such as `patrol` and `chase`, and when it goes from one to another. The engine picks
+the mode. The script reads it in `f.npc`, with the `data` of the mode, and does what belongs to it.
+
+```venom
+fact("health", "number")
+behavior("wolf", [
+    mode("prowl", data: fields().number("speed", 1.5)).to("hunt", [sees(), known("health").above(30.0)], why: "prey")
+    mode("hunt", data: fields().number("speed", 5.0), at_least: 30.0, cooldown: 60.0).to("sniff", [sees().not()])
+    mode("sniff").to("hunt", [hears(what: "step", within: 8.0)]).after(180.0, "prowl")
+    mode("flee", data: fields().number("speed", 6.0), at_least: 120.0).to("prowl", [sees().not()])
+    any_mode().to("flee", [known("health").below(20.0)], interrupts: true, priority: 5.0)
+])
+```
+
+`sees(…) -> Check`  
+It sees one of its targets.
+
+```text
+// This one thing. Without it any of its targets.
+who: str
+// At most so many metres away.
+within: f64
+```
+
+`is_near(…) -> Check`  
+One of its targets is within the `proximity` of its `senses`, seen or not.
+The options are those of `sees`.
+
+`hears(…) -> Check`  
+It hears something.
+
+```text
+// This kind of sound. Without it any.
+what: str
+within: f64
+```
+
+`has_spot(tag: str = "") -> Check`  
+It has taken a `spot`, with this tag if one is named.
+
+`waited(ticks: f64) -> Check`  
+It is in its mode for at least so many ticks.
+
+`knows(name: str) -> Check`  
+It remembers this `fact`, whatever its value is.
+
+`known(name: str, part: str = "") -> Reading`  
+The value of a `fact` to compare, or its `age` in ticks or its `confidence`, 0 to 1.
+
+`sensed(name: str, …) -> Reading`  
+What it notices as a number: `visibleCount`, `nearestVisibleDistance`, `maxVisibleExposure`, `proximityCount`, `nearestProximityDistance`, `heardCount`, `nearestHeardDistance`, `maxHeardIntensity`, `claimCount` or `ticksInMode`. For `Mode.scored` also `hasVisible`, `hasProximity`, `hasHeard` and `hasClaim`, which are 1 or 0.
+
+```text
+// Only this thing, this kind of sound or spots with this tag.
+who: str
+what: str
+tag: str
+```
+
+`Reading.above(r: Reading, n: f64) -> Check`
+
+`Reading.at_least(r: Reading, n: f64) -> Check`
+
+`Reading.below(r: Reading, n: f64) -> Check`
+
+`Reading.at_most(r: Reading, n: f64) -> Check`
+
+`Reading.equals(r: Reading, n: f64) -> Check`
+
+`Reading.says(r: Reading, text: str) -> Check`  
+A text or the name of a thing.
+
+`Reading.is_on(r: Reading) -> Check`
+
+`Reading.is_off(r: Reading) -> Check`
+
+`Check.not(c: Check) -> Check`  
+The opposite. A comparison of numbers has none: who sees nobody sees nobody further away either. Use `.below` for `.at_least` and `.above` for `.at_most`.
+
+`Check.named(c: Check, name: str) -> Check`  
+A name of your own for it in the trace of decisions.
+
+## Modes
+
+`mode(name: str, …) -> Mode`  
+A mode: its name, and what the script does in it as `data`.
+
+```text
+// What the script gets to do its work, such as a speed or the name of an animation.
+data: Data
+// Stays for so many ticks, unless a mode that interrupts is due. There are 60 in a second.
+at_least: f64
+// Does not come back for so many ticks after it ended.
+cooldown: f64
+// The higher one wins among modes that interrupt or have the same score.
+priority: f64
+// May end another mode before its `at_least`. `uninterrupted` is a mode that lets nobody do that.
+interrupts: bool
+uninterrupted: bool
+// How much it is wanted before its `Mode.scored` are added, and how much more while it is the current one.
+score: f64
+stay: f64
+```
+
+`any_mode() -> Mode`  
+Ways out of every mode: `any_mode().to("flee", [is_near(within: 2.0)])`.
+
+`Mode.to(m: Mode, other: str, when: [Check], …) -> Mode`  
+Goes to another mode when all of these are true. For "or" write another `.to`.
+
+```text
+// Shown as the `reason` of the change.
+why: str
+// Looked at before the ways with less. Else in the order that they are written.
+priority: f64
+// Does not wait for the `at_least` of this mode.
+interrupts: bool
+```
+
+`Mode.after(m: Mode, ticks: f64, other: str, …) -> Mode`  
+Goes to another mode once this one has lasted so many ticks. A mode has one such time.
+
+```text
+// Only if these are true by then.
+when: Vec<Check>
+why: str
+priority: f64
+```
+
+`Mode.scored(m: Mode, what: Reading, low: f64, high: f64, …) -> Mode`  
+Makes the mode more wanted: a reading from `low` to `high` adds 0 to `weight`, which is 1 if not given. When no way out is due, the mode with the highest sum is taken, so every mode needs a score then.
+
+```text
+// `linear`, `inverse` for more the less there is, `smooth`, `quadratic` or `step`.
+curve: str
+weight: f64
+// What counts if nobody knows the value.
+missing: f64
+name: str
+```
+
+`behavior(name: str, modes: [Mode], …)`  
+A plan of how NPCs decide, for `npc` and `thinks`. They begin in the first of the modes.
+
+```text
+// The mode that they begin in.
+first: str
+```"###
+
+priv const GUIDE_SCENE_WAYS: str = r###"# Scene code: ways
+
+Where NPCs and crowds can go: the ground that they find their way on, who walks, flies or swims there, and the
+doors, lifts, jumps and ladders between. The script sends somebody there with `f.set_field("guard", "navigate", goal)`.
+
+```venom
+navigation([-12.0, -8.0], [12.0, 8.0], cell: 0.35)
+walker("walk", 0.3, 1.8, drops: 2.5)
+doorway("entry", "gate", [-0.75, 0.0, 0.25], [0.75, 0.0, 0.25], width: 2.0)
+climb_up("rungs", [-3.25, 0.0, 2.25], [-3.25, 3.0, 2.75], ladder: true)
+```
+All points are at the feet. What is not solid and still, such as a gate, counts where it is at the moment.
+
+`navigation(from: [f64; 2], to: [f64; 2], …)`  
+NPCs find their way between two corners of the land, `[x, z]` each.
+
+```text
+// Metres between two places where somebody can stand. Else 0.5. Narrow turns and stairs need less.
+cell: f64
+// Only for this `level`, in place of those of the game.
+level: str
+// Steps of the search for ways in a tick, for all together. Else 768.
+searches: f64
+// Columns of the ground made anew in a tick after something solid has moved. Else 32, and 0 never.
+rebakes: f64
+// Those on their way walk through each other.
+no_avoidance: bool
+// How many seconds and metres they look ahead for others, and how many of them they look at.
+ahead: f64
+reach: f64
+neighbors: f64
+```
+
+`blocker(id: str, level: str = "")`  
+A thing that often moves or comes and goes, such as a barrel. Ways are found around it where it is at the moment.
+
+## Who goes there
+
+`walker(name: str, radius: f64, height: f64, …)`  
+Somebody who walks, with the radius and the whole height of the body. The name is the `profile` in the script, `walk` if it gives none. Without any `walker`, `flier` or `swimmer` there is a `walk` of 0.3 and 1.8 metres.
+
+```text
+// The highest step and the steepest slope in degrees. Else 0.3 and 45.
+step: f64
+slope: f64
+// How deep it wades.
+wade: f64
+// Metres of air to walls, and how far around its middle the floor has to reach. 0 lets it walk on a rail.
+padding: f64
+footing: f64
+// Finds jumps, drops and climbs by itself, up to so many metres. Without them it only walks.
+jumps: f64
+jump_height: f64
+drops: f64
+climbs: f64
+// Metres in a second in a jump and on a climb, and how fast it falls.
+jump_speed: f64
+climb_speed: f64
+gravity: f64
+// How many metres of detour it takes instead.
+jump_cost: f64
+drop_cost: f64
+climb_cost: f64
+// Walks only on things and not on the land.
+no_ground: bool
+layer: f64
+mask: f64
+level: str
+```
+
+`flier(name: str, radius: f64, height: f64, …)`  
+Somebody who flies over the land and the water.
+
+```text
+// The lowest and the highest place of its middle. Else 0 and 8.
+low: f64
+high: f64
+// Metres between two places in the air or the water, 0.25 to 8. Else 1.
+cell: f64
+// Metres of air to walls, and to the land.
+padding: f64
+clearance: f64
+layer: f64
+mask: f64
+level: str
+```
+
+`swimmer(name: str, radius: f64, height: f64, …)`  
+Somebody who swims between the bed and the surface.
+The options are those of `flier`.
+
+## Ways that no walk finds
+
+`passage(id: str, from: [f64; 3], to: [f64; 3], …)`  
+A way through an opening that is too narrow for the ground to join.
+
+```text
+// Metres across. Else 1.5. It has to hold the opening and the whole body.
+width: f64
+one_way: bool
+// How many metres of detour somebody takes instead.
+cost: f64
+level: str
+```
+
+`doorway(id: str, gate: str, from: [f64; 3], to: [f64; 3], …)`  
+A way through a door. It is open while the thing `gate` is out of the way or switched off.
+The options are those of `passage`.
+
+`bridge(id: str, deck: str, from: [f64; 3], to: [f64; 3], …)`  
+A way over a thing that lies there as a bridge at the moment, such as a drawbridge.
+The options are those of `passage`.
+
+`ride(id: str, deck: str, from: [f64; 3], to: [f64; 3], board: [f64; 3], exit: [f64; 3], …)`  
+A lift or a ferry. Somebody waits at `from` until one point of its deck is at `board`, rides, and leaves for `to` when this point is at `exit`. The script moves the deck.
+
+```text
+// How exactly it has to stop there, in metres. Else 0.1.
+tolerance: f64
+width: f64
+one_way: bool
+cost: f64
+level: str
+```
+
+`jump_over(id: str, from: [f64; 3], to: [f64; 3], …)`  
+A jump over a gap, both ways unless it is `one_way`.
+
+```text
+one_way: bool
+// How many metres of detour somebody takes instead.
+cost: f64
+level: str
+```
+
+`drop_down(id: str, from: [f64; 3], to: [f64; 3], …)`  
+A drop from a ledge. Nobody comes back up that way.
+The options are those of `jump_over`.
+
+`climb_up(id: str, from: [f64; 3], to: [f64; 3], …)`  
+A climb up a wall or a ladder, and down again unless it is `one_way`.
+
+```text
+// On a ladder that stands there. Shown as the kind of the way.
+ladder: bool
+one_way: bool
+cost: f64
+level: str
+```"###

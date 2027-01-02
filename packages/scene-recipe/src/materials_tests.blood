@@ -1,0 +1,103 @@
+namespace scene_recipe
+
+priv fn made(r: Report, path: str) -> str {
+    for f in r.files { if f.path == path { return std.json.encode(f.value) } }
+    "not made"
+}
+
+test "a material has its params, its functions and its code" {
+    let out = Report {}
+    provide { Scene.Live } {
+        material_function("band", "f32", "return smoothstep(0.3, 0.7, oe_fbm3(at * size, 4u));", takes: [("at", "vec3f"), ("size", "f32")], about: "Stripes.")
+        material("bronze", color: "#b87a3d", roughness: 0.25, metallic: 1.0, functions: ["band"],
+            params: [color_param("patina", "#3d7a68"), scalar_param("age", 0.5, range: [0.0, 1.0], about: "How old."), vector_param("flow", [0.5, 0.0]), texture_param("dirt", ""), color_param("glow", "#ffffff").with("{\"default\":[6.0,2.5,0.5]}")],
+            surface_code: "var o = oe_surface(p); return o;")
+        out = report()
+    }
+    assert out.mistakes.is_empty() && out.files.len() == 2u64
+    std.test.assert_eq("function", made(out, "material-functions/band.json"), "{\"description\":\"Stripes.\",\"params\":[{\"name\":\"at\",\"type\":\"vec3f\"},{\"name\":\"size\",\"type\":\"f32\"}],\"returns\":\"f32\",\"body\":\"return smoothstep(0.3, 0.7, oe_fbm3(at * size, 4u));\"}")
+    std.test.assert_eq("material", made(out, "materials/bronze.json"), "{\"color\":\"#b87a3d\",\"roughness\":0.25,\"metallic\":1.0,\"params\":{\"patina\":{\"kind\":\"color\",\"default\":\"#3d7a68\"},\"age\":{\"kind\":\"scalar\",\"default\":0.5,\"min\":0.0,\"max\":1.0,\"description\":\"How old.\"},\"flow\":{\"kind\":\"vec2\",\"default\":[0.5,0.0]},\"dirt\":{\"kind\":\"surface\",\"default\":\"\"},\"glow\":{\"kind\":\"color\",\"default\":[6.0,2.5,0.5]}},\"functions\":[\"band\"],\"surface\":\"var o = oe_surface(p); return o;\"}")
+}
+
+test "a material is cut out, moves, or lies on another" {
+    let out = Report {}
+    provide { Scene.Live } {
+        material("leaves", blend: "masked", cutoff: 0.5, two_sided: true, mask_code: "return 1.0;", mask_space: "bind", vertex_code: "var o = oe_vertex(v); return o;", max_displacement: 0.25, base_surface: "ivy", repeat: 2.0, wetness: 0.5)
+        material("dirt", about: "Dirt.", blend: "translucent", opacity: 0.5, on_surface: true)
+        material("sign", blend: "translucent", unlit: true, no_fog: true, emission: 4.0, bounce_color: "#ff0000")
+        material("hull", solid_fade: true, more: fields().number("roughness", 0.5))
+        material("fitted", blend: "masked", mask_code: "return 1.0;", mask_space: "fitted", mask_on_override: true, params: [scalar_param("hole", 0.0)])
+        out = report()
+    }
+    assert out.mistakes.is_empty()
+    std.test.assert_eq("leaves", made(out, "materials/leaves.json"), "{\"blend\":\"masked\",\"cutoff\":0.5,\"twoSided\":true,\"baseSurface\":\"ivy\",\"wetness\":0.5,\"repeat\":2.0,\"maxDisplacementMeters\":0.25,\"mask\":\"return 1.0;\",\"maskSpace\":\"bind\",\"vertex\":\"var o = oe_vertex(v); return o;\"}")
+    std.test.assert_eq("dirt", made(out, "materials/dirt.json"), "{\"description\":\"Dirt.\",\"blend\":\"translucent\",\"onSurface\":true,\"opacity\":0.5}")
+    std.test.assert_eq("sign", made(out, "materials/sign.json"), "{\"blend\":\"translucent\",\"unlit\":true,\"noFog\":true,\"bounceColor\":\"#ff0000\",\"emission\":4.0}")
+    std.test.assert_eq("hull", made(out, "materials/hull.json"), "{\"solidFade\":true,\"roughness\":0.5}")
+    assert made(out, "materials/fitted.json").contains("\"maskOnOverride\":true")
+}
+
+test "an instance changes what it says and nothing else" {
+    let out = Report {}
+    provide { Scene.Live } {
+        material("bronze", roughness: 0.25)
+        material_instance("old-bronze", "bronze", params: fields().number("age", 0.5).text("patina", "#2f6b5c"), roughness: 0.75, more: fields().flag("twoSided", false))
+        out = report()
+    }
+    assert out.mistakes.is_empty()
+    std.test.assert_eq("instance", made(out, "material-instances/old-bronze.json"), "{\"parent\":\"bronze\",\"roughness\":0.75,\"params\":{\"age\":0.5,\"patina\":\"#2f6b5c\"},\"twoSided\":false}")
+}
+
+test "layers of light lie over each other" {
+    let out = Report {}
+    provide { Scene.Live } {
+        material("velvet", shading: shading("fabric", weight: 0.5, roughness: 0.5).sheen(0.75, 0.5, [1.0, 0.5, 0.5]).coat(0.5, 0.25, ior: 1.5, tint: [1.0, 0.5, 0.25], bumps: 0.0))
+        place("eye", shape(ball(0.5)).shaded(shading("eye", iris: 0.25, depth: 0.5, ior: 1.375)), [0.0, 1.0, 0.0])
+        place("arm", model("arm").shaded(shading("skin", specular: 0.5)).painted("velvet"), [0.0, 1.0, 0.0])
+        place("car", model("car").painted("red", slot: "Body").painted("tinted", slot: "Glass"), [0.0, 0.0, 0.0])
+        out = report()
+    }
+    assert out.mistakes.is_empty()
+    std.test.assert_eq("velvet", made(out, "materials/velvet.json"), "{\"shading\":{\"family\":\"fabric\",\"weight\":0.5,\"roughness\":0.5,\"sheen\":{\"weight\":0.75,\"roughness\":0.5,\"color\":[1.0,0.5,0.5]},\"coat\":{\"weight\":0.5,\"roughness\":0.25,\"ior\":1.5,\"tint\":[1.0,0.5,0.25],\"normalScale\":0.0}}}")
+    std.test.assert_eq("eye", std.json.encode(Row.of(out.things[0].components[0].value).value_of("shading")), "{\"family\":\"eye\",\"ior\":1.375,\"iris\":0.25,\"depth\":0.5}")
+    std.test.assert_eq("arm", std.json.encode(out.things[1].components[0].value), "{\"kind\":\"model\",\"asset\":\"arm\",\"shading\":{\"family\":\"skin\",\"skinSpecular\":0.5},\"material\":\"velvet\"}")
+    std.test.assert_eq("car", std.json.encode(out.things[2].components[0].value), "{\"kind\":\"model\",\"asset\":\"car\",\"materials\":{\"Body\":\"red\",\"Glass\":\"tinted\"}}")
+}
+
+test "what a material forgot is told" {
+    let out = Report {}
+    provide { Scene.Live } {
+        material("holes", mask_code: "return 0.0;")
+        material("waves", vertex_code: "var o = oe_vertex(v); return o;")
+        material("twice", params: [scalar_param("age", 0.0), scalar_param("age", 1.0)])
+        material("two words", roughness: 0.5)
+        out = report()
+    }
+    let codes = ""
+    for m in out.mistakes { codes.push(m.code); codes.push(" "); assert m.line is .Some(_) }
+    std.test.assert_eq("codes", codes, "mask_unused no_limit set_twice bad_name ")
+}
+
+test "each way in which the engine names a material leads to its line" {
+    let out = Report {}
+    provide { Scene.Live } {
+        material("bronze", roughness: 0.5)
+        out = report()
+    }
+    let paths = [p.path.clone() for p in out.places]
+    std.test.assert_eq("places", std.text.join(paths, " "), "materials/bronze.json the material 'bronze' materials.bronze material bronze:")
+}
+
+test "passes over the whole picture read earlier ones" {
+    let out = Report {}
+    provide { Scene.Live } {
+        screen_passes([
+            screen_pass("ink", "return abs(p.left - p.right) + abs(p.up - p.down);"),
+            screen_pass("drawn", "return p.color * 0.5 + p.layer * p.params.xyz;", reads: ["scene", "ink"], params: [0.1, 0.9, 1.0]),
+        ], work: 128.0)
+        out = report()
+    }
+    assert out.mistakes.is_empty()
+    let told = [std.json.encode(s.value) for s in out.settings if s.field == "gpu"]
+    std.test.assert_eq("gpu", told[0], "{\"version\":1,\"budget\":{\"width\":4096,\"height\":4096,\"bytes\":268435456,\"operationsPerPixel\":128},\"passes\":[{\"id\":\"ink\",\"stage\":\"post\",\"inputs\":[\"scene\"],\"output\":\"ink\",\"source\":\"return abs(p.left - p.right) + abs(p.up - p.down);\"},{\"id\":\"drawn\",\"stage\":\"post\",\"inputs\":[\"scene\",\"ink\"],\"output\":\"drawn\",\"params\":[0.1,0.9,1.0,0.0],\"source\":\"return p.color * 0.5 + p.layer * p.params.xyz;\"}]}")
+}

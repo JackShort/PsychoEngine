@@ -19,6 +19,7 @@ def exercise(binary, temp):
     session = None
 
     def call(op, **args):
+        args.setdefault("byHand", True)
         if session:
             args["session"] = session
         proc = subprocess.run(

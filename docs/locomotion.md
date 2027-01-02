@@ -62,7 +62,7 @@ Preparation samples the final fitted and retargeted pose. A resize, pivot change
 
 ## Drive a character
 
-Use a `Driver` or `Body` and a direct top-level `Visual` such as `{kind:"model",asset:"walker",clip:"idle"}`. Use a positive Visual speed for indexed motion. Children retain their own clip selection. This simple game script moves a Driver along +Z on a clear, flat surface while `moveY` is held.
+Use a `Driver` or `Body` and a direct top-level `Visual` such as `model("walker").playing("idle")` in the [code of the scene](scene-recipes.md). Use a positive Visual speed for indexed motion. Children retain their own clip selection. This simple game script moves a Driver along +Z on a clear, flat surface while `moveY` is held.
 
 ```venom
 @derive(std.Json)

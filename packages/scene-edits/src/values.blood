@@ -1,0 +1,203 @@
+/// What somebody changed in a thing since its recipe was built, value by value.
+///
+/// Each thing is compared with what the recipe made of it. The values that differ are edits, and they go
+/// on top of what the recipe says later.
+namespace scene_edits
+
+/// The members of a JSON object in their order.
+pub struct Row { pub keys: Vec<str>, pub values: Vec<std.json.Value> }
+
+pub fn Row.new() -> Row { Row { keys: [], values: [] } }
+
+pub fn Row.of(v: std.json.Value) -> Row {
+    let out = Row.new()
+    if v is .Object { keys, values } { for i in 0u64..keys.len() { out.keys.push(keys[i].clone()); out.values.push(values[i].clone()) } }
+    out
+}
+
+pub fn Row.at(r: Row, name: str) -> Option<u64> {
+    for i in 0u64..r.keys.len() { if r.keys[i] == name { return .Some(i) } }
+    .None
+}
+
+pub fn Row.get(r: Row, name: str) -> Option<std.json.Value> {
+    match r.at(name) { .Some(i) => .Some(r.values[i].clone()), .None => .None }
+}
+
+pub fn Row.put(mut r: Row, name: str, value: std.json.Value) {
+    if r.at(name) is .Some(i) { r.values[i] = value.clone(); return }
+    r.keys.push(name.clone())
+    r.values.push(value.clone())
+}
+
+pub fn Row.drop(mut r: Row, name: str) {
+    let left = Row.new()
+    for i in 0u64..r.keys.len() { if r.keys[i] != name { left.keys.push(r.keys[i].clone()); left.values.push(r.values[i].clone()) } }
+    r = left
+}
+
+pub fn Row.value(r: Row) -> std.json.Value {
+    let o = std.json.object()
+    for i in 0u64..r.keys.len() { o.push(r.keys[i].clone(), r.values[i]) }
+    o.finish()
+}
+
+pub fn json_list(move items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in move items { out.push(move item) }
+    .List { items: move out }
+}
+
+pub fn json_text(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+/// The object in a text, if it is one.
+pub fn json_object(text: str) -> Option<std.json.Value> {
+    match try std.json.Value.parse(text) { .Ok(v) if v.is_object() => .Some(v), _ => .None }
+}
+
+/// Whether two values say the same. Numbers count by what they are, so 38 is 38.0.
+pub fn alike(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Number { value: x }, .Number { value: y }) => {
+            if x.text == y.text { return true }
+            let (.Ok(m), .Ok(n)) = (try std.num.parse_f64(x.text), try std.num.parse_f64(y.text)) else { return false }
+            m == n
+        }
+        (.Str { value: x }, .Str { value: y }) => x == y
+        (.Bool { value: x }, .Bool { value: y }) => x == y
+        (.Null, .Null) => true
+        (.List { items: x }, .List { items: y }) => {
+            if x.len() != y.len() { return false }
+            for i in 0u64..x.len() { if !alike(x[i], y[i]) { return false } }
+            true
+        }
+        (.Object { keys, values }, .Object { .. }) => {
+            let other = Row.of(b)
+            if other.keys.len() != keys.len() { return false }
+            for i in 0u64..keys.len() {
+                let .Some(at) = other.at(keys[i]) else { return false }
+                if !alike(values[i], other.values[at]) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Whether the members of a value can be told apart by a path. A name with a slash cannot.
+priv fn is_open(v: std.json.Value) -> bool {
+    let .Object { keys, .. } = v else { return false }
+    for i in 0u64..keys.len() { if keys[i].contains("/") { return false } }
+    true
+}
+
+/// The value at a path of member names, such as `["play", "levels"]`.
+pub fn json_at(v: std.json.Value, path: [str]) -> Option<std.json.Value> {
+    let here = v.clone()
+    for name in path {
+        let next = match here.get_view(name) { .Some(n) => n.to_owned(), .None => return .None }
+        here = next
+    }
+    .Some(here)
+}
+
+/// The value with another one at a path, or without it.
+pub fn json_with(v: std.json.Value, path: [str], it: Option<std.json.Value>) -> std.json.Value {
+    let row = Row.of(v)
+    let name = path[0u64]
+    if path.len() == 1u64 {
+        match it { .Some(x) => row.put(name, x), .None => row.drop(name) }
+        return row.value()
+    }
+    let inner = row.get(name) ?? std.json.object().finish()
+    if it is .None && !inner.is_object() { return v.clone() }
+    row.put(name, json_with(inner, path[1u64..], it))
+    row.value()
+}
+
+// Edits.
+
+/// What somebody changed in one thing, or in the settings: values by their path, `components/Light/lumens`.
+pub struct Edits { pub set: Row, pub unset: Vec<str> }
+
+pub fn Edits.new() -> Edits { Edits { set: Row.new(), unset: [] } }
+
+pub fn Edits.is_empty(e: Edits) -> bool { e.set.keys.is_empty() && e.unset.is_empty() }
+
+/// An edit list as [[Edits.value]] writes it.
+pub fn Edits.of(v: std.json.Value) -> Edits {
+    let out = Edits.new()
+    if v.get_view("set") is .Some(s) { out.set = Row.of(s.to_owned()) }
+    if v.get_view("unset") is .Some(.List { items }) { for i in 0u64..items.len() { out.unset.push(items[i].as_str() ?? "") } }
+    out
+}
+
+pub fn Edits.count(e: Edits) -> u64 { e.set.keys.len() + e.unset.len() }
+
+pub fn Edits.value(e: Edits) -> std.json.Value {
+    let out = Row.new()
+    if !e.set.keys.is_empty() { out.put("set", e.set.value()) }
+    if !e.unset.is_empty() { out.put("unset", json_list([json_text(u) for u in e.unset])) }
+    out.value()
+}
+
+/// Every value of `now` that is not that of `before`. Lists count as one value.
+pub fn edits_between(before: std.json.Value, now: std.json.Value) -> Edits {
+    let out = Edits.new()
+    gather(before, now, "", mut out)
+    out
+}
+
+priv fn gather(before: std.json.Value, now: std.json.Value, path: str, mut out: Edits) {
+    let (old, new) = (Row.of(before), Row.of(now))
+    for i in 0u64..new.keys.len() {
+        let name = if path.is_empty() { new.keys[i].clone() } else { "$path/${new.keys[i]}" }
+        match old.get(new.keys[i]) {
+            .Some(was) => if is_open(was) && is_open(new.values[i]) { gather(was, new.values[i], name, mut out) } else if !alike(was, new.values[i]) { out.set.put(name, new.values[i]) }
+            .None => out.set.put(name, new.values[i])
+        }
+    }
+    for k in old.keys { if new.at(k) is .None { out.unset.push(if path.is_empty() { k.clone() } else { "$path/$k" }) } }
+}
+
+priv fn names_in(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in path.split("/") { out.push(p.clone()) }
+    out
+}
+
+/// What a build has to tell about edits.
+pub struct EditsTold {
+    /// Values that both the recipe and somebody changed since the last build. The edit counts.
+    pub both: Vec<str>
+    /// Edits with nothing left to change, because the recipe dropped the thing or the component.
+    pub dropped: Vec<str>
+}
+
+/// The value as the recipe makes it now, with the edits on top.
+pub fn with_edits(now: std.json.Value, before: std.json.Value, e: Edits, who: str, mut told: EditsTold) -> std.json.Value {
+    let out = now.clone()
+    for i in 0u64..e.set.keys.len() {
+        let path = names_in(e.set.keys[i])
+        if path.len() > 1u64 && !(json_at(out, path[..path.len() - 1u64]) is .Some(.Object { .. })) {
+            told.dropped.push("$who ${e.set.keys[i]}")
+            continue
+        }
+        note_both(now, before, path, .Some(e.set.values[i].clone()), "$who ${e.set.keys[i]}", mut told)
+        out = json_with(out, path, .Some(e.set.values[i].clone()))
+    }
+    for gone in e.unset {
+        let path = names_in(gone)
+        if json_at(out, path) is .None { continue }
+        note_both(now, before, path, .None, "$who $gone", mut told)
+        out = json_with(out, path, .None)
+    }
+    out
+}
+
+priv fn note_both(now: std.json.Value, before: std.json.Value, path: [str], edit: Option<std.json.Value>, name: str, mut told: EditsTold) {
+    let .Some(says) = json_at(now, path) else { return }
+    if json_at(before, path) is .Some(said) && alike(said, says) { return }
+    if edit is .Some(e) && alike(e, says) { return }
+    told.both.push(name.clone())
+}

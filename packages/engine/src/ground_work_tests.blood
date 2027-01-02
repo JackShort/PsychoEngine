@@ -1,0 +1,40 @@
+namespace engine
+
+priv const ISLE_PLAN: str = "{\n  \"id\": \"isle\",\n  \"resolution\": 2.0\n}\n"
+
+priv fn isle(plan: Option<str>, made_from: Option<str>, pieces: u64) -> Result<Project, EngineFault> {
+    let p = Project.blank("isle", "Isle")
+    if plan is .Some(text) { p.put_record("documents/terrain.plan.isle.json", .Some(text.clone()))? }
+    if made_from is .Some(digest) { p.put_record("documents/terrain.mesh.isle.json", .Some("{\"id\":\"isle\",\"plan\":\"$digest\"}"))? }
+    let path = "scenes/${p.game.scene}.scene.json"
+    let scene = scene_edits.json_object(p.record(path) ?? "") ?? empty_object()
+    let all: Vec<std.json.Value> = []
+    if scene.get_view("entities") is .Some(.List { items }) { for i in 0u64..items.len() { all.push(items[i].clone()) } }
+    for i in 0u64..pieces {
+        all.push(std.json.Value.parse("{\"id\":\"isle_$i\",\"name\":\"isle_$i\",\"tags\":[\"terrain\",\"made.terrain.isle\"],\"components\":{\"Transform\":{\"translation\":[0,0,0]}}}") catch { _ => std.json.Value.Null })
+    }
+    set_member(mut scene, "entities", list_value(all))
+    p.put_record(path, .Some(scene.encode()))?
+    .Ok(move p)
+}
+
+priv fn told_work(made: Result<Project, EngineFault>) -> str {
+    let p = match made { .Ok(p) => p.clone(), .Err(f) => return f.message.clone() }
+    let out: Vec<str> = []
+    for w in ground_work(p) { out.push("${w.op} ${w.id}") }
+    std.text.join(out, ", ")
+}
+
+test "ground is only made again when its plan is another one" {
+    provide { std.sys.SystemFs } {
+        let plan: Option<str> = .Some(ISLE_PLAN)
+        // A command gets the plan without spaces, and writes down the digest of that
+        let digest = pe_codec.digest_str("{\"id\":\"isle\",\"resolution\":2.0}")
+        std.test.assert_eq("no plan, no work", told_work(isle(.None, .None, 0u64)), "")
+        std.test.assert_eq("not made yet", told_work(isle(plan, .None, 0u64)), "terrain.build isle")
+        std.test.assert_eq("made from this plan", told_work(isle(plan, .Some(digest.clone()), 2u64)), "")
+        std.test.assert_eq("made from another", told_work(isle(plan, .Some("0000"), 2u64)), "terrain.build isle")
+        std.test.assert_eq("its pieces are gone", told_work(isle(plan, .Some(digest.clone()), 0u64)), "terrain.build isle")
+        std.test.assert_eq("the plan is gone", told_work(isle(.None, .Some(digest), 2u64)), "terrain.remove isle")
+    }
+}

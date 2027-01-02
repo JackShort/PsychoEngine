@@ -1,38 +1,28 @@
 # Procedural worlds and collision preparation
 
-Use `guide {"topic":"geometry"}` or `describe {"name":"geometry.sweep"}` to discover executable request shapes. CLI command names and the names in the `calls` of a Venom script match. MCP replaces the dot with an underscore, for example `geometry_sweep`. The native authoring host does the geometry work. Exported games use ordinary `Visual`, `Body` and terrain components. Their frame scripts need no filesystem or geometry compiler.
+Shapes, copies, buildings and the bodies that fit a model are written in the [code of the scene](scene-recipes.md), and `scene.build` makes them. The commands on this page look, measure and try things out. They change nothing. `guide {"topic":"scene forms"}` and `guide {"topic":"scene copies"}` show the words of the code, and `describe {"name":"geometry.sweep"}` shows what a command takes. CLI command names and the names in the `calls` of a Venom script match. MCP replaces the dot with an underscore, for example `geometry_sweep`. The native authoring host does the geometry work. Exported games use ordinary `Visual`, `Body` and terrain components. Their frame scripts need no filesystem or geometry compiler.
 
-Coordinates are right-handed metres with Y up and local forward along −Z. Quaternions use XYZW. Ground contours and footprints use XZ. These tools take world-space inputs and convert authored root heights to terrain-relative storage. A conforming curve instead adds its supplied Y and elevation offsets to the current terrain.
+Coordinates are right-handed metres with Y up and local forward along −Z. Quaternions use XYZW. Ground contours and footprints use XZ. The commands take places in the world. In the code, a height counts from the ground, as for every thing. A conforming curve adds its supplied Y and elevation offsets to the current terrain.
 
-## Build and revise a trail
+## Build a trail
 
-Run this authoring script in a blank project with `script.run`. The same curve supplies a path for animation, a render mesh and a physical surface.
+The same form is what one sees and what one walks on:
 
 ```venom
-@deterministic
-pub fn run(_state: str, _input: str) -> Result<str, str> {
-    let curve = r#"{"kind":"catmullRom","points":[[-5,0.2,1],[0,0.2,0],[5,0.2,1]],"conform":true,"widths":[1,1.25,1]}"#
-    let sweep = r#"{"curve":CURVE,"profile":[[-1,0],[0,0.03],[1,0]],"segments":32,"lods":[16,8]}"#.replace("CURVE", curve)
-    .Ok(r##"{"calls":[
-      {"op":"geometry.sweep","args":{"items":[SWEEP],"buffers":true}},
-      {"op":"geometry.generate","args":{"id":"walk","recipe":{
-        "sweep":SWEEP,"collision":true,"collisionLod":1,"appearance":{"color":"#876544"}}}},
-      {"op":"geometry.layer","args":{"id":"rise","input":{"type":"brush","value":{"center":[0,0],"radius":3,"add":1}}}},
-      {"op":"geometry.curve","args":{"revision":"$revision","items":[{"curve":CURVE,"sampling":{"fractions":[0,0.5,1]}}]}},
-      {"op":"geometry.query","args":{"revision":"$revision","items":[{"type":"ray","origin":[0,5,0],"direction":[0,-1,0],"distance":10}]}}
-    ],"return":{"revision":"$revision","levels":"$calls.1.details.info.levels",
-      "beforeUV":"$calls.0.rows.0.levels.0.mesh.uv",
-      "midpoint":"$calls.3.rows.0.samples.1","hit":"$calls.4.rows.0.hits.0"}}"##.replace("SWEEP", sweep).replace("CURVE", curve))
+pub fn scene() needs { Scene } {
+    terrain(land("flat", water: "dry", brushes: [raised([0.0, 0.0], 3.0, 1.0)]))
+    let way = spline([[-5.0, 0.2, 1.0], [0.0, 0.2, 0.0], [5.0, 0.2, 1.0]], on_ground: true, widths: [1.0, 1.25, 1.0])
+    let walk = swept(way, [[-1.0, 0.0], [0.0, 0.03], [1.0, 0.0]], segments: 32.0)
+    place("walk", shape(walk, color: "#876544"), [0.0, 0.0, 0.0], with: [solid(walk)])
 }
 ```
 
-The three levels have 128, 64 and 32 triangles. The middle of the physical surface rises to 1.23 m above the original flat ground. Change `enabled` to `false` on `rise` to restore the earlier grade. `geometry.inspect` with `id:"walk"` and `source:true` returns the recipe, output digests, terrain dependencies, manual overrides and suppression state. `revision.revert` can undo an entire edit.
+With `on_ground` the trail follows the hill under it, and the next build lays it down again when the ground changes. `facets` is a form from corners and triangles, `repeated` sets a form along a line, and `plate` is a flat one with holes.
 
-### Bulk reads and edits
+### Bulk reads
 
 * Send 1–128 `items` to a read operation. The response includes ordered `rows`, `total`, `offset`, `truncated`, `cursor` and `revision`. `limit` defaults to 64 items per page. Resume with the same revision, request and output options. Pages stop at 960 KiB of rows.
 * Mesh summaries contain `levels` with bounds, counts, surface area, signed volume, buffer bytes and a digest. Volume is meaningful on a closed, consistently wound mesh. Set `buffers:true` for complete small meshes up to 8,000 vertices across levels. For larger buffers request `slice:{level:0,vertexOffset:0,triangleOffset:0,limit:1024}`. Each offset has its own continuation. Slice indices refer to the original vertex buffer. Limits are 1–4,096.
-* Supply `base`, `id` and a unique `requestKey` on edits. Preview with `dryRun:true`. Regenerate an existing `geometry.generate`, `geometry.instance` or `geometry.fit` by omitting `recipe`. Each of these is an edit of its own and not an operation of `scene.patch`. Call several of them from one `script.run` when they must succeed or fail together.
 
 ## Curves, sweeps and junctions
 
@@ -61,7 +51,7 @@ Each sample has `distance`, `fraction`, `parameter`, `position`, `tangent`, `rig
 | `junction` | Combine 2–32 open `mouths` from sweep reports. An optional `center` defines a star-shaped fan with existing rim vertices. Crossing mouths are rejected. |
 | `polygon` | Use a `triangulate` request to produce an indexed surface with holes. |
 
-An optional `transform` applies translation, unit rotation and nonzero scale, including reflection with winding correction. Place conforming geometry through its control points. `geometry.generate` also takes `appearance` with Visual surface fields, `tags`, `lod`, `collision` and `collisionLod`. Each persisted mesh uses one selected visual level and one optional static physical level. Regeneration can choose another level. These generated levels do not create an automatic runtime LOD chain. Mesh operations allow 240,000 vertices and 240,000 triangles. A physical mesh allows 65,536 vertices and 131,072 triangles.
+An optional `transform` applies translation, unit rotation and nonzero scale, including reflection with winding correction. Place conforming geometry through its control points. Mesh operations allow 240,000 vertices and 240,000 triangles. A physical mesh allows 65,536 vertices and 131,072 triangles.
 
 ## Planar regions
 
@@ -78,7 +68,7 @@ An optional `transform` applies translation, unit rotation and nonzero scale, in
 
 Read `regions`, `paths`, `area`, `holes` and `collapsed`. Triangulation also returns mesh levels. Keep all resulting regions to preserve disconnected islands.
 
-## Terrain, spatial queries and reversible layers
+## Terrain and spatial queries
 
 `geometry.sample` accepts `{points:[[x,z]],radius,overhead,filter}` with up to 1,536 points. Inspect height, normal, grade, slope in degrees, surface classification, sand fraction, normalized path distance, water level and depth. Navigation clearance and walkability use the cooked ground grid where available. An optional `overhead` distance adds a vertical Body ray starting one millimetre above ground. Void terrain leaves ground fields null.
 
@@ -93,63 +83,66 @@ Origin filters support `tags`, `ignore`, `bodiesOnly`, `sensors`, `disabled`, `m
 
 Nearest and region searches share a balanced bounding-volume hierarchy across an authored query batch. `index.indexed` counts origins, `index.visitedNodes` counts tree nodes tested and `index.candidates` counts origins examined inside overlapping leaves before exact filtering. Engine code can build `world.PointIndex` (`packages/world/src/world_scene.blood`) once from finite XYZ positions. Its closed-box `query_aabb` returns the original input offsets and the query counts. Query projections can leave one axis unbounded. Use [level segment inspection](cells.md#inspect-a-segment) for routes across authored cell addresses.
 
-`geometry.layer` maintains stable layer IDs. Its default `set` action accepts `input`, `enabled`, zero-based `index` and `dependsOn`. Dependencies must precede their consumers. Disabled or missing inputs block dependent layers. A layer can be a `brush` with `center`, `radius`, `core`, `add` or `level`, a `path` with XZ `points` and `width`, or a `curvePath` with `curve`, `width` and 1–255 `segments`. Wrap the data as `{type,value}`.
+The ground itself is code too: `land(…)` takes `paths` and `brushes`, where `path(3.6, curve(points, 12u64))` is a bent road, `raised` a hill or a hollow and `levelled` a flat place. `sculpted(…)` makes [ground with caves, roads and rivers](terrain.md).
 
-Use `action:"override"` with an input to retain an artist's edit through regeneration. Use `clearOverride` to return to generated content or `remove` to remove a layer. `geometry.layers` reports input digests, order, dependencies, blocked layers, footprints, affected outputs, brush counts, path segments, arc intervals and orphaned overrides. Add `source:true` to inspect original and manual inputs.
-
-Dirty bounds include a margin for terrain normals. Layer edits rebuild affected recipe outputs and keep disjoint ones intact. Changes to global terrain parameters can invalidate every output. Direct terrain operations remain available after the generated prefix. A three-way merge preserves hand-edited output fields. Deleted entities stay suppressed until `restoreRemoved:true`. `geometry.remove` drops the recipe and unchanged output entities, retaining modified ones as reported orphans.
-
-## Reproducible scatter and instancing
+## Random numbers, scatter and copies
 
 `geometry.random` takes a `state` with unsigned 32-bit `seed`, named `stream` and optional `cursor`. Request `count` and a `distribution` of type `uniform`, `integer`, `normal`, `weighted` or `noise`. Uniform values use a half-open interval. Integer endpoints are inclusive. Normal inputs are `mean` and `deviation`. Weighted draws return indices into `weights`. Noise takes XZ `points`, `wavelength`, `octaves`, `lacunarity` and `persistence`. It consumes no random words. Store `next` to resume an ordinary stream at the exact word offset.
 
 ```sh
-SCATTER='{"state":{"seed":17,"stream":"canopy"}, "bounds":[8,8,18,18], "count":24,
-  "spacing":1, "scale":[0.8,1.4], "offset":0.5, "alignNormal":true, "clearance":0.2}'
-pe --session "$SID" geometry.scatter --items "[$SCATTER]" --slice '{"offset":0,"limit":8}'
-pe --session "$SID" geometry.instance --base "$REV" --id grove --key plant --recipe '{"scatter":'"$SCATTER"',
-  "visual":{"kind":"box","size":[0.4,1,0.4]},
-  "body":{"kind":"static","shape":{"type":"box","halfExtents":[0.2,0.5,0.2]}}}'
+pe --session "$SID" geometry.scatter --slice '{"offset":0,"limit":8}' --items '[{
+  "state":{"seed":17,"stream":"canopy"}, "bounds":[8,8,18,18], "count":24, "spacing":1, "scale":[0.8,1.4], "alignNormal":true, "clearance":0.2}]'
 ```
 
-`rows[0].accepted` of the first answer counts the places. `REV` is the `revision` of `session.attach`.
+`rows[0].accepted` counts the places. The same rules in the code put things there. Their stream has the name of the copies:
 
-Each requested slot gets an independent branch with up to `attempts` candidates. Rejection counts distinguish regions, spacing, height, slope, water, paths, Body clearance, and 3D terrain surface/mask/material/region filters (`surface`, `mask`, `material`, `terrainRegion`). Optional constraints include `regions`, `heightRange`, `maxSlopeDegrees`, `maxWaterDepth`, `clearPaths`, and a query `filter`. When a [Partitioned 3D Mesh Terrain](terrain.md) (`pe-terrain`) is present, `geometry.scatter` and `geometry.instance` natively sample multi-level 3D surface columns using `surfaceMode` (`"top"`, `"all"`, `"caveFloor"`, `"ceiling"`), physical erosion masks (`minFlow`/`maxFlow`, `minWear`/`maxWear`, `minSediment`, `minTalus`, `minWetness`/`maxWetness`), `caveInterior`, `overhang`, `terrainMaterial`, `terrainRegion`, and `avoidRoads` (skips carved `roadMask > 0.25`). `clearance` tests a sphere in metres above each candidate (or below the soffit for `"ceiling"` hits). The next cursor advances by requested slots. It preserves independent candidate streams. Spacing is evaluated within one request.
+```venom
+scattered("canopy", shape(box([0.4, 1.0, 0.4]), color: "#4d6b2a"), 24u64, [8.0, 8.0, 18.0, 18.0], seed: 17.0, spacing: 1.0, scale: [0.8, 1.4], lift: 0.5, leaning: true, clearance: 0.2, with: [solid(box([0.4, 1.0, 0.4]))])
+```
 
-`geometry.instance` accepts `visual` or `prefab` plus one of `scatter`, `transforms` or `path:{curve,count,scaleWidth}`. Templates may include a Body with uniform per-instance scaling. Outputs have stable IDs such as `grove--7` and use the renderer's shared model slots. The upper bounds are 8,192 placements per call, 16,384 scene entities, 8,192 physics bodies and 16 MiB of expanded templates per recipe. Use shared model assets for detailed scenery.
+Each requested slot gets an independent branch with up to `attempts` candidates. Rejection counts distinguish regions, spacing, height, slope, water, paths, Body clearance, and 3D terrain surface/mask/material/region filters (`surface`, `mask`, `material`, `terrainRegion`). Optional constraints include `regions`, `heightRange`, `maxSlopeDegrees`, `maxWaterDepth`, `clearPaths`, and a query `filter`. When a [Partitioned 3D Mesh Terrain](terrain.md) (`pe-terrain`) is present, `geometry.scatter` and `scattered` natively sample multi-level 3D surface columns using `surfaceMode` (`"top"`, `"all"`, `"caveFloor"`, `"ceiling"`), physical erosion masks (`minFlow`/`maxFlow`, `minWear`/`maxWear`, `minSediment`, `minTalus`, `minWetness`/`maxWetness`), `caveInterior`, `overhang`, `terrainMaterial`, `terrainRegion`, and `avoidRoads` (skips carved `roadMask > 0.25`). `clearance` tests a sphere in metres above each candidate (or below the soffit for `"ceiling"` hits). The next cursor advances by requested slots. It preserves independent candidate streams. Spacing is evaluated within one request. `scattered` has words for the common rules and takes the others by these names in `more: fields()…`.
 
-## Composable PCG graphs (`geometry.pcg`)
+The copies are ordinary things with IDs such as `canopy--7`. Their bodies grow and shrink with them, and they share one model on the graphics card. Code that changes builds them anew, and what somebody moved or took away by hand stays so. The limits are 8,192 copies in one call, 16,384 things in a scene and 8,192 bodies.
 
-`geometry.pcg` executes a flat, declarative, deterministic PCG pipeline over authored bounds, planar polygon regions, splines, and terrain, emitting flat or nested [Scene Graph prefab](scene-graph.md) instances with full 3-way override preservation and deletion tombstones (`geometry.inspect`, `restoreRemoved:true`, `geometry.remove`).
+`in_a_row` sets copies along a `spline`, all as far from each other. With `others`, each copy is one of several things, for both words. `model.build` makes such sets from one recipe: see [variants](modeler.md#variants). Copies of a model with `built(…)` get the bodies of its parts, with the joints at rest. For any other rule, write a loop with `place`.
 
-A graph declares `{ seed, nodes: [...] }` evaluated in topological order (up to 64 nodes, 4,096 points per node, and 1,024 spawned prefab instances):
+## Buildings that one can walk through
 
-| Node `type` | Purpose |
-| --- | --- |
-| `sample` | Generate deterministic candidate points (`mode`: `random`, `grid`, `terrain`, or `spline`) across `bounds`, planar `regions`, or a `spline` (`count` or `spacing`, with `conformTerrain`, `alignNormal`, and 3D terrain `surfaceMode`: `"top"` \| `"all"` \| `"caveFloor"` \| `"ceiling"`). |
-| `filter` | Prune points by `heightRange`, `minSlopeDegrees` / `maxSlopeDegrees`, `maxWaterDepth`, `clearPaths`, `includeRegions`, `excludeRegions`, `excludeTags` + `excludeRadius`, `requireTags`, `clearance`, `spacing`, `density`, and 3D mesh terrain filters (`surfaceMode`, `minFlow`/`maxFlow`, `minWear`/`maxWear`, `minSediment`, `minTalus`, `minWetness`/`maxWetness`, `caveInterior`, `overhang`, `terrainMaterial`, `terrainRegion`, `avoidRoads`). |
-| `transform` | Apply deterministic seeded `offset`, `jitterTranslation`, `yawDegrees` / `pitchDegrees` / `rollDegrees`, uniform `scale` range, `alignNormal`, `snapTerrain` (layer-preserving with optional `surfaceMode`), and `addTags`. |
-| `merge` | Union multiple point streams in stable node order. |
-| `spawnPrefab` | Instantiate a declared flat or nested `prefab` (with optional per-node `overrides`, `tags`, and `maxInstances`) at each surviving point. `prefabs` in its place lists several, as names or `{prefab, weight}`, and each point gets one of them. The choice depends on the seed and the point alone, so a point keeps its prefab when others are added or filtered out. `model.build` makes such sets from one recipe: see [variants](modeler.md#variants). |
+`building` makes a house from its floor plans: floors, walls with doorways and windows, stairs, a roof, bodies for all of it, and what stands or hangs inside.
 
-## 2D floorplans to 1:1 walkable 3D interiors (`geometry.interior`)
+```venom
+building("cottage", [
+    storey([chamber("hall", [-3.0, -3.0, 3.0, 3.0])], walls: [
+        house_wall("north", [-3.0, -3.0], [3.0, -3.0], gaps: [door_gap(3.0)])
+        house_wall("south", [-3.0, 3.0], [3.0, 3.0], gaps: [window_gap(3.0, width: 1.4)])
+        house_wall("west", [-3.0, -3.0], [-3.0, 3.0]), house_wall("east", [3.0, -3.0], [3.0, 3.0])
+    ])
+    storey([chamber("loft", [-3.0, -3.0, 3.0, 3.0])])
+], [20.0, 0.0, 0.0], stairs: [stairway("main", [1.5, -2.0], [1.5, 2.5])], looks: [house_look("wall", color: "#d8d2c6")],
+   fittings: [fitting("lamp", 0u64, [0.0, 2.5, 0.0], light("#ffddaa", 240.0, 8.0))])
+```
 
-`geometry.interior` compiles a declarative 2D multi-storey floorplan into a reusable nested [Scene Graph prefab](scene-graph.md) containing walkable floors, exterior and interior walls with doorway and window cutouts, automatic stairwell floor cutouts, connected walkable staircases between storeys, optional roof plates, static physics colliders, and nested fixture/prefab slots (doors, lamps, props).
-
-* **Floors & rooms:** Define `floors` (`level`, `rooms`, `walls`, `autoWalls`) plus top-level `storeyHeight`, `wallThickness`, `slabThickness`, `roof`, `materials`, and `fixtures`. Rooms specify `[minX, minZ, maxX, maxZ]` `bounds` on XZ; explicit walls accept `openings` (`kind: "door" | "window"`, `at`, `width`, `height`, `sillHeight`, optional nested `prefab` + `prefabOverrides`).
-* **Connected staircases:** Declare `stairs` connecting `fromFloor` to `toFloor` with `from`, `to`, `width`, `stepHeight`, optional `railings`, and `collider` (`"ramp"` for smooth capsule traversal or `"steps"`). The generator automatically cuts the matching stairwell opening out of the destination floor's slab so characters walk continuously from floor 0 up through doorways to upper storeys (verifiable via `navigation.prove`).
-* **Packaging & live propagation:** `geometry.interior` stores the compiled hierarchy as a named `PrefabTree` (`prefab`) and can optionally `instantiate` it immediately with per-instance `overrides`. Editing the floorplan refreshes all instances live via 3-way inheritance while preserving artist tweaks to doors, lights, and materials.
+- **Rooms** have bounds `[min x, min z, max x, max z]`. Without `walls`, each room gets its own.
+- **Gaps** sit so many metres from the beginning of their wall. A door begins at the floor, and a window at its `sill`.
+- **Stairs** go from one floor to the next and cut their hole into the slab above. `navigation.prove` shows whether somebody can walk up there.
+- **A row of houses** is a loop around `building`. Each needs an ID of its own.
 
 ## Collision fitting
 
 Read `geometry.collision` with one source per item. Choose a `mesh`, `visual`, project `asset` or scene `entity` with a Visual. Entity sources include the whole parent transform. Other inputs accept an optional world `transform`. Models use the bind pose, including node transforms, skin weights and import correction. Set `coarse:true` for the base model level. The source remains immutable.
 
 ```sh
-RECIPE='{"asset":"gate","transform":{"translation":[-10,1,0]},
-  "settings":{"kind":"decompose","maxShapes":6,"tolerance":0.025}}'
-pe --session "$SID" geometry.collision --items "[$RECIPE]"
-pe --session "$SID" geometry.fit --base "$REV" --id solid --recipe "$RECIPE" --key cook-gate
+pe --session "$SID" geometry.collision --items '[{"asset":"gate","transform":{"translation":[-10,1,0]},
+  "settings":{"kind":"compound","maxShapes":6,"tolerance":0.025}}]'
 ```
+
+The code gives a model such a body with `fitted`:
+
+```venom
+place("gate", model("gate"), [-10.0, 1.0, 0.0], with: [solid(fitted("gate", pieces: 6.0, tolerance: 0.025))])
+```
+
+`fitted` makes the kinds `compound`, `convex` and, for things that stand still, `mesh`. A model of `model.build` needs none of it, because `built(…)` has the bodies of its parts.
 
 | `settings.kind` | Fit |
 | --- | --- |
@@ -166,7 +159,7 @@ pe --session "$SID" geometry.fit --base "$REV" --id solid --recipe "$RECIPE" --k
 
 Each report has bounds, shape count, placement transforms, collision vertex and triangle counts, volume when available and source provenance. Read `residuals` for sampled vertex gaps in metres. Hull gaps use signed face-plane distances. Sampling does not certify all interior clearances. `queryCost` counts candidate Body and narrow-phase tests through the simulation BVH for three 9×9 grids of axis-aligned rays. These are deterministic counts. For elapsed render or simulation time, profile the actual scene.
 
-Use `buffers:true` or `slice:{shape:0}` for full collision geometry. `geometry.fit` creates independent Body roots such as `solid--0`. Roots default to static. A `convex` or `compound` recipe can supply `body.kind` as `dynamic` or `kinematic`. Read volume, centroid and tensors with `geometry.convex` or `geometry.compound` using the returned local shape. `hull` and `decompose` use two-sided triangle surfaces. A query starting entirely inside a triangle shell can miss the surface. When placing a returned shape manually, include its placement transform. Fitted roots do not animate with a source skeleton. After a model replacement or manual source change, read `geometry.inspect.stale` on the fitted recipe and regenerate with `geometry.fit`. Source asset IDs, digests, authors, licenses and distribution grants remain visible for attribution and export checks.
+Use `buffers:true` or `slice:{shape:0}` for full collision geometry. Read volume, centroid and tensors with `geometry.convex` or `geometry.compound` using the returned local shape. `hull` and `decompose` use two-sided triangle surfaces. A query starting entirely inside a triangle shell can miss the surface. When you write a returned shape into the code yourself, include its placement transform. A fitted body does not move with a skeleton. After a new version of the model, run `scene.build`, which fits its bodies again. Source asset IDs, digests, authors, licenses and distribution grants remain visible for attribution and export checks.
 
 ## Verification
 

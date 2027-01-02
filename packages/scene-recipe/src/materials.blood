@@ -1,0 +1,306 @@
+/// Materials: what a surface is made of, by a name that things use with `material:`.
+///
+/// ```
+/// material_function("band", "f32", r#"return smoothstep(0.35, 0.72, oe_fbm3(at * size, 4u));"#, takes: [("at", "vec3f"), ("size", "f32")])
+/// material("bronze", roughness: 0.34, metallic: 0.9, functions: ["band"],
+///     params: [color_param("patina", "#3d7a68"), scalar_param("age", 0.35, range: [0.0, 1.0])],
+///     surface_code: r#"
+///         var o = oe_surface(p);
+///         o.base = mix(o.base, params.patina, band(p.position, 1.8) * params.age);
+///         return o;
+///     "#)
+/// material_instance("old-bronze", "bronze", params: fields().number("age", 0.8))
+/// place("plinth", shape(box([1.5, 1.0, 1.5]), material: "old-bronze"), [0.0, 0.5, 0.0])
+/// ```
+namespace scene_recipe
+
+// Values that a material can change.
+
+/// A value of a material with a name. The code reads it as `params.name`, and instances and the script change it.
+pub struct MaterialParam { name: str, row: Row }
+
+pub struct ParamMore {
+    /// The least and the most of each number.
+    range: [f64; 2] = UNSET2
+    about: str = ""
+}
+
+priv fn param_of(name: str, kind: str, begin: std.json.Value, o: ParamMore) -> MaterialParam {
+    let row = Row.new()
+    row.text("kind", kind); row.put("default", begin)
+    row.number("min", o.range[0u64]); row.number("max", o.range[1u64]); row.text("description", o.about)
+    MaterialParam { name: name.clone(), row }
+}
+
+/// A number, `f32` in the code: `scalar_param("wear", 0.2, range: [0.0, 1.0])`.
+pub fn scalar_param(name: str, begin: f64, o: ParamMore = ParamMore {}) -> MaterialParam { param_of(name, "scalar", std.json.Value.from_f64(begin + 0.0), o) }
+
+/// Two, three or four numbers, `vec2f`, `vec3f` or `vec4f` in the code: `vector_param("flow", [0.1, 0.0])`.
+pub fn vector_param(name: str, begin: [f64], o: ParamMore = ParamMore {}) -> MaterialParam {
+    param_of(name, "vec${begin.len()}", list_of([std.json.Value.from_f64(n + 0.0) for n in begin]), o)
+}
+
+/// A colour as `#rrggbb`, a linear `vec3f` in the code.
+pub fn color_param(name: str, begin: str, o: ParamMore = ParamMore {}) -> MaterialParam { param_of(name, "color", .Str { value: begin.clone() }, o) }
+
+/// The pictures of a surface of the project, for `oe_sample(params.name, p.uv)`. With `""` it is white until an
+/// instance names one.
+pub fn texture_param(name: str, surface: str, o: ParamMore = ParamMore {}) -> MaterialParam { param_of(name, "surface", .Str { value: surface.clone() }, o) }
+
+/// The same with other fields, as JSON. A colour brighter than white: `.with("{\"default\":[6.0,2.5,0.4]}")`.
+pub fn MaterialParam.with(p: MaterialParam, json: str, @caller site: std.Site) -> MaterialParam needs { Scene } {
+    let out = p.clone()
+    out.row.fill(json, "this param", line_of("$site"))
+    out
+}
+
+// How light meets it.
+
+@derive(Copy)
+pub struct ShadingMore {
+    /// How much of it there is, 0 to 1.
+    weight: f64 = UNSET
+    roughness: f64 = UNSET
+    /// How strongly it bends light: 1.33 for water, 1.5 for glass.
+    ior: f64 = UNSET
+    /// Skin: how much it reflects, 0 to 1.
+    specular: f64 = UNSET
+    /// Eye: the radius of the iris in the picture, and how deep it lies as a share of that.
+    iris: f64 = UNSET
+    depth: f64 = UNSET
+}
+
+/// How light meets the surface: `standard`, `clearcoat`, `glass`, `skin`, `hair`, `fabric`, `foliage` or `eye`. More
+/// layers come with `.coat`, `.sheen` and `.with`.
+pub fn shading(family: str, o: ShadingMore = ShadingMore {}) -> Data {
+    let row = Row.new()
+    row.text("family", family); row.number("weight", o.weight); row.number("roughness", o.roughness); row.number("ior", o.ior)
+    row.number("skinSpecular", o.specular); row.number("iris", o.iris); row.number("depth", o.depth)
+    Data { row }
+}
+
+@derive(Copy)
+pub struct CoatMore {
+    ior: f64 = UNSET
+    /// The colour that it gives to what lies under it, as linear red, green and blue from 0 to 1.
+    tint: [f64; 3] = UNSET3
+    /// 0 is smooth, 1 has the bumps of what lies under it.
+    bumps: f64 = UNSET
+}
+
+/// A layer of varnish over it: `shading("fabric").coat(0.8, 0.1)` with its weight and its roughness.
+pub fn Data.coat(d: Data, weight: f64, roughness: f64, o: CoatMore = CoatMore {}) -> Data {
+    let row = Row.new()
+    row.number("weight", weight); row.number("roughness", roughness); row.number("ior", o.ior); row.numbers("tint", o.tint); row.number("normalScale", o.bumps)
+    d.part("coat", Data { row })
+}
+
+/// The soft shine of fine fibres: its weight, its roughness and its linear colour.
+pub fn Data.sheen(d: Data, weight: f64, roughness: f64, color: [f64; 3]) -> Data {
+    d.part("sheen", fields().number("weight", weight).number("roughness", roughness).numbers("color", color))
+}
+
+// Materials.
+
+pub struct MaterialMore {
+    about: str = ""
+    color: str = ""
+    roughness: f64 = UNSET
+    metallic: f64 = UNSET
+    opacity: f64 = UNSET
+    /// How much it shines by itself.
+    emission: f64 = UNSET
+    /// How wet it gets in the rain, 0 to 1.
+    wetness: f64 = UNSET
+    /// How often its pictures repeat.
+    repeat: f64 = UNSET
+    /// A surface of the project: the pictures that it starts from.
+    base_surface: str = ""
+    /// `opaque`, `masked` with holes, or `translucent`.
+    blend: str = ""
+    /// Masked: from which opacity a point is there.
+    cutoff: f64 = UNSET
+    two_sided: bool = false
+    /// Takes no light, and shows its colour as it is.
+    unlit: bool = false
+    /// Translucent: a layer that lies on solid surfaces, such as paint or dirt.
+    on_surface: bool = false
+    /// Translucent: the fog leaves it as it is.
+    no_fog: bool = false
+    /// Solid: thins out in a fine grain while its thing fades.
+    solid_fade: bool = false
+    shading: Data = NO_DATA
+    /// The colour of the light that it throws on others, if the code makes the colour.
+    bounce_color: str = ""
+    params: Vec<MaterialParam> = []
+    /// The functions that the code calls, by name.
+    functions: Vec<str> = []
+    /// WGSL for each point. It begins with `var o = oe_surface(p);` and ends with `return o;`.
+    surface_code: str = ""
+    /// WGSL that gives how much of a point is there, from 0 to 1. For `blend: "masked"`.
+    mask_code: str = ""
+    /// WGSL that moves the corners. It begins with `var o = oe_vertex(v);`, and needs `max_displacement`.
+    vertex_code: str = ""
+    /// How far the corners move at most, in metres.
+    max_displacement: f64 = UNSET
+    /// Where `p.position` counts from: `world`, or in the model with `bind` and `fitted`.
+    mask_space: str = ""
+    /// The code runs only on things that change a param.
+    mask_on_override: bool = false
+    /// Any other field.
+    more: Data = NO_DATA
+}
+
+/// A material by its name. Things use it with `material:`, models with [[Part.painted]] and the ground with [[surface]].
+pub fn material(name: str, o: MaterialMore, @caller site: std.Site) needs { Scene } {
+    let line = line_of("$site")
+    if !label(name, "A material", line) { return }
+    if !o.mask_code.is_empty() && o.blend != "masked" {
+        refuse("mask_unused", "`$name` has `mask_code`, which only a masked material reads.", "blend: \"masked\"", line)
+    }
+    if !o.vertex_code.is_empty() && std.f64.is_nan(o.max_displacement) {
+        refuse("no_limit", "`$name` moves its corners and does not say how far. Without that it vanishes at the edge of the picture.", "max_displacement: 0.5", line)
+    }
+    let row = Row.new()
+    row.text("description", o.about); row.text("blend", o.blend); row.number("cutoff", o.cutoff)
+    for (field, on) in [("twoSided", o.two_sided), ("unlit", o.unlit), ("onSurface", o.on_surface), ("noFog", o.no_fog), ("solidFade", o.solid_fade)] { if on { row.flag(field, true) } }
+    row.finish(o.base_surface, o.color, o.bounce_color, o.shading)
+    row.factors([("roughness", o.roughness), ("metallic", o.metallic), ("opacity", o.opacity), ("emission", o.emission), ("wetness", o.wetness), ("repeat", o.repeat), ("maxDisplacementMeters", o.max_displacement)])
+    let params = Row.new()
+    for p in o.params {
+        if params.has(p.name) { refuse("set_twice", "`$name` has two params `${p.name}`.", "", line) }
+        params.put(p.name, p.row.value())
+    }
+    row.data("params", Data { row: params })
+    if o.functions.len() != 0u64 { row.put("functions", texts(o.functions)) }
+    row.text("surface", o.surface_code); row.text("mask", o.mask_code); row.text("maskSpace", o.mask_space); row.text("vertex", o.vertex_code)
+    if o.mask_on_override { row.flag("maskOnOverride", true) }
+    put_material("materials", name, row, o.more, line)
+}
+
+pub struct InstanceMore {
+    about: str = ""
+    /// The values of its params: `fields().number("age", 0.8).text("patina", "#2f6b5c")`.
+    params: Data = NO_DATA
+    color: str = ""
+    roughness: f64 = UNSET
+    metallic: f64 = UNSET
+    opacity: f64 = UNSET
+    emission: f64 = UNSET
+    wetness: f64 = UNSET
+    repeat: f64 = UNSET
+    base_surface: str = ""
+    blend: str = ""
+    cutoff: f64 = UNSET
+    shading: Data = NO_DATA
+    bounce_color: str = ""
+    max_displacement: f64 = UNSET
+    /// Any other field: `more: fields().flag("twoSided", false)`.
+    more: Data = NO_DATA
+}
+
+/// A material like `parent` with other values. It costs no new shader.
+pub fn material_instance(name: str, parent: str, o: InstanceMore, @caller site: std.Site) needs { Scene } {
+    let line = line_of("$site")
+    if !label(name, "A material", line) { return }
+    let row = Row.new()
+    row.text("parent", parent); row.text("description", o.about); row.text("blend", o.blend); row.number("cutoff", o.cutoff)
+    row.finish(o.base_surface, o.color, o.bounce_color, o.shading)
+    row.factors([("roughness", o.roughness), ("metallic", o.metallic), ("opacity", o.opacity), ("emission", o.emission), ("wetness", o.wetness), ("repeat", o.repeat), ("maxDisplacementMeters", o.max_displacement)])
+    row.data("params", o.params)
+    put_material("material-instances", name, row, o.more, line)
+}
+
+pub struct FunctionMore {
+    /// What it takes, each with its type: `[("at", "vec2f"), ("size", "f32")]`.
+    takes: Vec<(str, str)> = []
+    about: str = ""
+}
+
+/// A WGSL function that the code of materials calls by its name, if they have it in `functions`. The types are `f32`,
+/// `vec2f`, `vec3f`, `vec4f`, `u32` and `bool`.
+pub fn material_function(name: str, returns: str, body: str, o: FunctionMore = FunctionMore {}, @caller site: std.Site) needs { Scene } {
+    let line = line_of("$site")
+    if !label(name, "A function of materials", line) { return }
+    let row = Row.new()
+    row.text("description", o.about)
+    if o.takes.len() != 0u64 { row.put("params", list_of([fields().text("name", t.0).text("type", t.1).row.value() for t in o.takes])) }
+    row.text("returns", returns); row.text("body", body)
+    put_material("material-functions", name, row, NO_DATA, line)
+}
+
+priv fn Row.finish(mut r: Row, base: str, color: str, bounce: str, light: Data) {
+    r.text("baseSurface", base); r.text("color", color); r.text("bounceColor", bounce); r.data("shading", light)
+}
+
+priv fn Row.factors(mut r: Row, all: [(str, f64)]) { for (name, v) in all { r.number(name, v) } }
+
+/// The engine speaks of a material in several ways, and each has to lead to the line.
+priv fn put_material(folder: str, name: str, row: Row, more: Data, line: Option<u32>) needs { Scene } {
+    let whole = row.clone()
+    for i in 0u64..more.row.keys.len() { whole.put(more.row.keys[i], more.row.values[i]) }
+    let (kind, table) = if folder == "materials" { ("material", "materials") } else if folder == "material-instances" { ("instance", "materialInstances") } else { ("function", "materialFunctions") }
+    Scene.open { (mut b: Book) -> () =>
+        b.put_file("$folder/$name.json", whole.value(), line)
+        for told in ["the $kind '$name'", "$table.$name", if kind == "function" { "materialFunction $name:" } else { "material $name:" }] { b.note_place(told, line) }
+    }
+}
+
+// The whole picture.
+
+pub struct ScreenPassMore {
+    /// One or two pictures, each `scene` or the name of an earlier pass: `p.color` and `p.layer` in the code.
+    reads: Vec<str> = ["scene"]
+    /// Up to four numbers for the code, `p.params`.
+    params: Vec<f64> = []
+}
+
+/// Code that makes a new picture out of others, for [[screen_passes]]. It returns a linear `vec3f`, and reads `p.color`, its neighbours
+/// `p.left`, `p.right`, `p.up` and `p.down`, and `p.uv`, `p.size`, `p.seconds` and `p.depth` in metres. It has no loops.
+pub fn screen_pass(name: str, code: str, o: ScreenPassMore = ScreenPassMore {}) -> Data {
+    let row = Row.new()
+    row.text("id", name); row.text("stage", "post"); row.put("inputs", texts(o.reads)); row.text("output", name)
+    if o.params.len() != 0u64 { row.numbers("params", [if i < o.params.len() { o.params[i] } else { 0.0 } for i in 0u64..4u64]) }
+    row.text("source", code)
+    Data { row }
+}
+
+pub struct ScreenMore {
+    /// The widest and the highest picture that they run at. A larger one is shown without them.
+    size: [f64; 2] = UNSET2
+    /// The room for the pictures in between, and the most work for a pixel, 1 to 2048.
+    bytes: f64 = 268435456.0
+    work: f64 = 512.0
+}
+
+/// Changes the picture of the game after all light, one pass after the other. The last one is what the player sees:
+/// `screen_passes([screen_pass("cold", "return p.color * vec3f(0.88, 0.96, 1.0);")])`.
+pub fn screen_passes(passes: Vec<Data>, o: ScreenMore = ScreenMore {}, @caller site: std.Site) needs { Scene } {
+    let size: [f64; 2] = if !std.f64.is_nan(o.size[0u64]) { o.size } else if passes.len() <= 2u64 { [4096.0, 4096.0] } else { [3840.0, 2160.0] }
+    let (row, budget) = (Row.new(), Row.new())
+    budget.count("width", size[0u64]); budget.count("height", size[1u64]); budget.count("bytes", o.bytes); budget.count("operationsPerPixel", o.work)
+    row.count("version", 1.0); row.put("budget", budget.value()); row.list("passes", passes)
+    put_setting("gpu", row.value(), line_of("$site"))
+}
+
+// On things.
+
+pub struct PaintedMore {
+    /// The part of the model with this name, such as `Glass`. Without it the whole thing.
+    slot: str = ""
+}
+
+/// The thing made of a material: `model("car").painted("red-paint", slot: "Body").painted("tinted", slot: "Glass")`.
+pub fn Part.painted(p: Part, material: str, o: PaintedMore = PaintedMore {}) -> Part {
+    let out = p.clone()
+    if o.slot.is_empty() { out.row.text("material", material) }
+    else { out.row.put("materials", with_part(out.row.value_of("materials"), [o.slot.clone()], .Str { value: material.clone() })) }
+    out
+}
+
+/// The thing with another [[shading]]: `model("seat").shaded(shading("fabric").sheen(0.6, 0.4, [0.9, 0.8, 0.7]))`.
+pub fn Part.shaded(p: Part, d: Data) -> Part {
+    let out = p.clone()
+    out.row.data("shading", d)
+    out
+}

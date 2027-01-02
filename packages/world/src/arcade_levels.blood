@@ -55,7 +55,10 @@ pub fn Arcade.switch_level(
         project.level_entities(plan, target_level)?
     }
 
-    let camera_transfer: Option<Lens> = if a.runtime.levels is .Some(old) { old.carried_camera(a.camera, target_level)? } else { .None }
+    let camera_transfer: Option<Lens> = if a.runtime.levels is .Some(old) { old.carried_camera(a.own_camera(), target_level)? } else { .None }
+    if a.runtime.levels is .Some(old) && old.pending_rebase && a.runtime.sequences.has_state() {
+        a.runtime.sequences.carry(old.rebase_point(target_level, [0.0f32; 3])?)
+    }
     // Capture carried actors' live poses & body velocities before rebuilding level
     let carried_poses = pe_codec.SortedMap.new<ActorPose>()
     let carried_vel = pe_codec.SortedMap.new<([f32; 3], [f32; 3])>()
@@ -199,6 +202,7 @@ pub fn Arcade.switch_level(
         a.camera = carried
         a.previous_camera = carried
     }
+    a.runtime.sequences.enter_level(if camera_transfer is .Some(_) { .None } else { .Some(a.camera) })
     let transitions = match a.runtime.levels { .Some(lv) => lv.transitions + 1u32, .None => 1u32 }
     if a.runtime.levels is .Some(lv0) {
         let lv = lv0.clone()
@@ -230,6 +234,8 @@ pub fn Arcade.switch_level(
             frame_shift: [0.0f64, 0.0f64, 0.0f64], transitions, entering: .Some(move entry)
         })
     }
+    a.runtime.sequences.moved = [0.0f64; 3]
+    a.open_sequences(project, indices.view_of(), placement)?
     a.center_cells()?
     a.open_stamps(project, tick)?
     a.save_level_generations(tick, carry_ids)?
@@ -290,13 +296,15 @@ pub fn Arcade.stream_tick(mut a: Arcade, project: Project, tick: u32, mut events
     let primary = if grid.focus is .Some(id) {
         let .Some(p) = a.poses.get_view(id) else { return .Err("stream focus actor missing") }
         p.at.translation
-    } else { a.camera.eye }
+    } else { a.own_camera().eye }
     foci.push(CellAddress.new(st.origin, primary, grid.size)?)
     for i in 0u64..sc.focus.len() {
         if a.poses.get_view(sc.focus[i]) is .Some(p) {
             foci.push(CellAddress.new(st.origin, p.at.translation, grid.size)?)
         }
     }
+    // What a sequence shows, or is about to, counts like a player.
+    for place in a.runtime.sequences.places.view_of() { foci.push(CellAddress.new(st.origin, place, grid.size)?) }
     let old_origin = st.origin
     let old_changes = st.changes
     let old_span = st.ground_span()
@@ -337,6 +345,7 @@ pub fn Arcade.stream_tick(mut a: Arcade, project: Project, tick: u32, mut events
         a.previous_camera.target = [a.previous_camera.target[0u64] - dx, a.previous_camera.target[1u64] - dy, a.previous_camera.target[2u64] - dz]
         a.camera.shift_subjects([dx, dy, dz])
         a.previous_camera.shift_subjects([dx, dy, dz])
+        a.runtime.sequences.carry([-dx, -dy, -dz])
         let own_cuts = a.runtime.cuts_between(tick, tick)
         a.runtime.shift_cameras([dx, dy, dz], tick)
         // Shift all poses & SDK actors
@@ -345,6 +354,7 @@ pub fn Arcade.stream_tick(mut a: Arcade, project: Project, tick: u32, mut events
             let at: Presentation = a.poses.shown_at(pi).at
             at.translation = [at.translation[0u64] - dx, at.translation[1u64] - dy, at.translation[2u64] - dz]
             a.poses.put_at(pi, at)
+            a.poses.carry_staged(pi, [-dx, -dy, -dz])
         }
         for ai in 0u64..a.sdk.actor_count() {
             let t = a.sdk.spot(ai).translation

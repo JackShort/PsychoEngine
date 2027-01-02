@@ -133,7 +133,7 @@ def run(engine, out, reference, metal):
     c.session = c("session.open", project=str(folder), branch="main", requestKey="open")["session"]
     source = OLD if reference else TANK
     err = denied(lambda: build(c, "tank", "missing", source=source), "unknown_shared_material")
-    assert "material.set" in err, err
+    assert "code of the scene" in err, err
     patch(c, "paint", paint("painted_steel", "#2c5f8f"))
     first = build(c, "tank", "build", source=source, views=["front"])
     assert first["shared"] == {"hull": "painted_steel"} and "stand-in" in str(first["notices"]), first

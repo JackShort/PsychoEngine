@@ -1,0 +1,190 @@
+/// Everything beside the scene that the code of a game makes: `game.json`, the materials, films and the plans of
+/// sculpted ground.
+///
+/// All are one tree here, with the files by their ID beside the members of `game.json`:
+/// `environment/fog`, `play/audio/cues/bell/gain` or `materials/brass/roughness`.
+namespace scene_edits
+
+/// The folders with files that code makes, which are members of the tree with the same name.
+pub const MADE_FOLDERS: [str; 5] = ["material-functions", "materials", "material-instances", "routes", "documents"]
+
+/// What the engine itself notes in `game.json`. It belongs to no code.
+priv const KEPT: [str; 4] = ["schema", "id", "scene", "requirements"]
+
+/// The member names at which the tree has a setting.
+pub fn game_path(field: str) -> Vec<str> {
+    if field == "water" { return ["pluginConfigs", "ocean"] }
+    let out: Vec<str> = []
+    for p in field.split(".") { out.push(p.clone()) }
+    out
+}
+
+/// `game.json` without what the engine notes in it.
+pub fn settings_of(game: std.json.Value) -> Row {
+    let out = Row.of(game)
+    for name in KEPT { out.drop(name) }
+    out
+}
+
+/// A game with other settings, and with what the engine has noted in this one.
+pub fn with_settings(game: std.json.Value, settings: Row) -> std.json.Value {
+    let out = Row.new()
+    let old = Row.of(game)
+    for name in KEPT { if old.get(name) is .Some(v) { out.put(name, v) } }
+    if settings.at("name") is .None && old.get("name") is .Some(n) { out.put("name", n) }
+    for i in 0u64..settings.keys.len() {
+        let name = settings.keys[i]
+        if is_folder(name) { continue }
+        out.put(name, settings.values[i])
+    }
+    out.value()
+}
+
+priv fn is_folder(name: str) -> bool {
+    for f in MADE_FOLDERS { if f == name { return true } }
+    false
+}
+
+/// What a game has before its code says anything: no weather, no ground, and a script that does nothing yet.
+pub const BARE_GAME: str = "{\"description\":\"\",\"seed\":1,\"tickLimit\":2147483647,\"rules\":\"game\",\"environment\":{\"vegetation\":0.0},\"play\":{\"controls\":{\"move\":false},\"state\":{},\"physics\":{\"gravity\":[0.0,-9.81,0.0],\"substeps\":4,\"iterations\":4,\"terrainLayer\":1,\"terrainFriction\":0.7,\"terrainRestitution\":0.0,\"joints\":[]},\"sdk\":{\"version\":1,\"stateSchema\":null,\"components\":{},\"events\":{},\"behaviors\":{},\"queries\":{}}}}"
+
+pub fn bare_game(game: std.json.Value) -> std.json.Value {
+    with_settings(game, Row.of(json_object(BARE_GAME) ?? std.json.Value.Null))
+}
+
+// Files of their own.
+
+/// The path of each file in the tree with its value.
+pub fn files_in(tree: Row) -> Row {
+    let out = Row.new()
+    for folder in MADE_FOLDERS {
+        let all = Row.of(tree.get(folder) ?? std.json.Value.Null)
+        for i in 0u64..all.keys.len() { out.put("$folder/${all.keys[i]}.json", all.values[i]) }
+    }
+    out
+}
+
+/// The paths of the files that are in the text of a built file.
+pub fn made_paths(built: str) -> Vec<str> {
+    let has = false
+    for folder in MADE_FOLDERS { if built.contains("\"$folder/") { has = true } }
+    if !has { return [] }
+    match Built.of_text(built) { .Some(b) => files_in(b.settings).keys, .None => [] }
+}
+
+/// The tree of a game as it is now. `files` has the texts of files by their path, and only those that the code
+/// has made (`built`) are in the tree. Others are files of their own.
+pub fn tree_now(game: std.json.Value, files: Row, built: Built) -> Row {
+    let out = settings_of(game)
+    if built.settings.at("name") is .None { out.drop("name") }
+    for folder in MADE_FOLDERS {
+        let made = Row.of(built.settings.get(folder) ?? std.json.Value.Null)
+        if made.keys.is_empty() { continue }
+        let all = Row.new()
+        for id in made.keys {
+            if files.get("$folder/$id.json") is .Some(.Str { value }) && json_object(value) is .Some(v) { all.put(id, v) }
+        }
+        out.put(folder, all.value())
+    }
+    out
+}
+
+// The tree as lines of a file, so that version control shows what a build changed.
+
+priv fn lines_of(tree: Row) -> Row {
+    let out = Row.new()
+    for i in 0u64..tree.keys.len() {
+        let all = Row.of(tree.values[i])
+        if all.keys.is_empty() || !has_lines(tree.keys[i]) { out.put(tree.keys[i], json_text(std.json.encode(tree.values[i]))); continue }
+        for k in 0u64..all.keys.len() { out.put("${tree.keys[i]}/${all.keys[k]}", json_text(std.json.encode(all.values[k]))) }
+    }
+    out
+}
+
+priv fn has_lines(name: str) -> bool { name == "play" || name == "pluginConfigs" || is_folder(name) }
+
+priv fn tree_of(lines: Row) -> Option<Row> {
+    let out = Row.new()
+    for i in 0u64..lines.keys.len() {
+        let .Ok(it) = try std.json.Value.parse(lines.values[i].as_str() ?? "") else { return .None }
+        let name = lines.keys[i]
+        let .Some(at) = (try name.find("/")).ok() else { out.put(name, it); continue }
+        let first = name[..at].clone()
+        let inner = Row.of(out.get(first) ?? std.json.Value.Null)
+        inner.put(name[at + 1u64..].clone(), it)
+        out.put(first, inner.value())
+    }
+    .Some(out)
+}
+
+/// The tree that a build has made: this `game.json`, and the other files by their paths.
+pub fn tree_made(game: std.json.Value, files: Row, named: bool) -> Row {
+    let out = settings_of(game)
+    if !named { out.drop("name") }
+    for folder in MADE_FOLDERS {
+        let all = Row.new()
+        for i in 0u64..files.keys.len() { if id_of_file(files.keys[i], folder) is .Some(id) { all.put(id, files.values[i]) } }
+        if !all.keys.is_empty() { out.put(folder, all.value()) }
+    }
+    out
+}
+
+/// `brass` of `materials/brass.json` in the folder `materials`. None for a file that no code makes: of the routes it
+/// makes only films, and of the documents only the plans of sculpted ground.
+pub fn id_of_file(path: str, folder: str) -> Option<str> {
+    let start = if folder == "routes" { "routes/film." } else if folder == "documents" { "documents/terrain.plan." } else { "$folder/" }
+    if !path.starts_with(start) || !path.ends_with(".json") { return .None }
+    .Some(path[folder.len() + 1u64..path.len() - 5u64].clone())
+}
+
+/// The names of what differs between two trees, such as `environment`, `play.audio` or `materials.brass`.
+pub fn fields_changed(was: Row, now: Row) -> Vec<str> {
+    let (a, b) = (lines_of(was), lines_of(now))
+    let out: Vec<str> = []
+    for i in 0u64..b.keys.len() {
+        let same = match a.get(b.keys[i]) { .Some(v) => says_same(v, b.values[i]), .None => false }
+        if !same { out.push(b.keys[i].replace("/", ".")) }
+    }
+    for k in a.keys { if b.at(k) is .None { out.push(k.replace("/", ".")) } }
+    out
+}
+
+priv fn says_same(a: std.json.Value, b: std.json.Value) -> bool {
+    let (x, y) = (a.as_str() ?? "", b.as_str() ?? "")
+    if x == y { return true }
+    match (try std.json.Value.parse(x), try std.json.Value.parse(y)) { (.Ok(v), .Ok(w)) => alike(v, w), _ => false }
+}
+
+// The program in several files.
+
+/// Whether a path is a file of the program beside the scene's own, such as `recipes/sounds.venom`.
+pub fn is_more_program(path: str) -> bool { path.starts_with("recipes/") && path.ends_with(".venom") && !path.ends_with(".scene.venom") }
+
+/// The text of the whole program: the scene's own file first, then the others of `recipes` by name.
+pub fn whole_program(main: str, others: Vec<(str, str)>) -> str {
+    let out = main.clone()
+    for (_, text) in others { out.push("\n"); out.push(text) }
+    out
+}
+
+/// The file with a line of the whole program, without a name for the scene's own, and its line there.
+pub fn place_in_program(main: str, others: Vec<(str, str)>, line: u32) -> (str, u32) {
+    let here = line.to_u64()
+    let before = 0u64
+    let now = lines_in(main)
+    let name = ""
+    for (path, text) in others {
+        if here <= before + now { break }
+        before += now
+        now = lines_in(text)
+        name = path.clone()
+    }
+    (name, (here - before).to_u32())
+}
+
+priv fn lines_in(text: str) -> u64 {
+    let n = 1u64
+    let all: [u8] = text
+    for c in all { if c == 10u8 { n += 1u64 } }
+    n
+}

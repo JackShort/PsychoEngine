@@ -1,0 +1,132 @@
+/// The words of people.blood and behaviors.blood: what JSON they make, and the mistakes that they tell.
+namespace scene_recipe
+
+priv fn part_of(r: Report, thing: u64, name: str) -> str {
+    for c in r.things[thing].components { if c.name == name { return std.json.encode(c.value) } }
+    "no $name"
+}
+
+test "senses, npcs, targets, lights and facts become play.npc" {
+    let out = Report {}
+    provide { Scene.Live } {
+        senses("listener", range: 10.2, fov: 137.0, eye: [0.0, 1.25, 0.0], forward: [0.0, 0.0, 1.0], min_light: 0.1, proximity: 1.12, hearing: 19.0
+            threshold: 0.023, obstruction: 0.52, sounds: ["step"], through_walls: true, through_ground: true, layer: 2.0, mask: 3.0, sense_every: 3.0
+            decide_every: 6.0, stagger: true, most: 8.0, targets: ["player"])
+        senses("plain")
+        npc("wraith", "listener", targets: ["player"], team: "night", behavior: "haunt", phase: 2.0)
+        npc("bat", "plain")
+        npc_target("player", at: [0.0, 1.5, 0.0], exposure: 0.8)
+        npc_light("torch", 6.0, on: "player", at: [0.3, 1.0, 0.0], strength: 2.0, through_walls: true, mask: 1.0)
+        npc_light("window", 4.0, at: [2.0, 2.0, 0.0])
+        npcs(ambient: 0.05, sun: [0.0, 1.0, 0.0], sun_strength: 0.5, sun_distance: 90.0, trace: 15.0)
+        fact("prey", "position", ticks: 175.0, share: "team")
+        fact("alarm", "boolean")
+        out = report()
+    }
+    assert out.mistakes.is_empty()
+    std.test.assert_eq("npc", told(out, "play.npc"), "{\"profiles\":{\"listener\":{\"range\":10.2,\"fov\":137.0,\"eye\":[0.0,1.25,0.0],\"forward\":[0.0,0.0,1.0],\"minExposure\":0.1,\"proximity\":1.12,\"hearing\":19.0,\"threshold\":0.023,\"obstruction\":0.52,\"categories\":[\"step\"],\"occlusion\":false,\"terrain\":false,\"layer\":2,\"mask\":3,\"senseEvery\":3,\"decideEvery\":6,\"stagger\":true,\"maxSignals\":8,\"targets\":[\"player\"]},\"plain\":{}},\"agents\":{\"wraith\":{\"profile\":\"listener\",\"targets\":[\"player\"],\"team\":\"night\",\"policy\":\"haunt\",\"phase\":2},\"bat\":{\"profile\":\"plain\"}},\"targets\":{\"player\":{\"offset\":[0.0,1.5,0.0],\"exposure\":0.8}},\"lights\":{\"torch\":{\"source\":\"player\",\"offset\":[0.3,1.0,0.0],\"radius\":6.0,\"intensity\":2.0,\"shadows\":false,\"mask\":1},\"window\":{\"origin\":[2.0,2.0,0.0],\"radius\":4.0}},\"ambient\":0.05,\"traceDepth\":15,\"sun\":{\"direction\":[0.0,1.0,0.0],\"intensity\":0.5,\"distance\":90.0},\"facts\":{\"prey\":{\"type\":\"position\",\"ttl\":175,\"share\":\"team\"},\"alarm\":{\"type\":\"boolean\"}}}")
+}
+
+test "a behavior is its modes and the ways between them" {
+    let out = Report {}
+    provide { Scene.Live } {
+        fact("health", "number"); fact("called-off", "boolean"); fact("leader", "entity")
+        behavior("wolf", [
+            mode("prowl", data: fields().number("speed", 1.5), score: 0.5).to("hunt", [sees(), known("health").above(30.0)], why: "prey")
+            mode("hunt", data: fields().number("speed", 5.0), at_least: 30.0, cooldown: 60.0).to("sniff", [sees().not()])
+            mode("sniff", score: 0.2, stay: 0.1).to("hunt", [hears(what: "step", within: 8.0)], priority: -2.0, interrupts: true).after(180.0, "prowl", when: [hears().not()], why: "nothing", priority: 1.0)
+            mode("flee", priority: 10.0, interrupts: true, uninterrupted: true)
+                .scored(known("health"), 0.0, 100.0, curve: "inverse", weight: 1.4, missing: -1.0, name: "hurt").scored(sensed("hasProximity", who: "player"), 0.0, 1.0)
+            any_mode().to("prowl", [known("called-off").is_on()])
+        ], first: "sniff")
+        out = report()
+    }
+    assert out.mistakes.is_empty()
+    std.test.assert_eq("wolf", told(out, "play.npc"), "{\"facts\":{\"health\":{\"type\":\"number\"},\"called-off\":{\"type\":\"boolean\"},\"leader\":{\"type\":\"entity\"}},\"policies\":{\"wolf\":{\"entry\":\"sniff\",\"modes\":{\"prowl\":{\"data\":{\"speed\":1.5},\"baseScore\":0.5},\"hunt\":{\"data\":{\"speed\":5.0},\"minTicks\":30,\"cooldown\":60},\"sniff\":{\"baseScore\":0.2,\"stayBonus\":0.1,\"timeout\":180},\"flee\":{\"priority\":10,\"interrupt\":true,\"interruptible\":false,\"score\":[{\"fact\":\"health\",\"range\":[0.0,100.0],\"curve\":\"inverse\",\"weight\":1.4,\"missing\":-1.0,\"name\":\"hurt\"},{\"sensor\":\"hasProximity\",\"target\":\"player\",\"range\":[0.0,1.0]}]}},\"transitions\":[{\"from\":\"prowl\",\"to\":\"hunt\",\"when\":[{\"sensor\":\"hasVisible\"},{\"fact\":\"health\",\"op\":\">\",\"value\":30.0}],\"reason\":\"prey\"},{\"from\":\"hunt\",\"to\":\"sniff\",\"when\":[{\"sensor\":\"hasVisible\",\"value\":false}]},{\"from\":\"sniff\",\"to\":\"hunt\",\"when\":[{\"sensor\":\"nearestHeardDistance\",\"category\":\"step\",\"op\":\"<=\",\"value\":8.0}],\"interrupt\":true,\"priority\":-2},{\"from\":\"sniff\",\"to\":\"prowl\",\"when\":[{\"sensor\":\"hasHeard\",\"value\":false}],\"onTimeout\":true,\"priority\":1,\"reason\":\"nothing\"},{\"from\":\"*\",\"to\":\"prowl\",\"when\":[{\"fact\":\"called-off\",\"op\":\"==\",\"value\":true}]}]}}}")
+}
+
+test "every check and its opposite" {
+    let out = Report {}
+    provide { Scene.Live } {
+        fact("f", "string"); fact("n", "number")
+        behavior("b", [
+            mode("a")
+                .to("z", [sees(who: "player"), sees(who: "player", within: 5.0), is_near(), is_near(within: 1.0), hears(what: "step"), hears(within: 9.0), has_spot("cover"), has_spot(), waited(30.0)])
+                .to("z", [knows("f"), known("f").says("red"), known("f").is_off(), known("n", "age").at_most(60.0), known("n", "confidence").at_least(0.5), known("n").equals(3.0), sensed("claimCount", tag: "cover").below(2.0)])
+                .to("z", [knows("f").not(), known("f").says("red").not(), known("n").equals(3.0).not().not(), is_near(who: "player").not().not(), sensed("maxHeardIntensity", what: "step").above(0.5).named("loud")])
+            mode("z")
+        ])
+        out = report()
+    }
+    assert out.mistakes.is_empty()
+    std.test.assert_eq("checks", told(out, "play.npc"), "{\"facts\":{\"f\":{\"type\":\"string\"},\"n\":{\"type\":\"number\"}},\"policies\":{\"b\":{\"entry\":\"a\",\"modes\":{\"a\":{},\"z\":{}},\"transitions\":[{\"from\":\"a\",\"to\":\"z\",\"when\":[{\"sensor\":\"hasVisible\",\"target\":\"player\"},{\"sensor\":\"nearestVisibleDistance\",\"target\":\"player\",\"op\":\"<=\",\"value\":5.0},{\"sensor\":\"hasProximity\"},{\"sensor\":\"nearestProximityDistance\",\"op\":\"<=\",\"value\":1.0},{\"sensor\":\"hasHeard\",\"category\":\"step\"},{\"sensor\":\"nearestHeardDistance\",\"op\":\"<=\",\"value\":9.0},{\"sensor\":\"hasClaim\",\"tag\":\"cover\"},{\"sensor\":\"hasClaim\"},{\"sensor\":\"ticksInMode\",\"op\":\">=\",\"value\":30.0}]},{\"from\":\"a\",\"to\":\"z\",\"when\":[{\"fact\":\"f\",\"exists\":true},{\"fact\":\"f\",\"op\":\"==\",\"value\":\"red\"},{\"fact\":\"f\",\"op\":\"==\",\"value\":false},{\"fact\":\"n\",\"field\":\"age\",\"op\":\"<=\",\"value\":60.0},{\"fact\":\"n\",\"field\":\"confidence\",\"op\":\">=\",\"value\":0.5},{\"fact\":\"n\",\"op\":\"==\",\"value\":3.0},{\"sensor\":\"claimCount\",\"tag\":\"cover\",\"op\":\"<\",\"value\":2.0}]},{\"from\":\"a\",\"to\":\"z\",\"when\":[{\"fact\":\"f\",\"exists\":false},{\"fact\":\"f\",\"op\":\"!=\",\"value\":\"red\"},{\"fact\":\"n\",\"op\":\"==\",\"value\":3.0},{\"sensor\":\"hasProximity\",\"target\":\"player\",\"value\":true},{\"sensor\":\"maxHeardIntensity\",\"category\":\"step\",\"op\":\">\",\"value\":0.5,\"name\":\"loud\"}]}]}}}")
+}
+
+test "a behavior and a spot as parts of a thing" {
+    let out = Report {}
+    provide { Scene.Live } {
+        behavior("sentry", [mode("patrol")])
+        place("guard", steered(capsule(0.3, 1.8)), [0.0, 0.9, 0.0], with: [driver(), thinks("sentry", senses: "guard", targets: ["player"], team: "red", first: "patrol", phase: 1.0, asleep: true)])
+        place("ledge", model("crate"), [0.0, 0.5, 0.0], with: [spot(["cover", "high"], at: [0.0, 1.0, 0.5], facing: [1.0, 0.0, 0.0], room: 2.0, ticks: 300.0, on_ground: true, walker: "walk", within: 1.5, name: "high-ledge", closed: true)])
+        place("chair", model("crate"), [2.0, 0.5, 0.0], with: [thinks("sentry"), spot([])])
+        out = report()
+    }
+    assert out.mistakes.is_empty()
+    std.test.assert_eq("guard", part_of(out, 0u64, "Policy"), "{\"profile\":\"guard\",\"targets\":[\"player\"],\"team\":\"red\",\"policy\":\"sentry\",\"phase\":1,\"entry\":\"patrol\",\"enabled\":false}")
+    std.test.assert_eq("ledge", part_of(out, 1u64, "Spot"), "{\"id\":\"high-ledge\",\"offset\":[0.0,1.0,0.5],\"facing\":[1.0,0.0,0.0],\"tags\":[\"cover\",\"high\"],\"capacity\":2,\"leaseTicks\":300,\"snapToNav\":true,\"navProfile\":\"walk\",\"snapRadius\":1.5,\"enabled\":false}")
+    std.test.assert_eq("plain", part_of(out, 2u64, "Policy"), "{\"policy\":\"sentry\"}")
+    std.test.assert_eq("empty", part_of(out, 2u64, "Spot"), "{}")
+}
+
+test "crowds, their members and walkers" {
+    let out = Report {}
+    provide { Scene.Live } {
+        crowd(1.0, speed: 1.4, separation: 0.5, clearance: 0.2, stride: 2.0)
+        crowd(2.0, flies: true, heights: [2.0, 9.0], current: [0.5, 0.0, 0.0], seed: 7.0, acceleration: 3.0, turn: 2.0, arrival: 0.2, cohesion: 0.3, alignment: 0.4, avoidance: 1.0, look: 4.0, ahead: 2.0)
+        crowd(3.0)
+        walkers(1.0, 40.0, [0.0, 0.0, -10.0], 60.0, columns: 4.0, spacing: [1.5, 1.6], direction: [1.0, 0.0, 0.0], speed: [1.0, 1.5], acceleration: 2.0, radius: 0.3, seed: 5.0, stride: 2.0)
+        crowds(seed: 9.0, ignores_ways: true, ignores_water: true, wade: 0.3, current: 0.5, searches: 48.0, reciprocal: true, more: fields().part("lod", fields().number("enterDistance", 20.0)))
+        place("fan", loose(ball(0.27), 70.0), [0.0, 0.3, 0.0], with: [member(1.0, 1.0, slot: 3.0, role: 2.0, tags: 4.0, priority: 2.0, by: "script", size: [0.3, 0.9])])
+        place("guest", loose(ball(0.27), 70.0), [1.0, 0.3, 0.0], with: [member(2.0, 0.0, by: "watched")])
+        place("post", solid(ball(0.5)), [3.0, 0.3, 0.0], with: [avoided(0.4, 2.0)])
+        out = report()
+    }
+    assert out.mistakes.is_empty()
+    std.test.assert_eq("crowds", told(out, "pluginConfigs.crowds"), "{\"groups\":[{\"group\":1,\"limits\":[1.4,5.0,6.0,0.08],\"weights\":[0.5,0.0,0.0,0.84],\"radii\":[0.2,2.6,1.05,1.2],\"stride\":2},{\"group\":2,\"volume\":true,\"limits\":[1.6,3.0,2.0,0.2],\"bounds\":[2.0,9.0],\"weights\":[0.38,0.3,0.4,1.0],\"radii\":[0.12,4.0,2.0,1.2],\"current\":[0.5,0.0,0.0],\"seed\":7},{\"group\":3}],\"streams\":[{\"stream\":1,\"count\":40,\"origin\":[0.0,0.0,-10.0],\"distance\":60.0,\"columns\":4,\"spacing\":[1.5,1.6],\"direction\":[1.0,0.0,0.0],\"speed\":[1.0,1.5],\"acceleration\":2.0,\"radius\":0.3,\"seed\":5,\"stride\":2}],\"seed\":9,\"avoidance\":{\"navCoupling\":false,\"waterCoupling\":false,\"wadeDepth\":0.3,\"waterCurrentWeight\":0.5},\"flowField\":{\"expansionsPerTick\":48},\"orca\":true,\"lod\":{\"enterDistance\":20.0}}")
+    std.test.assert_eq("fan", part_of(out, 0u64, "PluginData"), "{\"crowds.Member\":{\"id\":1,\"group\":1,\"slot\":3,\"role\":2,\"tags\":4,\"priority\":2.0,\"footprint\":[0.3,0.9],\"owner\":1}}")
+    std.test.assert_eq("guest", part_of(out, 1u64, "PluginData"), "{\"crowds.Member\":{\"id\":2,\"group\":0,\"owner\":2}}")
+    std.test.assert_eq("post", part_of(out, 2u64, "PluginData"), "{\"crowds.Obstacle\":{\"margin\":0.4,\"weight\":2.0}}")
+}
+
+test "mistakes in a behavior are told with their lines" {
+    let out = Report {}
+    provide { Scene.Live } {
+        behavior("b", [
+            mode("a").to("z", [sees(within: 5.0).not()])
+            mode("a").after(10.0, "z").after(20.0, "z")
+            any_mode().after(5.0, "a")
+            mode("z").scored(known("nobody-told"), 0.0, 1.0)
+        ])
+        out = report()
+    }
+    let codes: Vec<str> = []
+    for m in out.mistakes { assert m.line is .Some(_); codes.push(m.code.clone()) }
+    std.test.assert_eq("codes", std.text.join(codes, " "), "no_opposite two_times mode_twice only_ways_out mode_without_score unknown_fact")
+}
+
+test "a behavior that asks for an unknown fact is a mistake" {
+    let b = Book.new()
+    let plan = std.json.Value.Null
+    provide { Scene.Live } { plan = json_of("{\"facts\":{\"health\":{}},\"policies\":{\"wolf\":{\"modes\":{\"fact\":{\"data\":{\"fact\":\"no\"},\"score\":[{\"fact\":\"hunger\"}]}},\"transitions\":[{\"when\":[{\"fact\":\"health\"},{\"fact\":\"alarm\"}]}]}}}", "x", .None) }
+    b.set("play.npc", plan, .Some(2u32))
+    b.note_place("play.npc.policies.wolf", .Some(7u32))
+    b.close_systems()
+    let said: Vec<str> = []
+    for m in b.mistakes { said.push(mistake_text(m)) }
+    std.test.assert_eq("said", std.text.join(said, ", "), "unknown_fact on 7: The behavior `wolf` asks for a fact that is not declared: `hunger`, `alarm`.")
+}
+
+priv fn mistake_text(m: Mistake) -> str {
+    let line = match m.line { .Some(n) => "$n", .None => "nowhere" }
+    "${m.code} on $line: ${m.message}"
+}

@@ -1,0 +1,225 @@
+/// The text of `packages/scene-recipe/src/animation.blood`.
+/// `scripts/recipe_texts.py` writes this file. Change the file it names, then run it.
+namespace pe
+
+const SCENE_RECIPE_ANIMATION: str = r##"/// How characters move: a state machine that chooses their clips, and what the plugin `character-animation` does for
+/// a single one, such as a look, a ragdoll or a line of speech.
+///
+/// ```
+/// animation("hero", "idle", [
+///     state("idle", "stand"), state("jump", "jump", once: true),
+///     blend_space("move", "speed", [(0.0, "stand"), (1.4, "walk"), (4.0, "run")])
+/// ], [
+///     transition("idle", "move", when: [param("speed").above(0.1)], blend: 0.2),
+///     transition("move", "idle", when: [param("speed").at_most(0.1)], blend: 0.2),
+///     transition("*", "jump", when: [fired("jump"), param("grounded").is_on()], blend: 0.1),
+///     transition("jump", "idle", exit: 1.0, blend: 0.2)
+/// ], params: fields().number("speed", 0.0).flag("grounded", true), triggers: ["jump"])
+/// place("hero", model("walker").playing("stand"), [0.0, 0.0, 0.0])
+/// ```
+///
+/// The engine checks a state machine against the clips of a model (`animation.inspect`), but the game does not play one
+/// yet. Until then the script chooses the clips, with `f.set_clip`.
+namespace scene_recipe
+
+priv const own_UNSET4: [f64; 4] = [std.f64.NAN, 0.0, 0.0, 0.0]
+
+// States.
+
+/// A state of an [[animation]]: the clip that it plays, or a blend of several.
+pub struct AnimationState { name: str, row: Row, blend: Option<Row> }
+
+@derive(Copy)
+pub struct StateMore {
+    /// How fast it plays, 0 to 32. 1 is as recorded.
+    speed: f64 = UNSET
+    /// Stays on the last frame. Without this it begins again.
+    once: bool = false
+}
+
+priv fn own_state_of(name: str, what: str, which: str, o: StateMore) -> AnimationState {
+    let row = Row.new()
+    row.text(what, which); row.number("speed", o.speed)
+    if o.once { row.flag("looping", false) }
+    AnimationState { name: name.clone(), row, blend: .None }
+}
+
+/// Plays one clip of the model.
+pub fn state(name: str, clip: str, o: StateMore = StateMore {}) -> AnimationState { own_state_of(name, "clip", clip, o) }
+
+/// Mixes the two clips next to the value of a param: `blend_space("move", "speed", [(0.0, "stand"), (1.4, "walk"), (4.0, "run")])`.
+pub fn blend_space(name: str, by: str, clips: [(f64, str)], o: StateMore = StateMore {}) -> AnimationState {
+    let (out, row) = (own_state_of(name, "blend", name, o), Row.new())
+    row.text("kind", "1d"); row.text("parameter", by)
+    row.put("children", own_list_of([fields().text("clip", c.1).number("at", c.0).row.value() for c in clips]))
+    out.blend = .Some(row)
+    out
+}
+
+/// Mixes clips by two params: `blend_space_2d("aim", ["x", "z"], [([0.0, 0.0], "stand"), ([0.0, 1.2], "forward")])`.
+pub fn blend_space_2d(name: str, by: [str; 2], clips: [([f64; 2], str)], o: StateMore = StateMore {}) -> AnimationState {
+    let (out, row) = (own_state_of(name, "blend", name, o), Row.new())
+    row.text("kind", "2d"); row.put("parameters", own_texts(by))
+    row.put("children", own_list_of([fields().text("clip", c.1).numbers("at", c.0).row.value() for c in clips]))
+    out.blend = .Some(row)
+    out
+}
+
+/// A param multiplies the speed.
+pub fn AnimationState.paced(s: AnimationState, by: str) -> AnimationState {
+    let out = s.clone()
+    out.row.text("speedParameter", by)
+    out
+}
+
+/// Whose markers a blend tells: the `dominant` clip's, `all` or `none`.
+pub fn AnimationState.tells(s: AnimationState, whose: str) -> AnimationState {
+    let out = s.clone()
+    if s.blend is .Some(old) {
+        let row = old.clone()
+        row.text("events", whose)
+        out.blend = .Some(row)
+    }
+    out
+}
+
+// Transitions.
+
+/// What has to be true for a [[transition]].
+pub struct Condition { row: Row }
+
+/// A value of the graph, to ask something of it: `param("speed").above(0.1)` or `param("grounded").is_on()`.
+pub struct GraphParam { name: str }
+
+pub fn param(name: str) -> GraphParam { GraphParam { name: name.clone() } }
+
+priv fn GraphParam.against(p: GraphParam, op: str, number: f64) -> Condition {
+    Condition { row: fields().text("parameter", p.name).text("op", op).number("value", number).row.clone() }
+}
+
+pub fn GraphParam.above(p: GraphParam, number: f64) -> Condition { p.against(">", number) }
+pub fn GraphParam.at_least(p: GraphParam, number: f64) -> Condition { p.against(">=", number) }
+pub fn GraphParam.below(p: GraphParam, number: f64) -> Condition { p.against("<", number) }
+pub fn GraphParam.at_most(p: GraphParam, number: f64) -> Condition { p.against("<=", number) }
+pub fn GraphParam.equals(p: GraphParam, number: f64) -> Condition { p.against("==", number) }
+pub fn GraphParam.differs(p: GraphParam, number: f64) -> Condition { p.against("!=", number) }
+pub fn GraphParam.is_on(p: GraphParam) -> Condition { Condition { row: fields().text("parameter", p.name).row.clone() } }
+pub fn GraphParam.is_off(p: GraphParam) -> Condition { Condition { row: fields().text("parameter", p.name).flag("value", false).row.clone() } }
+
+/// The script has fired the trigger, and no transition has used it since.
+pub fn fired(trigger: str) -> Condition { Condition { row: fields().text("parameter", trigger).row.clone() } }
+
+pub struct TransitionMore {
+    /// All of these have to be true.
+    when: Vec<Condition> = []
+    /// Not before the clip has played this often. 1 is its end, 0.5 the middle.
+    exit: f64 = UNSET
+    /// Seconds in which one goes over into the other.
+    blend: f64 = UNSET
+    /// Where the next clip begins, 0 to 1.
+    offset: f64 = UNSET
+    /// Cuts to the next clip and lets the old movement run out. It costs less than two clips at once.
+    inertial: bool = false
+    /// Goes over evenly, without a soft beginning and end.
+    linear: bool = false
+}
+
+/// From one state to another. `"*"` is every state. The first one that is true is taken.
+pub fn transition(from: str, to: str, o: TransitionMore) -> Data {
+    let row = Row.new()
+    row.text("from", from); row.text("to", to)
+    if o.when.len() != 0u64 { row.put("when", own_list_of([c.row.value() for c in o.when])) }
+    row.number("exit", o.exit); row.number("blend", o.blend); row.number("offset", o.offset)
+    if o.inertial { row.text("mode", "inertialize") }
+    if o.linear { row.text("curve", "linear") }
+    Data { row }
+}
+
+// The graph.
+
+/// The moments of a clip that the script hears of.
+pub struct ClipMarks { clip: str, marks: std.json.Value }
+
+/// `marks("walk", [("foot-left", 0.21), ("foot-right", 0.62)])`, in seconds of the clip.
+pub fn marks(clip: str, all: [(str, f64)]) -> ClipMarks {
+    ClipMarks { clip: clip.clone(), marks: own_list_of([fields().text("name", m.0).number("time", m.1).row.value() for m in all]) }
+}
+
+pub struct AnimationMore {
+    /// The numbers and flags that the script sets, each with the value that it begins with.
+    params: Data = own_NO_DATA
+    /// Flags that go off once a transition has used them.
+    triggers: Vec<str> = []
+    marks: Vec<ClipMarks> = []
+}
+
+/// A state machine for the clips of a model. It begins in the state `first`.
+pub fn animation(name: str, first: str, states: [AnimationState], transitions: [Data], o: AnimationMore = AnimationMore {}, @caller site: std.Site) needs { Scene } {
+    let line = own_line_of("$site")
+    if !own_label(name, "An animation", line) { return }
+    let (row, values, rows, blends, events) = (Row.new(), Row.new(), Row.new(), Row.new(), Row.new())
+    for i in 0u64..o.params.row.keys.len() {
+        let one = Row.new()
+        one.text("type", if o.params.row.values[i].is_bool() { "bool" } else { "float" }); one.put("default", o.params.row.values[i])
+        values.put(o.params.row.keys[i], one.value())
+    }
+    for t in o.triggers {
+        if values.has(t) { own_refuse("set_twice", "`$t` of `$name` is a param and a trigger.", "", line) }
+        values.put(t, fields().text("type", "trigger").row.value())
+    }
+    for s in states {
+        if rows.has(s.name) { own_refuse("set_twice", "`$name` has two states `${s.name}`.", "", line) }
+        rows.put(s.name, s.row.value())
+        if s.blend is .Some(b) { blends.put(s.name, b.value()) }
+    }
+    for m in o.marks {
+        if events.has(m.clip) { own_refuse("set_twice", "`$name` has two `marks` for the clip `${m.clip}`.", "Put them into one.", line) }
+        events.put(m.clip, m.marks)
+    }
+    if values.keys.len() != 0u64 { row.put("parameters", values.value()) }
+    row.text("entry", first); row.put("states", rows.value())
+    if blends.keys.len() != 0u64 { row.put("blends", blends.value()) }
+    if events.keys.len() != 0u64 { row.put("events", events.value()) }
+    row.list("transitions", transitions)
+    Scene.open { (mut b: Book) -> () => b.gather("play.animation", ["graphs", name.clone()], row.value(), line) }
+}
+
+/// The clip that a model plays from the beginning: `model("fan").playing("turn", speed: 2.0)`. Below 0 it runs backwards.
+pub fn Part.playing(p: Part, clip: str, o: StateMore = StateMore {}) -> Part {
+    let out = p.clone()
+    out.row.text("clip", clip); out.row.number("speed", o.speed)
+    if o.once { out.row.flag("looping", false) }
+    out
+}
+
+// What the plugin does for all characters.
+
+priv const own_CHARACTERS: str = "pluginConfigs.character-animation"
+
+pub struct CharactersMore {
+    /// How many there are at most.
+    most: f64 = UNSET
+    /// How many poses in a second the banks of motion hold, 10 to 240.
+    sample_rate: f64 = UNSET
+    /// Any other field, such as `publishPoses` and `profiles`.
+    more: Data = own_NO_DATA
+}
+
+/// What holds for all characters. The parts below turn the plugin on without it.
+pub fn characters(o: CharactersMore = CharactersMore {}, @caller site: std.Site) needs { Scene } {
+    let (line, row) = (own_line_of("$site"), Row.new())
+    row.count("maxActors", o.most); row.count("sampleRateHz", o.sample_rate)
+    for i in 0u64..o.more.row.keys.len() { row.put(o.more.row.keys[i], o.more.row.values[i]) }
+    Scene.open { (mut b: Book) -> () =>
+        b.wake_characters(line)
+        for i in 0u64..row.keys.len() { b.gather(own_CHARACTERS, [row.keys[i].clone()], row.values[i], line) }
+    }
+}
+
+/// Without this setting the engine leaves the parts of characters alone and says nothing.
+fn Book.wake_characters(mut b: Book, line: Option<u32>) {
+    for s in b.settings { if s.field == own_CHARACTERS { return } }
+    for g in b.gathered { if g.field == own_CHARACTERS && g.row.has("enabled") { return } }
+    b.gather(own_CHARACTERS, ["enabled"], .Bool { value: true }, line)
+}
+"##

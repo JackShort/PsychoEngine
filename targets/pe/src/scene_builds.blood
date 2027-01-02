@@ -1,0 +1,222 @@
+/// Scenes that follow from a recipe (`docs/scene-recipes.md`). A command that names a project first builds its
+/// scene if the recipe or the list of hand edits has changed, or if the scene file is gone. So nothing
+/// else has to know that there are recipes, and the player gets a scene file as ever.
+namespace pe
+
+/// A command that says itself what becomes of the recipe.
+priv fn builds_by_itself(op: str) -> bool { op == "scene.build" || op == "project.create" }
+
+/// Whether the text of a request holds a command whose answer depends on the scene.
+fn asks_about_scene(request: str) -> bool { !request.is_empty() && !request.contains("scene.build") && !request.contains("scene_build") }
+
+/// Builds the scene in a folder from its recipe, if it has to be. A folder without a recipe is refused. A mistake in the recipe is given back if the
+/// scene from before is still there, and refused otherwise.
+fn bring_scene_up(folder: str, actor: str, op: str = "") -> Result<Option<engine.EngineFault>, engine.EngineFault>
+needs {
+    std.os.Libc, std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+    std.sys.Random, pe.ffi.sqlite.SqliteRaw,
+} {
+    if folder.is_empty() || builds_by_itself(op) { return .Ok(.None) }
+    if engine.code_missing_in(folder) is .Some(f) { return .Err(f) }
+    if !engine.scene_waits_in(folder) { return .Ok(.None) }
+    let home = resolve_home_dir()
+    let svc = engine.EngineService.with_actor_and_grants(actor, pe_plugin.GrantSet.all(), home, engine.Project.blank("pe-session", "PsychoEngine"))
+    svc.library.home = user_state_folder(home)
+    let filter = PluginFilter.parse_csv("modeler,terrain", .Pe, true)?
+    let _ = register_stock_plugins(mut svc.plugins, filter)?
+    svc.jobs.seed = new_random_hex()?
+    let db = open_project_database_waiting(folder, mut svc, 20_000u64)?
+    tell_time(mut svc)
+    // Another service has the project. It looks at the recipe by itself
+    let done = if svc.jobs.hold.ours { build_open_scene(mut svc, StockPluginBundle.new(filter), .None) } else { Result<bool, engine.EngineFault>.Ok(false) }
+    let there = svc.has_made_scene()
+    let saved: Option<engine.SqliteProjectStore> = .Some(move db)
+    let unsaved = save_changes(saved, mut svc)
+    if saved is .Some(d) { close_project_database(d, mut svc) }
+    if done is .Err(f) { return if there? { .Ok(.Some(f)) } else { .Err(f) } }
+    if unsaved is .Some(f) { return .Err(f) }
+    .Ok(.None)
+}
+
+/// The same for a command line, which goes on with the scene from before and says why.
+fn bring_scene_up_for(folder: str, actor: str, op: str) -> Result<(), engine.EngineFault>
+needs {
+    std.os.Libc, std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+    std.sys.Random, std.sys.Stdio, pe.ffi.sqlite.SqliteRaw,
+} {
+    if bring_scene_up(folder, actor, op)? is .Some(f) { std.sys.Stdio.eprintln(unbuilt_text(f)) }
+    .Ok(())
+}
+
+/// The command in a message of MCP, which hides the real one of a batch or a wrapper behind `engine`.
+fn mcp_tool_named(message: str) -> str {
+    let .Ok(v) = engine.parse_json_obj(message) else { return "" }
+    let .Some(params) = v.get_view("params") else { return "" }
+    let name = (engine.j_opt_str(params, "name") ?? "").replace("_", ".")
+    if name.ends_with("scene.build") { return "scene.build" }
+    if params.get_view("arguments") is .Some(a) && engine.j_opt_str(a, "op") is .Some(op) { op } else { name }
+}
+
+/// The project folder that a command line names, or the one that it means without a word.
+fn folder_named(op: str, args: [str]) -> str {
+    if has_flag(args, "--help") || has_flag(args, "-h") { return "" }
+    if extract_flag_value(args, "project") is .Some(p) { return p }
+    let takes_folder = op == "play" || op == "pack" || op == "dev.route" || op.starts_with("export")
+    let i: u64 = 1u64
+    while i < args.len() {
+        let word = args[i]
+        if word.starts_with("{") {
+            if engine.parse_json_obj(word) is .Ok(v) && engine.j_opt_str(v, "project") is .Some(p) { return p }
+        } else if !word.starts_with("-") && takes_folder {
+            return word.clone()
+        }
+        i += if word.starts_with("--") && !word.contains("=") && word != "--pretty" && word != "--json" { 2u64 } else { 1u64 }
+    }
+    if takes_folder { "." } else { "" }
+}
+
+fn unbuilt_text(f: engine.EngineFault) -> str { "The scene is not built, and the one from before stays. ${f.message}" }
+
+/// Builds the scene of an open project, or only writes it into the folder, if one of them has to be done.
+/// `saved` is what somebody has saved in the folder since. Says whether there is a new scene.
+fn build_open_scene(mut svc: engine.EngineService, bundle: StockPluginBundle, saved: Option<engine.SavedRecipe>) -> Result<bool, engine.EngineFault>
+needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let work = svc.scene_work()?
+    if work == .Save { let _ = svc.sync_main_to_disk()?; return .Ok(false) }
+    if (work == .Nothing && saved is .None) || !svc.plugins.commands.contains("scene.build") { return .Ok(false) }
+    // The rights are those of the program. Whoever asked for something else keeps theirs
+    let allowed = svc.allowed_grants
+    svc.allowed_grants = pe_plugin.GrantSet.all()
+    let done = build_in_session(mut svc, bundle, match saved { .Some(s) => s.args, .None => "{}" })
+    svc.allowed_grants = allowed
+    let changed = done?
+    svc.drop_unbuilt()
+    if saved is .Some(s) { svc.has_taken(s) }
+    let _ = svc.sync_main_to_disk()?
+    .Ok(changed)
+}
+
+priv fn build_in_session(mut svc: engine.EngineService, bundle: StockPluginBundle, given: str) -> Result<bool, engine.EngineFault>
+needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let key = new_random_hex()?
+    let opened = engine.parse_json_obj(svc.call("session.open", "{\"branch\":\"main\",\"requestKey\":\"recipe-$key\"}")?)?
+    let session = engine.j_req_str(opened, "session")?
+    let base = engine.j_req_str(opened, "revision")?
+    let args = engine.parse_json_obj(given)?
+    for (name, value) in [("session", session.clone()), ("base", base.clone()), ("requestKey", "build-$key"), ("message", "Built the scene from its recipe")] {
+        cli_set_member(mut args, name, cli_text(value))
+    }
+    let text = std.json.encode<std.json.Value>(args)
+    let told = with_ground(mut svc, bundle, text, move execute_plugin_author_loop(mut svc, bundle, "scene.build", text))
+    let _ = svc.call("session.close", "{\"session\":${encode_str_json(session)},\"requestKey\":\"done-$key\"}")?
+    let _ = told?
+    .Ok(svc.store.branch_head("main")? != base)
+}
+
+/// The answer of `scene.build`, after the sculpted ground was made for which the code has another plan now.
+fn with_ground(mut svc: engine.EngineService, bundle: StockPluginBundle, asked: str, move told: Result<str, engine.EngineFault>) -> Result<str, engine.EngineFault>
+needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let answer = (move told)?
+    let args = engine.parse_json_obj(asked)?
+    if engine.j_opt_bool(args, "dryRun", false) || engine.j_opt_bool(args, "stage", false) || !svc.plugins.commands.contains("terrain.build") { return .Ok(answer) }
+    let said = engine.parse_json_obj(answer)?
+    let .Some(revision) = engine.j_opt_str(said, "revision") else { return .Ok(answer) }
+    let work = engine.ground_work(svc.store.read_revision(revision)?)
+    if work.is_empty() { return .Ok(answer) }
+    let (made, key) = (Vec.new<str>(), engine.extract_request_key(args)?)
+    for w in work {
+        let ask = std.json.object()
+        for (name, value) in [("session", engine.j_req_str(args, "session")?), ("base", revision.clone()), ("requestKey", "$key-${w.op}-${w.id}"), ("id", w.id.clone())] { ask.push(name.clone(), cli_text(value)) }
+        match execute_plugin_author_loop(mut svc, bundle, w.op, std.json.encode<std.json.Value>(ask.finish())) {
+            .Ok(done) => revision = engine.j_opt_str(engine.parse_json_obj(done)?, "revision") ?? revision
+            .Err(f) => return .Err(engine.EngineFault.with_detail("ground_failed", "The scene is built, but not its ground `${w.id}`. ${f.message}", f.detail_json))
+        }
+        made.push("${w.op} ${w.id}")
+    }
+    // Copies and forms that lie on the ground were placed on the one from before
+    if said.get_view("details") is .Some(d) && d.get_view("spreads") is .Some(_) {
+        let again = args.clone()
+        for (name, value) in [("base", revision.clone()), ("requestKey", "$key-on-ground")] { cli_set_member(mut again, name, cli_text(value)) }
+        let stood = engine.parse_json_obj(execute_plugin_author_loop(mut svc, bundle, "scene.build", std.json.encode<std.json.Value>(again))?)?
+        revision = engine.j_opt_str(stood, "revision") ?? revision
+    }
+    cli_set_member(mut said, "revision", cli_text(revision))
+    cli_set_member(mut said, "ground", engine.texts_value(made))
+    .Ok(std.json.encode<std.json.Value>(said))
+}
+
+/// Builds the scene of an open project from the recipe and the list as somebody has saved them in its folder, and
+/// shows it in the games that run.
+fn build_saved_recipe(mut svc: engine.EngineService, bundle: StockPluginBundle, folder: str) -> Result<bool, engine.EngineFault>
+needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    if !svc.jobs.hold.ours { return .Ok(false) }
+    let before = svc.store.branch_head("main")?
+    let .Some(saved) = svc.recipe_saved_in(folder)? else {
+        // Somebody may have taken a mistake back
+        svc.drop_unbuilt()
+        if engine.scene_is_gone_in(folder) { let _ = svc.sync_main_to_disk()? }
+        return .Ok(false)
+    }
+    if !build_open_scene(mut svc, bundle, .Some(saved))? { return .Ok(false) }
+    svc.show_in_games(before)?
+    .Ok(true)
+}
+
+/// When somebody has saved the recipe of an open project, or its list of hand edits.
+struct RecipeWatch { seen: str, look_at_ns: u64 }
+
+/// How often the files are looked at while a game runs, and otherwise.
+priv const LOOK_IN_GAME_NS: u64 = 250_000_000u64
+priv const LOOK_IDLE_NS: u64 = 1_000_000_000u64
+
+fn RecipeWatch.begin(folder: str) -> RecipeWatch needs { std.sys.Fs } {
+    RecipeWatch { seen: if folder.is_empty() { "" } else { engine.recipe_state(folder) }, look_at_ns: 0u64 }
+}
+
+/// How long nobody has to look, at most `longest`. A project without a recipe wakes nobody.
+fn RecipeWatch.may_sleep_ns(w: RecipeWatch, now_ns: u64, longest: u64) -> u64 {
+    if w.seen.is_empty() { return longest }
+    std.num.min(longest, if w.look_at_ns > now_ns { w.look_at_ns - now_ns } else { 0u64 })
+}
+
+/// Whether the files are others than at the last look.
+fn RecipeWatch.changed(mut w: RecipeWatch, folder: str, now_ns: u64, in_game: bool) -> bool needs { std.sys.Fs } {
+    if folder.is_empty() || now_ns < w.look_at_ns { return false }
+    w.look_at_ns = now_ns + (if in_game { LOOK_IN_GAME_NS } else { LOOK_IDLE_NS })
+    let now = engine.recipe_state(folder)
+    if now == w.seen { return false }
+    let there = !now.is_empty()
+    w.seen = now
+    there
+}
+
+/// Runs a player until it ends. Meanwhile the scene is built each time that somebody saves its recipe, and the
+/// player sees the new scene file by itself.
+fn play_and_watch(cmd: std.sys.Command, player: str, root: str, actor: str) -> Result<(), engine.EngineFault>
+needs {
+    std.os.Libc, std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+    std.sys.Random, std.sys.Stdio, pe.ffi.sqlite.SqliteRaw,
+} {
+    let watch = RecipeWatch.begin(root)
+    let game = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: true, detached: false }) catch {
+        why => return .Err(engine.EngineFault.new("play_failed", "failed to start desktop player '$player': ${why}"))
+    }
+    let ended: Option<std.sys.Exit> = .None
+    while ended is .None {
+        std.sys.Clock.sleep(std.time.millis(50i64))
+        if watch.changed(root, std.perf.now_ns(), true) && engine.scene_waits_in(root) {
+            match bring_scene_up(root, actor) {
+                .Ok(.None) => std.sys.Stdio.eprintln("Built the scene from its recipe")
+                .Ok(.Some(f)) => std.sys.Stdio.eprintln(unbuilt_text(f))
+                .Err(f) => std.sys.Stdio.eprintln(f.message)
+            }
+        }
+        ended = game.try_wait() catch { why => {
+            std.sys.Stdio.eprintln("The desktop player can't be watched any more: ${why}")
+            .Some(std.sys.Exit.Unknown)
+        } }
+    }
+    game.abort()
+    if ended is .Some(.Code { code }) && code == 0 { return .Ok(()) }
+    .Err(engine.EngineFault.new("play_failed", "The desktop player ended with an error, see above"))
+}

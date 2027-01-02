@@ -573,7 +573,7 @@ class FullPureVenomAssemblyAndInstallTests(unittest.TestCase):
                     "psychoengine/licenses/manifest.json",
                     "psychoengine/skills/psychoengine/SKILL.md",
                     "psychoengine/templates/blank/scripts/game.venom",
-                    "psychoengine/examples/programs/lib/scene.venom",
+                    "psychoengine/examples/programs/lib/walk.venom",
                     "psychoengine/scripts/install.sh",
                     "psychoengine/scripts/install.ps1",
                 ):

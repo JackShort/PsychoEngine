@@ -58,8 +58,10 @@ A part without a `form` has that of its parent. Parts with the form `whole`, suc
 | `impactScale` | auto | Optional damage-per-excess-impulse multiplier for collision fracturing. |
 | `impactRadius` | auto | Optional impact radius (m) for collision damage. |
 | `debris` | `true` | Automatically emit GPU cosmetic shards, dust, and water-entry splashes on breaks. |
-| `propagation` | `0` | Strain propagation factor (`0` to `4`) across neighboring standing joins. |
-| `clusterStrength` | `1.8` | Intra-cluster join strength multiplier per hierarchy level. |
+| `propagation` | `0` | Strain propagation factor (`0` to `1`) across neighboring standing joins. |
+| `clusterStrength` | `1` | Intra-cluster join strength multiplier per hierarchy level. |
+| `fractureOnRelease` | `false` | Splits the largest section of 24 or more pieces once more when it comes loose. |
+| `runtimeSlice` | `false` | Cuts pieces where they are hit while the game runs. |
 | `removeAfterTicks` | `0` | Optional sleep-removal delay (ticks) after which resting chunks crumble into rubble heaps. |
 | `clusterGroup` | | Optional Cluster Union group name welding adjacent breakable entities into one shared structural load graph. |
 

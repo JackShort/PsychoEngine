@@ -1,21 +1,13 @@
 # Shadows and shapes of local lights
 
-Use `Light.shadow` to select a visibility method in a scene edit or project program. Omitting the field selects `"proxy"`, the same occlusion hierarchy used by indirect lighting. Choose `"map"` when a source casts a recognizable silhouette, especially from an animated character, an opening or alpha-tested foliage. Use `"none"` for an unshadowed fill. `Light.source` gives the light a size and shape. A size softens mapped shadows with distance from the caster, and a rectangle or tube also lights as an area light.
+`Light.shadow` selects a visibility method in the [code of the scene](scene-recipes.md). Omitting the field selects `"proxy"`, the same occlusion hierarchy used by indirect lighting. Choose `"map"` when a source casts a recognizable silhouette, especially from an animated character, an opening or alpha-tested foliage. Use `"none"` for an unshadowed fill. `Light.source` gives the light a size and shape. A size softens mapped shadows with distance from the caster, and a rectangle or tube also lights as an area light.
 
-```sh
-pe --session "$SID" scene.patch --base "$REV" --key window-1 --ops '[
-  {"op":"create","id":"window","at":[2,3,1],"components":{
-    "Driver":{},
-    "Light":{
-      "shadow":"map","color":"#ffdeb4","lumens":390,"radius":7,
-      "source":{"kind":"sphere","radius":0.05},
-      "spot":{"direction":[-2,-3,-1],"inner":21,"outer":35}
-    }}}]'
+```venom
+place("window", light("#ffdeb4", 390.0, 7.0)
+    .with(r#"{"shadow":"map","source":{"kind":"sphere","radius":0.05},"spot":{"direction":[-2,-3,-1],"inner":21,"outer":35}}"#), [2.0, 3.0, 1.0], with: [driver()])
 ```
 
-`REV` is the current revision, the `revision` that `session.attach` or the last edit returned.
-
-The [complete project](../tests/fixtures/shadows.venom) uses a small game script, a moving caster and both kinds of light. A spot uses one perspective view. A point light uses up to six. The direct surface and participating medium shaders compare receiver depth to the same cached depth images. Diffuse bounce and reflection-probe transport retain the proxy hierarchy. The selection and the source are part of project data and its build identity. They stay out of script observations and driven state hashes.
+The [test project](../tests/fixtures/shadows.venom) uses a small game script, a moving caster and both kinds of light. A spot uses one perspective view. A point light uses up to six. The direct surface and participating medium shaders compare receiver depth to the same cached depth images. Diffuse bounce and reflection-probe transport retain the proxy hierarchy. The selection and the source are part of project data and its build identity. They stay out of script observations and driven state hashes.
 
 ## Light sources
 
@@ -26,7 +18,7 @@ The [complete project](../tests/fixtures/shadows.venom) uses a small game script
 | `{kind: "rect", width, height}` | 0.01–20 m each | exact for the panel, one-sided | the lobe integrated over the panel | a disk of the panel's area |
 | `{kind: "tube", length, radius}` | 0.01–20 m long, radius 0–1 m, default 0 | exact for the line | the lobe integrated over a ribbon that subtends the line | half the length plus the radius |
 
-A rectangle faces along the entity's local −Z, with its width along local X and its height along local Y. Only its front lights anything. Its lit side carries the flux of a point light of the same lumens, so straight below it the floor receives about four times what a point gives there, and nothing behind it. A tube lies along local X and sends the light of a point of the same lumens evenly from its length. The light's `radius` must exceed the source's reach (a sphere's radius, half a rectangle's diagonal, or half a tube's length plus its radius), and a rectangle or tube cannot also be a `spot`. Validation reports a `light.source` issue. In an edit, `source: null` removes the source. Interpolation blends two sources of the same kind and steps between kinds.
+A rectangle faces along the entity's local −Z, with its width along local X and its height along local Y. Only its front lights anything. Its lit side carries the flux of a point light of the same lumens, so straight below it the floor receives about four times what a point gives there, and nothing behind it. A tube lies along local X and sends the light of a point of the same lumens evenly from its length. The light's `radius` must exceed the source's reach (a sphere's radius, half a rectangle's diagonal, or half a tube's length plus its radius), and a rectangle or tube cannot also be a `spot`. Validation reports a `light.source` issue. Interpolation blends two sources of the same kind and steps between kinds.
 
 A spot can also take its distribution from an IES file or project an image: see [light profiles](light-profiles.md).
 

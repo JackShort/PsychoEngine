@@ -1,0 +1,44 @@
+/// Sculpted ground follows from a plan that the code writes, `documents/terrain.plan.<id>.json`. Making it takes
+/// seconds, so it is only made again when its plan is another one.
+namespace engine
+
+priv const GROUND_PLAN: str = "documents/terrain.plan."
+priv const GROUND_MADE: str = "documents/terrain.mesh."
+
+/// A command that brings the ground in line with the code: `terrain.build` or `terrain.remove`, and the ID.
+pub struct GroundWork { pub op: str, pub id: str }
+
+pub fn ground_work(p: Project) -> Vec<GroundWork> {
+    let out: Vec<GroundWork> = []
+    let all = paths_under(p.files, "documents")
+    if all.is_empty() { return out }
+    let pieces = Set.new<str>()
+    let looked = false
+    for path in all {
+        if !path.ends_with(".json") { continue }
+        if path.starts_with(GROUND_PLAN) {
+            let id = path[GROUND_PLAN.len()..path.len() - 5u64].clone()
+            if !looked {
+                looked = true
+                let scene = scene_edits.json_object(text_of_file(p.files, "scenes/${p.game.scene}.scene.json") ?? "") ?? empty_object()
+                for it in scene_edits.made_things(scene) { if scene_edits.plan_of(it) is .Some(plan) { pieces.insert(plan) } }
+            }
+            let from = made_from(p, "$GROUND_MADE$id.json")
+            if from != .Some(ground_digest(p, path)) || !pieces.contains(path) { out.push(GroundWork { op: "terrain.build", id }) }
+        } else if path.starts_with(GROUND_MADE) {
+            let id = path[GROUND_MADE.len()..path.len() - 5u64].clone()
+            // One without a note of its plan was made by hand
+            if made_from(p, path) is .Some(_) && text_of_file(p.files, "$GROUND_PLAN$id.json") is .None { out.push(GroundWork { op: "terrain.remove", id }) }
+        }
+    }
+    out
+}
+
+/// The digest of a plan. It is of the text as a command gets it, without spaces, as `terrain.build` writes it down.
+fn ground_digest(p: Project, path: str) -> str { pe_codec.digest_str(p.record(path) ?? "") }
+
+/// The digest of the plan that it was made from.
+priv fn made_from(p: Project, path: str) -> Option<str> {
+    let .Some(text) = text_of_file(p.files, path) else { return .None }
+    match scene_edits.json_object(text) { .Some(v) => j_opt_str(v, "plan"), .None => .None }
+}

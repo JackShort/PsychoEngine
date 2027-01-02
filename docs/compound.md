@@ -42,7 +42,7 @@ The public fixture checks a pair of one-metre cubes at local x = ±3 m. The pivo
 
 Use `geometry.collision` with `buffers:true` and `items:[{mesh:{positions,indices},settings:{kind:"compound",maxShapes:8}}]`. Existing `asset`, `visual` and `entity` sources also work. The bounded decomposition must fit the requested part budget and the limits above. The output has a single `shape` and a fitted `translation` and `rotation`. Apply all three together. Without buffers, inspect the part, vertex and triangle counts. The 243-ray `queryCost` profile counts broad-phase body checks separately from individual part tests. One body can contribute zero, one or several part tests to a ray. `slice:{shape:0}` requests the full selected assembly.
 
-Use `geometry.fit` to install the recipe as a static root by default. To make it move, supply `recipe.body.kind` as `"dynamic"` or `"kinematic"`. Keep the body origin or choose its centre explicitly. Review the fit diagnostics and cast through important openings. A decomposition fit is an approximation and can fill small details. Use authored convex parts for exact cuts. The existing `"decompose"` setting continues to return separate static triangle meshes.
+In the code of a scene, `solid(fitted("gate"))` gives a model this body and `loose(fitted("gate"), 20.0)` one that moves, with its mass. Review the fit diagnostics and cast through important openings. A decomposition fit is an approximation and can fill small details. Use authored convex parts for exact cuts. The existing `"decompose"` setting continues to return separate static triangle meshes.
 
 ## Probe an opening and move through it
 

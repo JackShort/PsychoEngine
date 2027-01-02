@@ -43,7 +43,7 @@ A character controller body cannot be a mesh. `moveAndSlide` asks for a primitiv
 
 ## Large meshes
 
-A mesh can use the full range of its 16-bit indices: 3–65,536 vertices and 1–131,072 triangles. The same limits apply to collision meshes from `geometry.generate` and to exact fits with `settings.kind:"mesh"` in `geometry.collision` and `geometry.fit`.
+A mesh can use the full range of its 16-bit indices: 3–65,536 vertices and 1–131,072 triangles. The same limits apply to the bodies of forms such as `swept` and to exact fits with `kind: "mesh"`, by `fitted` in the code of a scene or by `geometry.collision`.
 
 Each mesh keeps a tree of triangle boxes in its local frame. Each leaf holds up to eight triangles. The tree is built once per mesh and shared by every body that has it, also in snapshots. A run that starts over or restores a save uses the trees that are still there and builds the others. Its build splits at the median along the widest axis and breaks ties by triangle index, so it is the same on every platform. The largest accepted mesh gives a tree 15 levels deep.
 
@@ -54,7 +54,7 @@ The tree keeps the work per contact and query bounded by what is near the moving
 
 In the tests, four diagonal casts cross an 80,000-triangle field. The swept box of each holds over 60,000 triangles. The casts test 25, 40, 709 and 0 triangles. The cast with 709 spins as it moves, so its box is larger. The cast with 0 passes above the field.
 
-The `geometry.fit` diagnostics still count mesh candidates by the ray's box. For a long diagonal ray, that count is an upper bound on what the query tests.
+The report of `geometry.collision` still counts mesh candidates by the ray's box. For a long diagonal ray, that count is an upper bound on what the query tests.
 
 A sweep against a turning kinematic mesh tests every triangle the turn could bring near the moving body. For a large mesh that turns quickly, that can be much of the mesh.
 

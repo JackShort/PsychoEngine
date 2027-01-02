@@ -1,0 +1,186 @@
+/// Places, solids and lines of sight in the world of a game, for the commands that say what is wrong
+/// with a scene (`scene_audit.blood`) and why an actor does what it does (`play_why.blood`).
+namespace engine
+
+fn probe_fault(why: str) -> EngineFault { EngineFault.new("invalid_request", why) }
+
+/// Names in a sentence
+fn in_a_row(names: [str]) -> str {
+    let out = Vec.with_capacity<str>(names.len())
+    for i in 0u64..names.len() { out.push(names[i].clone()) }
+    std.text.join(out, ", ")
+}
+
+/// The members that a check may have. Another one would be left out of the answer without a word.
+fn check_members(v: std.json.Value, known: [str], at: str) -> Result<(), EngineFault> {
+    let .Object { keys, .. } = v else { return .Err(probe_fault("${at} must be an object")) }
+    for i in 0u64..keys.len() {
+        let fits = false
+        for k in 0u64..known.len() { if known[k] == keys[i] { fits = true } }
+        if !fits { return .Err(probe_fault("${at} has no member '${keys[i]}'. It takes ${in_a_row(known)}")) }
+    }
+    .Ok(())
+}
+
+/// A member that is there and not null
+fn given(v: std.json.Value, key: str) -> Option<view std.json.Value> from { v } {
+    let .Some(found) = v.get_view(key) else { return .None }
+    if found.is_null() { return .None }
+    .Some(found)
+}
+
+fn metres_at(v: std.json.Value, at: str) -> Result<[f32; 3], EngineFault> {
+    let .Some(p) = wr_vec3(v) else { return .Err(probe_fault("${at} must be [x,y,z] in metres")) }
+    for i in 0u64..3u64 { if !std.f32.is_finite(p[i]) { return .Err(probe_fault("${at} must be finite")) } }
+    .Ok(p)
+}
+
+fn flag_at(v: std.json.Value, key: str, fallback: bool, at: str) -> Result<bool, EngineFault> {
+    match given(v, key) {
+        .None => .Ok(fallback)
+        .Some(.Bool { value }) => .Ok(value)
+        _ => .Err(probe_fault("${at}.${key} must be true or false"))
+    }
+}
+
+fn metres_between(v: std.json.Value, key: str, fallback: f32, least: f32, most: f32, at: str) -> Result<f32, EngineFault> {
+    let .Some(found) = given(v, key) else { return .Ok(fallback) }
+    if found.as_f64() is .Some(n) {
+        let x = n.to_f32()
+        if std.f32.is_finite(x) && x >= least && x <= most { return .Ok(x) }
+    }
+    .Err(probe_fault("${at}${key} must be a number of metres from ${pe_codec.fmt_f32_shortest(least)} to ${pe_codec.fmt_f32_shortest(most)}"))
+}
+
+/// The names in `ignore`: one or several.
+fn names_at(v: std.json.Value, key: str, at: str, mut out: Vec<str>) -> Result<(), EngineFault> {
+    match given(v, key) {
+        .None => {}
+        .Some(.Str { value }) => out.push(value.clone())
+        .Some(.List { items }) => {
+            for i in 0u64..items.len() {
+                let .Str { value } = items[i] else { return .Err(probe_fault("${at}.${key} must be an entity ID or a list of them")) }
+                out.push(value.clone())
+            }
+        }
+        _ => return .Err(probe_fault("${at}.${key} must be an entity ID or a list of them"))
+    }
+    .Ok(())
+}
+
+/// A world that can be asked about: the one of a run, or the one that a scene starts with.
+struct ProbedWorld {
+    play: world.Arcade
+    project: world.Project
+    /// Whether the game has run. What a run does not know stands nowhere in it.
+    live: bool
+}
+
+fn body_bounds(w: world.Physics, id: str) -> Option<world.Bounds> {
+    let .Some(at) = w.find_body_present(id) else { return .None }
+    let e = w.entries[at].view()
+    let body = e.body.view()
+    .Some(world.shape_bounds_in(body.shape, e.built.view(), world.vec3_d(e.pose.translation), world.quat_d(e.pose.rotation), w.config.plane))
+}
+
+/// Where an entity is: its body, else how it is shown, else where the scene puts it.
+fn ProbedWorld.place_of(p: ProbedWorld, id: str, at: str) -> Result<[f32; 3], EngineFault> {
+    if p.play.physics.find_body_present(id) is .Some(i) { return .Ok(p.play.physics.entries[i].view().pose.translation) }
+    if p.play.poses.get_view(id) is .Some(pose) { return .Ok(pose.at.translation) }
+    for i in 0u64..p.project.scene.entities.len() {
+        if p.project.scene.entities[i].id != id { continue }
+        if p.live { return .Err(EngineFault.new("not_found", "${at}: '${id}' is no actor of this run now. Give its place as [x,y,z]")) }
+        return .Ok(world.authored_world_pose(p.project, p.play.terrain, i).translation)
+    }
+    .Err(EngineFault.new("not_found", "${at}: unknown entity '${id}'"))
+}
+
+/// A place that is given as an entity ID or as [x,y,z]. An entity's is `up` metres higher.
+fn ProbedWorld.point_of(p: ProbedWorld, v: std.json.Value, up: f32, at: str) -> Result<([f32; 3], Option<str>), EngineFault> {
+    let .Str { value: id } = v else {
+        if !(v is .List { .. }) { return .Err(probe_fault("${at} must be an entity ID or [x,y,z] in metres")) }
+        return .Ok((metres_at(v, at)?, .None))
+    }
+    let place = p.place_of(id, at)?
+    .Ok(([place[0u64], place[1u64] + up, place[2u64]], .Some(id.clone())))
+}
+
+/// The same for somebody who walks: the place below the middle of the body, at the height of its feet.
+fn ProbedWorld.feet_of(p: ProbedWorld, v: std.json.Value, at: str) -> Result<([f32; 3], Option<str>), EngineFault> {
+    let (place, id) = p.point_of(v, 0.0f32, at)?
+    if id is .Some(name) && body_bounds(p.play.physics, name) is .Some(b) {
+        return .Ok(([place[0u64], b.min.y.to_f32(), place[2u64]], .Some(name.clone())))
+    }
+    .Ok((place, move id))
+}
+
+/// Who counts for a question that looks at every layer and leaves out `ignored`.
+fn open_filter(w: world.Physics, ignored: [str], more: u64, terrain: bool, sensors: bool) -> world.QueryFilter {
+    let most = w.max_bodies()
+    let wanted = ignored.len() + more
+    world.QueryFilter {
+        layer: 0xffffffffu32, mask: 0xffffffffu32
+        ignore: if ignored.len() == 1u64 { .Some(ignored[0u64].clone()) } else { .None }
+        sensors, terrain
+        limit: if wanted > most { most + 1u64 } else { wanted }
+    }
+}
+
+fn among(names: [str], id: str) -> bool {
+    for i in 0u64..names.len() { if names[i] == id { return true } }
+    false
+}
+
+/// What a straight look from one place to another meets first, and how long the way is.
+fn ProbedWorld.look(
+    p: ProbedWorld, from: [f32; 3], to: [f32; 3], ignored: [str], terrain: bool, sensors: bool,
+) -> Result<(f32, Option<world.Hit>), EngineFault> {
+    let (a, b) = (from, to)
+    let w = p.play.physics
+    match w.config.plane {
+        .Some(.Xy) => { a[2u64] = 0.0f32; b[2u64] = 0.0f32 }
+        .Some(.Xz) => { a[1u64] = 0.0f32; b[1u64] = 0.0f32 }
+        .None => {
+            // An end that lies on the ground is no end inside of it
+            if terrain && !(p.play.terrain.form is .Void) {
+                let (ha, hb) = (p.play.terrain.height(a[0u64], a[2u64]), p.play.terrain.height(b[0u64], b[2u64]))
+                if std.f32.abs(a[1u64] - ha) <= 0.002f32 { a[1u64] = ha + 0.003f32 }
+                if std.f32.abs(b[1u64] - hb) <= 0.002f32 { b[1u64] = hb + 0.003f32 }
+            }
+        }
+    }
+    let way = world.vec3_d(b).sub(world.vec3_d(a))
+    let length = way.length()
+    if length < 0.002 { return .Ok((length.to_f32(), .None)) }
+    let asked = world.PhysicsQuery.Ray {
+        origin: a, direction: world.arr_f32(way.scale(1.0 / length)), distance: (length - 0.001).to_f32()
+        filter: open_filter(w, ignored, 2u64, terrain, sensors)
+    }
+    let hits = match w.query(p.play.terrain, asked) { .Ok(all) => move all, .Err(why) => return .Err(EngineFault.new("validation_failed", why)) }
+    for i in 0u64..hits.len() {
+        if !among(ignored, hits[i].id) { return .Ok((length.to_f32(), .Some(hits[i].clone_hit()))) }
+    }
+    .Ok((length.to_f32(), .None))
+}
+
+fn truth(v: bool) -> std.json.Value { std.json.Value.Bool { value: v } }
+
+/// A number of metres for a sentence
+fn spoken_metres(x: f32, places: u64) -> str {
+    let size = std.f64.abs(x.to_f64())
+    let text = mix_fixed(size, places)
+    if x < 0.0f32 { "-${text}" } else { text }
+}
+
+/// A plugin's answer about the world as it stands. The session of a run knows what the plugin did so far.
+fn ask_about_world(
+    hooks: WorldPluginHooks, handle: u64, p: ProbedWorld, play: world.Arcade, tick: u32, seed: u32, plugin: str, method: str, args: std.json.Value,
+) -> Result<std.json.Value, EngineFault> {
+    let text = std.json.encode<std.json.Value>(args)
+    let answer = if handle != 0u64 {
+        hooks.call_session_query(handle, plugin, method, text, tick, seed, play)
+    } else {
+        hooks.call_ask_query(p.project, get_play_world_plugins_json(play), plugin, method, text, tick, seed, play)
+    }
+    match answer { .Ok(said) => parse_json_any(said), .Err(why) => .Err(EngineFault.new("validation_failed", why)) }
+}

@@ -1,0 +1,272 @@
+namespace scene_recipe
+
+priv fn told(r: Report, field: str) -> str {
+    for s in r.settings { if s.field == field { return std.json.encode(s.value) } }
+    "not set"
+}
+
+test "a recipe becomes things with their places and components" {
+    let out = Report {}
+    provide { Scene.Live } {
+        place("lamp", model("lantern"), [1.0, 2.0, 3.0], turn: 180.0, scale: 0.5, tags: ["wood"])
+        place("glow", light("#ffd493", 340.0, 6.0), [0.0, 1.0, 0.0], on: "lamp", with: [driver(hidden: true)])
+        camera([0.0, 2.0, 6.0], [0.0, 1.0, 0.0], fov: 38.0)
+        out = report()
+    }
+    assert out.mistakes.is_empty() && out.things.len() == 2u64
+    let lamp = out.things[0]
+    std.test.assert_eq("looks", std.json.encode(lamp.components[0].value), "{\"kind\":\"model\",\"asset\":\"lantern\"}")
+    assert std.f64.abs(lamp.rotation[1] - 1.0) < 1.0e-12 && lamp.scale[2] == 0.5 && lamp.name == "lamp" && lamp.tags[0] == "wood"
+    let glow = out.things[1]
+    assert glow.parent == .Some("lamp") && glow.components.len() == 2u64 && glow.components[1].name == "Driver"
+    assert out.camera is .Some(_)
+}
+
+test "every mistake is told with its line in one run" {
+    let out = Report {}
+    provide { Scene.Live } {
+        place("lamp", model("lantern"), [0.0, 0.0, 0.0])
+        place("lamp", model("lantern"), [1.0, 0.0, 0.0])
+        place("two words", model("lantern"), [1.0, 0.0, 0.0])
+        place("far", model("lantern"), [0.0 / 0.0, 0.0, 0.0])
+        place("camera", model("lantern"), [0.0, 0.0, 0.0])
+        place("odd", component("Light", "{\"lumens\":"), [0.0, 0.0, 0.0])
+        place("both", model("lantern"), [0.0, 0.0, 0.0], scale: 1.0, stretch: [1.0, 1.0, 2.0])
+        level("summit")
+        out = report()
+    }
+    let codes = ""
+    for m in out.mistakes { codes.push(m.code); codes.push(" "); assert m.line is .Some(_) }
+    std.test.assert_eq("codes", codes, "name_taken bad_name not_a_number name_taken bad_json extra_argument missing_levels ")
+    assert out.things.len() == 4u64
+}
+
+test "the tags of what the engine makes are not for things of the code" {
+    let out = Report {}
+    provide { Scene.Live } {
+        place("a", solid(box([1.0, 1.0, 1.0])), [0.0, 0.0, 0.0], tags: ["made.terrain.isle"])
+        out = report()
+    }
+    assert out.mistakes.len() == 1u64 && out.mistakes[0].code == "bad_name"
+}
+
+test "settings keep their order and are set once" {
+    let out = Report {}
+    provide { Scene.Live } {
+        game("Witchlight", script: "game")
+        terrain(land("hills", seed: 7.0, paths: [path(2.0, [[0.0, 1.0], [0.0, 9.0]])], brushes: [raised([1.0, 2.0], 4.0, 1.5)]))
+        levels("wood", shared: ["camera"], cancel: "back")
+        level("wood")
+        level("summit", tags: ["summit"], weather: weather(fog: 1.2), state: fields().text("place", "Summit"), camera: "view")
+        cue("wake", "resolve", 0.5, range: 14.0)
+        ambient("breeze", 0.15)
+        controls([action("cast", "Cast", "Space", button: 0.0)], look: true)
+        setting("play.physics.substeps", "4")
+        setting("name", "\"Again\"")
+        out = report()
+    }
+    assert out.mistakes.len() == 1u64 && out.mistakes[0].code == "set_twice"
+    std.test.assert_eq("levels", told(out, "play.levels"), "{\"version\":1,\"initial\":\"wood\",\"shared\":[\"camera\"],\"cancelInput\":\"back\",\"scenes\":{\"wood\":{},\"summit\":{\"tags\":[\"summit\"],\"environment\":{\"fog\":1.2},\"state\":{\"place\":\"Summit\"},\"camera\":\"view\"}}}")
+    std.test.assert_eq("audio", told(out, "play.audio"), "{\"ambient\":{\"file\":\"breeze\",\"gain\":0.15},\"cues\":{\"wake\":{\"file\":\"resolve\",\"gain\":0.5,\"range\":14.0}}}")
+    assert told(out, "terrain").contains("\"brushes\":[{\"center\":[1.0,2.0],\"radius\":4.0,\"add\":1.5}]")
+}
+
+test "a curve goes from end to end in equal steps" {
+    let p = curve([[-16.0, 0.0, 9.0], [-8.0, 0.0, 16.0], [0.5, 0.0, 18.0], [6.0, 0.0, 16.0], [11.0, 0.0, 11.0]], 12u64)
+    assert p.len() == 13u64 && p[0] == [-16.0, 0.0, 9.0] && p[12] == [11.0, 0.0, 11.0]
+    for i in 1u64..13u64 {
+        let (x, z) = (p[i][0] - p[i - 1u64][0], p[i][2] - p[i - 1u64][2])
+        assert std.f64.abs(std.f64.sqrt(x * x + z * z) - 2.71) < 0.02
+    }
+    assert std.f64.abs(p[1][0] + 14.0247) < 0.001 && std.f64.abs(p[1][2] - 10.8545) < 0.001
+}
+
+test "a sensor, a lighter fall and water are said in words" {
+    let out = Report {}
+    provide { Scene.Live } {
+        place("doorway", solid(box([1.0, 2.0, 1.0]), sensor: true), [0.0, 1.0, 0.0])
+        place("lift", steered(ball(0.5), sensor: true), [2.0, 1.0, 0.0])
+        place("buoy", loose(ball(0.5), 60.0, gravity: 0.5, buoyancy: 2.0), [4.0, 1.0, 0.0])
+        out = report()
+    }
+    assert out.mistakes.is_empty()
+    let parts: Vec<str> = []
+    for t in out.things { for c in t.components { parts.push(std.json.encode(c.value)) } }
+    assert parts[0].contains("\"kind\":\"static\"") && parts[0].contains("\"sensor\":true")
+    assert parts[1].contains("\"kind\":\"kinematic\"") && parts[1].contains("\"sensor\":true")
+    assert parts[2].contains("\"mass\":60.0,\"gravityScale\":0.5,\"buoyancy\":2.0") && !parts[2].contains("sensor")
+}
+
+test "a camera has colours and a focus of its own" {
+    let out = Report {}
+    provide { Scene.Live } {
+        environment(weather(WeatherMore { grade: grade(stops: 0.5, white_balance: [1.0, 1.0, 0.5]) }))
+        camera([0.0, 2.0, 6.0], [0.0, 1.0, 0.0], grade: grade(curve: "neutral", bloom_from: 2.0), focus: focus(4.0, 2.0), with: [component("Camera", "{\"nearMeters\":0.5}")])
+        out = report()
+    }
+    assert out.mistakes.is_empty()
+    let .Some(view) = out.camera else { assert false; return }
+    std.test.assert_eq("camera", std.json.encode(view.components[0u64].value), "{\"nearMeters\":0.5,\"grade\":{\"curve\":\"neutral\",\"bloomThreshold\":2.0},\"optics\":{\"focusMeters\":4.0,\"aperture\":2.0}}")
+    std.test.assert_eq("weather", told(out, "environment"), "{\"grade\":{\"stops\":0.5,\"whiteBalance\":[1.0,1.0,0.5]}}")
+}
+
+test "an axis has a key for each side" {
+    let a = axis("lift", "KeyQ", "KeyE", buttons: [4.0, 5.0], labels: ["Dive", "Climb"])
+    std.test.assert_eq("axis", std.json.encode(a.row.value()), "{\"id\":\"lift\",\"negative\":\"KeyQ\",\"positive\":\"KeyE\",\"buttons\":[4,5],\"labels\":[\"Dive\",\"Climb\"]}")
+}
+
+test "the land has a surface for each kind of ground" {
+    let l = land("island", ground: surface("grass", 2.0), patches: surface("moss", 3.0), rock: surface("cliff", 4.0), beach: surface("sand", 2.0))
+    assert std.json.encode(l.row.value()).contains("\"surfaces\":{\"ground\":{\"material\":\"grass\",\"meters\":2.0},\"variation\":{\"material\":\"moss\",\"meters\":3.0},\"rock\":{\"material\":\"cliff\",\"meters\":4.0},\"shore\":{\"material\":\"sand\",\"meters\":2.0}}")
+}
+
+test "a built model says how it stands and drives" {
+    let out = Report {}
+    provide { Scene.Live } {
+        place("gate", built("gate"), [0.0, 0.0, 0.0])
+        place("crate", built("crate", loose: true, mass: 12.0), [0.0, 0.0, 0.0])
+        place("cart", built("cart", drive: true, power: 1.5, parked: true), [0.0, 0.0, 0.0])
+        place("odd", built("gate", loose: true, fixed: true, top: 3.0), [0.0, 0.0, 0.0])
+        out = report()
+    }
+    let parts = [std.json.encode(t.components[0].value) for t in out.things]
+    assert parts[0] == "{\"kind\":\"model\",\"asset\":\"gate\",\"built\":{}}"
+    assert parts[1].contains("\"built\":{\"fixed\":false,\"body\":{\"mass\":12.0}}")
+    assert parts[2].contains("\"drive\":{\"power\":1.5,\"player\":false}")
+    assert out.mistakes.len() == 2u64
+}
+
+test "shapes are seen as they are run into, alone and in a group" {
+    let out = Report {}
+    provide { Scene.Live } {
+        let size: [f64; 3] = [2.0, 1.0, 4.0]
+        place("crate", shape(box(size), material: "oak", roughness: 0.5), [0.0, 0.5, 0.0], with: [solid(box(size), restitution: 0.3).with("{\"terrain\":true}")])
+        place("post", shape(cylinder(0.25, 3.0), color: "#806040"), [0.0, 1.5, 0.0], with: [solid(cylinder(0.25, 3.0))])
+        place("gate", group([piece(shape(ball(0.5)), [0.0, 3.0, 0.0], turn: 180.0), rod([0.0, 0.0, 0.0], [3.0, 0.0, 4.0], 0.1)]), [0.0, 0.0, 0.0])
+        place("mist", emitter("mist", "#678baa", 4.0), [0.0, 0.0, 0.0])
+        place("lamp", light("#ffffff", 9.0, 2.0, shadow: true, beam: [14.0, 34.0]).with("{\"spot\":{\"direction\":[0,-1,0]}}"), [0.0, 0.0, 0.0])
+        out = report()
+    }
+    assert out.mistakes.is_empty()
+    let parts: Vec<str> = []
+    for t in out.things { for c in t.components { parts.push(std.json.encode(c.value)) } }
+    std.test.assert_eq("crate", parts[0], "{\"kind\":\"box\",\"size\":[2.0,1.0,4.0],\"material\":\"oak\",\"roughness\":0.5}")
+    std.test.assert_eq("its body", parts[1], "{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[1.0,0.5,2.0]},\"terrain\":true,\"restitution\":0.3}")
+    std.test.assert_eq("post", parts[2], "{\"kind\":\"cylinder\",\"size\":[0.5,3.0,0.5],\"color\":\"#806040\"}")
+    std.test.assert_eq("its body", parts[3], "{\"kind\":\"static\",\"shape\":{\"type\":\"cylinder\",\"radius\":0.25,\"halfHeight\":1.5},\"terrain\":false}")
+    // The rod is 5 m long and lies along (3, 0, 4)
+    assert parts[4].contains("\"size\":[0.2,5.0,0.2],\"translation\":[1.5,0.0,2.0]") && parts[4].contains("\"kind\":\"sphere\"")
+    std.test.assert_eq("mist", parts[5], "{\"kind\":\"mist\",\"color\":\"#678baa\",\"rate\":4.0}")
+    assert parts[6].contains("\"shadow\":\"map\"") && parts[6].contains("\"spot\":{\"inner\":14.0,\"outer\":34.0,\"direction\":[0,-1,0]}")
+}
+
+test "a pool has copies that wait for the script" {
+    let out = Report {}
+    provide { Scene.Live } {
+        for id in pool("spark", model("spark"), 12u64, with: [loose(ball(0.1), 0.2), driver(hidden: true)]) {
+            place("$id-glow", light("#ffffff", 9.0, 2.0), [0.0, 0.0, 0.0], on: id.clone())
+        }
+        out = report()
+    }
+    assert out.mistakes.is_empty() && out.things.len() == 24u64
+    assert out.things[0].id == "spark--000" && out.things[11].id == "spark--011" && out.things[23].parent == .Some("spark--011")
+    let parts = out.things[11].components
+    assert parts.len() == 3u64 && std.json.encode(parts[2].value) == "{\"hidden\":true,\"pool\":\"spark\"}"
+}
+
+test "a field of a setting joins the setting" {
+    let out = Report {}
+    provide { Scene.Live } {
+        cue("wake", "resolve", 0.5)
+        setting("play.audio.cues.wake.pitch", "1.2")
+        setting("play.audio.graphs", "{\"bell\":{}}")
+        setting("play.physics.substeps", "4")
+        camera([0.0, 2.0, 6.0], [0.0, 1.0, 0.0], title: "Opening", with: [component("Camera", "{\"nearMeters\":0.1}"), driver()])
+        out = report()
+    }
+    assert out.mistakes.is_empty() && out.settings.len() == 2u64
+    std.test.assert_eq("audio", told(out, "play.audio"), "{\"cues\":{\"wake\":{\"file\":\"resolve\",\"gain\":0.5,\"pitch\":1.2}},\"graphs\":{\"bell\":{}}}")
+    let .Some(view) = out.camera else { assert false; return }
+    assert view.title == "Opening" && view.components.len() == 2u64
+}
+
+test "a sound is made of waves, and its nodes have names of their own" {
+    let out = Report {}
+    provide { Scene.Live } {
+        let hiss = noise(color: "pink").gain(0.07)
+        let strike = oscillator(660.0, wave: "triangle").keys("hz", [[0.0, 920.0], [0.02, 660.0]]).modulated(oscillator(4.2), 8.0)
+        let both = mix([strike, hiss]).filter("lowpass", 3500.0)
+        sound("bell", 0.74, 0.33, both.envelope(0.003, 0.18, sustain: 0.02, release: 0.16), bus: "effects", seed: 17.0)
+        let clock = node("clock", fields().number("bpm", 110.0))
+        dial("cutoff", 200.0, 6000.0, 900.0, smooth_ms: 40.0)
+        let amp = oscillator(220.0).node("adsr").feed("trigger", clock, port: "beat")
+        sound("pulse", FOREVER, 0.2, amp.filter("lowpass", 900.0).follow("hz", "cutoff", scale: 2.0).times(amp))
+        cue("reply", "bell", 0.6, pitch: 1.25); cue("wood", "knock", 0.5); ambient("pulse", 0.1)
+        mixer(voices: 4.0, music: 0.65, reverb: 0.0)
+        sound("bell", 1.0, 0.1, noise())
+        out = report()
+    }
+    assert out.mistakes.len() == 1u64 && out.mistakes[0].code == "set_twice"
+    let all = told(out, "play.audio")
+    for part in [
+        "\"bell\":{\"duration\":0.74,\"bus\":\"effects\",\"gain\":0.33,\"seed\":17,\"output\":\"envelope\",\"nodes\":["
+        "{\"id\":\"oscillator\",\"type\":\"oscillator\",\"hz\":4.2}"
+        "{\"id\":\"oscillator2\",\"type\":\"oscillator\",\"wave\":\"triangle\",\"hz\":{\"keys\":[[0.0,920.0],[0.02,660.0]]},\"modulator\":\"oscillator\",\"depth\":8.0}"
+        "{\"id\":\"mix\",\"type\":\"mix\",\"inputs\":[\"oscillator2\",\"gain\"]}"
+        "\"pulse\":{\"continuous\":true,", "\"trigger\":\"clock.beat\"", "\"hz\":{\"parameter\":\"cutoff\",\"scale\":2.0}", "\"a\":\"filter\",\"b\":\"adsr\""
+        "\"reply\":{\"graph\":\"bell\",\"gain\":0.6,\"pitch\":1.25}", "\"wood\":{\"file\":\"knock\",\"gain\":0.5}", "\"ambient\":{\"graph\":\"pulse\",\"gain\":0.1}"
+        "\"graphMix\":{\"voices\":4,\"gains\":{\"music\":0.65}}", "\"reverb\":0.0"
+    ] { std.test.assert_eq("$part in $all", all.contains(part), true) }
+}
+
+test "an effect is made of particles, and things play it by its name" {
+    let out = Report {}
+    provide { Scene.Live } {
+        let fire = particles("fire", 160.0, 0.69, 0.21, velocity: [0.0, 1.33, 0.0], tint: "#ff964dad").follow("rate", "intensity", scale: 92.0)
+        let moved = fire.born("disc", radius: 0.28).step("curlNoise", fields().number("strength", 2.2)).step("curlNoise").over_life("size", [[0.0, 0.65], [1.0, 0.05]])
+        effect("brazier", [moved.drawn("sprite", look: "flame", glows: true)], seed: 3267.0, knobs: [knob("intensity", 0.0, 2.0, 1.0)])
+        place("fire", plays("brazier"), [2.0, 0.0, 1.0], with: [component("PluginData", "{\"crowds.Obstacle\":{\"radius\":0.5}}")])
+        out = report()
+    }
+    assert out.mistakes.is_empty()
+    let all = told(out, "pluginConfigs.vfx")
+    for part in [
+        "{\"effect\":{\"schema\":1,\"id\":\"effects\",\"members\":[{\"id\":\"brazier\",\"source\":{\"schema\":1,\"id\":\"brazier\",\"seed\":3267,\"params\":{\"intensity\":{\"type\":\"number\",\"min\":0.0,\"max\":2.0,\"default\":1.0}}"
+        "\"spawn\":{\"rate\":{\"param\":\"intensity\",\"scale\":92.0}}", "\"shape\":{\"type\":\"disc\",\"radius\":0.28}"
+        "\"update\":[{\"id\":\"curlNoise\",\"type\":\"curlNoise\",\"strength\":2.2},{\"id\":\"curlNoise2\",\"type\":\"curlNoise\"},{\"id\":\"size\",\"type\":\"sizeOverLife\""
+        "\"render\":[{\"type\":\"sprite\",\"appearance\":\"flame\",\"emissive\":true}]"
+    ] { std.test.assert_eq("$part in $all", all.contains(part), true) }
+    std.test.assert_eq("both plugins", std.json.encode(out.things[0].components[0].value), "{\"vfx.Emitter\":{\"effect\":\"brazier\"},\"crowds.Obstacle\":{\"radius\":0.5}}")
+}
+
+test "several effects are kept apart, and a wrong name is told" {
+    let out = Report {}
+    provide { Scene.Live } {
+        effect("spark", [particles("dot", 8.0, 0.5, 0.01).burst(0.0, 8.0).drawn("sprite")])
+        effect("smoke", [particles("puff", 8.0, 2.0, 0.4, rate: 2.0).drawn("sprite")])
+        effect("bare", [particles("puff", 8.0, 2.0, 0.4)])
+        place("hit", plays("sparks"), [0.0, 0.0, 0.0])
+        out = report()
+    }
+    assert out.mistakes.len() == 2u64 && out.mistakes[0].code == "not_drawn" && out.mistakes[1].code == "unknown_effect"
+    let all = told(out, "pluginConfigs.vfx")
+    std.test.assert_eq(all, all.starts_with("{\"effect\":{\"schema\":1,\"id\":\"effects\",\"members\":[{\"id\":\"spark\",\"source\":{"), true)
+}
+
+test "several words fill one setting" {
+    let out = Report {}
+    provide { Scene.Live } {
+        Scene.open { (mut b: Book) -> () =>
+            b.gather("pluginConfigs.crowds", ["groups", "fans"], .Str { value: "a" }, .Some(3u32))
+            b.gather("pluginConfigs.crowds", ["groups", "guards"], .Str { value: "b" }, .Some(4u32))
+            b.gather("pluginConfigs.crowds", ["groups", "fans"], .Str { value: "c" }, .Some(5u32))
+            b.gather_item("pluginConfigs.crowds", "doors", .Str { value: "in" }, .Some(6u32))
+            b.gather_item("pluginConfigs.crowds", "doors", .Str { value: "out" }, .Some(7u32))
+        }
+        out = report()
+    }
+    assert out.mistakes.len() == 1u64 && out.mistakes[0].line == .Some(5u32) && out.settings.len() == 1u64
+    std.test.assert_eq("crowds", told(out, "pluginConfigs.crowds"), "{\"groups\":{\"fans\":\"a\",\"guards\":\"b\"},\"doors\":[\"in\",\"out\"]}")
+    assert out.places[1].path == "pluginConfigs.crowds.groups.guards"
+    assert out.places[1].line == 4u32
+}

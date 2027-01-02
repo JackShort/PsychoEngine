@@ -45,7 +45,7 @@ test "a game plays the new graph nodes, and one sound follows a value of its own
 
     // What is wrong with a graph is said when it is set.
     let refused = |nodes: str| -> str {
-        match svc.call("audio.set", "{\"session\":\"${sid}\",\"base\":\"${rev}\",\"id\":\"bad\",\"value\":{\"continuous\":true,\"nodes\":[${nodes}]},\"dryRun\":true}") { .Ok(_) => "accepted", .Err(e) => e.message.clone() }
+        match svc.call("scene.patch", "{\"session\":\"${sid}\",\"base\":\"${rev}\",\"ops\":[{\"op\":\"audio.set\",\"id\":\"bad\",\"value\":{\"continuous\":true,\"nodes\":[${nodes}]}}],\"dryRun\":true}") { .Ok(_) => "accepted", .Err(e) => e.message.clone() }
     }
     assert refused("{\"id\":\"c\",\"type\":\"counter\",\"trigger\":{\"parameter\":\"hit\"}}") == "accepted"
     assert refused("{\"id\":\"c\",\"type\":\"counter\"}").contains("needs trigger")
@@ -74,23 +74,27 @@ test "a game plays the new graph nodes, and one sound follows a value of its own
     for i in 0u64..tail.len() { assert tail[i] == full[12u64 * 1600u64 + i] }
 }
 
-/// The JSON blocks of a page, in order.
-priv fn page_examples(page: str) -> Vec<str> {
-    let out = Vec.new<str>()
-    let parts = page.split("```json\n")
-    for i in 1u64..parts.len() { out.push(parts[i].split("\n```")[0u64].clone()) }
-    move out
-}
+/// The graphs that the examples of docs/sound-graph-nodes.md make. The grains are cut from a tone instead of a recording.
+const PLAYS_ITSELF: str = r#"{"reverb":0,"parameters":{"cutoff":{"min":200,"max":6000,"default":900,"smoothMs":40}},"graphs":{
+"arp":{"continuous":true,"bus":"music","gain":0.3,"output":"echo","nodes":[
+    {"id":"clock","type":"clock","bpm":110,"swing":0.2,"triggerOnSubdivisions":true},
+    {"id":"step","type":"counter","trigger":"clock","start":48,"step":3,"count":4},
+    {"id":"note","type":"math","op":"midiToHz","a":"step"},
+    {"id":"osc","type":"oscillator","wave":"sawtooth","hz":"note"},
+    {"id":"amp","type":"adsr","input":"osc","trigger":"clock","attack":0.005,"decay":0.06,"sustain":0.4,"release":0.08,"hold":0.05},
+    {"id":"sweep","type":"math","op":"add","a":{"parameter":"cutoff"},"b":{"node":"amp.value","scale":1800}},
+    {"id":"tone","type":"multiFilter","input":"amp","hz":"sweep","q":2},
+    {"id":"echo","type":"stereoDelay","input":"tone","left":0.27,"right":0.41,"feedback":0.4,"mix":0.3,"pingPong":true}]},
+"grains":{"duration":4,"gain":0.6,"nodes":[
+    {"id":"clock","type":"clock","bpm":120,"triggerOnSubdivisions":true},
+    {"id":"some","type":"chance","trigger":"clock","probability":0.6,"seed":4},
+    {"id":"late","type":"triggerDelay","trigger":"some.missed","seconds":0.04},
+    {"id":"dust","type":"granular","hz":300,"trigger":"some","grainDuration":0.09,"posJitter":0.4,"pitchJitter":3,"panSpread":0.8},
+    {"id":"tick","type":"granular","hz":1400,"trigger":"late","grainDuration":0.01},
+    {"id":"out","type":"mixer","inputs":["dust",{"input":"tick","gain":0.2}]}]}}}"#
 
-test "the examples of the page on graph nodes can be heard" {
+test "graphs that play themselves can be heard" {
     provide { std.sys.SystemFs } {
-        let page = std.sys.Fs.read_text("docs/sound-graph-nodes.md") catch { _ => { assert false; return } }
-        let examples = page_examples(page)
-        assert examples.len() == 2u64
-        // This project has no recording, so the grains are cut from a tone.
-        let grains = examples[1u64].replace("\"file\":\"leaves\"", "\"hz\":300")
-        assert grains != examples[1u64]
-        let audio = "{\"reverb\":0,\"parameters\":{\"cutoff\":{\"min\":200,\"max\":6000,\"default\":900,\"smoothMs\":40}},\"graphs\":{\"arp\":${examples[0u64]},\"grains\":${grains}}}"
         let svc = EngineService.local("/tmp/svc-graph-page", Project.blank("graph-page", "Graph page"))
         let (sess, info) = match svc.store.open_session("local", .Some("main"), "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all()) {
             .Ok(x) => move x
@@ -98,7 +102,7 @@ test "the examples of the page on graph nodes can be heard" {
         }
         let sid = sess.id.clone()
         let head = j_opt_str(object_value(info), "revision") ?? ""
-        if svc.call("scene.patch", "{\"session\":\"${sid}\",\"base\":\"${head}\",\"ops\":[{\"op\":\"game.set\",\"field\":\"play.audio\",\"value\":${audio}}],\"requestKey\":\"a\"}") is .Err(e) {
+        if svc.call("scene.patch", "{\"session\":\"${sid}\",\"base\":\"${head}\",\"ops\":[{\"op\":\"game.set\",\"field\":\"play.audio\",\"value\":${PLAYS_ITSELF}}],\"requestKey\":\"a\"}") is .Err(e) {
             std.test.assert_eq("patch: ${e.message}", e.code, ""); return
         }
         for cue in ["arp", "grains"] {

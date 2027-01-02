@@ -1,0 +1,501 @@
+/// Scene recipes in the program as it is built: with its compiler, a session and saved revisions.
+namespace pe
+
+/// A project with a session, whose commands go the way of the command line.
+priv struct SceneLab { svc: engine.EngineService, bundle: StockPluginBundle, session: str, base: str, runs: u64 = 0u64 }
+
+priv fn SceneLab.open(root: str) -> SceneLab { SceneLab.on(root, engine.Project.blank("woods", "Woods")) }
+
+priv fn SceneLab.on(root: str, project: engine.Project, plugins: str = "modeler") -> SceneLab {
+    let svc = engine.EngineService.local(root, project.clone_project())
+    let filter = match PluginFilter.parse_csv(plugins, .Pe, true) { .Ok(f) => f, .Err(_) => { assert false; PluginFilter.none() } }
+    assert register_stock_plugins(mut svc.plugins, filter) is .Ok(_)
+    let told = match svc.call("session.open", "{\"branch\":\"main\"}") { .Ok(t) => t, .Err(f) => f.message.clone() }
+    SceneLab { session: text_of_answer(told, "session"), base: text_of_answer(told, "revision"), svc, bundle: StockPluginBundle.new(filter) }
+}
+
+/// Runs a command on the newest revision, and gives its answer or what was refused.
+priv fn SceneLab.run(mut l: SceneLab, op: str, args: str) -> str needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    // An edit here is one that somebody makes by hand in Studio
+    let told = if op == "scene.patch" { "{\"byHand\":true,${args[1u64..]}" } else { args.clone() }
+    let more = if args == "{}" { "" } else { ",${told[1u64..]}" }
+    l.runs += 1u64
+    let whole = "{\"base\":\"${l.base}\",\"requestKey\":\"run-${l.runs}\",\"session\":\"${l.session}\"${if more.is_empty() { "}" } else { more }}"
+    let done = if (op.starts_with("scene.") && op != "scene.patch") || op.starts_with("model.") { run_plugin_op(mut l.svc, l.bundle, op, whole) } else { l.svc.run(op, whole) }
+    match done {
+        .Ok(out) => {
+            let next = text_of_answer(out, "revision")
+            if !next.is_empty() { l.base = next }
+            out.clone()
+        }
+        .Err(f) => "${f.code}: ${f.message} ${f.detail_json}"
+    }
+}
+
+priv fn SceneLab.build(mut l: SceneLab, lines: str, more: str = "") -> str needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    l.run("scene.build", "{\"source\":${std.json.encode("pub fn scene() needs { Scene } {\n$lines\n}\n")}$more}")
+}
+
+priv fn SceneLab.project(l: SceneLab) -> engine.Project {
+    match l.svc.store.read_revision(l.base) { .Ok(p) => p, .Err(_) => engine.Project.blank("lost", "No such revision") }
+}
+
+/// A value of a thing by its path, as JSON, or what is missing.
+priv fn SceneLab.thing(l: SceneLab, id: str, path: [str]) -> str {
+    let .Some(text) = l.project().record("scenes/main.scene.json") else { return "no scene" }
+    let .Ok(scene) = try std.json.Value.parse(text) else { return "bad scene" }
+    let .Some(.List { items }) = scene.get_view("entities") else { return "no things" }
+    for i in 0u64..items.len() {
+        if items[i].get_view("id") is .Some(.Str { value }) && value == id { return value_told(items[i], path) }
+    }
+    "not there"
+}
+
+/// A thing as the scene file holds it.
+priv fn SceneLab.whole_thing(l: SceneLab, id: str) -> str { l.thing(id, []) }
+
+priv fn SceneLab.game(l: SceneLab, path: [str]) -> str {
+    let .Some(text) = l.project().record("game.json") else { return "no game" }
+    let .Ok(game) = try std.json.Value.parse(text) else { return "bad game" }
+    value_told(game, path)
+}
+
+priv fn value_told(v: std.json.Value, path: [str]) -> str {
+    let here = v.clone()
+    for name in path {
+        let next = match here.get_view(name) { .Some(n) => n.to_owned(), .None => return "none" }
+        here = next
+    }
+    std.json.encode(here)
+}
+
+/// Fails with the whole answer when a part is not in it.
+priv fn has(told: str, parts: [str]) needs { std.test.Asserts } {
+    for part in parts { if !told.contains(part) { std.test.assert_eq("looked for $part in $told", false, true) } }
+}
+
+priv fn same(what: str, is_now: str, wanted: str) needs { std.test.Asserts } {
+    if is_now != wanted { std.test.assert_eq("$what: $is_now, not $wanted", false, true) }
+}
+
+const SPOT: [str; 3] = ["components", "Transform", "translation"]
+const LUMENS: [str; 3] = ["components", "Light", "lumens"]
+
+priv fn saved(l: SceneLab, path: str) -> str { l.project().record(path) ?? "none" }
+
+test "a scene recipe makes the scene, and what was moved by hand stays moved" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()) } {
+        let l = SceneLab.open(test_folder.fresh("scene-recipe"))
+        let before = "    camera([0.0, 3.0, 9.0], [0.0, 1.0, 0.0], fov: 40.0)\n    environment(weather(fog: 0.5, sun_strength: 3.0))\n    place(\"lamp\", light(\"#ffd493\", 300.0, 6.0), [1.0, 2.0, 0.0])\n    for i in 0u64..3u64 { place(\"stone$$i\", solid(box([1.0, 1.0, 1.0])), [i.to_f64() * 2.0, 0.5, 0.0]) }"
+        let first = l.build(before)
+        has(first, ["\"things\":4", "\"added\":[\"lamp\",\"stone0\",\"stone1\",\"stone2\"]", "\"edits\":0"])
+        same("lamp", l.thing("lamp", SPOT), "[1.0,2.0,0.0]")
+        same("a box by its whole size", l.thing("stone1", ["components", "Body", "shape", "halfExtents"]), "[0.5,0.5,0.5]")
+        same("camera", l.thing("camera", ["components", "Camera", "fov"]), "40.0")
+        same("fog", l.game(["environment", "fog"]), "0.5")
+        has(saved(l, "recipes/main.scene.venom"), ["place(\"lamp\""])
+        assert saved(l, "recipes/main.edits.json") == "none"
+        has(l.run("scene.build", "{}"), ["\"unchanged\":true"])
+
+        // Somebody moves a lamp, takes a stone away, adds a thing and changes the fog.
+        let hand = l.run("scene.patch", "{\"ops\":[{\"op\":\"set\",\"entity\":\"lamp\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[5,2,0]},{\"op\":\"remove\",\"entity\":\"stone1\"},{\"op\":\"create\",\"id\":\"mine\",\"at\":[9,0,0],\"components\":{\"Light\":{\"color\":\"#ffffff\",\"radius\":3,\"lumens\":10}}},{\"op\":\"game.set\",\"field\":\"environment.fog\",\"value\":0.9}]}")
+        has(hand, ["\"revision\""])
+        // The list is complete as soon as the edit is saved, without a build.
+        has(saved(l, "recipes/main.edits.json"), ["\"lamp\"", "\"removed\":[\"stone1\"]", "\"own\":[{\"id\":\"mine\"", "\"environment/fog\":0.9"])
+        let seen = l.run("scene.recipe", "{}")
+        has(seen, ["\"built\":true", "\"components/Transform/translation\":[5", "\"removed\":[\"stone1\"]", "\"environment/fog\":0.9", "\"own\":[\"mine\"]"])
+
+        // The recipe changes the light of the lamp, the sun and a stone, and gets one more.
+        let after = before.replace("300.0", "450.0").replace("3.0))", "4.5))").replace("0u64..3u64", "0u64..4u64").replace("[i.to_f64() * 2.0, 0.5, 0.0]", "[i.to_f64() * 3.0, 0.5, 0.0]")
+        let second = l.build(after)
+        has(second, ["\"added\":[\"stone3\"]", "\"changed\":[\"lamp\",\"stone2\"]", "\"edits\":3"])
+        assert !second.contains("\"both\"")
+        same("the lamp stays where it was put", l.thing("lamp", SPOT), "[5.0,2.0,0.0]")
+        same("and has the new light", l.thing("lamp", LUMENS), "450.0")
+        same("the stone stays away", l.thing("stone1", SPOT), "not there")
+        same("another one follows the recipe", l.thing("stone2", SPOT), "[6.0,0.5,0.0]")
+        same("the own thing stays", l.thing("mine", SPOT), "[9.0,0.0,0.0]")
+        same("the fog stays", l.game(["environment", "fog"]), "0.9")
+        same("the sun follows", l.game(["environment", "sunStrength"]), "4.5")
+        same("the edits can be read", saved(l, "recipes/main.edits.json"), "{\"things\":{\"lamp\":{\"set\":{\"components/Transform/translation\":[5.0,2.0,0.0]}}},\"removed\":[\"stone1\"],\"own\":[${l.whole_thing("mine")}],\"settings\":{\"set\":{\"environment/fog\":0.9}}}")
+        // A second build without news has nothing to do, so edits do not pile up or get lost.
+        has(l.run("scene.build", "{}"), ["\"unchanged\":true"])
+
+        // Both change the same value: the edit counts, and the answer tells of it. Reset takes the recipe's.
+        let third = l.build(after.replace("[1.0, 2.0, 0.0]", "[7.0, 2.0, 0.0]"))
+        has(third, ["\"both\":[\"lamp components/Transform/translation\"]"])
+        same("still where it was put", l.thing("lamp", SPOT), "[5.0,2.0,0.0]")
+        let reset = l.run("scene.build", "{\"reset\":[\"lamp\",\"stone1\",\"environment\"]}")
+        has(reset, ["\"edits\":0"])
+        same("back to the recipe", l.thing("lamp", SPOT), "[7.0,2.0,0.0]")
+        same("the stone is back", l.thing("stone1", SPOT), "[3.0,0.5,0.0]")
+        same("the fog of the recipe", l.game(["environment", "fog"]), "0.5")
+        same("only the own thing is left", saved(l, "recipes/main.edits.json"), "{\"own\":[${l.whole_thing("mine")}]}")
+        has(l.run("scene.build", "{\"reset\":[\"nobody\"]}"), ["unknown_edit: "])
+
+        // What the recipe no longer places goes, and nothing else does.
+        has(l.build("    place(\"lamp\", light(\"#ffd493\", 300.0, 6.0), [1.0, 2.0, 0.0])"), ["\"removed\":[\"stone0\",\"stone1\",\"stone2\",\"stone3\"]", "\"changed\":[\"camera\""])
+        assert l.thing("mine", SPOT) != "not there"
+        same("a recipe without a camera has that of a new project", l.thing("camera", SPOT), "[0.0,8.0,16.0]")
+
+        // Taking an edit back takes it off the list.
+        has(l.run("scene.patch", "{\"ops\":[{\"op\":\"remove\",\"entity\":\"mine\"}]}"), ["\"revision\""])
+        same("no edits, no list", saved(l, "recipes/main.edits.json"), "none")
+        let gone = l.base.clone()
+        has(l.run("scene.patch", "{\"ops\":[{\"op\":\"set\",\"entity\":\"lamp\",\"component\":\"Light\",\"field\":\"lumens\",\"value\":20}]}"), ["\"revision\""])
+        has(saved(l, "recipes/main.edits.json"), ["\"components/Light/lumens\":20"])
+        has(l.run("revision.revert", "{\"revision\":\"$gone\"}"), ["\"revision\""])
+        has(saved(l, "recipes/main.edits.json"), ["\"components/Light/lumens\":20", "\"own\":[{\"id\":\"mine\""])
+    }
+}
+
+test "a scene recipe refuses what would do harm, with the line that is wrong" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()) } {
+        let l = SceneLab.open(test_folder.fresh("scene-recipe-refusals"))
+        has(l.run("scene.build", "{}"), ["no_recipe: "])
+        has(l.run("scene.recipe", "{}"), ["\"recipe\":false"])
+        let start = l.base.clone()
+        let twice = l.build("    place(\"a\", driver(), [0.0, 0.0, 0.0])\n    place(\"a\", driver(), [1.0, 0.0, 0.0])")
+        has(twice, ["name_taken: Line 3: `a` was already placed on line 2."])
+        let word = l.build("    plase(\"a\", driver(), [0.0, 0.0, 0.0])")
+        has(word, ["script_refused: Line 2: ", "place"])
+        let model = l.build("    place(\"lamp\", light(\"#ffd493\", 300.0, 6.0), [0.0, 0.0, 0.0])\n    place(\"a\", component(\"Light\", \"{\\\"lumens\\\":\\\"many\\\"}\"), [0.0, 0.0, 0.0])")
+        has(model, ["validation_failed: Line 3: ", "`a`", "\"line\":3"])
+        same("nothing was saved", l.base, start)
+
+        // The first code of a scene replaces what was there.
+        has(l.run("scene.patch", "{\"ops\":[{\"op\":\"create\",\"id\":\"old\",\"components\":{\"Driver\":{}}}]}"), ["\"revision\""])
+        let lines = "    place(\"lamp\", light(\"#ffd493\", 300.0, 6.0), [1.0, 0.0, 0.0])\n    place(\"glow\", driver(), [0.0, 1.0, 0.0], on: \"lamp\")"
+        has(l.build(lines, ",\"dryRun\":true"), ["\"removed\":[\"old\"]"])
+        assert l.thing("old", SPOT) != "not there"
+        has(l.build(lines), ["\"added\":[\"lamp\",\"glow\"]", "\"removed\":[\"old\"]", "\"edits\":0"])
+
+        // Something that somebody has put there stays as it is when the recipe begins to place it.
+        has(l.run("scene.patch", "{\"ops\":[{\"op\":\"create\",\"id\":\"torch\",\"at\":[9,0,0],\"components\":{\"Light\":{\"color\":\"#ffffff\",\"radius\":3,\"lumens\":10}}}]}"), ["\"revision\""])
+        lines = "$lines\n    place(\"torch\", light(\"#ffffff\", 70.0, 3.0), [1.0, 0.0, 0.0])"
+        has(l.build(lines), ["\"taken\":[\"torch\"]", "\"edits\":2"])
+        same("where somebody put it", l.thing("torch", SPOT), "[9.0,0.0,0.0]")
+        assert l.thing("torch", LUMENS).starts_with("10") && !saved(l, "recipes/main.edits.json").contains("\"own\"")
+        has(l.run("scene.build", "{\"reset\":[\"torch\"]}"), ["\"changed\":[\"torch\"]", "\"edits\":0"])
+        same("where the recipe puts it", l.thing("torch", SPOT), "[1.0,0.0,0.0]")
+
+        // Something by hand that hangs on a thing keeps the recipe from dropping that thing.
+        has(l.run("scene.patch", "{\"ops\":[{\"op\":\"create\",\"id\":\"mine\",\"parent\":\"lamp\",\"components\":{\"Driver\":{}}}]}"), ["\"revision\""])
+        has(l.build("    place(\"other\", driver(), [0.0, 0.0, 0.0])"), ["missing_parent: `mine` hangs on `lamp`"])
+    }
+}
+
+test "the recipe stays out of what a player gets" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()) } {
+        let l = SceneLab.open(test_folder.fresh("scene-recipe-player"))
+        has(l.build("    place(\"lamp\", light(\"#ffd493\", 300.0, 6.0), [1.0, 2.0, 0.0])"), ["\"things\":1"])
+        let p = l.project()
+        assert p.to_json().contains("recipes/main.scene.venom") && p.to_json().contains("recipes/main.built.json")
+        let played = p.played_json()
+        assert played.contains("\"lamp\"") && !played.contains("recipes/")
+    }
+}
+
+test "the engine takes every shape, pool and field of the camera" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()) } {
+        let l = SceneLab.open(test_folder.fresh("scene-recipe-words"))
+        has(l.build(WORDS), ["\"things\":17"])
+        same("the name of the camera", l.thing("camera", ["name"]), "\"Yard\"")
+        same("its picture", l.thing("camera", ["components", "Camera", "nearMeters"]), "0.1")
+        same("its script", l.thing("camera", ["components", "Driver"]), "{}")
+        same("a copy that waits", l.thing("spark--011", ["components", "Driver", "pool"]), "\"spark\"")
+        same("the cue", l.game(["play", "audio", "cues", "wake", "pitch"]), "1.5")
+    }
+}
+
+priv const WORDS: str = r##"    camera([0.0, 3.0, 9.0], [0.0, 1.0, 0.0], title: "Yard", with: [component("Camera", r#"{"nearMeters":0.1}"#), driver()])
+    let size: [f64; 3] = [2.0, 1.0, 4.0]
+    place("crate", shape(box(size), color: "#8b8578", roughness: 0.5, meters: [1.0, 1.0]), [0.0, 0.5, 0.0], with: [solid(box(size), restitution: 0.3)])
+    place("post", shape(cylinder(0.25, 3.0), emission: 2.0), [5.0, 1.5, 0.0], with: [solid(cylinder(0.25, 3.0), friction: 0.4)])
+    place("tip", shape(cone(0.25, 1.0), segments: 12.0), [5.0, 3.5, 0.0], with: [loose(cone(0.25, 1.0), 2.0)])
+    place("gate", group([piece(shape(capsule(0.2, 2.0)), [0.0, 3.0, 0.0], turn: 90.0), rod([0.0, 0.0, 0.0], [3.0, 0.0, 4.0], 0.1, metallic: 1.0)]), [0.0, 0.0, 9.0])
+    place("lamp", light("#ffffff", 90.0, 4.0, shadow: true, scattering: 0.3, beam: [14.0, 34.0]), [0.0, 3.0, 0.0])
+    let _ = pool("spark", shape(ball(0.1)), 12u64, with: [loose(ball(0.1), 0.2)])
+    setting("play.audio.cues.wake.pitch", "1.5")
+    cue("wake", "resolve", 0.5)"##
+
+test "a new project is what its own program makes" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()) } {
+        let start = engine.Project.starting("woods", "Woods")
+        let root = test_folder.fresh("scene-recipe-new")
+        let l = SceneLab.on(root, start.clone_project())
+        has(l.run("scene.build", "{}"), ["\"unchanged\":true"])
+        for path in ["scenes/main.scene.json", "recipes/main.built.json", "recipes/main.scene.venom"] {
+            same(path, saved(l, path), start.record(path) ?? "none")
+        }
+    }
+}
+
+/// The lines of a page between the marks of Venom code.
+priv fn examples_of(page: str) -> Vec<str> {
+    let (out, first) = (Vec.new<str>(), true)
+    for part in page.split("```venom\n") {
+        if !first { for code in part.split("```") { out.push(code.clone()); break } }
+        first = false
+    }
+    out
+}
+
+test "every example in the guide to game code builds" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()) } {
+        let l = SceneLab.open(test_folder.fresh("scene-recipe-guide"))
+        let pages = 0u64
+        for topic in pe_modeler.guide_topics() {
+            if !topic.starts_with("scene ") { continue }
+            let found = examples_of(pe_modeler.guide_topic(topic) ?? "")
+            if found.is_empty() { std.test.assert_eq("$topic has no example", false, true) }
+            for code in found {
+                let source = if code.contains("pub fn scene()") { code.clone() } else { "pub fn scene() needs { Scene } {\n$code}\n" }
+                let told = l.run("scene.build", "{\"dryRun\":true,\"source\":${std.json.encode(source)}}")
+                if !told.contains("\"things\":") { std.test.assert_eq("$topic: $told", false, true) }
+            }
+            pages += 1u64
+        }
+        assert pages == 20u64
+        for field in ["terrain", "play.controls"] {
+            let line = text_of_answer(l.run("schema.describe", "{\"name\":\"$field\"}"), "example")
+            let told = l.run("scene.build", "{\"dryRun\":true,\"source\":${std.json.encode("pub fn scene() needs { Scene } {\n$line\n}\n")}}")
+            if line.is_empty() || !told.contains("\"things\":") { std.test.assert_eq("$field: $told", false, true) }
+        }
+    }
+}
+
+/// Pages of `docs` of which every piece of code for the scene builds without files of a project.
+priv const PAGES_WITH_CODE: [str; 11] = [
+    "audio", "continuous-audio", "levels", "local-shadows", "metahuman", "physics", "physics-planar", "scene-graph", "sound-graph-nodes", "terrain", "water"
+]
+
+test "the code in the documents builds" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()) } {
+        let l = SceneLab.open(test_folder.fresh("scene-recipe-docs"))
+        for page in PAGES_WITH_CODE {
+            let text = std.sys.Fs.read_text("docs/$page.md") catch { _ => { assert false; return } }
+            let built = 0u64
+            for code in examples_of(text) {
+                // The others are scripts of the game
+                if code.contains("struct ") || code.contains("pub fn step") || code.contains("pub fn run") || code.contains("f.tune_sound") { continue }
+                // A recording that is not there, as in the page on sound graphs
+                let given = code.replace(".text(\"file\", \"leaves\")", ".number(\"hz\", 300.0)")
+                let source = if given.contains("pub fn scene()") { given } else { "pub fn scene() needs { Scene } {\n$given}\n" }
+                let told = l.run("scene.build", "{\"dryRun\":true,\"source\":${std.json.encode(source)}}")
+                if !told.contains("\"things\":") { std.test.assert_eq("$page: $told", false, true) }
+                built += 1u64
+            }
+            if built == 0u64 { std.test.assert_eq("$page has no code for the scene", false, true) }
+        }
+    }
+}
+
+test "every ready material builds from the lines that material.presets gives" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()) } {
+        let l = SceneLab.open(test_folder.fresh("scene-recipe-materials"))
+        let told = engine.material_presets_json("", "").unwrap_or("")
+        let .Ok(book) = try std.json.Value.parse(told) else { assert false; return }
+        let .Some(.List { items }) = book.get_view("presets") else { assert false; return }
+        let lines = Vec.new<str>()
+        for i in 0u64..items.len() { lines.push(text_of_answer(std.json.encode(items[i]), "code")) }
+        assert lines.len() == 13u64
+        has(l.build(std.text.join(lines, "\n")), ["materials.mossy_rock", "materials.breathing_membrane", "material-functions.edge_pulse"])
+        let one = engine.material_presets_json("mossy_rock", "").unwrap_or("")
+        has(one, ["\"id\":\"slope_mask\"", "\"id\":\"height_blend\"", "\"id\":\"mossy_rock\""])
+        assert !one.contains("rain_ripples") && engine.material_presets_json("gold", "") is .Err(_)
+    }
+}
+
+/// What a build answers that has other code files beside the scene.
+priv fn files_told(files: [(str, str)]) -> str {
+    let rows = Vec.new<str>()
+    for f in files { rows.push("${std.json.encode(f.0)}:${std.json.encode(f.1)}") }
+    ",\"files\":{${std.text.join(rows, ",")}}"
+}
+
+test "a game in several code files is built whole, and a mistake is told with its file and line" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()) } {
+        let l = SceneLab.open(test_folder.fresh("scene-recipe-files"))
+        let scene = "    place(\"lamp\", light(\"#ffd493\", 300.0, 6.0), [1.0, 2.0, 0.0])\n    sounds()"
+        let good = "pub fn sounds() needs { Scene } {\n    sound(\"bell\", 1.2, 0.2, oscillator(660.0))\n    cue(\"ring\", \"bell\", 0.5)\n}\n"
+        has(l.build(scene, files_told([("recipes/sounds.venom", good.clone())])), ["\"things\":1", "\"revision\""])
+        same("the sound", l.game(["play", "audio", "graphs", "bell", "duration"]), "1.2")
+        same("its file", saved(l, "recipes/sounds.venom"), good)
+        has(l.run("scene.build", "{}"), ["\"unchanged\":true"])
+
+        // A word that is not there is a mistake of the file it is in
+        has(l.build(scene, files_told([("recipes/sounds.venom", good.replace("oscillator(", "osculator("))])), ["recipes/sounds.venom", "2", "osculator"])
+        // So is a value that only the engine finds
+        let wrong = good.replace("1.2, 0.2", "-1.0, 0.2")
+        has(l.build(scene, files_told([("recipes/sounds.venom", wrong)])), ["recipes/sounds.venom", "2"])
+        same("nothing of it was saved", saved(l, "recipes/sounds.venom"), good)
+        same("nor in the game", l.game(["play", "audio", "graphs", "bell", "duration"]), "1.2")
+    }
+}
+
+// Models with joints and wheels that the code places with `built(…)`.
+
+priv const DOOR: str = r#"
+pub fn model() needs { Recipe } {
+    let post = box(0.1, 2.2, 0.1).center_at([-1.05, 1.1, 0.0]).mirror(.X)
+    part("frame", union([post, box(2.2, 0.1, 0.1).center_at([0.0, 2.25, 0.0])]))
+    part("leaf", box(1.98, 2.15, 0.04).center_at([0.0, 1.1, 0.0]), parent: "frame",
+         joint: hinge(UP, point([-1.0, 1.1, -0.02]), limits: [0.0, 95.0]))
+}
+"#
+
+priv const CART: str = r#"
+pub fn model() needs { Recipe } {
+    part("body", box(0.8, 0.3, 2.0).shift([0.0, 0.45, 0.0]))
+    for i in 0u64..4u64 {
+        let x = if i % 2u64 == 0u64 { -0.5 } else { 0.5 }
+        let z = if i < 2u64 { -0.8 } else { 0.8 }
+        part("wheel$i", cylinder(0.2, 0.1, axis: .X).shift([x, 0.2, z]), joint: spin(RIGHT))
+    }
+}
+"#
+
+priv fn SceneLab.model(mut l: SceneLab, id: str, source: str, more: str = "") -> str needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    l.run("model.build", "{\"id\":\"$id\",\"source\":${std.json.encode(source)},\"views\":[],\"quality\":\"draft\"$more}")
+}
+
+/// Each of these starts no game, so the build must say it.
+test "a mistake in what a plugin reads is told with its line" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()) } {
+        let l = SceneLab.on(test_folder.fresh("scene-recipe-plugin-mistakes"), engine.Project.blank("woods", "Woods"), "modeler,crowds,fluids,cloth,vehicles,ocean,navigation,npc,character-animation")
+        let wrong = [
+            ("setting(\"pluginConfigs.crowds\", r#\"{\"active\":true,\"grups\":[]}\"#)", "game.pluginConfigs.crowds"),
+            ("setting(\"pluginConfigs.fluids\", r#\"{\"regionz\":[]}\"#)", "unknown field regionz"),
+            ("setting(\"pluginConfigs.cloth\", r#\"{\"nonsense\":1}\"#)", "game.pluginConfigs.cloth"),
+            ("setting(\"pluginConfigs.vehicles\", r#\"{\"nonsense\":1}\"#)", "game.pluginConfigs.vehicles"),
+            ("setting(\"pluginConfigs.ocean\", r#\"{\"nonsense\":1}\"#)", "game.pluginConfigs.ocean"),
+            ("setting(\"play.navigation\", r#\"{\"bounds\":[-9,-9,9,9],\"profiles\":{\"foot\":{\"radius\":0.3,\"height\":1.8}},\"links\":[{\"id\":\"gate\",\"kind\":\"door\",\"width\":1,\"from\":[0,0,0],\"to\":[2,0,0],\"body\":\"nobody\"}]}\"#)", "nobody"),
+            ("place(\"a\", solid(box([1.0, 1.0, 1.0])), [0.0, 1.0, 0.0], with: [component(\"PluginData\", r#\"{\"cloth.Fabrik\":{}}\"#)])", "has no such part"),
+        ]
+        for (line, why) in wrong { has(l.build("    camera([0.0, 2.0, 6.0], [0.0, 1.0, 0.0])\n    $line"), ["Line 3: ", why.clone()]) }
+        has(l.build("    camera([0.0, 2.0, 6.0], [0.0, 1.0, 0.0])"), ["\"revision\""])
+    }
+}
+
+test "a built model stands in the scene with its joints and its scripts" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()) } {
+        let l = SceneLab.open(test_folder.fresh("scene-recipe-built"))
+        l.build("    camera([0.0, 2.0, 6.0], [0.0, 1.0, 0.0])")
+        has(l.model("gate", DOOR), ["\"revision\""])
+        // A command that places a model only tells the line for it
+        has(l.model("gate", DOOR, ",\"place\":{\"as\":\"north\",\"at\":[0,0,2],\"turn\":90}"), [r#""forRecipe":["place(\"north\", built(\"gate\"), [0.0, 0.0, 2.0], turn: 90.0)"]"#])
+        assert l.whole_thing("north") == "not there"
+        let code = r##"    place("north", built("gate", friction: 0.9), [0.0, 0.0, 2.0], turn: 90.0)
+    place("south", built("gate"), [0.0, 0.0, -2.0], tags: ["gate"])
+    place("lantern", light("#ffd493", 340.0, 6.0), [0.2, 1.0, 0.0], on: "north.leaf")
+    place("crate", solid(box([1.0, 1.0, 1.0])), [4.0, 0.5, 0.0])"##
+        has(l.build(code), ["\"north.leaf\"", "\"south.leaf\"", "\"models\":{\"north\":{\"bodies\":"])
+        same("the frame stands still", l.thing("north", ["components", "Body", "kind"]), "\"static\"")
+        same("with what the code says of it", l.thing("north", ["components", "Body", "friction"]), "0.9")
+        same("the leaf moves", l.thing("south.leaf", ["components", "Body", "kind"]), "\"dynamic\"")
+        same("a thing hangs on it", l.thing("lantern", ["parent"]), "\"north.leaf\"")
+        same("tags stay", l.thing("south", ["tags"]), "[\"gate\"]")
+        assert !l.whole_thing("north").contains("\"built\"")
+        has(l.game(["play", "physics", "joints"]), ["\"id\":\"north.leaf\"", "\"id\":\"south.leaf\"", "\"type\":\"hinge\""])
+
+        // The same code again changes nothing, and what somebody changed by hand stays
+        assert !l.run("scene.build", "{}").contains("\"changed\"")
+        l.run("scene.patch", "{\"ops\":[{\"op\":\"set\",\"entity\":\"south.leaf\",\"component\":\"Body\",\"field\":\"mass\",\"value\":17}]}")
+        assert !l.build("$code\n    // later").contains("south.leaf")
+        same("the mass that somebody gave it", l.thing("south.leaf", ["components", "Body", "mass"]), "17")
+
+        // Another shape of the model, which the scene does not have yet
+        has(l.model("gate", DOOR.replace("2.15", "1.15")), ["Run scene.build"])
+        has(l.run("scene.build", "{}"), ["\"north.leaf\""])
+
+        // Without the model its parts and joints go too
+        has(l.build("    place(\"crate\", solid(box([1.0, 1.0, 1.0])), [4.0, 0.5, 0.0])"), ["\"north.leaf\""])
+        assert !l.game(["play"]).contains("north")
+        has(l.build("    place(\"a\", built(\"nothing\"), [0.0, 0.0, 0.0])"), ["unknown_model", "Line 2: "])
+        has(l.build("    place(\"a\", built(\"gate\"), [0.0, 0.0, 0.0], on: \"b\")\n    place(\"b\", built(\"gate\"), [0.0, 0.0, 0.0], with: [solid(box([1.0, 1.0, 1.0]))])"), ["extra_argument", "cannot hang on", "has a body of its own"])
+    }
+}
+
+priv const POST: str = r#"
+pub fn model() needs { Recipe } {
+    let tall = param("tall", 1.0, min: 0.4, max: 1.6, vary: 0.5)
+    part("post", box(0.2, tall, 0.2).on(ground()), material: material("wood", .Wood))
+}
+"#
+
+const TRAIL: str = r##"    let way = spline([[-9.0, 0.1, 1.0], [0.0, 0.1, 0.0], [9.0, 0.1, 1.0]], on_ground: true)
+    let road = swept(way, [[-1.0, 0.0], [1.0, 0.0]], segments: 16.0)
+    place("trail", shape(road, color: "#876544"), [0.0, 0.0, 0.0], with: [solid(road)])
+    scattered("crate", shape(box([0.4, 0.4, 0.4]), color: "#a07040"), 6u64, [-20.0, -20.0, 20.0, 20.0], spacing: 2.0, scale: [0.5, 1.5], lift: 0.2, with: [loose(box([0.4, 0.4, 0.4]), 2.0)], tags: ["crate"])
+    in_a_row("lamp", light("#ffddaa", 200.0, 6.0), spline([[-9.0, 2.0, 4.0], [9.0, 2.0, 4.0]], kind: "linear"), 3u64)
+    building("hut", [storey([chamber("hall", [-3.0, -3.0, 3.0, 3.0])], walls: [house_wall("north", [-3.0, -3.0], [3.0, -3.0], gaps: [door_gap(3.0)])])], [30.0, 0.0, 0.0])"##
+
+test "shapes along a line, copies and a building come out of the code" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()) } {
+        let l = SceneLab.on(test_folder.fresh("scene-recipe-shapes"), engine.Project.blank("woods", "Woods"), "modeler,pcg")
+        has(l.build(TRAIL), ["\"trail\"", "\"crate--5\"", "\"lamp--2\"", "\"hut--"])
+        has(l.thing("trail", ["components", "Visual"]), ["\"positions\":[["])
+        has(l.thing("trail", ["components", "Body"]), ["\"kind\":\"static\"", "\"type\":\"mesh\""])
+        same("a tag", l.thing("crate--3", ["tags"]), "[\"crate\"]")
+        same("a body", l.thing("crate--3", ["components", "Body", "kind"]), "\"dynamic\"")
+        same("the middle of the row", l.thing("lamp--1", SPOT), "[0.0,2.0,4.0]")
+        assert l.whole_thing("crate--6") == "not there" && !saved(l, "scenes/main.scene.json").contains("\"made\"")
+
+        // The same code changes nothing, and a copy that somebody moved stays where it is
+        assert !l.run("scene.build", "{}").contains("\"changed\"")
+        l.run("scene.patch", "{\"ops\":[{\"op\":\"set\",\"entity\":\"crate--3\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[1,5,1]}]}")
+        l.build("$TRAIL\n    // later")
+        same("where somebody put it", l.thing("crate--3", SPOT), "[1,5,1]")
+        has(l.build("    place(\"crate\", solid(box([1.0, 1.0, 1.0])), [4.0, 0.5, 0.0])"), ["\"crate--0\"", "\"trail\""])
+        assert l.whole_thing("lamp--1") == "not there"
+
+        // What cannot be made is told with its line
+        has(l.build("    place(\"a\", model(\"gone\"), [0.0, 0.0, 0.0], with: [solid(fitted(\"gone\"))])"), ["Line 2: ", "gone"])
+        has(l.build("    place(\"a\", shape(swept(spline([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]), [[0.0, 0.0], [1.0, 0.0]])), [0.0, 0.0, 0.0])"), ["wrong_form", "Line 2: "])
+    }
+}
+
+test "models and their variants are scattered with the bodies that fit them" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()) } {
+        let l = SceneLab.on(test_folder.fresh("scene-recipe-variants"), engine.Project.blank("woods", "Woods"), "modeler,pcg")
+        has(l.model("post", POST, ",\"variants\":2"), ["\"post_v2\""])
+        has(l.model("gate", DOOR), ["\"revision\""])
+        let code = r#"    scattered("post", built("post"), 24u64, [-20.0, -20.0, 20.0, 20.0], scale: [2.0, 2.0], others: [[built("post_v1", loose: true, mass: 7.0)], [model("post_v2")]])
+    in_a_row("gate", built("gate"), spline([[-9.0, 0.0, 30.0], [9.0, 0.0, 30.0]], kind: "linear"), 2u64)
+    place("whole", model("gate"), [0.0, 0.0, 40.0], with: [solid(fitted("gate"))])"#
+        has(l.build(code), ["\"post--23\"", "\"gate--1\"", "\"whole\""])
+        let counts: Vec<u64> = [0u64, 0u64, 0u64]
+        for i in 0u64..24u64 {
+            let id = "post--$i"
+            let shown = l.thing(id, ["components", "Visual", "asset"])
+            let body = l.thing(id, ["components", "Body"])
+            if shown == "\"post\"" { counts[0u64] += 1u64; has(body, ["\"static\""]) }
+            else if shown == "\"post_v1\"" { counts[1u64] += 1u64; has(body, ["\"dynamic\"", "\"mass\":7"]) }
+            else { counts[2u64] += 1u64; same("$id shows $shown", body, "none") }
+        }
+        std.test.assert_eq("each comes up: $counts", counts.all({ n => n >= 3u64 }), true)
+        // A copy of a model with a joint stands at rest, as one body
+        has(l.thing("gate--0", ["components", "Body"]), ["\"static\"", "\"compound\""])
+        assert l.whole_thing("gate--0.leaf") == "not there" && !l.game(["play"]).contains("hinge")
+        has(l.thing("whole", ["components", "Body", "shape"]), ["\"vertices\""])
+        assert !saved(l, "scenes/main.scene.json").contains("\"built\"")
+        assert !l.run("scene.build", "{}").contains("\"changed\"")
+    }
+}
+
+test "a built model drives" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()) } {
+        let l = SceneLab.open(test_folder.fresh("scene-recipe-drives"))
+        has(l.model("cart", CART), ["\"revision\""])
+        let told = l.build(r#"    place("cart", built("cart", drive: true, top: 9.0), [0.0, 0.0, 0.0])
+    place("other", built("cart", drive: true, parked: true), [4.0, 0.0, 0.0])
+    place("wreck", built("cart"), [8.0, 0.0, 0.0])"#)
+        has(told, ["\"drives\":{", "\"brake\":\"Space\"", "\"wreck.wheel3\"", "call `follow`", "camera(["])
+        has(l.thing("cart", ["components", "Driver"]), ["\"module\":\"vehicle\"", "\"top\":9", "\"player\":true"])
+        has(l.thing("other", ["components", "Driver"]), ["\"player\":false"])
+        has(l.game(["play", "sdk"]), ["\"vehicle\""])
+        assert saved(l, "scripts/vehicle.venom").contains("vehicles.call(")
+        has(l.build("    place(\"cart\", built(\"cart\", top: 9.0), [0.0, 0.0, 0.0])"), ["missing_argument", "drive: true"])
+    }
+}

@@ -99,6 +99,9 @@ pub struct PlaySession {
     pub dev_game_digest: str = ""
     pub dev_menu_digest: str = ""
     dev_failed_digest: str = ""
+    /// When the files of the scene were written that this game shows, and those that it could not show.
+    dev_scene_stamp: str = ""
+    dev_failed_scene: str = ""
     dev_last_poll_ns: u64 = 0u64
     /// Audio asset load diagnostics.
     pub audio_errors: Vec<str>
@@ -272,6 +275,7 @@ pub fn PlaySession.open(
         dev_menu_digest: move dev_menu_digest
         audio_errors: Vec.new<str>()
     }
+    opened.dev_scene_stamp = opened.scene_stamp()
     opened.refresh_cameras(project_for_snap,desktop_presentation(root,project_for_snap))
     move opened
 }
@@ -331,11 +335,24 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     s.ui.install_pui_with_menu(pui_bytes, true, move menu_libs)
 }
 
+/// When the files that hold the scene were written. Nothing is read for it. A sealed game has none.
+priv fn PlaySession.scene_stamp(s: PlaySession) -> str needs { std.sys.Fs } {
+    if s.live_current.sealed || s.root.is_empty() { return "" }
+    let out = ""
+    for path in ["game.json", "game.lock", "scenes/${s.live_current.scene_id}.scene.json"] {
+        if (try std.sys.Fs.stat("${s.root}/$path")) is .Ok(st) { out = "$out ${st.modified.ns}:${st.len}" }
+    }
+    out
+}
+
 /// Lightweight check whether any discovered `.venom`, `.blood`, `package.blood`, or `link.json`
-/// source in the project changed (including newly added or removed script files) since last load/reload.
+/// source in the project changed (including newly added or removed script files) since last load/reload,
+/// or whether somebody has written the scene.
 pub fn PlaySession.dev_reload_pending(s: PlaySession) -> bool needs { std.sys.Env, std.sys.Fs, pe_script.GameDlRaw } {
     if pe_script.linked_native_game() is .Ok(.Some(_)) { return false }
     if !s.compiled.is_empty() && s.compiled[0u64].module.run.program.is_built_in() { return false }
+    let stamp = s.scene_stamp()
+    if stamp != s.dev_scene_stamp && stamp != s.dev_failed_scene { return true }
     let explicit = pe_script.named_packages(s.dev_game)
     let allow_local = !s.live_current.sealed
     if !allow_local && (explicit is .None) { return false }
@@ -357,6 +374,14 @@ pub fn PlaySession.poll_dev_reload(mut s: PlaySession) -> Result<bool, str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
     if pe_script.linked_native_game()? is .Some(_) { return .Ok(false) }
     if !s.compiled.is_empty() && s.compiled[0u64].module.run.program.is_built_in() { return .Ok(false) }
+    let stamp = s.scene_stamp()
+    if stamp != s.dev_scene_stamp && stamp != s.dev_failed_scene {
+        // Reads the scripts too. One that has changed as well is found by the next look
+        return match s.apply_script_swap(s.root.clone(), .None) {
+            .Ok(_) => { s.dev_scene_stamp = move stamp; s.dev_failed_scene = ""; .Ok(true) }
+            .Err(why) => { s.dev_failed_scene = move stamp; .Err(why) }
+        }
+    }
     let explicit = pe_script.named_packages(s.dev_game)
     let allow_local = !s.live_current.sealed
     if !allow_local && (explicit is .None) { return .Ok(false) }
@@ -382,6 +407,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
             s.dev_game_digest = move g_dig
             s.dev_menu_digest = move m_dig
             s.dev_failed_digest = ""
+            s.dev_scene_stamp = move stamp
             .Ok(true)
         }
         .Err(why) => {

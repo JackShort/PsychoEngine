@@ -29,7 +29,7 @@ async function setup(t){
   let session,counter=0
   const pe=async(op,args={},standalone=false)=>{
     const argv=session?['--session',session]:[]
-    const {stdout}=await exec(engineFile(root),[...argv,op,JSON.stringify(args)],{
+    const {stdout}=await exec(engineFile(root),[...argv,op,JSON.stringify({byHand:true,...args})],{
       cwd:root,env:standalone?{...env,ENGINE_RESIDENT:'0'}:env,maxBuffer:32*1024*1024
     }).catch(error=>{
       if(error.stdout)throw Error(error.stdout.trim())

@@ -1,0 +1,268 @@
+/// A cutscene among the other parts of a game: input, parameters, split screens, levels, a world
+/// that moves its origin, and one that loads its places.
+namespace world
+
+test "the sequence owns what it sets" {
+    let .Ok(r) = stage_run(stage_project(stage_texts()), StageRules.of([
+        does(0u32, "weather", r#"{"fog":0,"rain":1}"#), does(0u32, "opacity", "lamp"), said(1u32, r#"{"play":"intro"}"#)
+    ], 4u32)) else { assert false; return }
+    stage_to(mut r, 12u32)
+    assert r.state.play.params.get("glow") is .Some(.Number { v }) && std.f32.abs(v - 0.25f32 * 10.0f32 / 29.0f32) < 1e-6f32
+    assert r.state.play.params.get("heat") == .Some(.Number { v: 0.75f32 })
+    let .Some(mover) = r.state.play.poses.get_view("mover") else { assert false; return }
+    let .Some(lamp) = r.state.play.poses.get_view("lamp") else { assert false; return }
+    assert mover.at.translation == [1.0f32, 1.0f32, 0.0f32] && mover.look.tint == [1.0f32, 0.0f32, 0.0f32] && lamp.look.opacity == 1.0f32
+    assert std.f32.abs(r.state.play.weather.fog - (0.5f32 + 10.0f32 / 30.0f32)) < 1e-6f32 && r.state.play.weather.rain == 1.0f32
+    // The second shot says nothing of where the mover is, so the rules place it again.
+    stage_to(mut r, 32u32)
+    let .Some(moved) = r.state.play.poses.get_view("mover") else { assert false; return }
+    let .Some(dim) = r.state.play.poses.get_view("lamp") else { assert false; return }
+    assert moved.at.translation == [9.0f32, 9.0f32, 9.0f32] && dim.look.opacity == 0.5f32
+}
+
+test "held input comes back without a press" {
+    let .Ok(r) = stage_run(stage_project(stage_texts()), StageRules.of([does(0u32, "keys", "right"), does(0u32, "keys", "menu"), said(3u32, r#"{"play":"intro","holdInput":true,"skip":"menu"}"#)])) else { assert false; return }
+    press(mut r, 2u32, r#"{"right":1}"#)
+    press(mut r, 10u32, r#"{"right":0}"#)
+    press(mut r, 12u32, r#"{"right":0.5}"#)
+    press(mut r, 20u32, r#"{"right":0.5,"menu":1}"#)
+    press(mut r, 22u32, r#"{"right":0.5}"#)
+    press(mut r, 23u32, r#"{"right":0.5,"menu":1}"#)
+    press(mut r, 25u32, r#"{"right":0}"#)
+    press(mut r, 26u32, r#"{"right":1}"#)
+    stage_to(mut r, 27u32)
+    assert r.state.tick == 27u32
+    // Down in 2 and 3, and let go in 4 as the sequence starts. The skip gives the control back that
+    // is still down. Its own press was for the sequence, so the game hears only the next one.
+    same_text("keys", r.module.log, " 2:right=1.0+ 3:right=1.0 4:start 4:door 4:right=0.0- 14:marker=early 20:skip 20:marker=late! 20:marker=last! 20:end! 20:boom1 20:boom2 20:right=0.5 20:menu=1.0 21:right=0.5 21:menu=1.0 22:right=0.5 22:menu=0.0- 23:right=0.5 23:menu=1.0+ 24:right=0.5 24:menu=1.0 25:right=0.0- 25:menu=0.0- 26:right=1.0+ 27:right=1.0")
+}
+
+test "a sequence takes over from a split screen and gives it back" {
+    let .Ok(r) = stage_run(stage_project(stage_texts()), StageRules.of([does(0u32, "views", ""), said(3u32, r#"{"play":"intro","blendIn":5,"skip":true}"#), said(8u32, r#"{"skip":true}"#)])) else { assert false; return }
+    stage_to(mut r, 3u32)
+    assert r.state.play.runtime.cameras.now.len() == 2u64
+    stage_to(mut r, 4u32)
+    assert r.state.play.runtime.cameras.now.is_empty() && r.state.play.camera.cut && r.state.play.camera.eye == [0.0f32, 20.0f32, 1.0f32]
+    stage_to(mut r, 8u32)
+    assert r.state.play.runtime.cameras.now.is_empty()
+    stage_to(mut r, 9u32)
+    assert r.state.play.runtime.cameras.now.len() == 2u64
+    for i in 0u64..2u64 { assert r.state.play.runtime.cameras.now[i].lens.cut }
+    stage_to(mut r, 10u32)
+    for i in 0u64..2u64 { assert !r.state.play.runtime.cameras.now[i].lens.cut }
+}
+
+test "subtitles come with their frames and go with a skip" {
+    let talk = r#","talk":{"version":1,"fps":[60,1],"shots":[{"id":"a","range":[0,40],"camera":"high"}],"subtitles":[
+        {"range":[10,20],"text":"Who's there?"},{"range":[20,30],"text":{"en":"Me.","de":"Ich.","pt-BR":"Eu."}},{"range":[34,40],"text":{"fr":"Moi."}}]}"#
+    let again = r#"{"play":"talk","skip":true,"speed":2}"#
+    let .Ok(r) = stage_run(stage_project(stage_texts(talk)), StageRules.of([said(3u32, again), said(60u32, again), said(70u32, r#"{"skip":true}"#)])) else { assert false; return }
+    while r.state.tick < 80u32 {
+        stage_to(mut r, r.state.tick + 1u32)
+        // Two frames a tick, from the tick after the order on.
+        let tick = r.state.tick
+        let first = if tick < 60u32 { 4u32 } else { 61u32 }
+        let frame = if tick < first || tick > 70u32 { 99u32 } else { (tick - first) * 2u32 }
+        let now = r.state.play.runtime.sequences.subtitle()
+        for (locale, line) in [("en-GB", "Me."), ("de-AT", "Ich."), ("ja", "Me.")] {
+            let wanted = if frame >= 10u32 && frame < 20u32 { "Who's there?" } else if frame >= 20u32 && frame < 30u32 { line } else if frame >= 34u32 && frame < 40u32 { "Moi." } else { "" }
+            let found = match now { .Some(c) => pe_codec.caption_in(c, locale), .None => "" }
+            same_text("tick ${tick}, ${locale}", found, wanted)
+        }
+    }
+    assert r.state.tick == 80u32
+}
+
+test "the largest skip fits in a tick" {
+    let long = ""
+    for _ in 0u32..1000u32 { long = "${long}x" }
+    let rows = |n: u32, row: |u32| -> str| -> str {
+        let out = ""
+        for i in 0u32..n { out = "${out}${if i > 0u32 { "," } else { "" }}${row(i)}" }
+        out
+    }
+    let full = |triggers: u32, markers: u32| -> ProjectTexts {
+        let fires = rows(triggers, |i: u32| -> str { "{\"frame\":${i % 32u32},\"name\":\"boom\",\"detail\":{\"n\":\"${long}\"}}" })
+        let says = rows(markers, |i: u32| -> str { "{\"frame\":10,\"label\":\"m${i}\"}" })
+        stage_texts(",\"full\":{\"version\":1,\"fps\":[60,1],\"triggers\":[${fires}],\"markers\":[${says}],\"shots\":[{\"id\":\"a\",\"range\":[0,60],\"camera\":\"high\"}]}")
+    }
+    let .Ok(r) = stage_run(stage_project(full(32u32, 64u32)), StageRules.of([said(2u32, r#"{"play":"full","skip":true}"#), said(4u32, r#"{"skip":true}"#)])) else { assert false; return }
+    stage_to(mut r, 10u32)
+    // Frames 0 and 1 fired on their own, frame 2 falls into the tick of the skip.
+    let (fired, hidden, heard) = (0u32, 0u32, 0u32)
+    for e in r.events.view_of() {
+        if e.tick != 5u32 { continue }
+        if e.kind == "trigger.boom" {
+            fired += 1u32
+            if e.detail.contains("skipped") { hidden += 1u32 }
+        }
+        if e.kind.starts_with("sequence.") { heard += 1u32 }
+    }
+    assert fired == 30u32 && hidden == 29u32 && heard == 66u32
+    for (triggers, markers) in [(33u32, 64u32), (32u32, 65u32)] {
+        let Reading { issues, .. } = read_project_playable(full(triggers, markers))
+        assert issues.len() > 0u64 && issues[0].message.contains("in one tick")
+    }
+}
+
+/// The cells of a world of 64 m each that loads around `focus`.
+fn cells_of(focus: str, shared: str, recenter: u32) -> str {
+    """
+        ,"sdk":{"version":1},"levels":{"version":1,"initial":"start","shared":[${shared}],"references":["${focus}"],"scenes":{"start":{}},
+        "cells":{"size":64,"origins":{"start":[0,0,0]},"focus":"${focus}","terrain":{"segments":8,"relief":0,"ridges":0},
+            "stream":{"recenter":${recenter},"extent":{"min":[-8,0,-8],"max":[23,0,7]}}}}
+        """
+}
+
+test "a streamed world loads what a far shot shows" {
+    let tour = r#","tour":{"version":1,"fps":[60,1],"shots":[{"id":"here","range":[0,300],"camera":"high"},
+        {"id":"far","range":[300,330],"tracks":{"eye":[900,5,0],"target":[890,0,0]}}]},
+        "away":{"version":1,"fps":[60,1],"shots":[{"id":"far","range":[0,30],"tracks":{"eye":[900,5,0],"target":[890,0,0]}}]}"#
+    let p = stage_project(stage_texts(tour, "", "", cells_of("mover", "\"camera\",\"high\",\"lamp\",\"mover\"", 8u32)))
+    let .Ok(r) = stage_run(p, StageRules.of([said(4u32, r#"{"play":"tour"}"#), said(400u32, r#"{"play":"away","prepare":60}"#)])) else { assert false; return }
+    let has = |r: Run<StageRules, NoPlugins>, x: i32| -> bool {
+        r.state.play.runtime.levels is .Some(lv) && lv.stream is .Some(live) && live.is_resident(CellCoord { x, y: 0i32, z: 0i32 })
+    }
+    let (first, cut) = (0u32, 0u32)
+    while r.state.tick < 380u32 {
+        stage_to(mut r, r.state.tick + 1u32)
+        // The place of the player stays.
+        assert has(r, 0i32)
+        let far = has(r, 14i32)
+        if far && first == 0u32 { first = r.state.tick }
+        if r.state.play.camera.eye[0] == 900.0f32 && cut == 0u32 { cut = r.state.tick }
+        if cut > 0u32 && r.state.tick < cut + 30u32 { assert far }
+    }
+    assert cut == 305u32 && first >= 120u32 && first <= cut - 150u32
+    assert !has(r, 14i32)
+    while r.state.play.camera.eye[0] != 900.0f32 && r.state.tick < 500u32 {
+        stage_to(mut r, r.state.tick + 1u32)
+        if r.state.tick > 420u32 { assert has(r, 14i32) }
+    }
+    assert r.state.tick == 461u32
+    same_text("log", r.module.log, " 5:start 335:end 461:start")
+    let digest = r.digest()
+    if r.seek(430u32) is .Err(why) { same_text("seek", why, ""); return }
+    stage_to(mut r, 461u32)
+    same_text("from tick 430", r.digest(), digest)
+}
+
+/// What a picture shows, in places of the world where it opened.
+fn places_of(r: Run<StageRules, NoPlugins>) -> Vec<pe_math.Vec3> {
+    let shift = match r.state.play.runtime.levels { .Some(lv) => lv.frame_shift, .None => [0.0f64; 3] }
+    let out = Vec.new<pe_math.Vec3>()
+    let add = |p: [f32; 3]| { out.push(pe_math.Vec3.new((p[0].to_f64() + shift[0]).to_f32(), (p[1].to_f64() + shift[1]).to_f32(), (p[2].to_f64() + shift[2]).to_f32())) }
+    add(r.state.play.camera.eye)
+    add(r.state.play.camera.target)
+    if r.state.play.poses.get_view("mover") is .Some(mover) {
+        add(mover.at.translation)
+        if mover.look.staged is .Some(staged) { for look in staged.view().look.view_of() { add(look.target) } }
+    }
+    for cue in r.state.play.sequence_lights(1.0f32).view_of() {
+        if cue is .Add { lamp, .. } {
+            add(lamp.position)
+            if lamp.target is .Some(aim) { add(aim) }
+        }
+    }
+    out
+}
+
+test "a streamed world moves its origin below a sequence" {
+    let trips = r#","ride":{"version":1,"fps":[60,1],"shots":[
+        {"id":"a","range":[0,100],"camera":"high","lights":{"key":{"tracks":{"position":[3,4,5],"target":[1,0,2],"lumens":90}}}},
+        {"id":"b","range":[100,200],"tracks":{"eye":{"keys":[{"frame":100,"value":[5,9,9]},{"frame":200,"value":[50,9,9]}]},"target":[0,0,0]},
+            "actors":{"mover":{"pose":{"look":[{"node":"Head","target":[40,6,7],"limit":3}]},"tracks":{"translation":{"keys":[{"frame":100,"value":[0,5,0]},{"frame":200,"value":[30,5,0]}]}}}}}]},
+        "slow":{"version":1,"fps":[60,1],"shots":[{"id":"c","range":[0,150],"follow":"mover","lookAt":"high","dampingFrames":9,"tracks":{"eye":[0,1,5],"clearance":2},
+            "lights":{"key":{"follow":"mover","lookAt":"high","tracks":{"position":[1,1,1],"lumens":90}}}}]}"#
+    // A courier flies east and a little south, and the origin follows it in one of the two runs.
+    let courier = r#",{"id":"courier","name":"Courier","components":{"Transform":{"translation":[0,30,0]},"Driver":{},
+        "Body":{"sensor":true,"gravityScale":0,"linearDamping":0,"canSleep":false,"velocity":[120,0,45],"shape":{"type":"sphere","radius":0.4}}}}"#
+    for name in ["ride", "slow"] {
+        let open = |recenter: u32| -> Project {
+            let texts = stage_texts(trips, courier, "", cells_of("courier", "\"camera\",\"high\",\"lamp\",\"mover\",\"courier\"", recenter))
+            if texts.scenes.get_cloned("main") is .Some(scene) {
+                let _ = texts.scenes.insert("main", scene.replace("\"name\":\"Actor\",\"components\":{", "\"name\":\"Actor\",\"components\":{\"Visual\":{\"kind\":\"model\",\"asset\":\"arm\"},"))
+            }
+            let _ = texts.assets.insert("arm", test_arm_asset_json("Head", 1.0f32))
+            stage_project(move texts)
+        }
+        let order = "{\"play\":\"${name}\",\"blendIn\":60,\"blendOut\":40}"
+        let .Ok(moving) = stage_run(open(1u32), StageRules.of([said(5u32, order)])) else { assert false; return }
+        let .Ok(still) = stage_run(open(8u32), StageRules.of([said(5u32, order)])) else { assert false; return }
+        let digests = Vec.new<str>()
+        digests.push(moving.digest())
+        let shifts = Vec.new<u32>()
+        let last = [0.0f64; 3]
+        for tick in 1u32..231u32 {
+            stage_to(mut moving, tick)
+            stage_to(mut still, tick)
+            digests.push(moving.digest())
+            let .Some(there) = moving.state.play.runtime.levels else { assert false; return }
+            if there.frame_shift != last { shifts.push(tick); last = there.frame_shift }
+            let .Some(stays) = still.state.play.runtime.levels else { assert false; return }
+            assert stays.frame_shift == [0.0f64; 3]
+            same_text("heard by tick ${tick}", moving.module.log, still.module.log)
+            let (a, b) = (places_of(moving), places_of(still))
+            assert a.len() == b.len()
+            for i in 0u64..a.len() { same_point("${name}, tick ${tick}, place ${i}", a[i].to_array(), b[i], 0.05f32) }
+        }
+        assert shifts.len() > 1u64 && last[0] != 0.0 && last[2] != 0.0
+        let at = shifts[shifts.len() - 2u64]
+        for tick in [at - 1u32, at] {
+            if moving.seek(tick) is .Err(why) { same_text("seek", why, ""); return }
+            for t in (tick + 1u32)..231u32 { stage_to(mut moving, t); same_text("${name}, tick ${t} from ${tick}", moving.digest(), digests[t.to_u64()]) }
+        }
+    }
+}
+
+test "a sequence goes on in the next level" {
+    for carry in [false, true] {
+        // The first shot looks through a camera that only the yard has.
+        let trip = r#","trip":{"version":1,"fps":[60,1],"markers":[{"frame":25,"label":"arrived"}],"shots":[
+            {"id":"yard","range":[0,20],"camera":"high","actors":{"lamp":{"tracks":{"opacity":0.5}}}},
+            {"id":"hall","range":[20,30],"tracks":{"eye":[1,2,3],"target":[0,0,0],"grade.stops":1},"actors":{"mover":{"tracks":{"opacity":0.25}}}},
+            {"id":"with","range":[30,34],"follow":"mover","tracks":{"eye":[1,2,3],"target":[0,0,0]}},
+            {"id":"gone","range":[34,38],"follow":"lamp","tracks":{"eye":[1,2,3],"target":[0,0,0]}}]}"#
+        let levels = r#","sdk":{"version":1},"levels":{"version":1,"initial":"yard","shared":["camera","mover"],
+            "scenes":{"yard":{"tags":["outside"],"camera":"camera"},"hall":{"tags":["inside"],"camera":"alt","environment":{"grade":{"contrast":1.5}}}}}"#
+        let inside = r#",{"id":"alt","name":"Inside","tags":["inside"],"components":{"Transform":{"translation":[0,7,10]},"Camera":{"target":[0,2,0],"fov":62}}}"#
+        let texts = stage_texts(trip, inside, "", levels)
+        let .Some(scene) = texts.scenes.get_cloned("main") else { assert false; return }
+        let _ = texts.scenes.insert("main", scene.replace("\"name\":\"High\",", "\"name\":\"High\",\"tags\":[\"outside\"],").replace("\"name\":\"Lamp\",", "\"name\":\"Lamp\",\"tags\":[\"outside\"],"))
+        let go = "{\"to\":\"hall\",\"leadTicks\":1,\"carry\":{\"camera\":${carry}}}"
+        let .Ok(r) = stage_run(stage_project(move texts), StageRules.of([said(3u32, r#"{"play":"trip","blendOut":3,"skip":"jump","skipBy":"all"}"#), does(10u32, "level", go)])) else { assert false; return }
+        let level = |r: Run<StageRules, NoPlugins>| -> str { match r.state.play.runtime.levels { .Some(lv) => lv.active_level.clone(), .None => "" } }
+        press(mut r, 4u32, r#"{"voters":[0,1]}"#)
+        press(mut r, 6u32, r#"{"jump":1}"#)
+        stage_to(mut r, 9u32)
+        assert r.state.play.camera.eye == [0.0f32, 20.0f32, 1.0f32] && r.state.play.runtime.sequences.votes_cast.len() == 1u64
+        while level(r) == "yard" && r.state.tick < 30u32 { stage_to(mut r, r.state.tick + 1u32) }
+        assert r.state.tick < 20u32
+        // Who is there stays, what they wanted doesn't.
+        assert r.state.play.runtime.sequences.votes_cast.is_empty() && r.state.play.runtime.sequences.voters is .Some(there) && there.len() == 2u64
+        // The hall has no such camera, so its own shows.
+        let own = if carry { [0.0f32, 4.0f32, 7.0f32] } else { [0.0f32, 7.0f32, 10.0f32] }
+        // No picture goes from one level to the other.
+        assert r.state.play.camera.eye == own && r.state.play.previous_camera.eye == own
+        stage_to(mut r, 24u32)
+        assert r.state.play.camera.eye == [1.0f32, 2.0f32, 3.0f32]
+        assert r.state.play.poses.get_view("mover") is .Some(mover) && mover.look.opacity == 0.25f32
+        // Upon the colours of the hall.
+        assert r.state.play.camera.grade is .Some(g) && g.stops == 1.0f32 && g.contrast == 1.5f32
+        // The hall shares the mover with the yard, but it has no lamp to follow.
+        stage_to(mut r, 35u32)
+        let (at, _) = stand_of(r, "mover")
+        same_point("with the mover", r.state.play.camera.eye, at.add(pe_math.Vec3.new(1.0f32, 2.0f32, 3.0f32)), 1e-5f32)
+        stage_to(mut r, 38u32)
+        assert r.state.play.camera.eye == own && r.state.play.camera.cut
+        stage_to(mut r, 46u32)
+        assert r.state.play.camera.eye == own && StageRules.rests(r)
+        // The rules begin anew in the hall, and hear the rest.
+        same_text("log", r.module.log, " 29:marker=arrived 42:end")
+        same_text("events", stage_events(r), " 4:start 29:marker 42:end")
+        let digest = r.digest()
+        if r.seek(15u32) is .Err(why) { same_text("seek", why, ""); return }
+        stage_to(mut r, 46u32)
+        same_text("from tick 15", r.digest(), digest)
+    }
+}

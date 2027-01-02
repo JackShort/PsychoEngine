@@ -22,6 +22,7 @@ from common import (  # noqa: E402
     ROOT,
     SampleResult,
     SubsystemSpec,
+    ground_code,
     run_standalone_suite,
     safe_tempdir,
     sha256_json,
@@ -99,21 +100,24 @@ def _run_sample(ctx: BenchContext, cfg: EngineConfig, sample_idx: int) -> Sample
         opened = client("session.open", project=str(project), requestKey="open")
         client.session = opened["session"]
 
-        # Disable legacy heightfield so Partitioned 3D Mesh Terrain owns geometry
-        rev = client(
-            "scene.patch",
-            base=opened["revision"],
-            ops=[{"op": "terrain.configure", "value": {"form": "void", "water": "dry"}}],
-            requestKey="void",
-        )["revision"]
-
         # 1. terrain.plan
         plan, plan_meta = client.call_timed("terrain.plan", spec=spec)
 
         # 2. terrain.build (landforms + erosion + pad + partitioned VMD1 meshes + colliders)
-        built, build_meta = client.call_timed(
-            "terrain.build", base=rev, spec=spec, requestKey="terrain-build"
-        )
+        if cfg.is_rust:
+            # Disable the simple ground so Partitioned 3D Mesh Terrain owns geometry
+            rev = client(
+                "scene.patch",
+                base=opened["revision"],
+                ops=[{"op": "terrain.configure", "value": {"form": "void", "water": "dry"}}],
+                requestKey="void",
+            )["revision"]
+            wanted = {"spec": spec}
+        else:
+            # The code of the scene has the ground. This cooks it a first time, and also compiles the code
+            rev = client("scene.build", base=opened["revision"], source=ground_code(spec), requestKey="code")["revision"]
+            wanted = {"id": spec["id"]}
+        built, build_meta = client.call_timed("terrain.build", base=rev, requestKey="terrain-build", **wanted)
         rev2 = built["revision"]
         details = built.get("details") or {}
 

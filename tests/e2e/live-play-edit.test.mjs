@@ -90,7 +90,10 @@ function projectToUV(pos, matrix) {
 }
 
 async function pe(args, session = null) {
-  const argv = session ? ['--session', session, ...args] : args
+  // The test changes the scene beside its code, as the hand in Studio does.
+  const [op, data, ...more] = args
+  const given = data?.startsWith('{') ? [op, JSON.stringify({ byHand: true, ...JSON.parse(data) }), ...more] : args
+  const argv = session ? ['--session', session, ...given] : given
   try {
     const { stdout } = await execFileAsync(ENGINE, argv, {
       cwd: ROOT,

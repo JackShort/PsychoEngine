@@ -1,0 +1,154 @@
+namespace pe_render
+
+/// A game whose plugins bring these
+struct Torches { lights: Vec<pe_plugin.PluginLight> = [] }
+
+impl world.PluginServices for Torches {
+    fn collect_lights(s: Torches, mut out: Vec<pe_plugin.PluginLight>) { out.append_copy(s.lights) }
+}
+
+fn guest(id: u32, x: f32, priority: u32 = 0u32) -> pe_plugin.PluginLight {
+    let at = pe_math.vec3(x, 1.0f32, 0.0f32)
+    pe_plugin.PluginLight {
+        id, priority, position: at, previous_position: at, radius: 4.0f32, color: pe_math.Vec3.one()
+        lumens: 1000.0f32, previous_lumens: 1000.0f32, scattering: 0.0f32
+    }
+}
+
+priv fn places(rows: [art.RadianceLight]) -> Vec<f32> { [rows[i].pos_radius[0u64] for i in 0u64..rows.len()] }
+
+priv fn invited(lights: [pe_plugin.PluginLight], alpha: f32 = 1.0f32) -> Vec<art.RadianceLight> {
+    let g = GuestLamps {}
+    g.invite(lights, alpha, pe_math.Vec3.zero())
+    let rows: Vec<art.RadianceLight> = []
+    g.join(mut rows)
+    rows
+}
+
+test "a lamp of a plugin moves and fades between two ticks" {
+    let one = guest(1u32, 2.0f32)
+    one.previous_position = pe_math.vec3(1.0f32, 1.0f32, 0.0f32)
+    one.previous_lumens = 0.0f32
+    one.scattering = 0.45f32
+    let half = invited([one], 0.5f32)
+    let expected = art.RadianceLight.point(pe_math.vec3(1.5f32, 1.0f32, 0.0f32), 4.0f32, pe_math.Vec3.one(), 500.0f32, 0.45f32)
+    expected.cone[3u64] = GUEST_MARK
+    assert half.len() == 1u64 && half[0u64] == expected
+    // It has just begun, so at the tick before there was none.
+    assert invited([one], 0.0f32).is_empty()
+    // More than the whole way is the whole way.
+    assert invited([one], 7.0f32) == invited([one], 1.0f32)
+}
+
+test "lamps that give no light or no sense take no row" {
+    let dark = guest(1u32, 0.0f32)
+    dark.lumens = 0.0f32
+    dark.previous_lumens = 0.0f32
+    let small = guest(2u32, 0.0f32)
+    small.radius = 0.0f32
+    let black = guest(3u32, 0.0f32)
+    black.color = pe_math.Vec3.zero()
+    let lost = guest(4u32, 0.0f32)
+    lost.position.y = std.f32.NAN
+    let blinding = guest(5u32, 0.0f32)
+    blinding.lumens = std.f32.INFINITY
+    std.test.assert_eq("rows", invited([dark, small, black, lost, blinding, guest(6u32, 3.0f32)]).len(), 1u64)
+}
+
+test "of too many lamps the same ones stay, by priority and then by how large they look" {
+    let many: Vec<pe_plugin.PluginLight> = []
+    for i in 0u32..GUEST_LAMPS.to_u32() + 40u32 { many.push(guest(i, 200.0f32 - i.to_f32())) }
+    // The last ones are the nearest. One of the farthest matters more.
+    many[3u64].priority = 9u32
+    let rows = invited(many.view_of())
+    std.test.assert_eq("rows", rows.len(), GUEST_LAMPS)
+    let at = places(rows.view_of())
+    std.test.assert_eq("the one that matters", at[0u64], 197.0f32)
+    std.test.assert_eq("the farthest of the others", at[1u64], 200.0f32 - 41.0f32)
+    for i in 2u64..at.len() { assert at[i] < at[i - 1u64] }
+    // A wide one looks larger than a small one at the same place.
+    many[10u64].radius = 90.0f32
+    assert places(invited(many.view_of()).view_of()).contains(190.0f32)
+    // Alike in everything, the first ones stay, and a second look finds the same.
+    let alike = [guest(i, 5.0f32) for i in 0u32..GUEST_LAMPS.to_u32() + 9u32]
+    for i in 0u64..alike.len() { alike[i].lumens = 100.0f32 + i.to_f32() }
+    let first = invited(alike.view_of())
+    for i in 0u64..first.len() { std.test.assert_eq("turn", first[i].color_watts[3u64], (100.0f32 + i.to_f32()) * 0.0159f32) }
+    assert invited(alike.view_of()) == first
+}
+
+test "the scene's own lamps come first, and plugins get the rows that are left" {
+    let own = art.RadianceLight.point(pe_math.vec3(0.0f32, 2.0f32, 0.0f32), 6.0f32, pe_math.Vec3.one(), 100.0f32, 0.0f32)
+    let lights = [guest(i, 50.0f32 - i.to_f32()) for i in 0u32..20u32]
+    let g = GuestLamps {}
+    g.invite(lights.view_of(), 1.0f32, pe_math.Vec3.zero())
+    for (scene, room) in [(0u64, 20u64), (CLUSTER_MAX_LAMPS - 20u64, 20u64), (CLUSTER_MAX_LAMPS - LAMP_FILM_ROWS, LAMP_FILM_ROWS), (CLUSTER_MAX_LAMPS, 0u64), (CLUSTER_MAX_LAMPS + 3u64, 0u64)] {
+        let rows = Vec.filled<art.RadianceLight>(scene, own)
+        g.join(mut rows)
+        std.test.assert_eq("shown beside ${scene}", g.shown, room)
+        std.test.assert_eq("rows beside ${scene}", rows.len(), scene + room)
+        for i in 0u64..scene { assert rows[i] == own }
+        // The nearest of them
+        for i in 0u64..room { std.test.assert_eq("place", rows[scene + i].pos_radius[0u64], 50.0f32 - (20u64 - room + i).to_f32()) }
+    }
+}
+
+test "lamps of plugins cast no shadow and leave the plan of the others alone" {
+    let sources: Vec<LampSource> = [LampSource { id: "map", mode: .Map }, LampSource { id: "proxy", mode: .Proxy }]
+    let own = [art.RadianceLight.point(pe_math.vec3(i.to_f32(), 2.0f32, 0.0f32), 6.0f32, pe_math.Vec3.one(), 100.0f32, 0.0f32) for i in 0u64..2u64]
+    let all = own.clone()
+    all.append_copy(invited([guest(1u32, 1.0f32), guest(2u32, 2.0f32)]))
+    let lens = Lens { eye: pe_math.vec3(0.0f32, 2.0f32, 9.0f32), target: pe_math.Vec3.zero(), near: 0.1f32, far: 200.0f32, width: 640u32, height: 360u32 }
+    let camera = lamp_camera(lens, lens.sight())
+    for overrides in [false, true] {
+        let (alone, both) = (LampPlan.new(sources.clone(), LampBudget.new(.Standard), 6u64), LampPlan.new(sources.clone(), LampBudget.new(.Standard), 6u64))
+        for _ in 0..3 {
+            let _ = alone.apply_resize()
+            let _ = both.apply_resize()
+            alone.plan(own.view_of(), camera, [], [], LampFrame { overrides })
+            both.plan(all.view_of(), camera, [], [], LampFrame { overrides, guests: 2u64 })
+        }
+        assert both.modes[0u64] == alone.modes[0u64] && both.modes[1u64] == alone.modes[1u64]
+        assert both.modes[2u64] == 2u8 && both.modes[3u64] == 2u8 && both.modes[4u64] == 0u8
+        assert both.requested == alone.requested && both.entries.len() == alone.entries.len()
+        std.test.assert_eq("without", both.mode_counts[2u64], alone.mode_counts[2u64] + 2u64)
+        // They are gone in the next picture, and with them their mode.
+        both.plan(own.view_of(), camera, [], [], LampFrame { overrides })
+        assert both.modes[2u64] == 0u8
+    }
+}
+
+test "a picture has the lamps of plugins and nothing of them when there are none" {
+    let p = parity_picture(64u32, 32u32, Models.none())
+    // The host knew that the game has plugins with lamps.
+    p.absent &= ~FWD_ABSENT_LAMPS
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let painter = Painter.new(mut k, p, PainterOptions {})?
+    let game = Torches {}
+    painter.sample_plugin_lamps(game, 1.0f32, p.lens.eye)
+    let (none, plain) = painter.prepare_frame_lamps(p)
+    assert none.is_empty() && plain & FWD_ABSENT_LAMPS == 0u32
+    assert painter.extras.lamps.guests.asked.cap() == 0u64 && painter.extras.lamps.guests.rows.cap() == 0u64
+    k.sent(1u64)
+    let _ = painter.draw(mut k, p, Onset { cut: true })?
+    std.test.assert_eq("lamps", painter.light.lamps.filled, 0u64)
+    let absent = painter.surfaces.absent
+
+    game.lights = [guest(1u32, 2.0f32), guest(2u32, 3.0f32)]
+    painter.sample_plugin_lamps(game, 1.0f32, p.lens.eye)
+    k.sent(2u64)
+    let _ = painter.draw(mut k, p, Onset {})?
+    std.test.assert_eq("lamps", painter.light.lamps.filled, 2u64)
+    std.test.assert_eq("shown", painter.plugin_lamps_shown(), 2u64)
+    assert painter.light.lamps.shadows.plan.modes[0u64] == 2u8
+    // Their code was there from the beginning, so no shader had to be made.
+    std.test.assert_eq("absent", painter.surfaces.absent, absent)
+    std.test.assert_eq("for plugins that light", places(painter.collect_lamp_rows(p).view_of()), [2.0f32, 3.0f32])
+
+    game.lights = []
+    painter.sample_plugin_lamps(game, 1.0f32, p.lens.eye)
+    k.sent(3u64)
+    let _ = painter.draw(mut k, p, Onset {})?
+    std.test.assert_eq("lamps", painter.light.lamps.filled, 0u64)
+    std.test.assert_eq("shown", painter.plugin_lamps_shown(), 0u64)
+}

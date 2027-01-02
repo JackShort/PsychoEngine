@@ -1,0 +1,630 @@
+/// `scene.build`: a scene recipe in, the things and settings of the start scene out. `scene.recipe` reads it.
+///
+/// The recipe `recipes/<scene>.scene.venom` with the files beside it, and the list of hand edits
+/// `recipes/<scene>.edits.json`, are the source. The scene, `game.json` and the materials follow from both. The engine keeps the list with every change of the scene
+/// (`packages/scene-edits`). `recipes/<scene>.built.json` holds what the recipe alone made the last time.
+namespace pe_modeler
+
+/// Where the host answers with patch steps on a copy of the project (`packages/engine/src/trial_steps.blood`).
+priv const TRIAL_STEPS: str = "engine.steps"
+priv const MOST_LISTED: u64 = 40u64
+
+fn parsed_json(text: str, path: str) -> std.json.Value fails { pe_plugin.PluginError } {
+    std.json.Value.parse(text) catch { _ => fail pe_plugin.refused("bad_json", "`$path` is not valid JSON.", "{}") }
+}
+
+// Building.
+
+/// The mistakes of a recipe end the command, with the line of the first one.
+priv fn run_scene_recipe(mut ctx: pe_plugin.AuthorCtx, source: str) -> scene_recipe.Report fails { pe_plugin.PluginError } {
+    let told = ctx.script("scene_recipe", source, "{}")?
+    let report = std.json.decode<scene_recipe.Report>(told) catch { _ => fail pe_plugin.refused("recipe_failed", "The recipe ended without a scene.", "{}") }
+    if report.mistakes.is_empty() { return report }
+    let first = report.mistakes[0u64]
+    let place = match first.line { .Some(l) => "Line $l: ", .None => "" }
+    let more = if report.mistakes.len() > 1u64 { " There are ${report.mistakes.len() - 1u64} more, see `mistakes`." } else { "" }
+    let det = Fields.new()
+    det.put("mistakes", report.mistakes)
+    if !report.logs.is_empty() { det.put("logs", report.logs) }
+    if first.line is .Some(l) { det.put("line", l) }
+    if !first.fix.is_empty() { det.put("fix", first.fix) }
+    fail pe_plugin.refused(first.code, "$place${first.message}$more", det.text())
+}
+
+/// One operation of `scene.patch`.
+priv fn step(op: str, members: [(str, std.json.Value)]) -> std.json.Value {
+    let row = scene_edits.Row.new()
+    row.put("op", scene_edits.json_text(op))
+    for (name, value) in members { row.put(name, value) }
+    row.value()
+}
+
+priv fn numbers(all: [f64]) -> std.json.Value { scene_edits.json_list([std.json.Value.from_f64(n) for n in all]) }
+
+/// Where the values of `camera(…)` go.
+priv fn camera_values(c: scene_recipe.View) -> Vec<(str, str, std.json.Value)> {
+    let out: Vec<(str, str, std.json.Value)> = [("Transform", "translation", numbers(c.at)), ("Camera", "target", numbers(c.target))]
+    if c.fov is .Some(f) { out.push(("Camera", "fov", std.json.Value.from_f64(f))) }
+    for p in c.components {
+        if p.name != "Camera" { continue }
+        if p.value is .Object { keys, values } { for i in 0u64..keys.len() { out.push(("Camera", keys[i].clone(), values[i].clone())) } }
+    }
+    out
+}
+
+priv fn create_step(t: scene_recipe.Thing) -> std.json.Value {
+    let (components, place) = (scene_edits.Row.new(), scene_edits.Row.new())
+    place.put("rotation", numbers(t.rotation)); place.put("scale", numbers(t.scale))
+    components.put("Transform", place.value())
+    for c in t.components { components.put(c.name, component_kept(c)) }
+    let op: Vec<(str, std.json.Value)> = [
+        ("id", scene_edits.json_text(t.id)), ("name", scene_edits.json_text(t.name)), ("at", numbers(t.at))
+        ("tags", scene_edits.json_list([scene_edits.json_text(tag) for tag in t.tags])), ("components", components.value())
+    ]
+    if t.parent is .Some(p) { op.push(("parent", scene_edits.json_text(p))) }
+    step("create", op)
+}
+
+/// Operations, and the line of each.
+priv struct Steps { ops: Vec<std.json.Value> = [], lines: Vec<Option<u32>> = [] }
+
+/// The operations that make what the recipe says. The second ones come after the bodies of the built models `all`,
+/// because a thing can hang on a part of one.
+priv fn steps_of(r: scene_recipe.Report, all: [Standing]) -> (Steps, Steps) {
+    let late = Steps {}
+    let (ops, lines): (Vec<std.json.Value>, Vec<Option<u32>>) = ([], [])
+    // A material can have functions, and an instance has a material.
+    for (folder, op, member) in [("material-functions", "material.function", "function"), ("materials", "material.set", "material"), ("material-instances", "material.instance", "instance")] {
+        for f in r.files {
+            let .Some(id) = scene_edits.id_of_file(f.path, folder) else { continue }
+            lines.push(f.line)
+            ops.push(step(op, [("id", scene_edits.json_text(id)), (member.clone(), f.value.clone())]))
+        }
+    }
+    for s in r.settings {
+        if s.field == "water" { continue }
+        lines.push(s.line)
+        ops.push(if s.field == "terrain" { step("terrain.configure", [("value", s.value.clone())]) }
+            else { step("game.set", [("field", scene_edits.json_text(s.field)), ("value", s.value.clone())]) })
+    }
+    // A thing can hang on one that comes later in the recipe.
+    let placed = Set.new<str>()
+    let known = Set.new<str>()
+    for t in r.things { known.insert(t.id.clone()) }
+    let hangs_late = Set.new<str>()
+    let waiting = true
+    while waiting && placed.len() < r.things.len() {
+        waiting = false
+        for t in r.things {
+            if placed.contains(t.id) { continue }
+            if t.parent is .Some(p) && known.contains(p) && !placed.contains(p) { continue }
+            placed.insert(t.id.clone())
+            waiting = true
+            if t.parent is .Some(p) && (hangs_late.contains(p) || (!known.contains(p) && all.any({ s => p.starts_with("${s.id}.") }))) { hangs_late.insert(t.id.clone()) }
+            if hangs_late.contains(t.id) { late.lines.push(t.line); late.ops.push(create_step(t)) }
+            else { lines.push(t.line); ops.push(create_step(t)) }
+        }
+    }
+    // Water can belong to a thing, such as the dry inside of a boat
+    for s in r.settings {
+        if s.field != "water" { continue }
+        let op = step("water.configure", [("value", s.value.clone())])
+        if hangs_late.len() != 0u64 { late.lines.push(s.line); late.ops.push(op) } else { lines.push(s.line); ops.push(op) }
+    }
+    if r.camera is .Some(c) {
+        for (component, field, value) in camera_values(c) {
+            lines.push(c.line)
+            ops.push(step("set", [("entity", scene_edits.json_text("camera")), ("component", scene_edits.json_text(component)), ("field", scene_edits.json_text(field)), ("value", value.clone())]))
+        }
+        if !c.title.is_empty() {
+            lines.push(c.line)
+            ops.push(step("rename", [("entity", scene_edits.json_text("camera")), ("name", scene_edits.json_text(c.title))]))
+        }
+        for p in c.components {
+            if p.name == "Camera" { continue }
+            lines.push(c.line)
+            ops.push(step("component.set", [("entity", scene_edits.json_text("camera")), ("component", scene_edits.json_text(p.name)), ("value", p.value.clone())]))
+        }
+    }
+    (Steps { ops, lines }, late)
+}
+
+/// What a recipe makes, and a scene file with only that in it.
+priv struct Made {
+    built: scene_edits.Built
+    scene: std.json.Value
+    /// The scripts of the built models, and what to tell about each of them.
+    scripts: scene_edits.Row
+    told: Vec<(str, Fields)>
+    /// What the recipe says, with the forms and the copies that the engine has worked out.
+    report: scene_recipe.Report
+    /// Those of them that stand where the ground is, so another ground moves them.
+    by_ground: Vec<str>
+}
+
+/// What the recipe makes in an empty game with the files of this project. The code of `scene.patch` checks and
+/// stores every step, so an edit made with that command compares with what is here. `before` are the materials that
+/// the last build made.
+priv fn make(mut cache: kernel.eval.Cache, mut ctx: pe_plugin.AuthorCtx, source: str, said: scene_recipe.Report, files: scene_edits.RecipeFiles, game: std.json.Value, before: [str]) -> Made fails { pe_plugin.PluginError } {
+    let out = scene_edits.Built.none()
+    out.source = pe_codec.digest_str(source)
+    let r = with_forms(mut cache, mut ctx, said, files, game)?
+    let standing: Vec<Standing> = []
+    for t in r.things { if standing_of(t) is .Some(s) { standing.push(s) } }
+    let (first, late) = steps_of(r, standing)
+    let records = scene_edits.Row.new()
+    for path in before { records.put(path, .Null) }
+    records.put(files.scene, scene_edits.json_text(scene_edits.blank_scene(text_arg(game, "scene") ?? "main")))
+    records.put("game.json", scene_edits.json_text(std.json.encode(room_for(scene_edits.bare_game(game), r.settings))))
+    let want: Vec<std.json.Value> = [scene_edits.json_text("game.json"), scene_edits.json_text(files.scene)]
+    for f in r.files {
+        want.push(scene_edits.json_text(f.path))
+        // Materials are set by their own operations, which check them
+        if !f.path.starts_with("material") { records.put(f.path, scene_edits.json_text(std.json.encode(f.value))) }
+    }
+    let got = steps_at_lines(mut ctx, records, first, want, r)?
+    let stood = Stood { scene: .Null, game: .Null, scripts: scene_edits.Row.new() }
+    if !standing.is_empty() {
+        let (g, s) = game_and_scene(got, files)?
+        stood = stand_all(mut cache, mut ctx, standing, parsed_json(s, files.scene)?, parsed_json(g, "game.json")?)?
+        got.put("game.json", scene_edits.json_text(std.json.encode(stood.game)))
+        got.put(files.scene, scene_edits.json_text(std.json.encode(stood.scene)))
+        if !late.ops.is_empty() {
+            for i in 0u64..got.keys.len() { records.put(got.keys[i], got.values[i]) }
+            for i in 0u64..stood.scripts.keys.len() { records.put(stood.scripts.keys[i], stood.scripts.values[i]) }
+            got = steps_at_lines(mut ctx, records, late, want, r)?
+        }
+    }
+    if !r.spreads.is_empty() {
+        for i in 0u64..got.keys.len() { records.put(got.keys[i], got.values[i]) }
+        for i in 0u64..stood.scripts.keys.len() { records.put(stood.scripts.keys[i], stood.scripts.values[i]) }
+        let more = spread_things(mut ctx, r, records, files.scene)?
+        got = steps_at_lines(mut ctx, records, Steps { ops: [create_step(t) for t in more], lines: [t.line for t in more] }, want, r)?
+        for t in more { r.things.push(t.clone()) }
+    }
+    let (g, s) = game_and_scene(got, files)?
+    let scene = parsed_json(s, files.scene)?
+    let next = scene_edits.living(scene)
+    let ids: Vec<str> = ["camera"]
+    for t in r.things { ids.push(t.id.clone()) }
+    for s in standing {
+        if !out.models.contains(s.asset) { out.models.push(s.asset.clone()) }
+        for id in next.ids { if id.starts_with("${s.id}.") && !ids.contains(id) { ids.push(id.clone()) } }
+    }
+    for name in ids {
+        let .Some(it) = next.things.lookup(name) else { continue }
+        out.ids.push(name.clone())
+        out.things.insert(name.clone(), it.clone())
+    }
+    let materials = scene_edits.Row.new()
+    for f in r.files { if got.get(f.path) is .Some(.Str { value }) { materials.put(f.path, parsed_json(value, f.path)?) } }
+    let named = false
+    for s in r.settings { if s.field == "name" { named = true } }
+    out.settings = scene_edits.tree_made(parsed_json(g, "game.json")?, materials, named)
+    Made { built: out, scene, scripts: stood.scripts, told: stood.told, by_ground: on_ground_in(said), report: r }
+}
+
+priv fn steps_at_lines(mut ctx: pe_plugin.AuthorCtx, records: scene_edits.Row, steps: Steps, want: [std.json.Value], r: scene_recipe.Report) -> scene_edits.Row fails { pe_plugin.PluginError } {
+    let (ops, paths) = ([o.clone() for o in steps.ops], [w.clone() for w in want])
+    match try host_steps(mut ctx, [("records", records.value()), ("ops", scene_edits.json_list(ops)), ("want", scene_edits.json_list(paths))]) {
+        .Ok(row) => row.clone()
+        .Err(.Refused { code, message, details }) => fail at_line(code, message, details, steps.lines, r, [])
+        .Err(e) => fail e
+    }
+}
+
+priv fn game_and_scene(got: scene_edits.Row, files: scene_edits.RecipeFiles) -> (str, str) fails { pe_plugin.PluginError } {
+    let (.Some(.Str { value: g }), .Some(.Str { value: s })) = (got.get("game.json"), got.get(files.scene)) else {
+        fail pe_plugin.refused("plugin_error", "The host gave no scene back.", "{}")
+    }
+    (g.clone(), s.clone())
+}
+
+/// Every check that an edit goes through, on what the build has made and what was changed by hand. The commit does the
+/// same without knowing the lines.
+priv fn check_result(mut ctx: pe_plugin.AuthorCtx, r: scene_recipe.Report, path: str, scene: std.json.Value, game: std.json.Value, materials: scene_edits.Row, scripts: scene_edits.Row, before: [str]) fails { pe_plugin.PluginError } {
+    let records = scripts.clone()
+    for p in before { if materials.at(p) is .None { records.put(p, .Null) } }
+    for i in 0u64..materials.keys.len() { records.put(materials.keys[i], scene_edits.json_text(std.json.encode(materials.values[i]))) }
+    records.put(path, scene_edits.json_text(std.json.encode(scene)))
+    records.put("game.json", scene_edits.json_text(std.json.encode(game)))
+    match try host_steps(mut ctx, [("records", records.value()), ("check", .Bool { value: true })]) {
+        .Ok(_) => ()
+        .Err(.Refused { code, message, details }) => fail at_line(code, message, details, [], r, scene_edits.living(scene).ids)
+        .Err(e) => fail e
+    }
+}
+
+/// Asks the host for steps on a copy of the project, and gives the records that it answers with.
+priv fn host_steps(mut ctx: pe_plugin.AuthorCtx, members: Vec<(str, std.json.Value)>) -> scene_edits.Row fails { pe_plugin.PluginError } {
+    let ask = scene_edits.Row.new()
+    for (name, value) in members { ask.put(name, value) }
+    let told = ctx.script(TRIAL_STEPS, "", std.json.encode(ask.value()))?
+    scene_edits.Row.of(parsed_json(told, "the answer of the host")?)
+}
+
+// The program, which may have more files than the one of the scene.
+
+priv struct Code { main: str, others: Vec<(str, str)>, changed: Vec<(str, Option<str>)> }
+
+priv fn code_of(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value, files: scene_edits.RecipeFiles) -> Code fails { pe_plugin.PluginError } {
+    let given = scene_edits.Row.of(args.get("files") ?? std.json.Value.Null)
+    let changed: Vec<(str, Option<str>)> = []
+    for i in 0u64..given.keys.len() {
+        let path = given.keys[i]
+        if !scene_edits.is_more_program(path) { fail pe_plugin.refused("bad_path", "`$path` is no file of the program. Beside ${files.source} they are recipes/<name>.venom.", "{\"fix\":\"files: {\\\"recipes/sounds.venom\\\": \\\"…\\\"}\"}") }
+        changed.push((path.clone(), match given.values[i] { .Str { value } => .Some(value.clone()), .Null => .None, _ => fail pe_plugin.refused("wrong_type", "`$path` needs a text, or null to take it out.", "{}") }))
+    }
+    let all = host_steps(mut ctx, [("under", scene_edits.json_list([scene_edits.json_text("recipes")]))])?
+    for (path, text) in changed { match text { .Some(t) => all.put(path, scene_edits.json_text(t)), .None => all.drop(path) } }
+    let paths: Vec<str> = []
+    for path in all.keys { if scene_edits.is_more_program(path) { paths.push(path.clone()) } }
+    paths.sort()
+    Code { main: recipe_source(mut ctx, args, files)?, others: [(path.clone(), (all.get(path) ?? std.json.Value.Null).as_str() ?? "") for path in paths], changed }
+}
+
+/// A refusal that speaks of lines of the whole program, with the file and the line there.
+priv fn Code.placed(c: Code, code: str, message: str, details: str) -> pe_plugin.PluginError {
+    let told = scene_edits.Row.of((try std.json.Value.parse(details)).ok() ?? std.json.Value.Null)
+    if c.others.is_empty() { return pe_plugin.refused(code, message, details) }
+    let said = message.clone()
+    let (row, place) = c.at_file(told)
+    if place is .Some((from, to)) { said = said.replace(from, to) }
+    told = row
+    if told.get("mistakes") is .Some(.List { items }) {
+        let all: Vec<std.json.Value> = []
+        for i in 0u64..items.len() {
+            let (one, there) = c.at_file(scene_edits.Row.of(items[i]))
+            all.push(one.value())
+            if i == 0u64 && there is .Some((from, to)) { said = said.replace(from, to) }
+        }
+        told.put("mistakes", scene_edits.json_list(all))
+    }
+    pe_plugin.refused(code, said, std.json.encode(told.value()))
+}
+
+/// The members of a mistake with the line in its own file, and the words for it in a message.
+priv fn Code.at_file(c: Code, it: scene_edits.Row) -> (scene_edits.Row, Option<(str, str)>) {
+    let out = it.clone()
+    let .Some(line) = it.get("line") else { return (out, .None) }
+    let .Some(l) = line.as_u64() else { return (out, .None) }
+    let (file, there) = scene_edits.place_in_program(c.main, c.others, l.to_u32())
+    if file.is_empty() { return (out, .None) }
+    out.put("line", std.json.Value.from_u64(there.to_u64()))
+    out.put("file", scene_edits.json_text(file))
+    (out, .Some(("Line $l: ", "$file, line $there: ")))
+}
+
+/// A refusal of the engine, with the line of the recipe that made the step, the thing or the setting. `entities` are
+/// the IDs in the scene that was refused.
+priv fn at_line(code: str, message: str, details: str, lines: [Option<u32>], r: scene_recipe.Report, entities: [str]) -> pe_plugin.PluginError {
+    let told = scene_edits.Row.of((try std.json.Value.parse(details)).ok() ?? std.json.Value.Null)
+    let at = u64_arg(told.value(), "index", lines.len())
+    let line: Option<u32> = .None
+    let why = text_arg(told.value(), "detail") ?? message
+    if at < lines.len() { line = lines[at] }
+    else if told.get("issues") is .Some(.List { items }) && items.len() != 0u64 {
+        let (path, issue) = (text_arg(items[0], "path") ?? "", text_arg(items[0], "message") ?? items[0].as_str() ?? "")
+        if line_of_thing(if path.is_empty() { issue } else { path }, r, entities) is .Some((l, id, rest)) {
+            line = .Some(l)
+            why = if path.is_empty() { "`$id` $rest" } else { "`$id` $rest $issue" }
+        } else {
+            why = if path.is_empty() { issue.clone() } else { "$path: $issue" }
+            line = line_of_part(why, r.places)
+        }
+    }
+    else { line = line_of_part("${text_arg(told.value(), "path") ?? ""} $why", r.places) }
+    let .Some(l) = line else { return pe_plugin.refused(code, if why.is_empty() { message } else { why }, details) }
+    told.put("line", std.json.Value.from_u64(l.to_u64()))
+    pe_plugin.refused(code, "Line $l: $why", std.json.encode(told.value()))
+}
+
+/// The thing that a path such as `scene.entities.lamp.components` speaks of: its line, its ID and the rest of the path.
+priv fn line_of_thing(path: str, r: scene_recipe.Report, entities: [str]) -> Option<(u32, str, str)> {
+    for t in r.things {
+        let place = 0u64
+        for i in 0u64..entities.len() { if entities[i] == t.id { place = i } }
+        for mark in ["entities.${t.id}.", "entity/${t.id}/", "entities[$place]."] {
+            if place == 0u64 && mark.starts_with("entities[") { continue }
+            let .Some(i) = (try path.find(mark)).ok() else { continue }
+            if t.line is .Some(l) { return .Some((l, t.id.clone(), path[i + mark.len()..].clone())) }
+        }
+    }
+    .None
+}
+
+/// The line of the longest path in the text. If the text also names a part below it, the line of that.
+priv fn line_of_part(text: str, places: [scene_recipe.Place]) -> Option<u32> {
+    let best: Option<scene_recipe.Place> = .None
+    for p in places { if text.contains(p.path) && (best is .None || p.path.len() > (match best { .Some(b) => b.path.len(), .None => 0u64 })) { best = .Some(p.clone()) } }
+    let .Some(b) = best else { return .None }
+    for p in places {
+        if !p.path.starts_with("${b.path}.") { continue }
+        let name = p.path[((try p.path.rfind(".")).ok() ?? 0u64) + 1u64..]
+        if has_word(text, name) { return .Some(p.line) }
+    }
+    .Some(b.line)
+}
+
+priv fn has_word(text: str, name: str) -> bool {
+    let all: [u8] = text
+    let n = name.len()
+    let from = 0u64
+    while (try text[from..].find(name)).ok() is .Some(i) {
+        let at = from + i
+        let (before, after) = (at == 0u64 || !is_name_byte(all[at - 1u64]), at + n >= all.len() || !is_name_byte(all[at + n]))
+        if before && after { return true }
+        from = at + n
+    }
+    false
+}
+
+priv fn is_name_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c == '-' }
+
+/// The game with an object for each setting to go into, such as `pluginConfigs` for `pluginConfigs.vfx`.
+priv fn room_for(game: std.json.Value, settings: [scene_recipe.Setting]) -> std.json.Value {
+    let out = game.clone()
+    for s in settings {
+        let way = [part.clone() for part in s.field.split(".")]
+        out = with_room(out, way.view_of())
+    }
+    out
+}
+
+priv fn with_room(v: std.json.Value, way: [str]) -> std.json.Value {
+    if way.len() < 2u64 { return v.clone() }
+    let row = scene_edits.Row.of(v)
+    let inner = row.get(way[0u64]) ?? std.json.Value.Null
+    row.put(way[0u64], with_room(if inner is .Null { scene_edits.Row.new().value() } else { inner }, way[1u64..]))
+    row.value()
+}
+
+// What was changed by hand.
+
+/// An edit of a thing that neither this recipe nor the one before places is a slip in a list that somebody wrote.
+priv fn all_known(h: scene_edits.HandEdits, was: scene_edits.Built, new: scene_edits.Built, path: str) fails { pe_plugin.PluginError } {
+    let ids = h.ids.clone()
+    for id in h.removed { ids.push(id.clone()) }
+    for id in ids {
+        if was.things.contains(id) || new.things.contains(id) { continue }
+        fail pe_plugin.refused("bad_edits", "$path: the recipe places no thing `$id`.", "{\"fix\":\"Correct the ID, or take it out of the list.\"}")
+    }
+}
+
+/// Forget the changes of these things and settings, or of everything that the recipe makes.
+priv fn forget(mut h: scene_edits.HandEdits, args: std.json.Value) fails { pe_plugin.PluginError } {
+    let names: Vec<str> = []
+    match args.get_view("reset") {
+        .None => return
+        .Some(.Bool { value }) => {
+            if value { h.things = Map.new<str, scene_edits.Edits>(); h.ids = []; h.removed = []; h.settings = scene_edits.Edits.new() }
+            return
+        }
+        .Some(.List { items }) => for i in 0u64..items.len() { names.push(items[i].as_str() ?? "") }
+        _ => fail pe_plugin.refused("wrong_type", "reset needs a list of things and settings, or true for all of them.", "{\"fix\":\"reset: [\\\"lamp\\\", \\\"environment\\\"]\"}")
+    }
+    for name in names {
+        let found = false
+        let (ids, removed): (Vec<str>, Vec<str>) = ([], [])
+        for id in h.ids { if id == name { found = true } else { ids.push(id.clone()) } }
+        for id in h.removed { if id == name { found = true } else { removed.push(id.clone()) } }
+        h.ids = ids
+        h.removed = removed
+        let left = scene_edits.Edits.new()
+        for i in 0u64..h.settings.set.keys.len() {
+            if is_under(h.settings.set.keys[i], name) { found = true } else { left.set.put(h.settings.set.keys[i], h.settings.set.values[i]) }
+        }
+        for u in h.settings.unset { if is_under(u, name) { found = true } else { left.unset.push(u.clone()) } }
+        h.settings = left
+        if !found { fail pe_plugin.refused("unknown_edit", "Nothing of `$name` was changed by hand.", "{\"fix\":\"scene.recipe lists the edits.\"}") }
+    }
+}
+
+/// `environment` has `environment/fog`, and `play` has `play.levels`.
+priv fn is_under(path: str, name: str) -> bool { path == name || path.starts_with("$name/") || path.starts_with("$name.") }
+
+// The command.
+
+priv struct Start {
+    files: scene_edits.RecipeFiles, id: str, game: std.json.Value, scene: std.json.Value, live: scene_edits.Living
+    /// What the last build made, if its file is there.
+    built: Option<scene_edits.Built>
+    hand: scene_edits.HandEdits
+}
+
+priv fn start(mut ctx: pe_plugin.AuthorCtx, given: Option<std.json.Value> = .None) -> Start fails { pe_plugin.PluginError } {
+    let game = parsed_json(ctx.record("game.json")? ?? "", "game.json")?
+    let id = text_arg(game, "scene") ?? "main"
+    let files = scene_edits.recipe_files(id)
+    let scene = parsed_json(ctx.record(files.scene)? ?? "", files.scene)?
+    let built: Option<scene_edits.Built> = match ctx.record(files.built)? { .Some(text) => scene_edits.Built.of_text(text), .None => .None }
+    let list = ctx.record(files.edits)?
+    let hand = scene_edits.HandEdits.none()
+    if given is .Some(l) {
+        if scene_edits.list_mistake(l) is .Some(why) { fail pe_plugin.refused("bad_edits", why, "{\"fix\":\"scene.recipe shows the list that the project has.\"}") }
+        hand = scene_edits.HandEdits.of(l)
+    }
+    else if built is .Some(b) && !b.source.is_empty() {
+        let materials = scene_edits.Row.new()
+        for path in scene_edits.files_in(b.settings).keys { if ctx.record(path)? is .Some(text) { materials.put(path, scene_edits.json_text(text)) } }
+        hand = scene_edits.hand_edits(b, scene, scene_edits.tree_now(game, materials, b))
+    }
+    else if list is .Some(text) { hand = scene_edits.HandEdits.of(parsed_json(text, files.edits)?) }
+    Start { live: scene_edits.living(scene), files, id, game, scene, built, hand }
+}
+
+priv fn recipe_source(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value, files: scene_edits.RecipeFiles) -> str fails { pe_plugin.PluginError } {
+    if text_arg(args, "source") is .Some(s) { return s }
+    if text_arg(args, "path") is .Some(p) {
+        return ctx.file(p)? ?? fail pe_plugin.refused("file_not_found", "The project has no file `$p`.", "{}")
+    }
+    ctx.record(files.source)? ?? fail pe_plugin.refused("no_recipe", "This scene has no recipe yet.", "{\"fix\":\"Pass source, a program with `pub fn scene() needs { Scene }`. guide(\\\"scene recipe\\\") shows one.\"}")
+}
+
+/// The first names and how many there are.
+priv fn listed(mut reply: Fields, name: str, all: [str]) {
+    if all.len() == 0u64 { return }
+    let first = all.len() > MOST_LISTED
+    reply.put(name, [n.clone() for n in if first { all[..MOST_LISTED] } else { all }])
+    if first { reply.put("${name}Count", all.len()) }
+}
+
+/// The recipe now places things that somebody had put there by hand. They stay as they are: where the two
+/// differ, the change by hand counts as for any other thing.
+priv fn take_over(mut hand: scene_edits.HandEdits, new: scene_edits.Built) -> Vec<str> {
+    let taken: Vec<str> = []
+    let own: Vec<std.json.Value> = []
+    for it in hand.own {
+        let id = text_arg(it, "id") ?? ""
+        let .Some(made) = new.things.lookup(id) else { own.push(it.clone()); continue }
+        taken.push(id.clone())
+        let edits = scene_edits.edits_between(made, it)
+        if edits.is_empty() { continue }
+        hand.ids.push(id.clone())
+        hand.things.insert(id, edits)
+    }
+    hand.own = own
+    taken
+}
+
+/// The same for materials that were files of their own until now.
+priv fn take_over_materials(mut ctx: pe_plugin.AuthorCtx, mut hand: scene_edits.HandEdits, new: scene_edits.Built, before: scene_edits.Row, mut taken: Vec<str>) fails { pe_plugin.PluginError } {
+    let made = scene_edits.files_in(new.settings)
+    for i in 0u64..made.keys.len() {
+        let path = made.keys[i]
+        if before.at(path) is .Some(_) { continue }
+        let .Some(text) = ctx.record(path)? else { continue }
+        taken.push(path.clone())
+        let edits = scene_edits.edits_between(made.values[i], parsed_json(text, path)?)
+        let start = path[..path.len() - 5u64]
+        for k in 0u64..edits.set.keys.len() { hand.settings.set.put("$start/${edits.set.keys[k]}", edits.set.values[k]) }
+        for k in edits.unset { hand.settings.unset.push("$start/$k") }
+    }
+}
+
+pub fn scene_build_cmd(mut cache: kernel.eval.Cache, mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { pe_plugin.PluginError } {
+    let args = parsed_json(args_json, "The request")?
+    let old = start(mut ctx, match args.get_view("edits") { .Some(l) => .Some(l.to_owned()), .None => .None })?
+    let code = code_of(mut ctx, args, old.files)?
+    match try build(mut cache, mut ctx, args, old, code) {
+        .Ok(answer) => answer.clone()
+        .Err(.Refused { code: why, message, details }) => fail code.placed(why, message, details)
+        .Err(e) => fail e
+    }
+}
+
+priv fn build(mut cache: kernel.eval.Cache, mut ctx: pe_plugin.AuthorCtx, args: std.json.Value, old: Start, code: Code) -> str fails { pe_plugin.PluginError } {
+    let source = scene_edits.whole_program(code.main, code.others)
+    let said = run_scene_recipe(mut ctx, source)?
+    let was_made = match old.built { .Some(b) => scene_edits.files_in(b.settings), .None => scene_edits.Row.new() }
+    let made = make(mut cache, mut ctx, source, said, old.files, old.game, was_made.keys)?
+    let report = made.report
+    let new = made.built
+    let hand = old.hand.clone()
+    let taken = take_over(mut hand, new)
+    take_over_materials(mut ctx, mut hand, new, was_made, mut taken)?
+    forget(mut hand, args)?
+    if old.built is .Some(was) { all_known(hand, was, new, old.files.edits)? }
+    let before = old.built ?? new
+
+    let told = scene_edits.EditsTold { both: [], dropped: [] }
+    let entities: Vec<std.json.Value> = []
+    for id in new.ids {
+        let .Some(it) = new.things.lookup(id) else { continue }
+        if hand.removed.contains(id) { continue }
+        let changes = if hand.ids.contains(id) { hand.things.lookup(id) ?? scene_edits.Edits.new() } else { scene_edits.Edits.new() }
+        entities.push(scene_edits.with_edits(it, before.things.lookup(id) ?? it, changes, id, mut told))
+    }
+    for id in hand.ids { if !new.things.contains(id) { told.dropped.push(id.clone()) } }
+    for it in hand.own { entities.push(it.clone()) }
+
+    // Against the scene as it is now.
+    let (added, changed, removed): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
+    let here = Set.new<str>()
+    for e in entities {
+        let id = text_arg(e, "id") ?? ""
+        here.insert(id.clone())
+        match old.live.things.lookup(id) {
+            .Some(now) => if !scene_edits.alike(e, now) { changed.push(id) }
+            .None => added.push(id)
+        }
+    }
+    for id in old.live.ids { if !here.contains(id) { removed.push(id.clone()) } }
+    for e in entities {
+        if text_arg(e, "parent") is .Some(p) && !here.contains(p) {
+            let id = text_arg(e, "id") ?? ""
+            fail pe_plugin.refused("missing_parent", "`$id` hangs on `$p`, which is no longer there.", "{\"fix\":\"Remove `$id` or hang it on something else first. A thing that was removed by hand comes back with reset.\"}")
+        }
+    }
+
+    // Everything else, which is game.json and the materials.
+    let wanted = scene_edits.Row.of(scene_edits.with_edits(new.settings.value(), before.settings.value(), hand.settings, "game", mut told))
+    let game = scene_edits.with_settings(old.game, wanted)
+    let materials = scene_edits.files_in(wanted)
+    // The pieces of sculpted ground stay as long as the code has its plan. The host makes them anew for another plan
+    for it in scene_edits.made_things(old.scene) { if scene_edits.plan_of(it) is .Some(plan) && materials.at(plan) is .Some(_) { entities.push(it.clone()) } }
+    let now = scene_edits.Row.new()
+    for path in materials.keys { if ctx.record(path)? is .Some(text) { now.put(path, parsed_json(text, path)?) } }
+    let settings = scene_edits.fields_changed(scene_edits.tree_made(old.game, now, true), scene_edits.tree_made(game, materials, true))
+    for i in 0u64..materials.keys.len() {
+        let same = match now.get(materials.keys[i]) { .Some(v) => scene_edits.alike(v, materials.values[i]), .None => false }
+        if !same { ctx.write(materials.keys[i], std.json.encode(materials.values[i])) }
+    }
+    for path in was_made.keys { if materials.at(path) is .None && ctx.record(path)? is .Some(_) { ctx.remove(path); settings.push("$path (removed)") } }
+
+    let scene = scene_edits.json_with(scene_edits.with_edits(made.scene, made.scene, hand.scene, "scene", mut told), ["entities"], .Some(scene_edits.json_list(entities)))
+    check_result(mut ctx, report, old.files.scene, scene, game, materials, made.scripts, was_made.keys)?
+    if !scene_edits.alike(scene, old.scene) { ctx.write(old.files.scene, std.json.encode(scene)) }
+    if !scene_edits.alike(game, old.game) { ctx.write("game.json", std.json.encode(game)) }
+    ctx.write(old.files.source, code.main)
+    for (path, text) in code.changed { match text { .Some(t) => ctx.write(path, t), .None => if ctx.record(path)? is .Some(_) { ctx.remove(path) } } }
+    ctx.write(old.files.built, new.text())
+    // The commit writes this list
+    let texts = scene_edits.Row.new()
+    for i in 0u64..materials.keys.len() { texts.put(materials.keys[i], scene_edits.json_text(std.json.encode(materials.values[i]))) }
+    let left = scene_edits.hand_edits(new, scene, scene_edits.tree_now(game, texts, new))
+
+    let reply = Fields.new()
+    reply.put("recipe", old.files.source)
+    reply.put("things", report.things.len())
+    if !made.by_ground.is_empty() { reply.put("spreads", made.by_ground) }
+    listed(mut reply, "added", added); listed(mut reply, "changed", changed); listed(mut reply, "removed", removed)
+    listed(mut reply, "settings", settings)
+    reply.put("edits", left.count() - left.own.len())
+    listed(mut reply, "both", told.both); listed(mut reply, "dropped", told.dropped)
+    listed(mut reply, "taken", taken)
+    if !left.own.is_empty() { reply.put("own", left.own.len()) }
+    let models = Fields.new()
+    for (id, told) in made.told { if added.contains(id) || changed.contains(id) { models.raw(id, told.text()) } }
+    if !models.is_empty() { reply.raw("models", models.text()) }
+    if !report.logs.is_empty() { reply.put("logs", report.logs) }
+    reply.text()
+}
+
+/// The recipe with what was changed by hand since it was built.
+pub fn scene_recipe_cmd(mut ctx: pe_plugin.AuthorCtx, _args_json: str) -> str fails { pe_plugin.PluginError } {
+    let now = start(mut ctx)?
+    let reply = Fields.new()
+    let .Some(source) = ctx.record(now.files.source)? else {
+        reply.put("recipe", false)
+        reply.put("fix", "scene.build makes one of its source. guide(\"scene recipe\") shows how it is written.")
+        return reply.text()
+    }
+    reply.put("recipe", now.files.source)
+    reply.put("source", source)
+    let code = code_of(mut ctx, std.json.Value.Null, now.files)?
+    if !code.others.is_empty() {
+        let more = scene_edits.Row.new()
+        for (path, text) in code.others { more.put(path, scene_edits.json_text(text)) }
+        reply.raw("files", std.json.encode(more.value()))
+    }
+    let whole = scene_edits.whole_program(code.main, code.others)
+    let texts = scene_edits.RecipeTexts { source: .Some(whole), built: ctx.record(now.files.built)?, edits: .None, scene: "", game: "", files: scene_edits.Row.new() }
+    reply.put("built", !scene_edits.has_to_build(texts))
+    reply.put("things", match now.built { .Some(b) => b.ids.len() - 1u64, .None => 0u64 })
+    let own = [text_arg(it, "id") ?? "" for it in now.hand.own]
+    now.hand.own = []
+    reply.raw("edits", std.json.encode(now.hand.value()))
+    listed(mut reply, "own", own)
+    reply.text()
+}

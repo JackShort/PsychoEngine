@@ -2,6 +2,13 @@
 
 A project can assign a grade to `environment.grade`. A `Camera` component, a scripted camera or a film shot can supply its own `grade`. An override replaces the whole grade, with omitted fields taking the engine defaults. A film track changes one property over time. The controls affect the image after lighting and before portable UI. Changing a render query cannot change the simulation.
 
+In the [code of the scene](scene-recipes.md), `grade` and `focus` write both:
+
+```venom
+environment(weather(sun_strength: 2.0, grade: grade(curve: "neutral", stops: 0.35, bloom: 0.08)))
+camera([0.0, 1.4, 4.0], [0.0, 1.4, 0.0], fov: 38.0, grade: grade(contrast: 1.1), focus: focus(4.0, 2.8))
+```
+
 ## Inspect before editing
 
 ```sh

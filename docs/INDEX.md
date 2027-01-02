@@ -79,6 +79,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | Document | Summary |
 | --- | --- |
 | [modeler.md](modeler.md) | Make 3D models from recipes with `model.build` and `model.inspect`: named parts, joints, checks, previews, per-part history, and placement with working physics. `scene.lint` finds things that go into each other, float or flicker in a whole scene. |
+| [scene-recipes.md](scene-recipes.md) | Describe the start scene of a project as a Venom program with `scene.build`. Changes by hand survive the next build. |
 | [fluid-studio.md](fluid-studio.md) | Simulate smoke, fire, explosions and steam from recipes with `fluid.build` and `fluid.inspect`, and `fluid.bake` them into films that particles play in a game: sparse bricks, burning, forces, loops, pictures and measured errors. |
 | [models.md](models.md) | Import, prepare, inspect, replace, and live-swap 3D glTF/FBX models, skeletons, LODs, and animation clips. |
 | [import-formats.md](import-formats.md) | Supported model, texture, HDR sky, light profile, font, and PCM/streamed audio import formats. |
@@ -126,7 +127,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 
 | Document | Summary |
 | --- | --- |
-| [graphics.md](graphics.md) | Author custom WGSL compute and linear post-processing screen chains (up to 64 passes via `gpu.validate`/`gpu.install`); see `custom-materials.md` for programmable materials. |
+| [graphics.md](graphics.md) | Author custom WGSL compute and linear post-processing screen chains (up to 64 passes, `screen_passes` in the code of the scene); see `custom-materials.md` for programmable materials. |
 | [forward-lighting.md](forward-lighting.md) | WebGPU forward shading architecture, WGSL specialization overrides, and lighting pipeline stages. |
 | [first-person.md](first-person.md) | Dedicated first-person viewmodel pass (`Visual.viewmodel`, `viewmodelFov`, `viewmodelNearMeters`), anti-wall-clipping depth, world PBR lighting, and per-view visibility. |
 | [environment.md](environment.md) | Procedural and HDRI sky lighting, ambient/glossy IBL, and box-projected local reflection probes. |

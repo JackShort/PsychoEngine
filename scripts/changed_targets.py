@@ -109,7 +109,7 @@ def _add_if_file(root: Path, target_set: set[str], rel: str) -> bool:
 GENERATED_TEXTS = (
     (re.compile(r"packages/pe-render-shaders/src/particle_|packages/render/src/particle_shader_files\.blood$"), "particle"),
     (re.compile(r"[^:]*/src/(wgsl_|shader_files\.blood$|storm_text\.blood$|cloud_text|game_material_stdlib)"), "shaders"),
-    (re.compile(r"targets/pe/src/(recipe_files|fluid_recipe\.blood$)"), "recipes"),
+    (re.compile(r"targets/pe/src/((scene_)?recipe_files|fluid_recipe\.blood$)"), "recipes"),
     (re.compile(r"packages/pe-script/src/play_files"), "play"),
     (re.compile(r"packages/engine/src/new_project_files\.blood$"), "projects"),
 )
@@ -157,7 +157,7 @@ def plan_changed_targets(
         if rel.startswith("examples/programs/"):
             check_projects = True
             _add_if_file(root, test_targets, "packages/engine/src/new_project_files.blood")
-        if rel.startswith(("packages/recipe/", "plugins/modeler/", "plugins/fluid-studio/")):
+        if rel.startswith(("packages/recipe/", "packages/scene-recipe/", "plugins/modeler/", "plugins/fluid-studio/")):
             check_recipes = True
         if rel.startswith("packages/pe-play/"):
             check_play = True

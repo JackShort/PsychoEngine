@@ -1,21 +1,23 @@
-// Pure-Venom reference solution for `tasks/fix_floating_and_overlap` (`caps: []`, `@deterministic`).
-// Grounds `crate` flush on y = 0.0 m (`translation.y = 0.5`) and separates `wall_b` from `wall_a`
-// (`translation.x = 4.2`, clearance = 0.2 m) when `scene.audit` reports issues.
+// Reference solution: reads the code of the scene, lowers `crate` to the floor, moves `wall_b` 0.2 m away from `wall_a`, and
+// builds the scene again.
+
+priv const CRATE: [str; 2] = ["[-2.0, 1.1, 0.0]", "[-2.0, 0.5, 0.0]"]
+priv const WALL: [str; 2] = ["[3.6, 1.0, 0.0]", "[4.2, 1.0, 0.0]"]
+
+priv fn code_of(answer: std.json.Value) -> Option<str> {
+    let .Some(read) = answer.get_view("result") else { return .None }
+    let .Some(.Str { value }) = read.get_view("source") else { return .None }
+    .Some(value.clone())
+}
 
 @deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let already_ok = cur.bool_or("auditOk", false) catch { _ => false }
-    if already_ok {
-        return .Ok("{\"ok\":true,\"ops\":[]}")
+pub fn run(_state: str, input: str) -> Result<str, str> {
+    let req = std.json.Value.parse(input) catch { _ => return .Err("Expected JSON input") }
+    let .Some(.List { items }) = req.get_view("lastResults") else {
+        return .Ok(r#"{"continue":true,"calls":[{"op":"scene.recipe","args":{}}]}"#)
     }
-    let crate_ground = Vec3.new(-2.0f32, 0.5f32, 0.0f32)
-    let wall_b_clear = Vec3.new(4.2f32, 1.0f32, 0.0f32)
-    let out = std.bytes.Bytes.with_capacity(512u64)
-    out.push_str("{\"op\":\"scene.patch\",\"requestKey\":\"fix_floating_and_overlap/fix\",\"ops\":[")
-    out.push_str("{\"op\":\"set\",\"entity\":\"crate\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[${crate_ground.x},${crate_ground.y},${crate_ground.z}]},")
-    out.push_str("{\"op\":\"set\",\"entity\":\"wall_b\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[${wall_b_clear.x},${wall_b_clear.y},${wall_b_clear.z}]}")
-    out.push_str("]}")
-    .Ok(out.into_str_lossy())
+    let .Some(code) = code_of(items[0u64]) else { return .Err("The code of the scene is missing") }
+    if !code.contains(CRATE[0]) || !code.contains(WALL[0]) { return .Err("The mistakes are not in the code") }
+    let fixed = code.replace(CRATE[0], CRATE[1]).replace(WALL[0], WALL[1])
+    .Ok(r#"{"calls":[{"op":"scene.build","args":{"source":"SCENE"}}]}"#.replace("\"SCENE\"", std.json.encode(fixed)))
 }

@@ -1,0 +1,382 @@
+/// The text of `packages/scene-recipe/src/liquids.blood`.
+/// `scripts/recipe_texts.py` writes this file. Change the file it names, then run it.
+namespace pe
+
+const SCENE_RECIPE_LIQUIDS: str = r##"/// Small fluids that the game reckons out: a fountain, a flooded room, fire, smoke, lava. Then ships, and cloth.
+///
+/// ```
+/// fluid("campfire", "gas3d", "fire", [0.0, 1.6, 0.0], [2.2, 3.2, 2.2], [5.0, 6.0, 5.0], every_ticks: 2.0, top_speed: 6.0
+///     open: ["-x", "+x", "+y", "-z", "+z"]
+///     inflows: [inflow("embers", [0.0, 0.27, 0.0], 0.32, [0.0, 0.9, 0.0], half: [0.3, 0.2, 0.3], heat: 1.0, smoke: 0.2)]
+///     detail: fine_fluid(fuel: 1.5, turbulence: 5.0), light: fire_light(9.0))
+/// place("boat", loose(box([2.0, 0.8, 5.0]), 900.0).with("{\"buoyancy\":0}"), [0.0, 0.0, 0.0], with: [hull(bow_minus_z: true)])
+/// ```
+namespace scene_recipe
+
+priv const own_FLUIDS: str = "pluginConfigs.fluids"
+priv const own_CLOTH: str = "pluginConfigs.cloth"
+
+pub struct FluidMore {
+    /// `visual` is only seen, `gameplay` is only for the script. Without it both.
+    mode: str = ""
+    turn: f64 = UNSET
+    /// Sides through which it gets out: `-x`, `+x`, `-y`, `+y`, `-z` and `+z`.
+    open: Vec<str> = []
+    /// Where it comes in and goes out, what stands in its way, what pushes it, and where the script measures it.
+    inflows: Vec<Data> = []
+    outflows: Vec<Data> = []
+    blocks: Vec<Data> = []
+    forces: Vec<Data> = []
+    gauges: Vec<Data> = []
+    /// Cubic metres of water that are there at the start, or smoke and heat, 0 to 1.
+    volume: f64 = UNSET
+    smoke: f64 = UNSET
+    heat: f64 = UNSET
+    /// Water flows over the ground of the land, or over a slope along x, y and z.
+    on_ground: bool = false
+    slope: [f64; 3] = UNSET3
+    gravity: [f64; 3] = UNSET3
+    /// Parcels of `flip2d` and `flip3d`, and after how many seconds water that fell comes out again.
+    particles: f64 = UNSET
+    returns: f64 = UNSET
+    /// It is reckoned every so many ticks, for up to this speed in metres in a second, in so many steps and rounds.
+    every_ticks: f64 = UNSET
+    top_speed: f64 = UNSET
+    substeps: f64 = UNSET
+    iterations: f64 = UNSET
+    seed: f64 = UNSET
+    /// What is different from the material ([[liquid]]), the finer picture ([[fine_fluid]]) and the light of hot gas ([[fire_light]]).
+    look: Data = own_NO_DATA
+    detail: Data = own_NO_DATA
+    light: Data = own_NO_DATA
+    /// Any other field.
+    more: Data = own_NO_DATA
+}
+
+/// A box of fluid, by its middle, its size in metres and its cells along each axis, 2 to 24. `gas3d` is smoke and fire,
+/// `shallow` water with a surface, `flip3d` water that sprays. `gas2d` and `flip2d` are flat, with one cell along z, and
+/// `shallow` has one along y. The materials are `water`, `mud`, `oil`, `slime`, `lava`, `ink`, `moltenMetal`, `smoke`, `fire`,
+/// `steam`, `dust`, `mist`, `magicalVapour` and those of [[fluid_material]].
+pub fn fluid(id: str, solver: str, material: str, center: [f64; 3], size: [f64; 3], cells: [f64; 3], o: FluidMore = FluidMore {}, @caller site: std.Site) needs { Scene } {
+    let (row, line) = (o.more.row.clone(), own_line_of("$site"))
+    row.text("id", id); row.text("solver", solver); row.text("material", material); row.text("mode", o.mode); row.numbers("center", center)
+    row.numbers("size", size); row.counts("resolution", cells); row.turned("rotation", o.turn)
+    if o.open.len() != 0u64 { row.count("openFaces", own_bits_of(["-x", "+x", "-y", "+y", "-z", "+z"], o.open, "A side of a fluid", line)) }
+    row.list("emitters", o.inflows); row.list("drains", o.outflows); row.list("colliders", o.blocks); row.list("fields", o.forces); row.list("watchers", o.gauges)
+    row.number("initialVolume", o.volume); row.number("initialConcentration", o.smoke); row.number("initialHeat", o.heat)
+    if o.on_ground { row.flag("terrain", true) }
+    row.numbers("slope", o.slope); row.numbers("gravity", o.gravity); row.count("particles", o.particles); row.count("returnTicks", own_in_ticks(o.returns))
+    row.count("interval", o.every_ticks); row.number("maxSpeed", o.top_speed); row.count("maxSubsteps", o.substeps); row.count("iterations", o.iterations)
+    row.count("seed", o.seed); row.data("response", o.look); row.data("detail", o.detail); row.data("radiator", o.light)
+    Scene.open { (mut b: Book) -> () => b.gather_item(own_FLUIDS, "regions", row.value(), line) }
+}
+
+pub struct FlowMore {
+    /// `point`, `box`, `floor` or `socket`, and half its size along each axis. With a size it is a box.
+    shape: str = ""
+    half: [f64; 3] = UNSET3
+    turn: f64 = UNSET
+    /// How hot it is and how much of the gas is smoke, 0 to 1.
+    heat: f64 = UNSET
+    smoke: f64 = UNSET
+    /// Seconds of the game at which it begins and ends, and until it flows in full.
+    start: f64 = UNSET
+    end: f64 = UNSET
+    ramp: f64 = UNSET
+    /// It stops and goes: seconds from one time to the next, and the part of it in which it flows, 0 to 1.
+    pulse: f64 = UNSET
+    duty: f64 = UNSET
+    /// It gives out the water that `returns`.
+    again: bool = false
+    /// The thing that it moves with. Its place is then from the middle of that thing.
+    on: str = ""
+    /// A smaller opening for the finer picture, made with [[nozzle]].
+    nozzle: Data = own_NO_DATA
+    seed: f64 = UNSET
+}
+
+/// Fluid comes in at a place: cubic metres in a second, and its speed along each axis in metres in a second.
+pub fn inflow(id: str, at: [f64; 3], flow: f64, velocity: [f64; 3], o: FlowMore = FlowMore {}, @caller site: std.Site) -> Data needs { Scene } {
+    let row = own_flowing(id, at, flow, o, own_line_of("$site"))
+    row.numbers("velocity", velocity)
+    Data { row }
+}
+
+/// Fluid goes out at a place, up to so many cubic metres in a second. The script can open and close it.
+pub fn outflow(id: str, at: [f64; 3], flow: f64, o: FlowMore = FlowMore {}, @caller site: std.Site) -> Data needs { Scene } {
+    Data { row: own_flowing(id, at, flow, o, own_line_of("$site")) }
+}
+
+priv fn own_flowing(id: str, at: [f64; 3], flow: f64, o: FlowMore, line: Option<u32>) -> Row needs { Scene } {
+    let row = Row.new()
+    let shape = if o.shape.is_empty() && !std.f64.is_nan(o.half[0]) { "box" } else { o.shape.clone() }
+    row.text("id", id); row.numbers("center", at); row.number("flowM3s", flow); row.numbers("half", o.half); row.turned("rotation", o.turn)
+    row.count("shape", own_number_of(["point", "box", "floor", "socket"], shape, "The shape of a flow", line)); row.text("target", o.on)
+    row.number("heat", o.heat); row.number("concentration", o.smoke); row.count("start", own_in_ticks(o.start)); row.count("end", own_in_ticks(o.end))
+    row.count("rampTicks", own_in_ticks(o.ramp)); row.count("pulseTicks", own_in_ticks(o.pulse)); row.number("duty", o.duty)
+    if o.again { row.count("supply", 1.0) }
+    row.data("nozzle", o.nozzle); row.count("seed", o.seed)
+    row
+}
+
+/// The opening of an inflow in the finer picture, by its middle, half its size and its speed.
+pub fn nozzle(center: [f64; 3], half: [f64; 3], velocity: [f64; 3]) -> Data { fields().numbers("center", center).numbers("half", half).numbers("velocity", velocity) }
+
+pub struct BlockMore {
+    /// `box`, `ball` with its radius as the first of `half`, or `body` for the one of the thing that it is on.
+    shape: str = ""
+    turn: f64 = UNSET
+    velocity: [f64; 3] = UNSET3
+    on: str = ""
+}
+
+/// Something that the fluid cannot go through, by its middle and half its size along each axis.
+pub fn flow_block(id: str, center: [f64; 3], half: [f64; 3], o: BlockMore = BlockMore {}, @caller site: std.Site) -> Data needs { Scene } {
+    let row = Row.new()
+    row.text("id", id); row.count("shape", own_number_of(["box", "ball", "body"], o.shape, "The shape of a block", own_line_of("$site")))
+    row.numbers("center", center); row.numbers("half", half); row.turned("rotation", o.turn); row.numbers("velocity", o.velocity); row.text("target", o.on)
+    Data { row }
+}
+
+pub struct ForceMore {
+    axis: [f64; 3] = UNSET3
+    /// The speed of `wind`, and the metres in a second squared of `push`.
+    vector: [f64; 3] = UNSET3
+    /// How fast it gets weaker away from the middle, 0 to 12.
+    falloff: f64 = UNSET
+    /// Instead of what was there before it, in the order of their priority.
+    replaces: bool = false
+    priority: f64 = UNSET
+    start: f64 = UNSET
+    end: f64 = UNSET
+}
+
+/// Something that moves the fluid in a place: `wind`, `radial` (towards the middle with a number below 0), `swirl`,
+/// `turbulence`, `push`, `drag`, `heat`, `density` or `spin`.
+pub fn flow_force(id: str, kind: str, center: [f64; 3], half: [f64; 3], strength: f64, o: ForceMore = ForceMore {}, @caller site: std.Site) -> Data needs { Scene } {
+    let (row, kinds) = (Row.new(), ["wind", "radial", "swirl", "turbulence", "push", "drag", "heat", "density", "spin"])
+    row.text("id", id); row.count("kind", own_number_of(kinds, kind, "The kind of a force", own_line_of("$site"))); row.numbers("center", center); row.numbers("half", half)
+    row.number("strength", strength); row.numbers("axis", o.axis); row.numbers("vector", o.vector); row.number("falloff", o.falloff)
+    if o.replaces { row.count("operation", 2.0) }
+    row.count("priority", o.priority); row.count("start", own_in_ticks(o.start)); row.count("end", own_in_ticks(o.end))
+    Data { row }
+}
+
+/// Where the script is told that fluid comes and goes: when more than `enter` of the box is in it, and less than `exit`.
+pub fn flow_gauge(id: str, center: [f64; 3], half: [f64; 3], enter: f64, exit: f64) -> Data {
+    fields().text("id", id).numbers("center", center).numbers("half", half).number("enter", enter).number("exit", exit)
+}
+
+pub struct LiquidMore {
+    /// Kilograms in a cubic metre, and how thick it flows in square metres in a second.
+    density: f64 = UNSET
+    viscosity: f64 = UNSET
+    drag: f64 = UNSET
+    /// How fast gas thins out and cools in a second, how hard heat lifts it, and how much it curls.
+    fades: f64 = UNSET
+    cooling: f64 = UNSET
+    lift: f64 = UNSET
+    curl: f64 = UNSET
+    /// Red, green and blue, how much light each metre takes, and how much it glows.
+    color: [f64; 3] = UNSET3
+    extinction: f64 = UNSET
+    glow: f64 = UNSET
+    roughness: f64 = UNSET
+}
+
+/// What a fluid is like. More fields are `absorption`, `scattering` and `ior`.
+pub fn liquid(o: LiquidMore) -> Data {
+    let row = Row.new()
+    row.number("density", o.density); row.number("viscosity", o.viscosity); row.number("drag", o.drag); row.number("dissipation", o.fades)
+    row.number("cooling", o.cooling); row.number("buoyancy", o.lift); row.number("vorticity", o.curl); row.numbers("tint", o.color)
+    row.number("extinction", o.extinction); row.number("emission", o.glow); row.number("roughness", o.roughness)
+    Data { row }
+}
+
+/// A material for [[fluid]], or changes to one of the engine.
+pub fn fluid_material(name: str, d: Data, @caller site: std.Site) needs { Scene } {
+    Scene.open { (mut b: Book) -> () => b.gather(own_FLUIDS, ["materials", name.clone()], d.row.value(), own_line_of("$site")) }
+}
+
+pub struct FineFluidMore {
+    /// How much burns, how fast, how hot it gets, and how much smoke it makes. Without fuel there is smoke and no flame.
+    fuel: f64 = UNSET
+    burn_rate: f64 = UNSET
+    heat: f64 = UNSET
+    soot: f64 = UNSET
+    /// The colour of the hottest flame in kelvin.
+    flame: f64 = UNSET
+    turbulence: f64 = UNSET
+    /// How closely it follows the coarse fluid, and times its cooling and lift.
+    follow: f64 = UNSET
+    cooling: f64 = UNSET
+    lift: f64 = UNSET
+    /// White water, and how lively it splashes, 0 to 1.
+    foam: f64 = UNSET
+    splash: f64 = UNSET
+    /// The most cubic metres of liquid that there will be.
+    capacity: f64 = UNSET
+}
+
+/// A much finer fluid on the graphics card, for the picture. DETAIL.md of the plugin has all fields, such as `yieldStress`.
+pub fn fine_fluid(o: FineFluidMore = FineFluidMore {}) -> Data {
+    let row = Row.new()
+    row.flag("enabled", true); row.number("fuelRatio", o.fuel); row.number("burnRate", o.burn_rate); row.number("heatRelease", o.heat); row.number("soot", o.soot)
+    row.number("flameK", o.flame); row.number("turbulence", o.turbulence); row.number("follow", o.follow); row.number("coolingGain", o.cooling)
+    row.number("buoyancyGain", o.lift); row.number("foam", o.foam); row.number("splash", o.splash); row.number("capacity", o.capacity)
+    Data { row }
+}
+
+/// Hot gas lights things up to `radius` metres away, as brightly as the campfire of the presets. `.number("areaPerM3", 0.9)`
+/// makes it twice as bright. More fields are `fullHeatK`, `emissivity`, `cutoffLux` and `priority`.
+pub fn fire_light(radius: f64) -> Data {
+    fields().flag("enabled", true).number("maxRadius", radius).number("fullHeatK", 3200.0).number("areaPerM3", 0.45)
+}
+
+/// What holds for all fluids: forces in each of them, and how bodies and fluids push each other, `coupling: fields().number("dragScale", 2.0)`.
+pub fn fluids(o: FluidsMore = FluidsMore {}, @caller site: std.Site) needs { Scene } {
+    let row = Row.new()
+    row.list("sharedFields", o.forces); row.data("coupling", o.coupling); row.count("detailBricks", o.bricks); row.count("detailParticles", o.particles)
+    own_gather_row(own_FLUIDS, row, own_line_of("$site"))
+}
+
+pub struct FluidsMore {
+    forces: Vec<Data> = []
+    coupling: Data = own_NO_DATA
+    /// The room that the finer pictures have together.
+    bricks: f64 = UNSET
+    particles: f64 = UNSET
+}
+
+// Ships and other things on the water.
+
+pub struct HullMore {
+    /// The bow points along -z, as that of a vehicle, instead of +x.
+    bow_minus_z: bool = false
+    /// Up to 12 parts of the hull, each as x, the height of its keel, z and its area in square metres, and how high each is.
+    columns: Vec<[f64; 4]> = []
+    heights: Vec<f64> = []
+    /// Lengthwise, upright and sideways, then upright and sideways.
+    drag: [f64; 3] = UNSET3
+    lift: [f64; 2] = UNSET2
+    damping: f64 = UNSET
+    friction: f64 = UNSET
+    spin: f64 = UNSET
+    /// How far below the middle the weight is, in metres.
+    ballast: f64 = UNSET
+    /// Times the waves and the spray that it makes.
+    wake: f64 = UNSET
+}
+
+/// The thing floats like a ship and leaves a wake. Its body needs `.with("{\"buoyancy\":0}")`, or it floats twice.
+pub fn hull(o: HullMore = HullMore {}) -> Part {
+    let row = Row.new()
+    if o.bow_minus_z { row.flag("bowMinusZ", true) }
+    if o.columns.len() != 0u64 {
+        let (columns, heights) = (Vec.new<std.json.Value>(), Vec.new<f64>())
+        // The engine reads exactly 12
+        for i in 0u64..(if o.columns.len() > 12u64 { o.columns.len() } else { 12u64 }) {
+            let c: [f64; 4] = if i < o.columns.len() { o.columns[i] } else { [0.0, 0.0, 0.0, 0.0] }
+            columns.push(own_list_of([std.json.Value.from_f64(n + 0.0) for n in c]))
+            heights.push(if i < o.heights.len() { o.heights[i] } else { 0.0 })
+        }
+        row.put("columns", own_list_of(columns)); row.numbers("heights", heights)
+    }
+    row.numbers("drag", o.drag); row.numbers("lift", o.lift); row.number("damping", o.damping); row.number("friction", o.friction)
+    row.number("spin", o.spin); row.number("ballast", o.ballast); row.number("wake", o.wake)
+    own_plugin_part("ocean.Hull", row)
+}
+
+/// The thing floats by its form and leaves no wake: a crate, a barrel or a piece of a wreck. Its body needs
+/// `.with("{\"buoyancy\":0}")`, or it floats twice. Fields are `drag`, `damping`, `spin`, `friction` and `density`.
+pub fn floats(d: Data = own_NO_DATA) -> Part { own_plugin_part("ocean.Piece", d.row) }
+
+/// Waves break on the thing: its reach at the water and its height above its place, in metres.
+pub fn surf_rock(radius: f64, top: f64) -> Part { own_plugin_part("ocean.Rock", fields().number("radius", radius).number("top", top).row) }
+
+/// A push on the water, `seconds` after the start of the game, such as a stone that falls in: point of x and z, height and reach.
+pub fn ripple(seconds: f64, point: [f64; 2], height: f64, radius: f64, @caller site: std.Site) needs { Scene } {
+    let (row, line) = (fields().count("tick", own_in_ticks(seconds)).numbers("point", point).number("amplitude", height).number("radius", radius).row, own_line_of("$site"))
+    Scene.open { (mut b: Book) -> () => b.gather_item("water", "ripples", row.value(), line) }
+}
+
+// Cloth that the script can cut and measure. The players do not draw it. A model with `liveCloth` is cloth that shows.
+
+@derive(Copy)
+pub struct ClothMore {
+    wind: [f64; 3] = UNSET3
+    /// How much the wind of the weather counts, 0 to 4.
+    weather: f64 = UNSET
+    /// Times that of each cloth.
+    stiffness: f64 = UNSET
+    damping: f64 = UNSET
+    substeps: f64 = UNSET
+    iterations: f64 = UNSET
+}
+
+/// What holds for all cloth.
+pub fn cloth(o: ClothMore = ClothMore {}, @caller site: std.Site) needs { Scene } {
+    let row = Row.new()
+    row.numbers("wind", o.wind); row.number("windCoupling", o.weather); row.number("stiffness", o.stiffness); row.number("damping", o.damping)
+    row.count("substeps", o.substeps); row.count("iterations", o.iterations)
+    own_gather_row(own_CLOTH, row, own_line_of("$site"))
+}
+
+pub struct FabricMore {
+    /// `banner`, `cloak` or `sail`.
+    kind: str = ""
+    /// Sides that are held: `top`, `left`, `right` and `bottom`. Without this the top.
+    held: Vec<str> = []
+    /// The width of its lower side.
+    hem: f64 = UNSET
+    /// Kilograms in a square metre.
+    density: f64 = UNSET
+    friction: f64 = UNSET
+    /// The pull in newtons at which its seam tears, and how much of its pull its thing feels, 0 to 1.
+    tears_at: f64 = UNSET
+    pulls: f64 = UNSET
+    wind: [f64; 3] = UNSET3
+    /// Red, green and blue, 0 to 1, and those of its edge.
+    color: [f64; 3] = UNSET3
+    trim: [f64; 3] = UNSET3
+    /// Up to two things that it lies on.
+    on: Vec<str> = []
+}
+
+/// A cloth by its width and height in metres, for [[sheet]] and [[hangs]].
+pub fn fabric(width: f64, height: f64, o: FabricMore = FabricMore {}, @caller site: std.Site) -> Data needs { Scene } {
+    let (row, line) = (Row.new(), own_line_of("$site"))
+    let kind = own_number_of(["banner", "cloak", "sail"], o.kind, "The kind of a cloth", line)
+    row.count("kind", kind - 1.0); row.number("width", width); row.number("height", height); row.number("hem", o.hem)
+    if o.held.len() != 0u64 { row.count("pins", own_bits_of(["top", "left", "right", "bottom"], o.held, "A side of a cloth", line)) }
+    row.number("density", o.density); row.number("friction", o.friction); row.number("breakLoad", o.tears_at); row.number("transfer", o.pulls)
+    row.numbers("wind", o.wind); row.numbers("tint", o.color); row.numbers("trim", o.trim)
+    if o.on.len() != 0u64 { row.put("supports", own_texts(o.on)) }
+    Data { row }
+}
+
+/// The thing holds a cloth, such as a pole its flag.
+pub fn hangs(f: Data) -> Part { own_plugin_part("cloth.Fabric", f.row) }
+
+/// The thing is moved by the pull of a cloth.
+pub fn feels_cloth() -> Part { own_plugin_part("cloth.ReactionBody", fields().flag("accept", true).row) }
+
+pub struct SheetMore { on: str = "", turn: f64 = UNSET }
+
+/// A cloth at a place, or with `on` at a thing.
+pub fn sheet(id: str, at: [f64; 3], f: Data, o: SheetMore = SheetMore {}, @caller site: std.Site) needs { Scene } {
+    let (row, line) = (Row.new(), own_line_of("$site"))
+    row.text("id", id); row.numbers("position", at); row.turned("rotation", o.turn); row.text("follow", o.on); row.data("fabric", f)
+    Scene.open { (mut b: Book) -> () => b.gather_item(own_CLOTH, "panels", row.value(), line) }
+}
+
+pub struct ClothBlockMore { on: str = "" }
+
+/// Cloth lies on this and does not go through it: a rod between two points, or a ball where both are the same. With `on` the
+/// points are from the middle of a thing.
+pub fn cloth_block(id: str, from: [f64; 3], to: [f64; 3], radius: f64, o: ClothBlockMore = ClothBlockMore {}, @caller site: std.Site) needs { Scene } {
+    let (row, line) = (Row.new(), own_line_of("$site"))
+    row.text("kind", "capsule"); row.text("id", id); row.text("follow", o.on); row.numbers("a", from); row.numbers("b", to); row.number("radius", radius)
+    Scene.open { (mut b: Book) -> () => b.gather_item(own_CLOTH, "colliders", row.value(), line) }
+}
+"##

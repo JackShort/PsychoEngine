@@ -1,0 +1,111 @@
+/// What a game cannot play is refused when it is opened, and the message says where it is.
+namespace world
+
+/// What is said about the sequence `bad`: the intro with `from` replaced by `to`.
+fn faults_with(from: str, to: str) -> str {
+    let changed = STAGE_INTRO.replace(from, to)
+    let Reading { issues, .. } = read_project_playable(stage_texts(",\"bad\":${changed}"))
+    let out = ""
+    for issue in issues.view_of() { out = "${out}${issue.path}: ${issue.message}\n" }
+    out
+}
+
+fn refuses(from: str, to: str, says: str) needs { std.test.Asserts } {
+    let found = faults_with(from, to)
+    let right = found.starts_with("game.play.sequences.bad") && found.contains(says)
+    if !right { same_text(to, found, says) }
+    assert right
+}
+
+const WIDE: str = "\"camera\":\"high\","
+const TOP: str = "\"version\":1,"
+/// The tracks of the actor in the first shot.
+const MOVER: str = "\"mover\":{\"tracks\":{\"translation\""
+const FOG: str = "\"tracks\":{\"fog\""
+
+test "the intro of the tests is right" { assert faults_with(TOP, TOP) == "" }
+
+test "the check names what is wrong with a sequence, its bindings and its events" {
+    refuses(TOP, "\"version\":1,\"startTick\":3,", "startTick")
+    refuses(TOP, "\"version\":1,\"colour\":3,", "colour")
+    refuses(TOP, "\"version\":2,", "version 1")
+    refuses(TOP, "\"version\":1,\"bindings\":{\"face\":{\"entity\":\"mover\",\"socket\":\"eyes\"}},", "root, center or top")
+    refuses(TOP, "\"version\":1,\"bindings\":{\"face\":{\"entity\":\"mover\",\"rig\":{}}},", "exactly one of node, role and socket")
+    refuses(TOP, "\"version\":1,\"bindings\":{\"face\":{\"entity\":\"mover\",\"rig\":{\"role\":\"head\"},\"socket\":\"top\"}},", "either rig or socket")
+    refuses(TOP, "\"version\":1,\"bindings\":{\"face\":{\"entity\":\"mover\",\"size\":[1,0,1]}},", "0.001 to 2000 m")
+    refuses(TOP, "\"version\":1,\"bindings\":{\"face\":{\"entity\":\"mover\",\"part\":\"head\"}},", "full")
+    refuses(TOP, "\"version\":1,\"bindings\":{\"face\":{\"entity\":\"mover\",\"offset\":[0,2000,0]}},", "1000 m")
+    refuses(TOP, "\"version\":1,\"subtitles\":[{\"range\":[0,9],\"text\":\"a\"},{\"range\":[8,12],\"text\":\"b\"}],", "before the one in front of it has ended")
+    refuses(TOP, "\"version\":1,\"subtitles\":[{\"range\":[9,9],\"text\":\"a\"}],", "subtitle at frame 9")
+    refuses(TOP, "\"version\":1,\"subtitles\":[{\"range\":[0,99999],\"text\":\"a\"}],", "ends with the sequence")
+    refuses(TOP, "\"version\":1,\"subtitles\":[{\"range\":[0,9],\"text\":{}}],", "one for each language")
+    refuses(TOP, "\"version\":1,\"subtitles\":[{\"range\":[0,9],\"text\":\"a\",\"speaker\":\"b\"}],", "speaker")
+    refuses("{\"frame\":45,\"name\":\"boom\"", "{\"frame\":60,\"name\":\"boom\"", "outside sequence")
+    refuses("{\"frame\":45,\"name\":\"boom\"", "{\"frame\":45,\"name\":\"none\"", "none")
+    refuses("{\"frame\":60,\"label\"", "{\"frame\":61,\"label\"", "marker")
+    refuses("{\"frame\":3,\"cue\":\"hum\"}", "{\"frame\":3,\"cue\":\"\"}", "cue")
+    refuses("{\"frame\":3,\"cue\":\"hum\"}", "{\"frame\":3,\"cue\":\"hum\",\"caption\":\"Hm\"}", "caption")
+}
+
+test "the check names what is wrong with the camera of a shot" {
+    let wide = |more: str, says: str| { refuses(WIDE, "${WIDE}${more},", says) }
+    wide("\"framing\":{\"subjects\":[\"mover\",\"mover\"]}", "two distinct subjects")
+    wide("\"framing\":{\"subjects\":[\"mover\",\"nobody\"]}", "nobody")
+    wide("\"framing\":{\"subjects\":[\"mover\",\"lamp\"]}", "how large mover is")
+    wide("\"framing\":{\"subjects\":[\"mover\",\"lamp\"],\"locks\":[\"zoom\"]}", "zoom")
+    wide("\"framing\":{\"subjects\":[\"mover\",\"lamp\"],\"zoom\":1}", "zoom")
+    wide("\"stabilization\":{\"version\":1,\"mode\":\"gimbal\"}", "gimbal")
+    wide("\"stabilization\":{\"version\":1,\"mode\":\"worldUp\",\"up\":[0,20,1]}", "parallel")
+    wide("\"follow\":\"nobody\"", "nobody")
+    wide("\"focusOn\":\"mover\"", "aperture")
+    wide("\"focusFrom\":\"mover\"", "focusMix")
+    wide("\"dampingFrames\":25", "24")
+    wide("\"grade\":{\"stops\":99}", "stops")
+    wide("\"speed\":2", "recorded take")
+    wide("\"follow_offset\":[0,1,0]", "follow_offset")
+    refuses(WIDE, "\"camera\":\"nowhere\",", "nowhere")
+    refuses(WIDE, "\"camera\":\"mover\",", "mover")
+    refuses("\"dissolve\":4", "\"dissolve\":3", "frame")
+    refuses(FOG, "\"tracks\":{\"grade.gamma\":0,\"fog\"", "gamma")
+    refuses(FOG, "\"tracks\":{\"gain.music\":3.5,\"fog\"", "gain.music")
+    refuses(FOG, "\"tracks\":{\"gain.voices\":1,\"fog\"", "gain.voices")
+    refuses(FOG, "\"tracks\":{\"lookAt\":[0,1,0],\"fog\"", "lookAt")
+    refuses("\"eye\":{\"keys\":[{\"frame\":26,\"value\":[2,2,2]},{\"frame\":60,\"value\":[4,2,2]}]}", "\"eye\":[0,1,0]", "frame 28")
+    refuses("{\"frame\":60,\"value\":[4,2,2]}", "{\"frame\":61,\"value\":[4,2,2]}", "61")
+}
+
+test "the check names what is wrong with the lights, actors and parameters of a shot" {
+    let light = |row: str, says: str| { refuses(WIDE, "${WIDE}\"lights\":{\"k\":${row}},", says) }
+    light("{\"tracks\":{\"position\":[0,1,0]}}", "lumens")
+    light("{\"tracks\":{\"position\":[0,1,0],\"lumens\":-1}}", "lumens")
+    light("{\"tracks\":{\"position\":[0,1,0],\"lumens\":1,\"size\":3}}", "size")
+    light("{\"tracks\":{\"position\":[0,1,0],\"lumens\":1,\"inner\":3}}", "lookAt")
+    light("{\"lookAt\":\"mover\",\"tracks\":{\"position\":[0,1,0],\"lumens\":1,\"inner\":30}}", "0.1 degrees")
+    light("{\"cameraRelative\":true,\"follow\":\"mover\",\"tracks\":{\"lumens\":1}}", "both place it")
+    light("{\"follow\":\"nobody\",\"tracks\":{\"lumens\":1}}", "nobody")
+    light("{\"source\":\"mover\",\"tracks\":{\"dimmer\":0.5}}", "with a Light")
+    let mover = |more: str, says: str| { refuses(MOVER, "\"mover\":{${more},\"tracks\":{\"translation\"", says) }
+    mover("\"pose\":{\"look\":[]}", "empty pose track")
+    mover("\"pose\":{\"joints\":[{\"node\":\"head\",\"scale\":[1,2,1]}]}", "no model with bones")
+    mover("\"pose\":{\"joints\":[{\"node\":\"head\",\"scale\":{\"keys\":[{\"frame\":99,\"value\":[1,2,1]}]}}]}", "99")
+    refuses(MOVER, "\"ghost\":{\"tracks\":{\"opacity\":1}},${MOVER}", "ghost has no pose")
+    refuses(MOVER, "\"camera\":{\"tracks\":{\"opacity\":1}},${MOVER}", "camera has no pose")
+    refuses("\"emission\":2", "\"emission\":2,\"visible\":1", "visible")
+    refuses("\"heat\":0.75", "\"heat\":0.75,\"none\":2", "none")
+    refuses("\"heat\":0.75", "\"heat\":2", "heat")
+}
+
+test "a binding must name a bone that the model has" {
+    let game = |role: str| -> Vec<Issue> {
+        let texts = walk_texts(r#"[{"id":"a","range":[0,20],"follow":"hand","lookAt":"mover","tracks":{"eye":[0,0,3]}}]"#, ",\"hand\":{\"entity\":\"arm\",\"rig\":{\"node\":\"${role}\"}}")
+        let .Some(scene) = texts.scenes.get_cloned("main") else { return [] }
+        let _ = texts.scenes.insert("main", scene.replace("\"entities\":[", "\"entities\":[{\"id\":\"arm\",\"name\":\"Arm\",\"components\":{\"Driver\":{},\"Visual\":{\"kind\":\"model\",\"asset\":\"arm\"}}},"))
+        let _ = texts.assets.insert("arm", test_arm_asset_json("elbow", 1.0f32))
+        let Reading { issues, .. } = read_project_playable(texts)
+        issues.clone()
+    }
+    let known = game("elbow")
+    for issue in known.view_of() { same_text("the elbow", "${issue.path}: ${issue.message}", "") }
+    let unknown = game("knee")
+    assert unknown.len() == 1u64 && unknown[0].path == "game.play.sequences.walk" && unknown[0].message.contains("knee")
+}

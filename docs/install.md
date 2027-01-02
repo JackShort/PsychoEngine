@@ -41,7 +41,7 @@ pe doctor
 pe version
 pe skill
 pe guide psychoengine
-pe describe scene.patch
+pe guide "scene recipe"
 pe mcp
 ```
 

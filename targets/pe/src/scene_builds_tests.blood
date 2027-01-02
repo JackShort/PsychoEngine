@@ -1,0 +1,213 @@
+/// A project in a folder whose scene follows from its recipe: what becomes of files that somebody deletes or writes.
+namespace pe
+
+priv const LAMP: str = "pub fn scene() needs { Scene } {\n    camera([0.0, 3.0, 9.0], [0.0, 1.0, 0.0], fov: 40.0)\n    environment(weather(fog: 0.5))\n    place(\"lamp\", light(\"#ffd493\", 300.0, 6.0), [1.0, 2.0, 0.0])\n    place(\"stone\", solid(box([1.0, 1.0, 1.0])), [3.0, 0.5, 0.0])\n}\n"
+priv const SCENE: str = "scenes/main.scene.json"
+priv const LIST: str = "recipes/main.edits.json"
+priv const BUILT: str = "recipes/main.built.json"
+priv const RECIPE: str = "recipes/main.scene.venom"
+
+priv fn put_file(root: str, path: str, text: str) needs { std.sys.Fs } {
+    let whole = "$root/$path"
+    std.sys.Fs.make_dir_all(whole[..whole.rfind("/") ?? 0u64]) catch { _ => assert false }
+    std.sys.Fs.write(whole, std.bytes.of_str(text)) catch { _ => assert false }
+}
+
+priv fn file_of(root: str, path: str) -> str needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text("$root/$path")
+    text ?? "none"
+}
+
+/// A JSON file on one line.
+priv fn flat(root: str, path: str) -> str needs { std.sys.Fs } {
+    match try std.json.Value.parse(file_of(root, path)) { .Ok(v) => std.json.encode<std.json.Value>(v), .Err(_) => "no JSON" }
+}
+
+priv fn take_away(root: str, paths: [str]) needs { std.sys.Fs } {
+    for path in paths { if std.sys.Fs.exists("$root/$path") catch { _ => false } { std.sys.Fs.remove("$root/$path") catch { _ => assert false } } }
+}
+
+/// What the host says when it has looked at the folder: nothing, or what is wrong.
+priv fn look(root: str) -> str needs {
+    std.os.Libc, std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+    std.sys.Random, pe.ffi.sqlite.SqliteRaw,
+} {
+    match bring_scene_up(root, "local") { .Ok(.None) => "", .Ok(.Some(f)) => "stays: ${f.code}: ${f.message}", .Err(f) => "${f.code}: ${f.message}" }
+}
+
+/// An edit by hand, as a command line makes it: opens the project, changes it, saves it and is gone.
+priv fn edit(root: str, ops: str) -> str needs {
+    std.os.Libc, engine.Errands, std.sys.Fs, std.sys.Clock, std.sys.Random, pe.ffi.sqlite.SqliteRaw,
+} {
+    let svc = engine.EngineService.local(root, engine.Project.blank("woods", "Woods"))
+    svc.jobs.seed = match new_random_hex() { .Ok(s) => s, .Err(f) => return f.message }
+    let db = match open_project_database(root, mut svc) { .Ok(d) => move d, .Err(f) => return f.message }
+    tell_time(mut svc)
+    let told = match svc.call("session.open", "{\"branch\":\"main\"}") { .Ok(t) => t, .Err(f) => f.message.clone() }
+    let args = "{\"session\":\"${text_of_answer(told, "session")}\",\"byHand\":true,\"base\":\"${text_of_answer(told, "revision")}\",\"requestKey\":\"edit-${svc.jobs.seed}\",\"ops\":$ops}"
+    let out = match svc.run("scene.patch", args) { .Ok(_) => "", .Err(f) => "${f.code}: ${f.message}" }
+    let kept: Option<engine.SqliteProjectStore> = .Some(move db)
+    if save_changes(kept, mut svc) is .Some(f) { out = f.message }
+    if svc.flush_workspace_on_commit() is .Err(f) { out = f.message }
+    if save_changes(kept, mut svc) is .Some(f) { out = f.message }
+    if kept is .Some(d) { close_project_database(d, mut svc) }
+    out
+}
+
+test "a scene file that somebody deletes comes back the same from the recipe and the list" {
+    provide { std.os.Libc, std.sys.Random.Live, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()) } {
+        let root = test_folder.fresh("scene-builds")
+        put_file(root, "game.json", engine.Project.blank("woods", "Woods").record("game.json") ?? "")
+        put_file(root, RECIPE, LAMP)
+        assert engine.scene_waits_in(root)
+        // A fresh copy of a project that has only its sources.
+        same("the first build", look(root), "")
+        has(flat(root, SCENE), ["\"lamp\"", "\"stone\"", "40"])
+        has(flat(root, "game.json"), ["\"fog\""])
+        assert !engine.scene_waits_in(root)
+
+        same("the edit", edit(root, "[{\"op\":\"set\",\"entity\":\"lamp\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[5,2,0]},{\"op\":\"remove\",\"entity\":\"stone\"},{\"op\":\"create\",\"id\":\"mine\",\"at\":[9,0,0],\"components\":{\"Driver\":{}}}]"), "")
+        let (scene, list, built) = (file_of(root, SCENE), file_of(root, LIST), file_of(root, BUILT))
+        has(list, ["\"lamp\"", "\"removed\"", "\"mine\""])
+        assert !engine.scene_waits_in(root)
+
+        // With the history, without what the recipe made, and without any history, as after a clone.
+        take_away(root, [SCENE])
+        assert engine.scene_waits_in(root)
+        same("the scene is gone", look(root), "")
+        same("the scene", file_of(root, SCENE), scene)
+        take_away(root, [SCENE, BUILT])
+        same("both are gone", look(root), "")
+        same("the scene", file_of(root, SCENE), scene)
+        same("what the recipe made", file_of(root, BUILT), built)
+        std.sys.Fs.remove_tree("$root/.engine") catch { _ => assert false }
+        take_away(root, [SCENE, BUILT])
+        same("all of it is gone", look(root), "")
+        same("the scene", file_of(root, SCENE), scene)
+        same("the list", file_of(root, LIST), list)
+        same("what the recipe made", file_of(root, BUILT), built)
+        same("nothing is left to do", look(root), "")
+    }
+}
+
+test "a saved recipe or list counts, and a mistake leaves the scene alone" {
+    provide { std.os.Libc, std.sys.Random.Live, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()) } {
+        let root = test_folder.fresh("scene-builds-saved")
+        put_file(root, "game.json", engine.Project.blank("woods", "Woods").record("game.json") ?? "")
+        put_file(root, RECIPE, LAMP)
+        same("the first build", look(root), "")
+        same("the edit", edit(root, "[{\"op\":\"set\",\"entity\":\"lamp\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[5,2,0]}]"), "")
+
+        // A project from before scenes were code is not opened until somebody has written some.
+        take_away(root, [RECIPE])
+        has(look(root), ["scene_without_code: ", RECIPE])
+        // Its old scene does not stand in for a program that cannot run.
+        take_away(root, [BUILT])
+        put_file(root, RECIPE, LAMP.replace("light(", "lihgt("))
+        has(look(root), ["Line 4"])
+        assert !look(root).starts_with("stays")
+        put_file(root, RECIPE, LAMP)
+        same("with its recipe again", look(root), "")
+
+        // An editor saves the recipe. The lamp stays where somebody put it and gets its new light.
+        put_file(root, RECIPE, LAMP.replace("300.0", "450.0"))
+        same("the new recipe", look(root), "")
+        has(flat(root, SCENE), ["450", "[5.0,2.0,0.0]"])
+
+        // Somebody writes the list. Its value goes into the scene, and what is no longer in it goes.
+        put_file(root, LIST, flat(root, LIST).replace("5.0", "6.0"))
+        same("the new list", look(root), "")
+        has(flat(root, SCENE), ["[6.0,2.0,0.0]"])
+        put_file(root, LIST, "{}")
+        same("an empty list", look(root), "")
+        has(flat(root, SCENE), ["[1.0,2.0,0.0]"])
+        same("needs no file", file_of(root, LIST), "none")
+
+        // A slip in the list is told. The list and the scene stay as they are until somebody corrects it.
+        let calm = file_of(root, SCENE)
+        for (slip, why) in [
+            ("{\"thngs\":{}}", "`thngs`"), ("{\"removed\":\"lamp\"}", "`removed` needs a list"), ("{\"own\":[{}]}", "needs an `id`")
+            ("{\"things\":{\"lamp\":{\"components/Light/lumens\":9}}}", "belong into `set`"), ("{\"removed\":[\"lmp\"]}", "no thing `lmp`")
+        ] {
+            put_file(root, LIST, slip)
+            has(look(root), ["edits.json: ", why.clone()])
+            same("the list with a slip", file_of(root, LIST), slip)
+            same("the scene of then", file_of(root, SCENE), calm)
+        }
+        take_away(root, [LIST])
+        same("without the slip", look(root), "")
+
+        // Somebody writes the scene file itself. That is an edit like any other.
+        put_file(root, SCENE, flat(root, SCENE).replace("[1.0,2.0,0.0]", "[7.0,2.0,0.0]"))
+        same("the changed scene", edit(root, "[{\"op\":\"create\",\"id\":\"mine\",\"components\":{\"Driver\":{}}}]"), "")
+        has(flat(root, LIST), ["[7.0,2.0,0.0]", "\"mine\""])
+
+        let scene = file_of(root, SCENE)
+        put_file(root, RECIPE, LAMP.replace("light(", "lihgt("))
+        has(look(root), ["stays: ", "Line 4"])
+        same("the scene from before", file_of(root, SCENE), scene)
+        take_away(root, [SCENE])
+        let wrong = look(root)
+        has(wrong, ["Line 4"])
+        assert !wrong.starts_with("stays")
+        same("no half scene", file_of(root, SCENE), "none")
+        put_file(root, RECIPE, LAMP.replace("300.0", "450.0"))
+        same("the mistake is gone", look(root), "")
+        same("and the scene is back", file_of(root, SCENE), scene)
+    }
+}
+
+test "sculpted ground is made with the scene, comes back with it, and goes with its line" {
+    provide { std.os.Libc, std.sys.Random.Live, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()) } {
+        let root = test_folder.fresh("scene-builds-ground")
+        let isle = "    sculpted(\"isle\", [-16.0, -16.0], [16.0, 16.0], [landform(\"fbm\", 4.0, 12.0)])\n}\n"
+        put_file(root, "game.json", engine.Project.blank("woods", "Woods").record("game.json") ?? "")
+        put_file(root, RECIPE, LAMP.replace("\n}\n", "\n$isle"))
+        same("the first build", look(root), "")
+        let scene = file_of(root, SCENE)
+        has(flat(root, SCENE), ["made.terrain.isle", "\"lamp\""])
+        has(flat(root, "documents/terrain.mesh.isle.json"), ["\"plan\":"])
+        same("no hand has done that", file_of(root, LIST), "none")
+        same("nothing is left to do", look(root), "")
+        take_away(root, [SCENE])
+        same("the scene is gone", look(root), "")
+        same("the scene", file_of(root, SCENE), scene)
+
+        put_file(root, RECIPE, LAMP)
+        same("without the ground", look(root), "")
+        assert !flat(root, SCENE).contains("made.terrain.isle")
+        same("its mesh", file_of(root, "documents/terrain.mesh.isle.json"), "none")
+        same("its plan", file_of(root, "documents/terrain.plan.isle.json"), "none")
+    }
+}
+
+test "copies and a road lie on the ground that the same code makes" {
+    provide { std.os.Libc, std.sys.Random.Live, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()) } {
+        let root = test_folder.fresh("scene-builds-on-ground")
+        put_file(root, "game.json", engine.Project.blank("woods", "Woods").record("game.json") ?? "")
+        put_file(root, RECIPE, LAMP.replace("\n}\n", r#"
+    sculpted("mesa", [-16.0, -16.0], [16.0, 16.0], [landform("plateau", 6.0, 200.0)])
+    scattered("pebble", shape(box([0.2, 0.2, 0.2])), 4u64, [-8.0, -8.0, 8.0, 8.0], lift: 0.1)
+    let road = swept(spline([[-6.0, 0.1, 0.0], [6.0, 0.1, 0.0]], on_ground: true), [[-1.0, 0.0], [1.0, 0.0]], segments: 8.0)
+    place("road", shape(road), [0.0, 0.0, 0.0])
+}
+"#))
+        same("the first build", look(root), "")
+        let scene = file_of(root, SCENE)
+        let .Ok(all) = try std.json.Value.parse(scene) else { assert false; return }
+        let .Some(.List { items }) = all.get_view("entities") else { assert false; return }
+        let seen = 0u64
+        for i in 0u64..items.len() {
+            let id = value_told(items[i], ["id"])
+            if !id.contains("pebble--") && id != "\"road\"" { continue }
+            let .Ok(at) = try std.json.decode<Vec<f64>>(value_told(items[i], SPOT)) else { assert false; return }
+            std.test.assert_eq("$id stands on the mesa: $at", at[1u64] > 0.5, true)
+            seen += 1u64
+        }
+        assert seen == 5u64
+        same("nothing is left to do", look(root), "")
+        take_away(root, [SCENE])
+        same("the scene is gone", look(root), "")
+        same("the scene", file_of(root, SCENE), scene)
+    }
+}

@@ -193,7 +193,7 @@ def main():
         target = dict(at=[1, 0, 2], turn=30, **{"as": "locker1"})
         plan = inspect(what="place", place=target)
         assert len(plan["joints"]) == 1 and len(plan["bodies"]) == 2
-        assert any(op.get("field") == "play" for op in plan["ops"])
+        assert plan["code"] == ['place("locker1", built("locker"), [1.0, 0.0, 2.0], turn: 30.0)'], plan["code"]
         placed = build("place", place=target, views=[])
         assert placed["placed"]["joints"] == 1, placed
         records = json.loads((folder / "scenes/main.scene.json").read_text())

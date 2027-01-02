@@ -1,0 +1,341 @@
+/// The text of `packages/scene-recipe/src/ground.blood`.
+/// `scripts/recipe_texts.py` writes this file. Change the file it names, then run it.
+namespace pe
+
+const SCENE_RECIPE_GROUND: str = r##"/// Sculpted ground: mountains, islands, cliffs, caves, roads and rivers. The code says what shapes it in which order,
+/// and the engine makes the meshes, their materials and what things stand on from that. It does this once for each
+/// change of the plan, which takes a few seconds.
+///
+/// ```
+/// sculpted("island", [-128.0, -128.0], [128.0, 128.0], [
+///     landform("island", 46.0, 150.0, lift: 2.0)
+///     erosion(48.0)
+///     pad("harbor", [-44.0, 46.0], 14.0, material: "gravel"), pad("tower", [0.0, -28.0], 13.0)
+///     roadway("way-up", "harbor", "tower", 5.0, steepest: 0.09, switchbacks: true, material: "gravel")
+///     cave("den", [[24.0, 10.0, 12.0], [66.0, 10.0, 24.0]], 4.2)
+///     layered([layer("meadow", slope_to: 30.0), layer("rock", slope_from: 35.0)])
+/// ], low: -24.0, high: 120.0, materials: [ground_material("meadow", "#4f7c3c"), ground_material("rock", "#645f59", walkable: false)])
+/// ```
+///
+/// Without a `terrain(…)` of its own such a game has no other ground below.
+namespace scene_recipe
+
+priv const own_GROUND: str = "pluginConfigs.terrain"
+
+pub struct SculptedMore {
+    seed: f64 = UNSET
+    /// The lowest and the highest place that it may have.
+    low: f64 = UNSET
+    high: f64 = UNSET
+    /// How many metres one piece is wide. Each piece is drawn or left out as a whole.
+    piece: f64 = UNSET
+    /// `draft` while you try things, `author`, or `final`.
+    detail: str = ""
+    materials: Vec<Data> = []
+    /// Named places that shapes and layers can be limited to.
+    areas: Vec<Data> = []
+    /// Nothing can stand on it.
+    no_body: bool = false
+    tags: Vec<str> = []
+}
+
+/// Ground between two corners `[x, z]`, shaped by `steps` one after the other.
+pub fn sculpted(id: str, from: [f64; 2], to: [f64; 2], steps: Vec<Data>, o: SculptedMore = SculptedMore {}, @caller site: std.Site) needs { Scene } {
+    let line = own_line_of("$site")
+    if !own_label(id, "Sculpted ground", line) { return }
+    if !(to[0u64] > from[0u64] && to[1u64] > from[1u64]) {
+        own_refuse("bad_range", "`$id` goes from [${from[0u64]}, ${from[1u64]}] to [${to[0u64]}, ${to[1u64]}]. The second corner has to be the larger one.", "", line)
+        return
+    }
+    let (row, bounds) = (Row.new(), Row.new())
+    bounds.numbers("min", from); bounds.numbers("max", to); bounds.number("minY", o.low); bounds.number("maxY", o.high)
+    row.text("id", id); row.count("seed", o.seed); row.put("bounds", bounds.value()); row.number("partitionSize", o.piece); row.text("resolution", o.detail)
+    row.list("materials", o.materials); row.list("regions", o.areas); row.list("modifiers", steps)
+    if o.tags.len() != 0u64 { row.put("tags", own_texts(o.tags)) }
+    if o.no_body { row.flag("collision", false) }
+    Scene.open { (mut b: Book) -> () =>
+        b.put_file("documents/terrain.plan.$id.json", row.value(), line)
+        b.grounds.push((id.clone(), line))
+    }
+}
+
+/// The game notes which ground it has, in order, and the simple ground is gone unless the code sets one.
+fn Book.close_ground(mut b: Book) {
+    if b.grounds.is_empty() { return }
+    let ids: Vec<str> = []
+    for g in b.grounds { if !ids.contains(g.0) { ids.push(g.0.clone()) } }
+    for i in 1u64..ids.len() { for k in 0u64..i { if ids[i] < ids[k] { let t = ids[i].clone(); ids[i] = ids[k].clone(); ids[k] = t } } }
+    let (row, line) = (Row.new(), b.grounds[0].1)
+    row.flag("enabled", true); row.put("terrains", own_texts(ids))
+    b.set(own_GROUND, row.value(), line)
+    for s in b.settings { if s.field == "terrain" || s.field.starts_with("terrain.") { return } }
+    let bare = Row.new()
+    bare.text("form", "void"); bare.text("water", "dry")
+    b.set("terrain", bare.value(), line)
+}
+
+// What it is made of.
+
+@derive(Copy)
+pub struct GroundMaterialMore {
+    roughness: f64 = UNSET
+    metallic: f64 = UNSET
+    /// How many metres one copy of its pattern is wide.
+    meters: f64 = UNSET
+    contrast: f64 = UNSET
+    /// Whether characters find a way over it.
+    walkable: bool = true
+}
+
+/// A material of the ground by its name for the layers, with its colour.
+pub fn ground_material(name: str, color: str, o: GroundMaterialMore = GroundMaterialMore {}) -> Data {
+    let row = Row.new()
+    row.text("id", name); row.text("color", color); row.number("roughness", o.roughness); row.number("metallic", o.metallic)
+    row.number("triplanarMeters", o.meters); row.number("heightContrast", o.contrast); row.flag("walkable", o.walkable)
+    Data { row }
+}
+
+/// The same with the pattern of an imported surface: `ground_material("rock", "#645f59").surface("cliff-rock")`.
+pub fn Data.surface(d: Data, asset: str) -> Data { d.text("surface", asset) }
+
+pub struct AreaMore {
+    /// Over how many metres it fades out.
+    fade: f64 = UNSET
+    height: f64 = UNSET
+    tags: Vec<str> = []
+}
+
+/// A named round place.
+pub fn area(name: str, center: [f64; 2], radius: f64, o: AreaMore = AreaMore {}) -> Data { own_area_of(name, own_circle(center, radius), o) }
+
+/// A named place with corners.
+pub fn area_shape(name: str, corners: Vec<[f64; 2]>, o: AreaMore = AreaMore {}) -> Data { own_area_of(name, own_corners_of(corners), o) }
+
+priv fn own_area_of(name: str, shape: Row, o: AreaMore) -> Data {
+    let row = Row.new()
+    row.text("id", name); row.put("shape", shape.value()); row.number("falloff", o.fade); row.number("elevationHint", o.height)
+    if o.tags.len() != 0u64 { row.put("tags", own_texts(o.tags)) }
+    Data { row }
+}
+
+priv fn own_circle(center: [f64; 2], radius: f64) -> Row {
+    let row = Row.new()
+    row.text("type", "circle"); row.numbers("center", center); row.number("radius", radius)
+    row
+}
+
+priv fn own_corners_of(corners: [[f64; 2]]) -> Row {
+    let row = Row.new()
+    row.text("type", "polygon"); row.put("points", own_list_of([own_plain_value(p) for p in corners]))
+    row
+}
+
+// What shapes it, in the order of the list.
+
+/// Any shaping by its kind and fields: `overhang`, `noise3d`, `boolean`, `remesh`, and the rest of docs/terrain.md.
+pub fn sculpt(kind: str, d: Data) -> Data {
+    let row = Row.new()
+    row.text("kind", kind)
+    for i in 0u64..d.row.keys.len() { row.put(d.row.keys[i], d.row.values[i]) }
+    Data { row }
+}
+
+pub struct LandformMore {
+    /// How it joins what is there: `add`, `replace`, `max`, `min` or `multiply`.
+    blend: str = ""
+    /// Smaller copies on top, how much finer and how much lower each one is.
+    octaves: f64 = UNSET
+    finer: f64 = UNSET
+    lower: f64 = UNSET
+    /// Metres up or down for the whole.
+    lift: f64 = UNSET
+    seed: f64 = UNSET
+    /// For `terrace`.
+    steps: f64 = UNSET
+    /// Only in this [[area]].
+    only_in: str = ""
+}
+
+/// `flat`, `fbm`, `ridged`, `billow`, `valley`, `island`, `plateau`, `crater` or `terrace`, so many metres high and wide.
+pub fn landform(shape: str, height: f64, width: f64, o: LandformMore = LandformMore {}) -> Data {
+    let row = Row.new()
+    row.text("kind", "landform"); row.text("primitive", shape); row.text("blend", o.blend); row.number("amplitude", height); row.number("wavelength", width)
+    row.count("octaves", o.octaves); row.number("lacunarity", o.finer); row.number("gain", o.lower); row.number("offsetY", o.lift)
+    row.count("seedOffset", o.seed); row.count("terraceSteps", o.steps); row.text("region", o.only_in)
+    Data { row }
+}
+
+pub struct ErosionMore {
+    /// Fields of the water and of the stones that slide, as in docs/terrain.md.
+    water: Data = own_NO_DATA
+    slides: Data = own_NO_DATA
+    /// Only in this [[area]].
+    only_in: str = ""
+}
+
+/// Rain and falling stones wear the ground down, step after step.
+pub fn erosion(steps: f64, o: ErosionMore = ErosionMore {}) -> Data {
+    let row = Row.new()
+    row.text("kind", "erosion"); row.count("iterations", steps); row.data("hydraulic", o.water); row.data("thermal", o.slides); row.text("region", o.only_in)
+    Data { row }
+}
+
+pub struct PadMore {
+    /// Its height. Without one as much earth is taken away as is put there.
+    height: f64 = UNSET
+    /// How steep its sides are, in degrees, or how wide.
+    slope: f64 = UNSET
+    skirt: f64 = UNSET
+    material: str = ""
+}
+
+/// A level place to build on, which roads can lead to by its name.
+pub fn pad(name: str, center: [f64; 2], radius: f64, o: PadMore = PadMore {}) -> Data {
+    let row = own_pad_row(name, o)
+    row.put("shape", own_circle(center, radius).value())
+    Data { row }
+}
+
+/// The same with the form of a [[area]].
+pub fn pad_in(name: str, place: str, o: PadMore = PadMore {}) -> Data {
+    let row = own_pad_row(name, o)
+    row.text("region", place)
+    Data { row }
+}
+
+priv fn own_pad_row(name: str, o: PadMore) -> Row {
+    let row = Row.new()
+    row.text("kind", "pad"); row.text("id", name); row.number("elevation", o.height); row.number("skirtSlopeDeg", o.slope); row.number("skirtWidth", o.skirt)
+    row.text("material", o.material)
+    row
+}
+
+pub struct RoadwayMore {
+    /// Places `[x, z]` on the way.
+    over: Vec<[f64; 2]> = []
+    /// How much it may rise for each metre, such as 0.09.
+    steepest: f64 = UNSET
+    /// Bends to and fro where the way is too steep.
+    switchbacks: bool = false
+    bank: f64 = UNSET
+    material: str = ""
+    /// Metres at its sides that plants keep free.
+    clear: f64 = UNSET
+}
+
+/// A road from one pad or area to another one.
+pub fn roadway(name: str, from: str, to: str, width: f64, o: RoadwayMore = RoadwayMore {}) -> Data {
+    let row = Row.new()
+    row.text("kind", "road"); row.text("id", name); row.text("from", from); row.text("to", to); row.number("width", width)
+    if o.over.len() != 0u64 { row.put("waypoints", own_list_of([own_plain_value(p) for p in o.over])) }
+    row.number("maxGrade", o.steepest)
+    if o.switchbacks { row.flag("autoSwitchback", true) }
+    row.number("bankSlopeDeg", o.bank); row.text("material", o.material); row.number("clearanceMargin", o.clear)
+    Data { row }
+}
+
+pub struct RiverbedMore {
+    bank: f64 = UNSET
+    bed: str = ""
+    banks: str = ""
+    /// It may go up again on its way.
+    uneven: bool = false
+}
+
+/// The bed of a river along places `[x, z]`, which always goes down. Water is a word of its own.
+pub fn riverbed(name: str, way: Vec<[f64; 2]>, width: f64, depth: f64, o: RiverbedMore = RiverbedMore {}) -> Data {
+    let (row, source) = (Row.new(), Row.new())
+    source.text("mode", "spline"); source.put("points", own_list_of([own_plain_value(p) for p in way]))
+    row.text("kind", "river"); row.text("id", name); row.put("source", source.value()); row.number("width", width); row.number("depth", depth)
+    row.number("bankSlopeDeg", o.bank); row.flag("monotonic", !o.uneven); row.text("bedMaterial", o.bed); row.text("bankMaterial", o.banks)
+    Data { row }
+}
+
+pub struct LakebedMore { shore: f64 = UNSET, bed: str = "" }
+
+/// A hollow for a lake, `depth` metres below the height of its water.
+pub fn lakebed(name: str, center: [f64; 2], radius: f64, water: f64, depth: f64, o: LakebedMore = LakebedMore {}) -> Data {
+    let row = Row.new()
+    row.text("kind", "lake"); row.text("id", name); row.put("shape", own_circle(center, radius).value()); row.number("waterY", water); row.number("depth", depth)
+    row.number("shoreSlopeDeg", o.shore); row.text("bedMaterial", o.bed)
+    Data { row }
+}
+
+pub struct CaveMore {
+    /// Another radius at each of the places.
+    radii: Vec<f64> = []
+    /// How flat its floor is, from 0 to 1.
+    flat: f64 = UNSET
+    rough: f64 = UNSET
+    wall: str = ""
+    floor: str = ""
+}
+
+/// A tunnel through places `[x, y, z]`.
+pub fn cave(name: str, way: Vec<[f64; 3]>, radius: f64, o: CaveMore = CaveMore {}) -> Data {
+    let row = Row.new()
+    row.text("kind", "cave"); row.text("id", name); row.put("points", own_list_of([own_plain_value(p) for p in way])); row.number("radius", radius)
+    row.numbers("radii", o.radii); row.number("floorFlatness", o.flat); row.number("roughnessAmplitude", o.rough)
+    row.text("wallMaterial", o.wall); row.text("floorMaterial", o.floor)
+    Data { row }
+}
+
+pub struct ArchMore { rough: f64 = UNSET, material: str = "" }
+
+/// A bridge of stone from one place to another.
+pub fn arch(name: str, from: [f64; 3], to: [f64; 3], rise: f64, width: f64, thickness: f64, o: ArchMore = ArchMore {}) -> Data {
+    let row = Row.new()
+    row.text("kind", "arch"); row.text("id", name); row.numbers("start", from); row.numbers("end", to); row.number("rise", rise)
+    row.number("width", width); row.number("thickness", thickness); row.number("roughnessAmplitude", o.rough); row.text("material", o.material)
+    Data { row }
+}
+
+pub struct LayerMore {
+    strength: f64 = 1.0
+    /// Degrees, metres, and how much the erosion has worn off, from 0 to 1.
+    slope_from: f64 = UNSET
+    slope_to: f64 = UNSET
+    height_from: f64 = UNSET
+    height_to: f64 = UNSET
+    worn: f64 = UNSET
+    wet: f64 = UNSET
+    /// Only inside of caves, and there only above.
+    in_caves: bool = false
+    ceiling: bool = false
+    /// Only in this [[area]].
+    only_in: str = ""
+}
+
+/// Where a material lies.
+pub fn layer(material: str, o: LayerMore = LayerMore {}) -> Data {
+    let row = Row.new()
+    row.text("material", material); row.number("strength", o.strength); row.number("minSlopeDeg", o.slope_from); row.number("maxSlopeDeg", o.slope_to)
+    row.number("minElevation", o.height_from); row.number("maxElevation", o.height_to); row.number("minWear", o.worn); row.number("minWetness", o.wet)
+    if o.in_caves { row.flag("caveInterior", true) }
+    if o.ceiling { row.flag("ceiling", true) }
+    row.text("region", o.only_in)
+    Data { row }
+}
+
+/// Lays the materials by slope, height and wear.
+pub fn layered(rules: Vec<Data>) -> Data {
+    let row = Row.new()
+    row.text("kind", "weights"); row.list("rules", rules)
+    Data { row }
+}
+
+/// A stroke of one material along places `[x, z]`, over the layers.
+pub fn stroke(material: str, way: Vec<[f64; 2]>, radius: f64, o: StrokeMore = StrokeMore {}) -> Data {
+    let row = Row.new()
+    row.text("kind", "paint"); row.text("material", material); row.put("points", own_list_of([own_plain_value(p) for p in way])); row.number("radius", radius)
+    row.number("core", o.core); row.number("weight", o.weight)
+    Data { row }
+}
+
+@derive(Copy)
+pub struct StrokeMore {
+    /// How much of the radius is covered entirely, and how strongly.
+    core: f64 = UNSET
+    weight: f64 = UNSET
+}
+"##

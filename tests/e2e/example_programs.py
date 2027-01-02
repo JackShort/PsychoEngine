@@ -48,9 +48,8 @@ ON_STAGE = {
 # Programs that work in a copy of an example game.
 IN_GAME = {"cinema-check": "periastron", "cinema-levels": "witchlight"}
 
-# Programs that build an example game anew in a copy of it. The cooked witch is not in the repository, so the program
-# takes her as she is instead of making an index of her motion.
-BUILDERS = {"after-hours": {}, "low-signal": {}, "periastron": {}, "witchlight": {"walker": "witch"}}
+# Example games, with a light whose change by hand has to outlast a build of their scene.
+RECIPES = {"witchlight": "lantern", "after-hours": "keylight", "low-signal": "lamp", "periastron": "rim"}
 
 # Whole scenes with a game script and libraries, which scripts/author.py puts together. Each row is one input.
 SCENES = {"fluids/study": [{"data": {"name": name}} for name in ("fountain", "fire", "mud")]}
@@ -92,7 +91,7 @@ class Stage:
         """Returns the answer of the program and whether the project changed."""
         self.runs += 1
         before = self.head()
-        answer = self.client("script.run", source=source, input=given, requestKey=f"run-{self.runs}")["result"]
+        answer = self.client("script.run", source=source, input=given, byHand=False, requestKey=f"run-{self.runs}")["result"]
         # The last run.step of a program says how far its game was meant to come.
         steps = re.findall(r'"op": ?"run\.step", ?"args": ?\{[^{}]*"ticks": ?(\d+)', source)
         if len(steps) == 1 and isinstance(answer, dict) and "tick" in answer:
@@ -136,7 +135,8 @@ def check_printed(stage):
         "pub fn step(mut s: State, mut f: pe.Frame) {\n" + controls["script"] + "\n}\n",
         "@derive(std.Json)\npub struct State { pub key: bool = false }\n" + travel,
     ]
-    keys = [{"id": "use", "label": "Use", "key": "KeyF"}, *controls["example"]["value"]["actions"]]
+    assert controls["example"].startswith("controls([action(\"crank\""), controls["example"]
+    keys = [{"id": name, "label": name, "key": key} for name, key in (("use", "KeyF"), ("crank", "Space"), ("drawer", "KeyE"))]
     for i, source in enumerate(scripts):
         ask("scene.patch", base=stage.head(), requestKey=f"script-{i}", ops=[
             {"op": "script.set", "id": "game", "source": source},
@@ -163,7 +163,7 @@ def check_left_out(found):
         assert name in found, f"{name} is gone, remove it from LEFT_OUT"
         if reason.endswith(".py"):
             assert name in (root / reason).read_text(), f"{reason} does not run {name}"
-    for name in (*DRAWING, *ON_STAGE, *IN_GAME, *BUILDERS, *SCENES):
+    for name in (*DRAWING, *ON_STAGE, *IN_GAME, *SCENES):
         assert name in found, f"{name} is gone, remove it from this test"
 
 
@@ -265,22 +265,28 @@ def run(engine, out, only):
             assert answer and not changed, answer
         tried(name, in_game)
 
-    def builder(name, given):
-        """Twice, because the second run replaces what the first one made. The routes of the game must pass after it."""
-        stage = Stage(engine, folder(name), name)
-        source, given = with_libraries(found[name]), {**program_inputs(found[name]), **given}
-        counts = []
-        for _ in range(2):
-            _, changed = stage.run(source, given)
-            assert changed or counts, "it left the project as it was"
-            counts.append(stage.client("scene.query", tag="staged", limit=1)["total"])
-        assert counts[0] == counts[1] > 90, counts
+    def routes_pass(stage):
         stage.plays()
         for route in stage.client("route.list")["routes"]:
             assert stage.client("route.play", route=route["id"], requestKey=route["id"])["verdict"] == "pass", route["id"]
 
-    for name, given in BUILDERS.items():
-        tried(name, lambda name=name, given=given: builder(name, given))
+    def recipe(name, lamp):
+        """The scene that is stored is the one of the recipe. What somebody changes stays through a build."""
+        stage = Stage(engine, folder(name), name)
+        head = stage.head()
+        told = stage.client("scene.build", base=head, requestKey="again")["details"]
+        assert not {"added", "changed", "removed", "settings"} & told.keys() and not told["edits"], told
+        stage.client("scene.patch", base=stage.head(), requestKey="move", ops=[
+            {"op": "set", "entity": lamp, "component": "Light", "field": "lumens", "value": 123.0}])
+        told = stage.client("scene.build", base=stage.head(), requestKey="after")["details"]
+        kept = stage.client("scene.recipe")["edits"]["things"]
+        assert told["edits"] == 1 and list(kept) == [lamp], (told, kept)
+        stage.client("scene.build", base=stage.head(), reset=True, requestKey="reset")
+        assert not stage.client("scene.recipe")["edits"].get("things"), "reset left a change"
+        routes_pass(stage)
+
+    for name, lamp in RECIPES.items():
+        tried(name, lambda name=name, lamp=lamp: recipe(name, lamp))
 
     for name, inputs in SCENES.items():
         for i, given in enumerate(inputs):
@@ -324,14 +330,14 @@ def run(engine, out, only):
 
     tried("district", district)
 
-    known = {*LEFT_OUT, *DRAWING, *ON_STAGE, *IN_GAME, *BUILDERS, *SCENES, "cinema-arch", "model-lod", "index-locomotion"}
+    known = {*LEFT_OUT, *DRAWING, *ON_STAGE, *IN_GAME, *SCENES, "cinema-arch", "model-lod", "index-locomotion"}
     for name in found:
         if name not in known:
             tried(name, lambda name=name: builds(name))
 
     tried("printed", lambda: check_printed(Stage(engine, folder("printed"))))
 
-    for name in sorted(only - {*found, "district", "printed"}):
+    for name in sorted(only - {*found, *RECIPES, "district", "printed"}):
         failed.append(name)
         print("FAILED", name, "no such program")
     print(f"{count} programs ran, {len(LEFT_OUT)} left out" if not only else f"{count} programs ran")

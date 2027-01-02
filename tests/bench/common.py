@@ -567,6 +567,9 @@ class EngineClient:
         if self.session and "session" not in arguments and operation != "doctor":
             arguments["session"] = self.session
         no_args = operation == "doctor" and not arguments
+        if not no_args:
+            # Benchmarks change scenes beside the code, as the hand in Studio does
+            arguments.setdefault("byHand", True)
         data = "" if no_args else json.dumps(arguments, separators=(",", ":"))
         long_args = len(data) > 16000
         if no_args:
@@ -622,6 +625,30 @@ class EngineClient:
         if job.get("state") != "succeeded":
             raise RuntimeError(f"[{self.cfg.label}] build failed: {json.dumps(job)[:1800]}")
         return job, elapsed_ms
+
+
+def ground_code(spec: Dict[str, Any]) -> str:
+    """Scene code that sculpts the ground of this plan. `terrain.build` cooks the ground that the code has."""
+
+    def data(value: Dict[str, Any]) -> str:
+        return 'fields().with(r##"' + json.dumps(value, separators=(",", ":")) + '"##)'
+
+    def numbers(values: Sequence[float]) -> str:
+        return "[" + ", ".join(repr(float(v)) for v in values) + "]"
+
+    bounds = spec["bounds"]
+    steps = "\n        ".join(
+        f'sculpt("{step["kind"]}", {data({k: v for k, v in step.items() if k != "kind"})})' for step in spec["modifiers"]
+    )
+    return f"""pub fn scene() needs {{ Scene }} {{
+    terrain(land("void", water: "dry"))
+    sculpted("{spec["id"]}", {numbers(bounds["min"])}, {numbers(bounds["max"])}, [
+        {steps}
+    ], seed: {float(spec["seed"])}, low: {float(bounds["minY"])}, high: {float(bounds["maxY"])}, piece: {float(spec["partitionSize"])},
+        detail: "{spec["resolution"]}", materials: [{", ".join(map(data, spec["materials"]))}],
+        areas: [{", ".join(map(data, spec.get("regions", [])))}])
+}}
+"""
 
 
 @dataclass

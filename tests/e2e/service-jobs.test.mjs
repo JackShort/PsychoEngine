@@ -36,7 +36,7 @@ async function serve(project){
     child,
     /** The result of a command, or its error as `{error}`. */
     async ask(op,args){
-      const answer=await(await post('/api/rpc',JSON.stringify({api:1,id:++id,actor:'local',op,args}))).json()
+      const answer=await(await post('/api/rpc',JSON.stringify({api:1,id:++id,actor:'local',op,args:{byHand:true,...args}}))).json()
       return answer.error?{error:answer.error}:answer.result
     },
     async end(){await post('/api/shutdown','');assert.equal(await ended,0)},

@@ -1,0 +1,144 @@
+/// What a command would change in a scene beside its recipe, and how the recipe says the same.
+namespace scene_edits
+
+/// One value that is another one than before.
+pub struct SceneChange {
+    /// Its path, such as `lamp/components/Light/lumens` or `environment/fog`.
+    pub what: str
+    /// A line for the recipe, or the value that the recipe has to give there.
+    pub code: str
+}
+
+/// More JSON than this is not repeated in a line of code.
+priv const LONGEST_JSON: u64 = 4000u64
+
+/// What is another in the scene, in `game.json` and in the materials. `files` are the texts of the materials
+/// afterwards, by their path.
+pub fn changes_of_scene(was: RecipeTexts, scene: str, game: str, files: Row) -> Vec<SceneChange> {
+    let out: Vec<SceneChange> = []
+    let (old, new) = (object_or_empty(was.scene), object_or_empty(scene))
+    let (before, now) = (living(old), living(new))
+    for id in now.ids {
+        let .Some(it) = now.things.lookup(id) else { continue }
+        match before.things.lookup(id) {
+            .None => out.push(SceneChange { what: "$id (new)", code: place_line(id, it) })
+            .Some(b) => if !alike(b, it) {
+                let e = edits_between(b, it)
+                for i in 0u64..e.set.keys.len() { out.push(SceneChange { what: "$id/${e.set.keys[i]}", code: "$id: ${e.set.keys[i]} = ${short_json(e.set.values[i])}" }) }
+                for k in e.unset { out.push(SceneChange { what: "$id/$k", code: "$id: without $k" }) }
+            }
+        }
+    }
+    for id in before.ids { if !now.things.contains(id) { out.push(SceneChange { what: "$id (removed)", code: "take `$id` out" }) } }
+    let rest = edits_between(placed_rest(old), placed_rest(new))
+    for i in 0u64..rest.set.keys.len() {
+        out.push(SceneChange { what: "scene/${rest.set.keys[i]}", code: "a function that places the parts, and `pool` for copies that wait: ${short_json(rest.set.values[i])}" })
+    }
+    for k in rest.unset { out.push(SceneChange { what: "scene/$k", code: "without $k" }) }
+    let e = edits_between(settings_of(object_or_empty(was.game)).value(), settings_of(object_or_empty(game)).value())
+    for i in 0u64..e.set.keys.len() { out.push(SceneChange { what: e.set.keys[i].clone(), code: setting_line(e.set.keys[i].replace("/", "."), e.set.values[i]) }) }
+    for k in e.unset { out.push(SceneChange { what: k.clone(), code: "without `${k.replace("/", ".")}`" }) }
+    for i in 0u64..files.keys.len() {
+        let text = files.values[i].as_str() ?? ""
+        if was.files.get(files.keys[i]) is .Some(.Str { value }) && value == text { continue }
+        out.push(SceneChange { what: files.keys[i].clone(), code: material_line(files.keys[i], object_or_empty(text)) })
+    }
+    for k in was.files.keys { if files.at(k) is .None { out.push(SceneChange { what: "$k (removed)", code: "take `$k` out" }) } }
+    out
+}
+
+/// The scene and `game.json` after a command with everything as it was before that the code of the scene says.
+/// Notes of the geometry tools on how they made an asset stay, and so does what the engine notes.
+pub fn without_scene_changes(was: RecipeTexts, scene: str, game: str) -> (str, str) {
+    let (old, new) = (object_or_empty(was.scene), object_or_empty(scene))
+    let kept = match new.get_view("recipes") { .Some(notes) => json_with(old, ["recipes"], .Some(notes.to_owned())), .None => old.clone() }
+    let (here, made) = (living(old), made_things(new))
+    if !made.is_empty() || !made_things(old).is_empty() {
+        let all: Vec<std.json.Value> = []
+        for id in here.ids { if here.things.lookup(id) is .Some(it) { all.push(it.clone()) } }
+        for it in made { all.push(it.clone()) }
+        kept = json_with(kept, ["entities"], .Some(json_list(all)))
+    }
+    let (g, h) = (object_or_empty(was.game), object_or_empty(game))
+    let back = with_settings(h, settings_of(g))
+    (if alike(kept, old) { was.scene.clone() } else { std.json.encode(kept) }, if alike(back, g) { was.game.clone() } else { std.json.encode(back) })
+}
+
+/// The rest of a scene without the notes of the geometry tools on how they made an asset. Those place nothing.
+priv fn placed_rest(scene: std.json.Value) -> std.json.Value {
+    let out = Row.of(rest_of(scene))
+    out.drop("recipes")
+    out.value()
+}
+
+priv fn object_or_empty(text: str) -> std.json.Value { json_object(text) ?? std.json.object().finish() }
+
+// Lines of a recipe.
+
+priv fn short_json(v: std.json.Value) -> str {
+    let text = std.json.encode(v)
+    if text.len() <= LONGEST_JSON { text } else { "… (${text.len()} bytes of JSON, which the recipe should work out itself)" }
+}
+
+/// JSON as a text that needs no backslashes.
+priv fn raw(v: std.json.Value) -> str { raw_text(short_json(v)) }
+
+priv fn raw_text(text: str) -> str {
+    if text.contains("\"#") { "r##\"$text\"##" } else { "r#\"$text\"#" }
+}
+
+/// `material("brass", …)` for a file as `materials/brass.json`.
+priv fn material_line(path: str, v: std.json.Value) -> str {
+    if path.starts_with("routes/") { return "film(…), which makes ${short_json(v)}" }
+    if path.starts_with("documents/") { return "sculpted(…), which makes ${short_json(v)}" }
+    let word = if path.starts_with("materials/") { "material" } else if path.starts_with("material-instances/") { "material_instance" } else { "material_function" }
+    let (.Ok(a), .Ok(z)) = (try path.find("/"), try path.rfind(".json")) else { return "" }
+    let id = path[a + 1u64..z]
+    if word == "material_function" {
+        let all = Row.of(v)
+        let takes: Vec<str> = []
+        if all.get("params") is .Some(.List { items }) { for i in 0u64..items.len() { takes.push("(\"${text_in(items[i], "name")}\", \"${text_in(items[i], "type")}\")") } }
+        let more = if takes.is_empty() { "" } else { ", takes: [${std.text.join(takes, ", ")}]" }
+        return "$word(\"$id\", \"${text_in(v, "returns")}\", ${raw_text(text_in(v, "body"))}$more)"
+    }
+    let own = Row.of(v)
+    own.drop("parent")
+    let first = if word == "material_instance" { "\"$id\", \"${text_in(v, "parent")}\"" } else { "\"$id\"" }
+    "$word($first, more: fields().with(${raw(own.value())}))"
+}
+
+fn setting_line(field: str, v: std.json.Value) -> str { "setting(\"$field\", ${raw(v)})" }
+
+priv fn part_line(name: str, v: std.json.Value) -> str { "component(\"$name\", ${raw(v)})" }
+
+/// A number with its decimal point, as Venom wants it.
+priv fn decimal(v: std.json.Value) -> str { std.json.encode(std.json.Value.from_f64(v.as_f64() ?? 0.0)) }
+
+priv fn decimals(v: Option<std.json.Value>, other: str) -> str {
+    let .Some(.List { items }) = v else { return other.clone() }
+    let all: Vec<str> = []
+    for i in 0u64..items.len() { all.push(decimal(items[i])) }
+    "[${std.text.join(all, ", ")}]"
+}
+
+/// `place(…)` for a thing as the scene file has it.
+fn place_line(id: str, it: std.json.Value) -> str {
+    let all = Row.of(json_at(it, ["components"]) ?? std.json.Value.Null)
+    let stands = all.get("Transform") ?? std.json.Value.Null
+    all.drop("Transform")
+    let more = ""
+    let (turn, size) = (decimals(json_at(stands, ["rotation"]), ""), decimals(json_at(stands, ["scale"]), ""))
+    if !turn.is_empty() && turn != "[0.0, 0.0, 0.0, 1.0]" { more.push(", rotation: $turn") }
+    if !size.is_empty() && size != "[1.0, 1.0, 1.0]" { more.push(", stretch: $size") }
+    if all.keys.len() > 1u64 {
+        let parts: Vec<str> = []
+        for i in 1u64..all.keys.len() { parts.push(part_line(all.keys[i], all.values[i])) }
+        more.push(", with: [${std.text.join(parts, ", ")}]")
+    }
+    if it.get_view("tags") is .Some(.List { items }) && items.len() != 0u64 { more.push(", tags: ${std.json.encode(it.get_view("tags"))}") }
+    if it.get_view("parent") is .Some(.Str { value }) { more.push(", on: \"$value\"") }
+    let name = text_in(it, "name")
+    if !name.is_empty() && name != id { more.push(", title: ${std.json.encode(name)}") }
+    let first = if all.keys.is_empty() { "driver()" } else { part_line(all.keys[0u64], all.values[0u64]) }
+    "place(\"$id\", $first, ${decimals(json_at(stands, ["translation"]), "[0.0, 0.0, 0.0]")}$more)"
+}

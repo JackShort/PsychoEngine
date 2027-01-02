@@ -217,38 +217,6 @@ pub fn Arcade.step_tick<M: GameplayModule, P: PluginSet>(
     .Ok(move finish_out)
 }
 
-priv fn Arcade.advance_sequence_staged(mut a: Arcade, tick: u32, mut events: Vec<SimEvent>) -> Result<Option<(Lens, Vec<(str, StagedPose)>)>,str> {
-    if a.runtime.frozen("scripts") {
-        a.runtime.sequences.freeze_tick(a.controls)
-        return .Ok(.None)
-    }
-    a.runtime.sequences.advance_noted(tick, a.controls, a.poses, a.animated_catalog, mut events, mut a.params)
-}
-
-priv fn Arcade.apply_cutscene_staged(mut a: Arcade, staged_list: [(str, StagedPose)]) {
-    // Clear previous tick's cutscene-staged poses first: a sequence pose does not linger once ended/skipped.
-    if a.runtime.frozen("animation") { return }
-    let prev_staged = std.mem.replace(mut a.runtime.sequences.staged_actors, Vec.new<str>())
-    for pi in 0u64..prev_staged.len() {
-        if a.runtime.frozen_actor(prev_staged[pi]) {
-            a.runtime.sequences.staged_actors.push(prev_staged[pi].clone())
-            continue
-        }
-        if a.poses.ref_of(prev_staged[pi]) is .Some(who) {
-            let _ = a.poses.edit(who, |mut look: ActorLook| -> () { look.staged = .None })
-        }
-    }
-    for si in 0u64..staged_list.len() {
-        let aid = staged_list[si].0.clone()
-        if a.runtime.frozen_actor(aid) { continue }
-        if a.poses.ref_of(aid) is .Some(who) {
-            let sp = staged_list[si].1.clone()
-            let _ = a.poses.edit(who, |mut look: ActorLook| -> () { look.set_staged(.Some(sp.clone())) })
-            a.runtime.sequences.staged_actors.push(move aid)
-        }
-    }
-}
-
 /// Shared pre-script tick phase for JSON and compiled `pe.Frame` ticks (controls, named sounds, weather/decals/params, cutscenes).
 fn Arcade.step_pre_scripts_compiled(
     mut a: Arcade,
@@ -257,8 +225,9 @@ fn Arcade.step_pre_scripts_compiled(
     commands: [Command],
     mut events: Vec<SimEvent>,
     mut receipts: Vec<Receipt>,
-) -> Result<Option<(Lens, Vec<(str, StagedPose)>)>, str> {
+) -> Result<SequenceDue, str> {
     a.take_level_events(mut events)
+    a.uncover()
     a.runtime.begin_material_tick()
     a.runtime.begin_camera_tick()
     a.runtime.queries_json = ""
@@ -281,10 +250,10 @@ fn Arcade.step_pre_scripts_compiled(
     a.runtime.environment_tick(tick, a.controls, mut a.weather, mut events)
     if a.metrics.phases.len() <= 2u64 { a.metrics.cut("cpu.perception") }
     a.telemetry.record_receiving(a.sdk.recipients)?
-    let seq_due = a.advance_sequence_staged(tick, mut events)?
+    let due = a.advance_sequence(tick, mut events)?
     a.step_enhanced_input_pre(tick, a.runtime.sequences.skip_isolation.held_input)
     a.publish_frame_runtime_bridge()
-    .Ok(move seq_due)
+    .Ok(move due)
 }
 
 priv struct PostScriptState {
@@ -301,11 +270,13 @@ priv fn Arcade.step_post_scripts_begin(
     tick: u32,
     seed: u32,
     keep_haptics: bool,
+    due: SequenceDue,
     mut events: Vec<SimEvent>,
 ) -> Result<PostScriptState, str> {
     a.telemetry.record_changes(a.wishes.actor_count())?
     a.clear_frame_runtime_bridge()
     a.consume_script_runtime_directives()?
+    a.light_sequence(due)?
     let audio_held = a.runtime.frozen("audio")
     a.runtime.sound_rt.step_clock(tick, seed, audio_held, mut events, mut a.effects, a.sound_sources, mut a.named_sounds)?
     a.runtime.haptic_events(tick, mut events)
@@ -331,13 +302,12 @@ priv fn Arcade.step_post_scripts_camera_sound(
     mut a: Arcade,
     tick: u32,
     st: PostScriptState,
-    cutscene_cam: Option<Lens>,
+    mut due: SequenceDue,
     mut events: Vec<SimEvent>,
 ) -> Result<(), str> {
-    if cutscene_cam is .Some(clens) {
-        let _ = a.wish_camera(clens)
-    }
     a.carry_out_camera()
+    a.cover(tick, due)
+    a.move_sequence(mut due)
     if a.runtime.frozen("audio") { a.effects.sounds.clear() }
     a.effects.tell_with_runtime(tick, a.sound_sources, mut a.named_sounds, mut a.runtime.sound_rt, mut events)?
     a.carry_sound_events(tick, mut events)
@@ -352,9 +322,12 @@ priv fn Arcade.step_post_scripts_pre_physics(
     mut a: Arcade,
     tick: u32,
     st: PostScriptState,
+    mut due: SequenceDue,
 ) -> Result<(), str> {
     a.metrics.cut("cpu.navigation")
     a.carry_out_actors(tick)?
+    a.pose_sequence(mut due)
+    a.cut_sequence_actors(due)
     if !st.physics_locked && a.movers is .Some(_) {
         a.step_movers(st.physics_at.dt, tick)?
     }
@@ -368,7 +341,6 @@ priv fn Arcade.step_post_scripts_after_physics(
     mut a: Arcade,
     tick: u32,
     st: PostScriptState,
-    cutscene_staged: [(str, StagedPose)],
     mut events: Vec<SimEvent>,
 ) -> Result<(), str> {
     a.metrics.stamp(4u64)
@@ -405,9 +377,6 @@ priv fn Arcade.step_post_scripts_after_physics(
             else if a.sdk.find_actor(body.id) is .Some(row) { row } else { continue }
         a.sdk.follow_body(ai, body.pose.translation, body.pose.rotation)
     }
-    if !a.runtime.frozen("scripts") && (!a.runtime.sequences.staged_actors.is_empty() || !cutscene_staged.is_empty()) {
-        a.apply_cutscene_staged(cutscene_staged)
-    }
     a.metrics.cut("cpu.follow")
     if st.run_queries {
         a.evaluate_pending_queries()?
@@ -424,6 +393,7 @@ priv fn Arcade.step_post_scripts_finish_before_plants(
     mut a: Arcade,
     tick: u32,
     st: PostScriptState,
+    due: SequenceDue,
     mut events: Vec<SimEvent>,
 ) -> Result<(), str> {
     if !st.physics_locked && a.ecs_auto_step && a.archetype_ecs is .Some(_) {
@@ -437,34 +407,34 @@ priv fn Arcade.step_post_scripts_finish_before_plants(
         }
     }
     a.physics.step_rate = 1.0f32
+    a.aim(tick, due)
+    a.place_sequence(tick)
     a.advance_cells(tick, mut events)
 }
 
-/// Shared post-script pipeline (plugin calls -> camera -> audio/events -> clocks -> actor wishes
-/// + hierarchy -> animation graphs -> PrePhysics -> Physics -> follow & hierarchy sync ->
-/// cutscene actor staging -> optional pending queries -> contacts -> Animation -> PostPhysics -> end_tick).
+/// Shared post-script pipeline (plugin calls -> camera, and a cutscene over it -> audio/events ->
+/// clocks -> actor wishes + hierarchy -> poses of a cutscene -> animation graphs -> PrePhysics ->
+/// Physics -> follow & hierarchy sync -> optional pending queries -> contacts -> Animation ->
+/// PostPhysics -> the cutscene aims again -> end_tick).
 fn Arcade.step_post_scripts<P: PluginSet>(
     mut a: Arcade,
     mut plugins: P,
     tick: u32,
     seed: u32,
-    move cutscene_due: Option<(Lens, Vec<(str, StagedPose)>)>,
+    move cutscene_due: SequenceDue,
     run_queries: bool,
     mut events: Vec<SimEvent>,
     keep_haptics: bool = false,
 ) -> Result<(), str> {
-    let st = a.step_post_scripts_begin(tick, seed, keep_haptics, mut events)?
+    let due = move cutscene_due
+    let st = a.step_post_scripts_begin(tick, seed, keep_haptics, due, mut events)?
     st.run_queries = run_queries
     a.carry_out_plugin_calls(mut plugins, st.at)?
     a.commit_people(mut plugins, st.at)?
 
-    let (cutscene_cam, cutscene_staged): (Option<Lens>, Vec<(str, StagedPose)>) = match move cutscene_due {
-        .Some((clens, slist)) => (.Some(clens), move slist)
-        .None => (.None, Vec.new<(str, StagedPose)>())
-    }
-    a.step_post_scripts_camera_sound(tick, st, cutscene_cam, mut events)?
+    a.step_post_scripts_camera_sound(tick, st, mut due, mut events)?
     a.carry_out_navigation(mut plugins, st.at)?
-    a.step_post_scripts_pre_physics(tick, st)?
+    a.step_post_scripts_pre_physics(tick, st, mut due)?
     if !st.physics_locked {
         PluginSet.run(mut plugins, .PrePhysics, st.physics_at, a.terrain, mut a.physics, mut a.poses)?
         a.telemetry.bodies_at_edge.clear()
@@ -473,11 +443,11 @@ fn Arcade.step_post_scripts<P: PluginSet>(
     } else {
         a.metrics.stamp(3u64)
     }
-    a.step_post_scripts_after_physics(tick, st, cutscene_staged.view_of(), mut events)?
+    a.step_post_scripts_after_physics(tick, st, mut events)?
     if !st.animation_locked { PluginSet.run(mut plugins, .Animation, st.at, a.terrain, mut a.physics, mut a.poses)? }
     if !st.physics_locked { PluginSet.run(mut plugins, .PostPhysics, st.physics_at, a.terrain, mut a.physics, mut a.poses)? }
     if run_queries { a.answer_other_queries(mut plugins, st.at)? }
-    a.step_post_scripts_finish_before_plants(tick, st, mut events)?
+    a.step_post_scripts_finish_before_plants(tick, st, due, mut events)?
     // #if pe-vegetation
     let fitter: Option<PlantFitter> = if a.plant_contacts { .Some(required_plant_fitter(plugins)?) } else { .None }
     // #endif pe-vegetation

@@ -56,7 +56,6 @@ scene-queries sdk sound-cursors startup
 visual-diagnostics visual-samples water
 """.split()
 EXAMPLE_LIB_FILES = (
-    "scene.venom",
     "characters.venom",
     "district.venom",
     "walk.venom",

@@ -1,0 +1,455 @@
+/// Reads `game.play.sequences` once, when the game opens. What a sequence says is either understood
+/// or refused with its place: a field that nobody reads is a wish that the game never fulfils.
+namespace world
+
+/// A sound on a frame.
+pub struct SequenceCueSpec {
+    pub frame: u32
+    pub cue: str
+    pub gain: f64
+    pub pitch: f64
+    pub bus: Option<str>
+    pub at: Option<[f32; 3]>
+    order: u32
+}
+
+/// What a shot sets of one actor. A track that isn't there leaves its part with the game.
+pub struct SequenceActorSpec {
+    pub clip: Option<str>
+    pub pose: Option<SequencePose>
+    pub tracks: pe_codec.SortedMap<SequenceCurve>
+}
+
+pub struct SequenceShotSpec {
+    pub id: str
+    pub from_frame: f64
+    pub to_frame: f64
+    /// From here on it is on screen. A dissolve is a cut at its middle.
+    pub cut_frame: f64
+    pub camera: Option<str>
+    /// With these, `eye` and `target` count from an entity or a binding.
+    pub follow: Option<str>
+    pub look_at: Option<str>
+    pub focus_on: Option<str>
+    pub focus_from: Option<str>
+    pub damping_frames: u32
+    /// `eye` and `target` turn with the thing that they count from.
+    pub local: bool
+    pub framing: Option<SequenceFit>
+    pub steady: Option<SteadyControl>
+    pub grade: Option<Grade>
+    pub tracks: pe_codec.SortedMap<SequenceCurve>
+    pub actors: pe_codec.SortedMap<SequenceActorSpec>
+    pub param_tracks: pe_codec.SortedMap<SequenceCurve>
+    pub lights: pe_codec.SortedMap<SequenceFixture>
+}
+
+pub struct SequenceSpec {
+    pub id: str
+    pub fps_num: f64
+    pub fps_den: f64
+    pub sensor_mm: f64
+    pub crop: [f64; 4]
+    /// How much wider than high the picture is taken to be.
+    pub wide: f64
+    pub end_frame: f64
+    pub shots: Vec<SequenceShotSpec>
+    pub bindings: pe_codec.SortedMap<SequenceBinding>
+    pub cues: Vec<SequenceCueSpec> = []
+    pub subtitles: Vec<pe_codec.Subtitle> = []
+    pub markers: Vec<SequenceMarker> = []
+    pub triggers: Vec<SequenceTrigger> = []
+    pub has_params: bool = false
+}
+
+/// So many sounds can start at once.
+const SEQUENCE_CUES_PER_FRAME: u64 = 8u64
+
+/// The frame after `elapsed` ticks. Worked out anew each time, so nothing adds up.
+@deterministic
+fn SequenceSpec.frame(spec: SequenceSpec, elapsed: u32, speed: f64) -> f64 {
+    elapsed.to_f64() * spec.fps_num * speed / (spec.fps_den * 60.0f64)
+}
+
+@deterministic
+fn SequenceSpec.seconds(spec: SequenceSpec, frames: f64) -> f64 { frames * spec.fps_den / spec.fps_num }
+
+/// A field that may be left out or `null`.
+fn seq_field(v: std.json.Value, key: str) -> Option<view std.json.Value> {
+    match v.get_view(key) {
+        .Some(.Null) | .None => .None
+        found => found
+    }
+}
+
+/// The first field that isn't in the list.
+fn seq_stray(v: std.json.Value, known: [str]) -> Option<str> {
+    let .Object { keys, .. } = v else { return .None }
+    for key in keys.view_of() {
+        let found = false
+        for k in known { if k == key { found = true; break } }
+        if !found { return .Some(key.clone()) }
+    }
+    .None
+}
+
+fn seq_text(v: std.json.Value, key: str) -> Result<Option<str>, str> {
+    match seq_field(v, key) {
+        .None => .Ok(.None)
+        .Some(.Str { value }) => .Ok(.Some(value.clone()))
+        .Some(_) => .Err("${key} needs a text")
+    }
+}
+
+fn seq_flag(v: std.json.Value, key: str, default: bool) -> Result<bool, str> {
+    match v.get_view(key) {
+        .None => .Ok(default)
+        .Some(.Bool { value }) => .Ok(value)
+        .Some(_) => .Err("${key} needs true or false")
+    }
+}
+
+fn seq_whole(v: std.json.Value, key: str, default: u32) -> Result<u32, str> {
+    let .Some(n) = v.get_view(key) else { return .Ok(default) }
+    let whole = n.as_u64() ?? 4294967296u64
+    if whole > 4294967295u64 { return .Err("${key} needs a whole number") }
+    .Ok(whole.to_u32())
+}
+
+fn seq_number(v: std.json.Value, key: str, default: f64) -> Result<f64, str> {
+    let .Some(n) = v.get_view(key) else { return .Ok(default) }
+    let .Some(x) = n.as_f64() else { return .Err("${key} needs a number") }
+    .Ok(x)
+}
+
+/// As many numbers as `out` has. It stays as it is if the field isn't there, and says so.
+fn seq_numbers(v: std.json.Value, key: str, mut out: [f64]) -> Result<bool, str> {
+    let .Some(list) = seq_field(v, key) else { return .Ok(false) }
+    let .List { items } = list else { return .Err("${key} needs ${out.len()} numbers") }
+    if items.len() != out.len() { return .Err("${key} needs ${out.len()} numbers") }
+    for i in 0u64..items.len() {
+        let .Some(x) = items[i].as_f64() else { return .Err("${key} needs ${out.len()} numbers") }
+        out[i] = x
+    }
+    .Ok(true)
+}
+
+fn seq_triple(v: std.json.Value, key: str) -> Result<Option<[f64; 3]>, str> {
+    let out = [0.0f64; 3]
+    if seq_numbers(v, key, mut out)? { .Ok(.Some(out)) } else { .Ok(.None) }
+}
+
+/// Two whole numbers.
+fn seq_pair(v: std.json.Value, key: str) -> Result<Option<[u32; 2]>, str> {
+    let .Some(list) = seq_field(v, key) else { return .Ok(.None) }
+    let out = [0u32; 2]
+    let .List { items } = list else { return .Err("${key} needs two whole numbers") }
+    if items.len() != 2u64 { return .Err("${key} needs two whole numbers") }
+    for i in 0u64..2u64 {
+        let n = items[i].as_u64() ?? 4294967296u64
+        if n > 4294967295u64 { return .Err("${key} needs two whole numbers") }
+        out[i] = n.to_u32()
+    }
+    .Ok(.Some(out))
+}
+
+/// The members of an object, or none if the field isn't there.
+fn seq_members(v: std.json.Value, key: str) -> Result<Option<view std.json.Value>, str> from { v } {
+    match v.get_view(key) {
+        .None => .Ok(.None)
+        .Some(found) => if found.is_object() { .Ok(.Some(found)) } else { .Err("${key} needs an object") }
+    }
+}
+
+priv fn known_shot_track(key: str) -> bool {
+    match key {
+        "sun" | "strength" | "fog" | "rain" | "wind" | "exposure" => true
+        "eye" | "target" | "rotation" | "focalMm" | "fov" | "roll" | "focusMeters" | "focusMix" | "focusOffset" => true
+        "aperture" | "shutter" | "nearMeters" | "farMeters" | "clearance" => true
+        "grade.stops" | "grade.whiteBalance" | "grade.contrast" | "grade.saturation" | "grade.lift" | "grade.gain" => true
+        "grade.gamma" | "grade.vignette" | "grade.bloom" | "grade.bloomThreshold" | "grade.sharpen" | "grade.grain" => true
+        "gain.master" | "gain.music" | "gain.ambient" | "gain.effects" | "gain.dialogue" | "gain.ui" => true
+        _ => false
+    }
+}
+
+priv fn known_actor_track(key: str) -> bool {
+    match key {
+        "translation" | "rotation" | "scale" | "tint" | "emission" | "opacity" | "seconds" => true
+        _ => false
+    }
+}
+
+/// How many numbers a track has. Four are a rotation.
+priv fn track_size(key: str) -> u8 {
+    match key {
+        "eye" | "target" | "sun" | "focusOffset" | "grade.gain" | "grade.lift" | "grade.whiteBalance" => 3u8
+        "translation" | "scale" | "tint" => 3u8
+        "rotation" => 4u8
+        _ => 1u8
+    }
+}
+
+priv fn read_shot_tracks(shot: std.json.Value, id: str, start: f64, end: f64) -> Result<pe_codec.SortedMap<SequenceCurve>, str> {
+    let out = pe_codec.SortedMap.new<SequenceCurve>()
+    let .Some(.Object { keys, values }) = seq_members(shot, "tracks")? else { return .Ok(move out) }
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        if !known_shot_track(key) { return .Err("shot ${id}: a running game can't show the track ${key}") }
+        let size = track_size(key)
+        match SequenceCurve.read(values[i], start, end, size, size == 4u8) {
+            .Ok(curve) => { let _ = out.insert(key.clone(), move curve) }
+            .Err(why) => return .Err("shot ${id} track ${key}: ${why}")
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn read_shot_actors(shot: std.json.Value, id: str, start: f64, end: f64) -> Result<pe_codec.SortedMap<SequenceActorSpec>, str> {
+    let out = pe_codec.SortedMap.new<SequenceActorSpec>()
+    let .Some(.Object { keys, values }) = seq_members(shot, "actors")? else { return .Ok(move out) }
+    for i in 0u64..keys.len() {
+        let actor = keys[i]
+        let row = values[i]
+        if !row.is_object() { return .Err("shot ${id}, actor ${actor}: needs an object") }
+        if seq_stray(row, ["clip", "pose", "tracks"]) is .Some(k) {
+            return .Err("shot ${id}, actor ${actor}: a running game doesn't read ${k}")
+        }
+        let clip = match seq_text(row, "clip") {
+            .Ok(c) => move c
+            .Err(why) => return .Err("shot ${id}, actor ${actor}: ${why}")
+        }
+        if clip is .Some(c) && (c.is_empty() || c.len() > 160u64) {
+            return .Err("shot ${id}, actor ${actor}: invalid clip name")
+        }
+        let pose: Option<SequencePose> = .None
+        if seq_field(row, "pose") is .Some(raw) {
+            match SequencePose.read(raw, start, end) {
+                .Ok(p) => { pose = .Some(move p) }
+                .Err(why) => return .Err("shot ${id}, actor ${actor}.pose: ${why}")
+            }
+        }
+        let tracks = pe_codec.SortedMap.new<SequenceCurve>()
+        if seq_members(row, "tracks")? is .Some(.Object { keys: names, values: curves }) {
+            for j in 0u64..names.len() {
+                let key = names[j]
+                if !known_actor_track(key) { return .Err("shot ${id}, actor ${actor}: a running game doesn't read ${key}") }
+                let size = track_size(key)
+                match SequenceCurve.read(curves[j], start, end, size, size == 4u8) {
+                    .Ok(curve) => { let _ = tracks.insert(key.clone(), move curve) }
+                    .Err(why) => return .Err("shot ${id} actor ${actor}.${key}: ${why}")
+                }
+            }
+        }
+        let _ = out.insert(actor.clone(), SequenceActorSpec { clip: move clip, pose: move pose, tracks: move tracks })
+    }
+    .Ok(move out)
+}
+
+priv fn read_steady(shot: std.json.Value, turned: bool) -> Result<Option<SteadyControl>, str> {
+    let .Some(raw) = seq_field(shot, "stabilization") else { return .Ok(.None) }
+    if !raw.is_object() { return .Err("stabilization needs an object") }
+    if seq_stray(raw, ["version", "mode", "up"]) is .Some(k) { return .Err("stabilization: unknown field ${k}") }
+    let version = seq_whole(raw, "version", 0u32)?
+    let mode: SteadyMode = match seq_text(raw, "mode")? {
+        .Some("transport") => .Transport
+        .Some("worldUp") => .WorldUp
+        .Some(other) => return .Err("stabilization: unknown mode ${other}, it is transport or worldUp")
+        .None => return .Err("stabilization needs a mode, transport or worldUp")
+    }
+    let up = seq_triple(raw, "up")?
+    if version != 1u32 { return .Err("stabilization.version must be 1") }
+    if turned { return .Err("stabilization controls a look-at shot. Use tracks.roll to bank or remove tracks.rotation") }
+    if up is .Some(axis) && seq_unit(pe_math.DVec3.from_array(axis)) is .None {
+        return .Err("stabilization.up must be a finite nonzero world vector")
+    }
+    .Ok(.Some(SteadyControl { version, mode, up }))
+}
+
+priv fn read_shot_grade(shot: std.json.Value) -> Result<Option<Grade>, str> {
+    let .Some(raw) = seq_field(shot, "grade") else { return .Ok(.None) }
+    let issues = Vec.new<Issue>()
+    let grade: Option<Grade> = match move Fields.of(raw.to_owned(), "grade", mut issues) {
+        .Some(f) => .Some(read_grade(move f, mut issues))
+        .None => .None
+    }
+    if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+    .Ok(grade)
+}
+
+fn SequenceShotSpec.has(shot: SequenceShotSpec, key: str) -> bool { shot.tracks.contains(key) }
+
+/// What the camera of a shot can't do at the same time.
+priv fn SequenceShotSpec.check_camera(shot: SequenceShotSpec) -> Result<(), str> {
+    for name in [shot.follow.clone(), shot.look_at.clone(), shot.focus_on.clone(), shot.focus_from.clone()] {
+        if name is .Some(id) && !valid_id(id) {
+            return .Err("follow, lookAt, focusOn and focusFrom take the name of an entity or a binding")
+        }
+    }
+    if shot.look_at is .Some(_) && shot.has("rotation") { return .Err("rotation and lookAt would both turn the camera") }
+    if shot.focus_on is .Some(_) && shot.has("focusMeters") { return .Err("focusOn and focusMeters would both set the focus") }
+    if (shot.focus_from is .Some(_)) != shot.has("focusMix") {
+        return .Err("to move the focus, focusFrom needs a track for focusMix and the other way round")
+    }
+    if shot.focus_on is .None && (shot.focus_from is .Some(_) || shot.has("focusOffset")) {
+        return .Err("focusFrom and focusOffset need focusOn")
+    }
+    if shot.damping_frames > 24u32 { return .Err("dampingFrames goes up to 24") }
+    .Ok(())
+}
+
+priv fn read_shot(row: std.json.Value, place: u64, shots: [SequenceShotSpec], end: u32) -> Result<SequenceShotSpec, str> {
+    if !row.is_object() { return .Err("a shot needs an object") }
+    let id = seq_text(row, "id")? ?? ""
+    let taken = false
+    for s in shots { if s.id == id { taken = true } }
+    if !valid_id(id) || taken { return .Err("invalid or repeated shot ${id}") }
+    if seq_stray(row, [
+        "id", "range", "camera", "follow", "lookAt", "local", "dampingFrames", "focusOn", "focusFrom", "grade", "dissolve",
+        "tracks", "actors", "params", "lights", "framing", "stabilization",
+    ]) is .Some(k) {
+        if k == "startTick" || k == "speed" || k == "muteEvents" {
+            return .Err("shot ${id}: ${k} is for a recorded take. A running game goes on at its own pace, so leave it out")
+        }
+        return .Err("shot ${id}: a running game doesn't read the field ${k}")
+    }
+    let wrong = |move why: str| -> str { "shot ${id}: ${why}" }
+    let .Some(range) = seq_pair(row, "range").map_err(wrong)? else { return .Err("shot ${id}: it needs a range") }
+    let dissolve = seq_whole(row, "dissolve", 0u32).map_err(wrong)?
+    let (start, next) = (range[0u64], range[1u64])
+    if start.to_u64() + dissolve.to_u64() != end.to_u64() || next <= end
+        || (place > 0u64 && start.to_f64() <= shots[place - 1u64].from_frame)
+        || (place > 1u64 && start.to_f64() < shots[place - 2u64].to_frame) {
+        return .Err("shot ${id} must cover frame ${end} without gaps or undeclared overlap")
+    }
+    let (from, to) = (start.to_f64(), next.to_f64())
+    let tracks = read_shot_tracks(row, id, from, to)?
+    let steady = read_steady(row, tracks.contains("rotation")).map_err(wrong)?
+    let shot = SequenceShotSpec {
+        from_frame: from, to_frame: to, cut_frame: from + dissolve.to_f64() * 0.5
+        camera: seq_text(row, "camera").map_err(wrong)?
+        follow: seq_text(row, "follow").map_err(wrong)?
+        look_at: seq_text(row, "lookAt").map_err(wrong)?
+        focus_on: seq_text(row, "focusOn").map_err(wrong)?
+        focus_from: seq_text(row, "focusFrom").map_err(wrong)?
+        damping_frames: seq_whole(row, "dampingFrames", 0u32).map_err(wrong)?
+        local: seq_flag(row, "local", false).map_err(wrong)?
+        framing: SequenceFit.read(row).map_err(wrong)?
+        steady
+        grade: read_shot_grade(row).map_err(wrong)?
+        tracks: move tracks
+        actors: read_shot_actors(row, id, from, to)?
+        param_tracks: sequence_parameters(row, from, to).map_err(wrong)?
+        lights: read_fixtures(row, from, to).map_err(wrong)?
+        id: move id
+    }
+    if shot.check_camera() is .Err(why) { return .Err("shot ${shot.id}: ${why}") }
+    .Ok(move shot)
+}
+
+priv fn known_bus(name: str) -> bool {
+    match name {
+        "master" | "music" | "ambient" | "effects" | "dialogue" | "ui" => true
+        _ => false
+    }
+}
+
+priv fn read_cues(raw: std.json.Value, end: f64) -> Result<Vec<SequenceCueSpec>, str> {
+    let .Some(list) = raw.get_view("cues") else { return .Ok([]) }
+    let .List { items } = list else { return .Err("cues must be an array") }
+    if items.len() > CUTSCENE_MAX_CUES {
+        return .Err("${items.len()} cues, at most ${CUTSCENE_MAX_CUES} are allowed in a sequence that a game plays")
+    }
+    let out = Vec.with_capacity<SequenceCueSpec>(items.len())
+    for i in 0u64..items.len() {
+        let row = items[i]
+        if !row.is_object() { return .Err("a cue needs an object") }
+        if row.get_view("frame") is .None { return .Err("a cue needs a frame") }
+        let frame = seq_whole(row, "frame", 0u32).map_err(|move why: str| -> str { "cue: ${why}" })?
+        let wrong = |move why: str| -> str { "cue at frame ${frame}: ${why}" }
+        if seq_stray(row, ["frame", "cue", "gain", "pitch", "bus", "at"]) is .Some(k) {
+            return .Err("cue at frame ${frame}: a running game doesn't read the field ${k}")
+        }
+        let cue = seq_text(row, "cue").map_err(wrong)? ?? ""
+        let gain = seq_number(row, "gain", 1.0).map_err(wrong)?
+        let pitch = seq_number(row, "pitch", 1.0).map_err(wrong)?
+        let bus = seq_text(row, "bus").map_err(wrong)?
+        let place = seq_triple(row, "at").map_err(wrong)?
+        let right = frame.to_f64() <= end && valid_id(cue) && gain >= 0.0 && gain <= 3.0 && pitch >= 0.22 && pitch <= 4.0
+        if bus is .Some(b) && !known_bus(b) { right = false }
+        let at: Option<[f32; 3]> = .None
+        if place is .Some(p) {
+            for x in p { if !(x >= -100000.0 && x <= 100000.0) { right = false } }
+            at = .Some([p[0u64].to_f32(), p[1u64].to_f32(), p[2u64].to_f32()])
+        }
+        if !right {
+            return .Err("cue ${std.json.encode(cue)} at frame ${frame} needs a cue name, a frame of the sequence, gain 0 to 3, pitch 0.22 to 4 and a known bus")
+        }
+        out.push(SequenceCueSpec { frame, cue: move cue, gain, pitch, bus: move bus, at, order: i.to_u32() })
+    }
+    if out.len() > 1u64 {
+        pe_codec.sort_by_indexed(mut out, |a: SequenceCueSpec, b: SequenceCueSpec| -> Ordering {
+            if a.frame == b.frame { a.order.cmp(b.order) } else { a.frame.cmp(b.frame) }
+        })
+    }
+    for i in SEQUENCE_CUES_PER_FRAME..out.len() {
+        if out[i].frame == out[i - SEQUENCE_CUES_PER_FRAME].frame { return .Err("at most ${SEQUENCE_CUES_PER_FRAME} cues on one frame") }
+    }
+    .Ok(move out)
+}
+
+/// A sequence without the rest of the game: what is wrong with it whatever stands in the scene.
+fn SequenceSpec.read(id: str, raw: std.json.Value) -> Result<SequenceSpec, str> {
+    if !raw.is_object() { return .Err("a sequence needs an object") }
+    if seq_stray(raw, [
+        "version", "title", "fps", "sensorMm", "sensorWidthMm", "crop", "aspect", "shots", "bindings", "cues", "markers",
+        "triggers", "subtitles",
+    ]) is .Some(k) {
+        if k == "startTick" {
+            return .Err("startTick picks the time of a recorded take. A running game has none, so leave it out")
+        }
+        return .Err("a running game doesn't read the field ${k}")
+    }
+    if seq_whole(raw, "version", 0u32)? != 1u32 { return .Err("expected sequence version 1") }
+    let _ = seq_text(raw, "title")?
+    let fps = seq_pair(raw, "fps")? ?? [24u32, 1u32]
+    let (n, d) = (fps[0u64].to_u64(), fps[1u64].to_u64())
+    if d == 0u64 || d > 100000u64 || n < d || n > 120u64 * d { return .Err("fps is a rational pair from 1 to 120 fps") }
+    if raw.get_view("sensorMm") is .Some(_) && raw.get_view("sensorWidthMm") is .Some(_) {
+        return .Err("sensorMm and sensorWidthMm are the same field")
+    }
+    let sensor = seq_number(raw, if raw.get_view("sensorWidthMm") is .Some(_) { "sensorWidthMm" } else { "sensorMm" }, 36.0)?
+    if !(sensor >= 4.0 && sensor <= 120.0) { return .Err("sensorMm outside 4–120 mm") }
+    let crop = [0.0f64, 0.0f64, 1.0f64, 1.0f64]
+    let _ = seq_numbers(raw, "crop", mut crop)?
+    if !picture_part(crop) { return .Err("crop must be normalized [left,top,right,bottom]") }
+    let wide = 16.0f64 / 9.0f64
+    if seq_pair(raw, "aspect")? is .Some(a) {
+        if a[0u64] == 0u32 || a[1u64] == 0u32 { return .Err("aspect needs two whole numbers above 0") }
+        wide = a[0u64].to_f64() / a[1u64].to_f64()
+    }
+    let bindings = read_bindings(raw)?
+    let .Some(.List { items }) = raw.get_view("shots") else { return .Err("expected 1–${CUTSCENE_MAX_SHOTS} shots") }
+    if items.len() == 0u64 { return .Err("expected 1–${CUTSCENE_MAX_SHOTS} shots") }
+    if items.len() > CUTSCENE_MAX_SHOTS {
+        return .Err("${items.len()} shots, at most ${CUTSCENE_MAX_SHOTS} are allowed in a sequence that a game plays")
+    }
+    let shots = Vec.with_capacity<SequenceShotSpec>(items.len())
+    let end = 0u32
+    let has_params = false
+    for i in 0u64..items.len() {
+        let shot = read_shot(items[i], i, shots.view_of(), end)?
+        end = shot.to_frame.to_u32()
+        if !shot.param_tracks.is_empty() { has_params = true }
+        shots.push(move shot)
+    }
+    let last = end.to_f64()
+    let subtitles = pe_codec.read_subtitles(raw)?
+    pe_codec.check_subtitles(subtitles.view_of(), end, true)?
+    if last * d.to_f64() * 60.0 / n.to_f64() > CUTSCENE_MAX_TICKS { return .Err("a sequence that a game plays lasts at most an hour") }
+    .Ok(SequenceSpec {
+        id: id.clone(), fps_num: n.to_f64(), fps_den: d.to_f64(), sensor_mm: sensor, crop, wide, end_frame: last
+        shots: move shots, bindings: move bindings, cues: read_cues(raw, last)?, subtitles: move subtitles
+        markers: sequence_markers(raw, last)?, triggers: sequence_triggers(raw, last)?, has_params
+    })
+}

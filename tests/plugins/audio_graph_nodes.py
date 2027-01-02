@@ -98,19 +98,18 @@ try{
 
 def check(project, browser):
     call = project.call
-    audio = {"reverb": 0, "graphs": {"arp": json.loads(sample("sound-graph-nodes", "json")), "motor": MOTOR},
-             "parameters": {"rpm": {"min": 0, "max": 1, "default": 0, "smoothMs": 60}, "hit": {"trigger": True},
-                            "cutoff": {"min": 200, "max": 6000, "default": 900, "smoothMs": 40}}}
-    rev = call("session.attach")["revision"]
+    scene = "pub fn scene() needs { Scene } {\n    camera([0.0, 2.0, 8.0], [0.0, 1.0, 0.0])\n" + sample("sound-graph-nodes", "venom") + "}\n"
+    rev = call("scene.build", base=call("session.attach")["revision"], source=scene, requestKey="scene")["revision"]
+    audio = {"reverb": 0, "graphs.motor": MOTOR, "parameters.rpm": {"min": 0, "max": 1, "default": 0, "smoothMs": 60},
+             "parameters.hit": {"trigger": True}}
     rev = call("scene.patch", base=rev, requestKey="game", ops=[
-        {"op": "game.set", "field": "play.audio", "value": audio},
-        {"op": "game.set", "field": "play.sdk", "value": {"version": 1}},
+        *({"op": "game.set", "field": f"play.audio.{field}", "value": value} for field, value in audio.items()),
         {"op": "script.set", "id": "game", "source": SCRIPT},
         {"op": "ui.set", "source": UI}])["revision"]
     plan = call("audio.inspect", source=True)
     assert plan["verdict"] == "pass", plan
-    call("audio.set", base=rev, id="bad", dryRun=True, reject="tonality", value={
-        "continuous": True, "nodes": [{"id": "a", "type": "clock", "tonality": 3}]})
+    call("scene.patch", base=rev, dryRun=True, reject="tonality", ops=[{"op": "audio.set", "id": "bad", "value": {
+        "continuous": True, "nodes": [{"id": "a", "type": "clock", "tonality": 3}]}}])
 
     mix = {"samples": 48000, "events": [
         {"sample": 0, "cue": "arp", "instance": "song"},

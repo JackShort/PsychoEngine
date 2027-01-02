@@ -94,11 +94,11 @@ def run(p, mode):
     original = p.call("session.attach")["revision"]
     text = (ROOT / "plugins/destruction/examples/use.venom").read_text()
     task = "assembly-transport"
-    args = dict(session=p.session, source=text, requestKey=task)
+    args = dict(session=p.session, byHand=True, source=text, requestKey=task)
     start = int(time.time())
     with service(p, mode) as path:
         def call(tag, name, **payload):
-            raw = request(path, envelope(p, tag, name, dict(session=p.session, **payload)))
+            raw = request(path, envelope(p, tag, name, dict(session=p.session, byHand=True, **payload)))
             assert raw.get("id") == tag and "error" not in raw, (name, str(raw)[:800])
             return raw["result"]
         if mode == "serve":

@@ -1,0 +1,468 @@
+/// The text of `packages/scene-recipe/src/game.blood`.
+/// `scripts/recipe_texts.py` writes this file. Change the file it names, then run it.
+namespace pe
+
+const SCENE_RECIPE_GAME: str = r##"/// The settings of the game around the scene: how it begins, weather, ground, water, levels and controls.
+/// What the code does not name is as in an empty game.
+///
+/// ```
+/// game("Harbour", about: "Find the way to the light.", ticks: 7200.0)
+/// controls([action("use", "Use", "KeyE", button: 0.0), action("run", "Run", "ShiftLeft")], cursor: "captured")
+/// environment(weather(sun: [0.4, 0.8, 0.3], sun_strength: 3.5, fog: 0.4))
+/// terrain(land("hills", seed: 7.0, relief: 1.2, paths: [path(2.5, [[0.0, 12.0], [0.0, -12.0]])]))
+/// camera([0.0, 2.0, 8.0], [0.0, 1.0, 0.0])
+/// levels("shore", shared: ["camera", "hero"])
+/// level("shore", tags: ["shore"])
+/// level("vault", tags: ["vault"], land: land("flat", water: "dry"), weather: weather(sun_strength: 0.1))
+/// place("hero", steered(capsule(0.35, 1.8)), [0.0, 0.9, 0.0], with: [driver()])
+/// place("boat", solid(box([1.0, 1.0, 1.0])), [0.0, 0.5, 4.0], tags: ["shore"])
+/// place("chest", solid(box([1.0, 1.0, 1.0])), [0.0, 0.5, 4.0], tags: ["vault"])
+/// ```
+namespace scene_recipe
+
+/// One value of a setting, such as a weather or a path.
+pub struct Data { row: Row }
+
+priv const own_NO_DATA: Data = Data { row: Row { keys: [], values: [] } }
+
+/// The same value with more fields, as JSON.
+pub fn Data.with(d: Data, json: str, @caller site: std.Site) -> Data needs { Scene } {
+    let out = d.clone()
+    out.row.fill(json, "this value", own_line_of("$site"))
+    out
+}
+
+/// A value with no fields yet, for what has no word of its own: `fields().number("gain", 0.4).text("bus", "ui")`.
+pub fn fields() -> Data { own_NO_DATA.clone() }
+
+pub fn Data.number(d: Data, name: str, v: f64) -> Data { d.field(name, std.json.Value.from_f64(v + 0.0)) }
+
+/// A whole number, such as a count or a seed.
+pub fn Data.count(d: Data, name: str, v: f64) -> Data {
+    let out = d.clone()
+    out.row.count(name, v)
+    out
+}
+
+pub fn Data.text(d: Data, name: str, v: str) -> Data { d.field(name, .Str { value: v.clone() }) }
+
+pub fn Data.flag(d: Data, name: str, v: bool) -> Data { d.field(name, .Bool { value: v }) }
+
+pub fn Data.numbers(d: Data, name: str, v: [f64]) -> Data { d.field(name, own_list_of([std.json.Value.from_f64(n + 0.0) for n in v])) }
+
+pub fn Data.texts(d: Data, name: str, v: [str]) -> Data { d.field(name, own_texts(v)) }
+
+/// A value inside of this one.
+pub fn Data.part(d: Data, name: str, v: Data) -> Data { d.field(name, v.row.value()) }
+
+pub fn Data.parts(d: Data, name: str, v: [Data]) -> Data { d.field(name, own_list_of([p.row.value() for p in v])) }
+
+priv fn Data.field(d: Data, name: str, v: std.json.Value) -> Data {
+    let out = d.clone()
+    out.row.put(name, v)
+    out
+}
+
+fn Row.data(mut r: Row, name: str, d: Data) { if d.row.keys.len() != 0u64 { r.put(name, d.row.value()) } }
+
+/// The fields of `d` too, which win over those that are there.
+fn Row.also(mut r: Row, d: Data) { for i in 0u64..d.row.keys.len() { r.put(d.row.keys[i], d.row.values[i]) } }
+
+fn Row.list(mut r: Row, name: str, all: [Data]) {
+    if all.len() != 0u64 { r.put(name, own_list_of([d.row.value() for d in all])) }
+}
+
+priv fn own_put_setting(field: str, value: std.json.Value, line: Option<u32>) needs { Scene } {
+    Scene.open { (mut b: Book) -> () => b.set(field, value, line) }
+}
+
+/// Any other field of `game.json` by its path, with its value as JSON: `setting("play.physics.substeps", "4")`.
+pub fn setting(field: str, json: str, @caller site: std.Site) needs { Scene } {
+    let line = own_line_of("$site")
+    for name in ["schema", "id", "scene", "requirements"] {
+        if field != name { continue }
+        own_refuse("not_a_setting", "The engine itself keeps `$field`.", "", line)
+        return
+    }
+    own_put_setting(field, own_json_of(json, "`$field`", line), line)
+}
+
+/// The same with a value made in code: `configure("play.physics.joints", …)`.
+pub fn configure(field: str, d: Data, @caller site: std.Site) needs { Scene } { own_put_setting(field, d.row.value(), own_line_of("$site")) }
+
+pub struct GameMore {
+    /// What the game is about, for those who choose one.
+    about: str = ""
+    /// The ID of the script that runs it. Without one that is `game`.
+    script: str = ""
+    /// The values that the script begins with, as JSON.
+    state: str = ""
+    seed: f64 = UNSET
+    /// After this many ticks a game ends. There are 60 in a second.
+    ticks: f64 = UNSET
+}
+
+/// The name of the game, and how it begins.
+pub fn game(name: str, o: GameMore = GameMore {}, @caller site: std.Site) needs { Scene } {
+    let line = own_line_of("$site")
+    own_put_setting("name", .Str { value: name.clone() }, line)
+    if !o.about.is_empty() { own_put_setting("description", .Str { value: o.about.clone() }, line) }
+    if !o.script.is_empty() { own_put_setting("rules", .Str { value: o.script.clone() }, line) }
+    if !o.state.is_empty() { own_put_setting("play.state", own_json_of(o.state, "`state`", line), line) }
+    let numbers = Row.new()
+    numbers.count("seed", o.seed); numbers.count("tickLimit", o.ticks)
+    for i in 0u64..numbers.keys.len() { own_put_setting(numbers.keys[i], numbers.values[i], line) }
+}
+
+@derive(Copy)
+pub struct PhysicsMore {
+    gravity: [f64; 3] = UNSET3
+    /// Steps within a tick, and rounds of solving in each.
+    substeps: f64 = UNSET
+    iterations: f64 = UNSET
+    ground_friction: f64 = UNSET
+    ground_restitution: f64 = UNSET
+}
+
+/// How things fall and touch.
+pub fn physics(o: PhysicsMore, @caller site: std.Site) needs { Scene } {
+    let row = Row.new()
+    row.numbers("gravity", o.gravity); row.count("substeps", o.substeps); row.count("iterations", o.iterations)
+    row.number("terrainFriction", o.ground_friction); row.number("terrainRestitution", o.ground_restitution)
+    for i in 0u64..row.keys.len() { own_put_setting("play.physics.${row.keys[i]}", row.values[i], own_line_of("$site")) }
+}
+
+// Weather.
+
+pub struct WeatherMore {
+    /// The way to the sun.
+    sun: [f64; 3] = UNSET3
+    sun_strength: f64 = UNSET
+    clouds: f64 = UNSET
+    fog: f64 = UNSET
+    rain: f64 = UNSET
+    wind: f64 = UNSET
+    exposure: f64 = UNSET
+    vegetation: f64 = UNSET
+    water_y: f64 = UNSET
+    sky: Data = own_NO_DATA
+    mists: Vec<Data> = []
+    /// The colours of the picture, a [[grade]]. A camera can have another.
+    grade: Data = own_NO_DATA
+}
+
+pub fn weather(o: WeatherMore) -> Data {
+    let row = Row.new()
+    row.numbers("sun", o.sun); row.number("sunStrength", o.sun_strength); row.number("clouds", o.clouds)
+    row.number("fog", o.fog); row.number("rain", o.rain); row.number("exposure", o.exposure)
+    row.number("waterY", o.water_y); row.data("sky", o.sky); row.number("wind", o.wind); row.number("vegetation", o.vegetation)
+    row.data("grade", o.grade)
+    if o.mists.len() != 0u64 {
+        let air = Row.new()
+        air.list("volumes", o.mists)
+        row.put("atmosphere", air.value())
+    }
+    Data { row }
+}
+
+pub struct GradeMore {
+    /// `film`, `neutral` or `linear`: how bright light rolls off to white.
+    curve: str = ""
+    /// Twice as bright for each.
+    stops: f64 = UNSET
+    /// Times red, green and blue: before the curve, and after it with what is added.
+    white_balance: [f64; 3] = UNSET3
+    gain: [f64; 3] = UNSET3
+    lift: [f64; 3] = UNSET3
+    contrast: f64 = UNSET
+    saturation: f64 = UNSET
+    gamma: f64 = UNSET
+    /// Darker corners, the glow of what is brighter than `bloom_from`, sharper edges and noise.
+    vignette: f64 = UNSET
+    bloom: f64 = UNSET
+    bloom_from: f64 = UNSET
+    sharpen: f64 = UNSET
+    grain: f64 = UNSET
+}
+
+/// The colours of the picture, for the weather, a camera or a shot: `grade(stops: 0.3, contrast: 1.1, bloom: 0.2)`.
+pub fn grade(o: GradeMore) -> Data {
+    let row = Row.new()
+    row.text("curve", o.curve); row.number("stops", o.stops); row.numbers("whiteBalance", o.white_balance); row.numbers("gain", o.gain)
+    row.numbers("lift", o.lift); row.number("contrast", o.contrast); row.number("saturation", o.saturation); row.number("gamma", o.gamma)
+    row.number("vignette", o.vignette); row.number("bloom", o.bloom); row.number("bloomThreshold", o.bloom_from)
+    row.number("sharpen", o.sharpen); row.number("grain", o.grain)
+    Data { row }
+}
+
+pub struct SkyMore {
+    brightness: f64 = UNSET
+    /// How much light it gives to everything.
+    ambient: f64 = UNSET
+    /// Radians about the upright axis.
+    yaw: f64 = UNSET
+    tint: str = ""
+}
+
+/// A sky picture of the project.
+pub fn sky(asset: str, o: SkyMore = SkyMore {}) -> Data {
+    let row = Row.new()
+    row.text("asset", asset); row.number("brightness", o.brightness); row.number("ambient", o.ambient)
+    row.text("tint", o.tint); row.number("yaw", o.yaw)
+    Data { row }
+}
+
+pub struct MistMore {
+    density: f64 = UNSET
+    scale: f64 = UNSET
+    seed: f64 = UNSET
+    velocity: [f64; 3] = UNSET3
+    /// How much of each colour it scatters, 0 to 1.
+    color: [f64; 3] = UNSET3
+}
+
+/// A bank of mist by its centre and its reach along each axis.
+pub fn mist(id: str, center: [f64; 3], radii: [f64; 3], o: MistMore = MistMore {}) -> Data {
+    let row = Row.new()
+    row.text("id", id); row.text("kind", "mist"); row.numbers("center", center); row.numbers("radii", radii)
+    row.number("density", o.density); row.number("scale", o.scale); row.count("seed", o.seed)
+    row.numbers("velocity", o.velocity); row.numbers("albedo", o.color)
+    Data { row }
+}
+
+/// The weather of the first level, and of all levels without one of their own.
+pub fn environment(w: Data, @caller site: std.Site) needs { Scene } { own_put_setting("environment", w.row.value(), own_line_of("$site")) }
+
+// Ground.
+
+pub struct LandMore {
+    seed: f64 = UNSET
+    /// `dry` has none.
+    water: str = ""
+    elevation: f64 = UNSET
+    /// How high the hills are and how far apart, in metres.
+    relief: f64 = UNSET
+    wavelength: f64 = UNSET
+    /// Where an island lies, its reach, and how wide its shore is.
+    center: [f64; 2] = UNSET2
+    radius: [f64; 2] = UNSET2
+    shore: f64 = UNSET
+    /// What it is made of, each a `surface(…)`: the ground, the paths, patches in the ground, steep places and the
+    /// edge of the water.
+    ground: Data = own_NO_DATA
+    trail: Data = own_NO_DATA
+    patches: Data = own_NO_DATA
+    rock: Data = own_NO_DATA
+    beach: Data = own_NO_DATA
+    cover: Vec<Data> = []
+    paths: Vec<Data> = []
+    brushes: Vec<Data> = []
+}
+
+/// The shape of the ground: `flat`, `hills` or `island`.
+pub fn land(form: str, o: LandMore = LandMore {}) -> Data {
+    let row = Row.new()
+    row.text("form", form); row.count("seed", o.seed); row.text("water", o.water)
+    row.number("elevation", o.elevation); row.number("relief", o.relief); row.number("wavelength", o.wavelength)
+    row.numbers("center", o.center); row.numbers("radius", o.radius); row.number("shore", o.shore)
+    let surfaces = Row.new()
+    surfaces.data("ground", o.ground); surfaces.data("trail", o.trail); surfaces.data("variation", o.patches)
+    surfaces.data("rock", o.rock); surfaces.data("shore", o.beach); surfaces.list("cover", o.cover)
+    if surfaces.keys.len() != 0u64 { row.put("surfaces", surfaces.value()) }
+    row.list("paths", o.paths); row.list("brushes", o.brushes)
+    Data { row }
+}
+
+/// A material of the project on the ground, and how many metres one picture of it covers.
+pub fn surface(material: str, meters: f64) -> Data {
+    let row = Row.new()
+    row.text("material", material); row.number("meters", meters)
+    Data { row }
+}
+
+pub struct CoverMore {
+    seed: f64 = UNSET
+    density: f64 = UNSET
+    /// The least and the most, in metres.
+    height: [f64; 2] = UNSET2
+    width: f64 = UNSET
+    /// How far it stays away from paths.
+    clearance: f64 = UNSET
+    /// The plants in the picture, each as left, top, right and bottom from 0 to 1.
+    plants: Vec<[f64; 4]> = []
+}
+
+/// Grass and other small plants.
+pub fn cover(material: str, o: CoverMore) -> Data {
+    let row = Row.new()
+    row.text("material", material); row.count("seed", o.seed); row.number("density", o.density)
+    row.numbers("height", o.height); row.number("width", o.width); row.number("pathClearance", o.clearance)
+    if o.plants.len() != 0u64 {
+        row.put("rects", own_list_of([own_list_of([std.json.Value.from_f64(n) for n in p]) for p in o.plants]))
+    }
+    Data { row }
+}
+
+/// A way through the land, along points of x and z.
+pub fn path(width: f64, points: Vec<[f64; 2]>) -> Data {
+    let row = Row.new()
+    row.number("width", width)
+    row.put("points", own_list_of([own_list_of([std.json.Value.from_f64(n) for n in p]) for p in points]))
+    Data { row }
+}
+
+@derive(Copy)
+pub struct LevelledMore {
+    /// The part of the radius that is quite level, 0 to 1.
+    core: f64 = UNSET
+}
+
+/// Make the ground level around a point of x and z.
+pub fn levelled(center: [f64; 2], radius: f64, height: f64, o: LevelledMore = LevelledMore {}) -> Data {
+    let row = Row.new()
+    row.numbers("center", center); row.number("radius", radius); row.number("core", o.core); row.number("level", height)
+    Data { row }
+}
+
+/// Raise the ground around a point, or lower it with a number below 0.
+pub fn raised(center: [f64; 2], radius: f64, by: f64) -> Data {
+    let row = Row.new()
+    row.numbers("center", center); row.number("radius", radius); row.number("add", by)
+    Data { row }
+}
+
+/// The ground of the first level, and of all levels without one of their own.
+pub fn terrain(l: Data, @caller site: std.Site) needs { Scene } { own_put_setting("terrain", l.row.value(), own_line_of("$site")) }
+
+// Water.
+
+pub fn wave(direction: [f64; 2], amplitude: f64, wavelength: f64, speed: f64) -> Data {
+    let row = Row.new()
+    row.numbers("direction", direction); row.number("amplitude", amplitude); row.number("wavelength", wavelength); row.number("speed", speed)
+    Data { row }
+}
+
+pub fn ocean(id: str, height: f64, waves: Vec<Data>) -> Data {
+    let row = Row.new()
+    row.text("id", id); row.text("kind", "ocean"); row.number("height", height); row.list("waves", waves)
+    Data { row }
+}
+
+/// The waters of the game.
+pub fn water(bodies: Vec<Data>, @caller site: std.Site) needs { Scene } {
+    let line = own_line_of("$site")
+    Scene.open { (mut b: Book) -> () => b.gather("water", ["bodies"], own_list_of([d.row.value() for d in bodies]), line) }
+}
+
+// Levels.
+
+pub struct LevelsMore {
+    /// The things that every level keeps.
+    shared: Vec<str> = []
+    /// The things that the script speaks of whichever level is there.
+    references: Vec<str> = []
+    /// How many ticks before the change the next one is made ready.
+    lead_ticks: f64 = UNSET
+    /// The control that calls off a change that has not happened yet.
+    cancel: str = ""
+    /// The levels as places of one large world, as in docs/cells.md.
+    cells: Data = own_NO_DATA
+}
+
+/// The game has several levels and begins with `first`.
+pub fn levels(first: str, o: LevelsMore = LevelsMore {}, @caller site: std.Site) needs { Scene } {
+    let row = Row.new()
+    row.put("version", std.json.Value.from_u64(1u64)); row.text("initial", first)
+    if o.shared.len() != 0u64 { row.put("shared", own_texts(o.shared)) }
+    if o.references.len() != 0u64 { row.put("references", own_texts(o.references)) }
+    row.count("leadTicks", o.lead_ticks); row.text("cancelInput", o.cancel); row.data("cells", o.cells)
+    let line = own_line_of("$site")
+    Scene.open { (mut b: Book) -> () => { b.first_level = .Some(row.clone()); b.levels_line = line } }
+}
+
+pub struct LevelMore {
+    /// A level has the things with one of these tags.
+    tags: Vec<str> = []
+    land: Data = own_NO_DATA
+    weather: Data = own_NO_DATA
+    /// The values of the game's state that are different when it begins.
+    state: Data = own_NO_DATA
+    /// The ID of a thing with a `Camera`. Without one it is the first camera of the level, or a shared one.
+    camera: str = ""
+}
+
+/// One level. Things without the tag of any level belong to the first one.
+pub fn level(name: str, o: LevelMore = LevelMore {}, @caller site: std.Site) needs { Scene } {
+    let line = own_line_of("$site")
+    if !own_label(name, "A level", line) { return }
+    let row = Row.new()
+    if o.tags.len() != 0u64 { row.put("tags", own_texts(o.tags)) }
+    row.data("terrain", o.land); row.data("environment", o.weather); row.data("state", o.state); row.text("camera", o.camera)
+    Scene.open { (mut b: Book) -> () => {
+        if b.levels.has(name) { b.refuse(Mistake { code: "set_twice", message: "The level `$name` is already there.", fix: "Keep one of the two.", line }) }
+        b.levels.put(name, row.value())
+        if b.levels_line is .None { b.levels_line = line }
+    } }
+}
+
+fn Book.close_levels(mut b: Book) {
+    let line = b.levels_line
+    let .Some(row) = b.first_level else {
+        if b.levels.keys.len() != 0u64 { b.refuse(Mistake { code: "missing_levels", message: "The recipe has levels, but does not say which is the first.", fix: "levels(\"${b.levels.keys[0]}\")", line }) }
+        return
+    }
+    let whole = row.clone()
+    whole.put("scenes", b.levels.value())
+    b.set("play.levels", whole.value(), line)
+}
+
+// Controls.
+
+pub struct ControlsMore {
+    /// `captured` hides the cursor and turns the camera with the mouse.
+    cursor: str = ""
+    /// The stick or mouse that looks around, and the one that walks.
+    look: bool = false
+    walk: bool = false
+    /// Pairs of keys for one number, each an `axis(…)`.
+    axes: Vec<Data> = []
+    /// Other fields: `fields().number("sensitivity", 1.5).count("players", 2.0)`.
+    more: Data = own_NO_DATA
+}
+
+pub fn controls(actions: Vec<Data>, o: ControlsMore = ControlsMore {}, @caller site: std.Site) needs { Scene } {
+    let row = Row.new()
+    row.text("cursor", o.cursor); row.flag("look", o.look); row.flag("move", o.walk); row.list("actions", actions); row.list("axes", o.axes)
+    row.also(o.more)
+    own_put_setting("play.controls", row.value(), own_line_of("$site"))
+}
+
+pub struct AxisMore {
+    /// The two buttons of a game pad, and what the player reads for each side.
+    buttons: [f64; 2] = UNSET2
+    labels: Vec<str> = []
+}
+
+/// A number from -1 to 1 for the script, with a key for each side: `axis("lift", "KeyQ", "KeyE", labels: ["Dive", "Climb"])`.
+pub fn axis(id: str, less: str, more: str, o: AxisMore = AxisMore {}) -> Data {
+    let row = Row.new()
+    row.text("id", id); row.text("negative", less); row.text("positive", more)
+    row.counts("buttons", o.buttons)
+    if o.labels.len() != 0u64 { row.put("labels", own_texts(o.labels)) }
+    Data { row }
+}
+
+@derive(Copy)
+pub struct ActionMore {
+    /// The button of a game pad, and that of the mouse.
+    button: f64 = UNSET
+    mouse: f64 = UNSET
+}
+
+/// Something the player can do: the name for the script, the label for the player, and its key.
+pub fn action(id: str, label: str, key: str, o: ActionMore = ActionMore {}) -> Data {
+    let row = Row.new()
+    row.text("id", id); row.text("key", key); row.count("button", o.button); row.count("mouse", o.mouse); row.text("label", label)
+    Data { row }
+}
+"##

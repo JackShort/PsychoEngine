@@ -4,9 +4,26 @@ Small local fluids: a fountain, a flooded room, fire and smoke, lava, a whirl of
 
 ## Use it
 
-- `fluids.configure` turns the plugin on for a project and `fluids.clear` removes it. `fluids.create` starts a recipe from a preset, `fluids.edit` changes it and `fluids.compile` turns it into a plan: the calls that the game script sends in its first ticks. `fluids.budget` estimates its cost.
+- The word `fluid` in the [code of the scene](../../docs/scene-recipes.md) puts a box of fluid into the scene and turns the plugin on. `fluids.create` starts a recipe from a preset, `fluids.edit` changes it and `fluids.compile` turns it into a plan: the calls that the game script sends in its first ticks. `fluids.budget` estimates its cost.
 - Every command is listed by `./pe api`. `sdk.types` lists the methods of the game script with their arguments.
 - In the game script, `f.plugin("fluids")` has the queries and commands. `query` answers at once with the state of the tick before. `call` takes a unique key first, and the answer is in `f.result(key)` on the next tick.
+
+```venom
+fluid("campfire", "gas3d", "fire", [0.0, 1.6, 0.0], [2.2, 3.2, 2.2], [5.0, 6.0, 5.0], every_ticks: 2.0, top_speed: 6.0,
+    open: ["-x", "+x", "+y", "-z", "+z"], look: liquid(fades: 0.5, cooling: 0.15, lift: 13.0, curl: 0.7),
+    inflows: [inflow("embers", [0.0, 0.27, 0.0], 0.32, [0.0, 0.9, 0.0], half: [0.3, 0.2, 0.3], heat: 1.0, smoke: 0.2, ramp: 2.0)],
+    detail: fine_fluid(fuel: 1.5, burn_rate: 2.4, soot: 0.35, turbulence: 5.0), light: fire_light(9.0))
+fluid("basin", "flip3d", "water", [6.0, 1.2, 0.0], [2.0, 2.4, 2.0], [5.0, 6.0, 5.0], particles: 72.0, volume: 0.8, returns: 1.0,
+    inflows: [inflow("jet", [5.47, 0.255, 0.0], 0.02, [1.1, 4.33, 0.23], again: true)])
+fluid("cellar", "shallow", "brine", [14.0, 1.0, 0.0], [4.0, 2.0, 5.0], [6.0, 1.0, 8.0], volume: 4.0,
+    outflows: [outflow("drain", [14.0, 0.2, 0.0], 0.0, shape: "floor", half: [2.0, 0.5, 2.5])],
+    blocks: [flow_block("crate", [14.5, 0.3, 0.0], [0.3, 0.3, 0.3])],
+    gauges: [flow_gauge("feet", [14.8, 0.25, 0.8], [0.12, 0.045, 0.12], 0.6, 0.4)])
+fluid_material("brine", liquid(density: 1030.0))
+fluids(forces: [flow_force("draft", "wind", [0.0, 1.6, 0.0], [1.0, 1.0, 1.0], 0.5, vector: [0.4, 0.0, 0.0])])
+```
+
+`nozzle` is the opening of an inflow in the finer picture. `more:` of a `fluid` takes any other field of a region. `setting("pluginConfigs.fluids", "false")` turns the plugin off.
 
 ## Examples
 
@@ -22,6 +39,8 @@ Run `use.venom` with `script.run` in a blank project. The other is a whole scene
 [METHODS.md](METHODS.md) describes the solvers, their units and limits.
 
 ## Presets
+
+`fluids.create` with `preset` answers with the whole recipe of one of these. Write its parts with the words above, or put it into the code as it is: `setting("pluginConfigs.fluids", r#"{…}"#)`.
 
 | Name | Scripted experiment |
 | --- | --- |

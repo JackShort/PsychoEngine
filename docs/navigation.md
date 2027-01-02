@@ -8,32 +8,20 @@ For a same-tick controller preview and route checks inside a binding, see [Synch
 
 ## A crossing with a moving obstacle
 
-In a blank project, apply this `scene.patch` with a `script.set` for the `game` module below. A courier steps onto a low curb and turns between columns. A crate enters the first route on tick 41. The next tick invalidates the affected corridor and starts a new search. The script records the first arrival.
+This is the `scene()` of `recipes/main.scene.venom` in a blank project, [written in code](scene-recipes.md). The module `game` is below. A courier steps onto a low curb and turns between columns. A crate enters the first route on tick 41. The next tick invalidates the affected corridor and starts a new search. The script records the first arrival.
 
-```json
-[
-  {"op":"game.set","field":"play","value":{"state":{},"sdk":{"version":1}}},
-  {"op":"game.set","field":"environment.vegetation","value":0},
-  {"op":"terrain.configure","value":{"form":"flat","water":"dry"}},
-  {"op":"create","id":"courier","at":[-4.25,0.9,0.25],"components":{
-    "Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}},
-    "Visual":{"kind":"box","size":[0.5,1.8,0.5],"bevel":0.1,"color":"#F7C149"}}},
-  {"op":"create","id":"curb","at":[-2.9,0.08,0],"components":{
-    "Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.45,0.08,2.9]}},
-    "Visual":{"kind":"box","size":[0.9,0.16,5.8],"color":"#AA9168"}}},
-  {"op":"create","id":"crate","at":[0,0.65,2.5],"components":{
-    "Body":{"kind":"kinematic","shape":{"type":"box","halfExtents":[0.4,0.65,0.72]}},
-    "Visual":{"kind":"box","size":[0.8,1.3,1.44],"color":"#C96042"}}},
-  {"op":"create","id":"stairwell","at":[1.75,1,-1.45],"components":{
-    "Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.4,1,1.05]}},
-    "Visual":{"kind":"box","size":[0.8,2,2.1],"color":"#4C7E8D"}}},
-  {"op":"create","id":"column","at":[3.25,1,1.8],"components":{
-    "Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.35,1,1.25]}},
-    "Visual":{"kind":"box","size":[0.7,2,2.5],"color":"#4C7E8D"}}},
-  {"op":"navigation.configure","value":{
-    "bounds":[-6,-3,6,3],"cell":0.5,"expansionsPerTick":5
-  }}
-]
+```venom
+pub fn scene() needs { Scene } {
+    game("Courier", script: "game", state: "{}")
+    environment(weather(vegetation: 0.0))
+    terrain(land("flat", water: "dry"))
+    place("courier", shape(box([0.5, 1.8, 0.5]), color: "#F7C149"), [-4.25, 0.9, 0.25], with: [steered(capsule(0.3, 1.8)), driver()])
+    place("curb", shape(box([0.9, 0.16, 5.8]), color: "#AA9168"), [-2.9, 0.08, 0.0], with: [solid(box([0.9, 0.16, 5.8]))])
+    place("crate", shape(box([0.8, 1.3, 1.44]), color: "#C96042"), [0.0, 0.65, 2.5], with: [steered(box([0.8, 1.3, 1.44]))])
+    place("stairwell", shape(box([0.8, 2.0, 2.1]), color: "#4C7E8D"), [1.75, 1.0, -1.45], with: [solid(box([0.8, 2.0, 2.1]))])
+    place("column", shape(box([0.7, 2.0, 2.5]), color: "#4C7E8D"), [3.25, 1.0, 1.8], with: [solid(box([0.7, 2.0, 2.5]))])
+    navigation([-6.0, -3.0], [6.0, 3.0], searches: 5.0)
+}
 ```
 
 ```venom
@@ -84,7 +72,7 @@ pub fn step(mut s: State, mut f: pe.Frame) {
 }
 ```
 
-Run the following commands after the patch. The fourth one schedules the same physical change as the script in a private copy of the scene. The real run still begins on tick zero.
+Run the following commands after the build. The fourth one schedules the same physical change as the script in a private copy of the scene. The real run still begins on tick zero.
 
 ```sh
 GOAL='{"to":[4.25,0,0.25],"speed":3}'
@@ -102,42 +90,54 @@ The example produces 200 walkable floor samples in 11 coplanar polygons, 46 conn
 
 ## Configure a level
 
-`navigation.configure {base,value}` sets `play.navigation`. An optional `level` sets an override for a named scripted level. `navigation.clear` on a level restores inheritance. These edits also work within `scene.patch`. Use a new revision or load a level to replace the static bake. In a run the bake is immutable and shared. Snapshots store follower state, including incomplete searches. A [level transition](levels.md) creates a new follower set for the destination. A carried actor retains its physical pose or takes an explicit arrival placement. Submit a destination goal in the new room. See the transition test for a transfer during an unfinished search.
+The word `navigation` says where NPCs can go, between two corners of the land. The words of this page write `play.navigation`.
+
+```venom
+navigation([-12.0, -8.0], [12.0, 8.0], cell: 0.35)
+walker("walk", 0.3, 1.8, step: 0.35)
+walker("troll", 0.8, 3.0, slope: 35.0)
+blocker("barrel")
+```
+
+`walker` names who walks there, with radius and height, and `blocker` a body that may move. Without any walker there is one with the name `walk`, 0.3 m wide to each side and 1.8 m high. As soon as you name one, a flyer or a swimmer, write `walk` too if somebody uses it.
+
+Every one of these words takes `level: "cellar"`. What is said for a [level](levels.md) is used there in place of all that holds for the game, so give it its own `navigation`, walkers and ways. A level without any has those of the game.
+
+Use a new revision or load a level to replace the static bake. In a run the bake is immutable and shared. Snapshots store follower state, including incomplete searches. A [level transition](levels.md) creates a new follower set for the destination. A carried actor retains its physical pose or takes an explicit arrival placement. Submit a destination goal in the new room. See the transition test for a transfer during an unfinished search.
 
 Coordinates are world metres, Y up. `from` and `to` use `[x,y,z]` at the feet, including the surface elevation. The actor transform is at its physical centre. A capsule standing on a level floor has centre Y equal to foot Y plus `radius + halfHeight`. Use the destination floor elevation to distinguish overlapping walkways.
+
+The fields as they are stored, with the option of `navigation` in brackets where it differs:
 
 | Field | Default and constraints |
 | --- | --- |
 | `bounds` | Required `[minX,minZ,maxX,maxZ]` in metres. Any finite values with room for at least one cell on each axis. The grid fits these bounds exactly. |
 | `cell` | 0.5 m. Range 0.05–64. Use smaller cells for narrow turns or stairs. |
-| `profiles` | A map of one or more agent configurations. The default profile is `walk`. |
-| `blockers` | IDs of additional live bodies. Declare static solids that may move or toggle here. |
-| `links` | Named passages, doors, platform connections, jumps, drops, climbs or ladders. |
-| `expansionsPerTick` | 768. At least 1, with no upper limit. A larger value finds long routes sooner and can make single ticks slower. All gameplay route queries and followers share this expansion budget. |
-| `avoidance` | `{enabled:true, horizon:1, range:3, neighbors:8}`. Steering among followers. `horizon` is 0.1–5 s, `range` 0.25–20 m, `neighbors` 1–16. |
-| `rebakePerTick` | 32. Zero or more. Grid columns repaired each tick after a baked body moves. Zero turns the repair off. |
+| `profiles` (`walker`, `flier`, `swimmer`) | A map of one or more agent configurations. The default profile is `walk`. |
+| `blockers` (`blocker`) | IDs of additional live bodies. Declare static solids that may move or toggle here. |
+| `links` ([words below](#doors-and-moving-platforms)) | Named passages, doors, platform connections, jumps, drops, climbs or ladders. |
+| `expansionsPerTick` (`searches`) | 768. At least 1, with no upper limit. A larger value finds long routes sooner and can make single ticks slower. All gameplay route queries and followers share this expansion budget. |
+| `avoidance` (`no_avoidance`, `ahead`, `reach`, `neighbors`) | `{enabled:true, horizon:1, range:3, neighbors:8}`. Steering among followers. `horizon` is 0.1–5 s, `range` 0.25–20 m, `neighbors` 1–16. |
+| `rebakePerTick` (`rebakes`) | 32. Zero or more. Grid columns repaired each tick after a baked body moves. Zero turns the repair off. |
 
-Each profile sets `radius` (0.3 m, up to 30 m), full `height` (1.8 m, up to 100 m), `stepHeight` (0.3 m), `maxSlopeDegrees` (45), clearance `padding` (0.015 m), `terrain` (true), `layer` (1) and `mask` (all bits). `wadeDepth` defaults to the terrain setting and uses still water, independent of passing waves. `supportRadius` defaults to half the body radius and sets an eight-point footing check on static solids. Use the full body radius for wider footing or zero to permit balancing on a rail. A profile can also carry a `traversal` block that generates links and a `medium` with a `volume` block. Both are described below.
+Each walker has a radius (up to 30 m) and a full height (up to 100 m). `step` is the highest step that it takes (0.3 m), `slope` the steepest ground in degrees (45) and `padding` the gap that it keeps (0.015 m). `layer` is 1 and `mask` all bits if not given, and `no_ground: true` leaves the terrain out. `wade` is how deep it goes into water. It defaults to the terrain setting and uses still water, independent of passing waves. `footing` defaults to half the body radius and sets an eight-point footing check on static solids. Use the full body radius for wider footing or zero to permit balancing on a rail. A walker can also [jump, drop and climb](#jumps-drops-climbs-and-ladders) where it fits, and others [fly or swim](#flying-and-swimming).
 
-An actor must be an enabled solid kinematic upright capsule or sphere. Dimensions, collision filters and `terrain` must match the chosen profile. Shape clearance uses a capsule swept above the step band. The bake samples intervening supports, slope and clearance, rejects unsupported corners and merges connected coplanar cells on the same support. A column holds up to eight stacked walkable floors, and up to 128 surfaces may overlap in it. The number of columns and floors is not limited, so bake time and memory grow with the area divided by the square of `cell`. Floors may come from different triangles of one static mesh or exposed parts of one static [compound body](compound.md). The bake retains separated levels of the same body. Specify a physical connection or an explicit link to travel between levels. A route takes a step under a ceiling if the body, its `padding` and 3 mm fit over both floors. Where a ceiling or a lintel near a step is lower than the head of a body one step higher, the bake sends the character controller through, once each way, because the body rises in front of the step and not halfway between two cells. Such a step can be open one way only, most often down, and the route up then leads around it. This also holds where a [streamed world](streaming.md) joins two tiles.
+An actor must be an enabled solid kinematic upright capsule or sphere. Dimensions, collision filters and whether it touches the terrain must match the chosen profile. Shape clearance uses a capsule swept above the step band. The bake samples intervening supports, slope and clearance, rejects unsupported corners and merges connected coplanar cells on the same support. A column holds up to eight stacked walkable floors, and up to 128 surfaces may overlap in it. The number of columns and floors is not limited, so bake time and memory grow with the area divided by the square of `cell`. Floors may come from different triangles of one static mesh or exposed parts of one static [compound body](compound.md). The bake retains separated levels of the same body. Specify a physical connection or an explicit link to travel between levels. A route takes a step under a ceiling if the body, its `padding` and 3 mm fit over both floors. Where a ceiling or a lintel near a step is lower than the head of a body one step higher, the bake sends the character controller through, once each way, because the body rises in front of the step and not halfway between two cells. Such a step can be open one way only, most often down, and the route up then leads around it. This also holds where a [streamed world](streaming.md) joins two tiles.
 
-Kinematic and dynamic bodies, explicitly declared blockers, initially disabled solids, doors and platforms remain in a live obstacle index. Sensors never block routes. A baked fixed body that moves or is disabled during a run is [repaired in place](#when-baked-geometry-moves). For an object that moves often, make it kinematic or declare it in `blockers`. A live blocker costs a sweep on each edge it is near but never changes the mesh. If it hangs low over a step, the character controller tries that step among all solid bodies, in the direction of the route. So a lift or a gate above a step can shut the way up and leave the way down open.
+Kinematic and dynamic bodies, explicitly declared blockers, initially disabled solids, doors and platforms remain in a live obstacle index. Sensors never block routes. A baked fixed body that moves or is disabled during a run is [repaired in place](#when-baked-geometry-moves). For an object that moves often, make it kinematic or name it with `blocker`. A live blocker costs a sweep on each edge it is near but never changes the mesh. If it hangs low over a step, the character controller tries that step among all solid bodies, in the direction of the route. So a lift or a gate above a step can shut the way up and leave the way down open.
 
 ## Doors and moving platforms
 
-```json
-[
-  {"id":"entry","kind":"door","body":"gate","from":[-0.75,0,0.25],
-   "to":[0.75,0,0.25],"width":2,"bidirectional":false},
-  {"id":"cross","kind":"platform","body":"ferry",
-   "from":[-1.25,0,3.25],"to":[1.25,0,3.25],
-   "ride":{"board":[-0.5,0,3.25],"exit":[0.5,0,3.25],"tolerance":0.02}}
-]
+```venom
+passage("gap", [-2.0, 0.0, -2.0], [-1.0, 0.0, -2.0], width: 1.0)
+doorway("entry", "gate", [-0.75, 0.0, 0.25], [0.75, 0.0, 0.25], width: 2.0, one_way: true)
+bridge("moat", "drawbridge", [-2.5, 0.0, 2.5], [2.5, 0.0, 2.5])
+ride("cross", "ferry", [-1.25, 0.0, 3.25], [1.25, 0.0, 3.25], [-0.5, 0.0, 3.25], [0.5, 0.0, 3.25], tolerance: 0.02)
 ```
 
-Link coordinates are foot positions on the two stationary landings. Each aperture reserves its width against ordinary grid crossings. Provide enough width to cover the actual opening and both sides of the agent's footprint. `bidirectional` defaults to true, `width` to 1.5 m and `extraCost` to zero metres. A `passage` needs ordinary support between the landings. A `door` names a body and checks the current gap, so a gate pushed aside or disabled opens the passage. An unavailable or too-narrow link reports its cause in `navigation.inspect.links`.
+Each has a name, the thing that it is about, and the foot positions on the two stationary landings. Each aperture reserves its width against ordinary grid crossings. Provide enough width to cover the actual opening and both sides of the agent's footprint. `width` is 1.5 m if not given. `one_way: true` opens it from the first landing to the second only, and `cost` adds metres to the way, so that others are preferred. A `passage` needs ordinary support between the landings. A `doorway` checks the current gap at its body, so a gate pushed aside or disabled opens the passage. An unavailable or too-narrow link reports its cause in `navigation.inspect.links`.
 
-A `platform` names a solid kinematic deck. Without `ride` the deck must bridge the gap at the current tick. A ride connects two world-space positions of the same marker on a deck. A follower waits for the boarding position, walks aboard and tracks the marker relative to the moving deck. Once aboard, it inherits platform translation and rotation. At the far dock it waits on deck while the landing is blocked. See the moving platform test for boarding, departure, an obstructed landing and checkpoint restore. Author the platform motion separately. The planner assumes an enabled ride can return. It does not schedule the platform or promise a wait time. Include the platform's motion in the proof when validating a ferry or lift.
+A `bridge` and a `ride` name a solid kinematic deck. The deck of a `bridge` must cover the gap at the current tick. A `ride` also has two points after the landings, where one boards and where one leaves. They are world-space positions of the same marker on the deck, and `tolerance` is how near it must be. A follower waits for the boarding position, walks aboard and tracks the marker relative to the moving deck. Once aboard, it inherits platform translation and rotation. At the far dock it waits on deck while the landing is blocked. See the moving platform test for boarding, departure, an obstructed landing and checkpoint restore. Author the platform motion separately. The planner assumes an enabled ride can return. It does not schedule the platform or promise a wait time. Include the platform's motion in the proof when validating a ferry or lift.
 
 ## Inspection and runtime control
 
@@ -192,35 +192,33 @@ The engine has another crowd system, and this one works beside it instead of rep
 
 ## Jumps, drops, climbs and ladders
 
-Four more link kinds join floors that no walk connects. Author them in `links` like a passage, with foot positions on the two landings.
+Four more ways join floors that no walk connects. Write them like a passage, with foot positions on the two landings.
 
-```json
-[
-  {"id":"gap","kind":"jump","from":[-1.25,0,0.25],"to":[1.25,0,0.25]},
-  {"id":"ledge","kind":"drop","from":[3.25,2,0.25],"to":[4.25,0,0.25],"bidirectional":false},
-  {"id":"rungs","kind":"ladder","from":[-3.25,0,2.25],"to":[-3.25,3,2.75]}
-]
+```venom
+jump_over("gap", [-1.25, 0.0, 0.25], [1.25, 0.0, 0.25])
+drop_down("ledge", [3.25, 2.0, 0.25], [4.25, 0.0, 0.25])
+climb_up("rungs", [-3.25, 0.0, 2.25], [-3.25, 3.0, 2.75], ladder: true)
 ```
 
-| Kind | Course | Constraints |
+| Word | Course | Constraints |
 | --- | --- | --- |
-| `jump` | A ballistic arc at `airSpeed`, clearing at least 0.05 m. | Either direction unless `bidirectional` is false. |
-| `drop` | Off the edge, then straight down under `gravity`. | One way. `to` must be lower. `bidirectional:false` is required. |
-| `climb` | Up the face at `climbSpeed`, then onto the top. | One way up when generated. An authored one also climbs down. |
-| `ladder` | The same course as a climb, authored for a fixed place. | Needs a height difference. |
+| `jump_over` | A ballistic arc at `jump_speed`, clearing at least 0.05 m. | Either direction unless it has `one_way: true`. |
+| `drop_down` | Off the edge, then straight down under `gravity`. | One way. The second point must be lower. |
+| `climb_up` | Up the face at `climb_speed`, then onto the top. | One way up when generated. An authored one also climbs down, unless it has `one_way: true`. |
+| `climb_up` with `ladder: true` | The same course as a climb, authored for a fixed place. | Needs a height difference. |
 
-These links name no body. `extraCost` adds to the cost in metres, and `width` is unused. A link that cannot be made reports its reason in `navigation.inspect.links`: `dropRises`, `levelClimb`, a blocked course or a landing off the mesh.
+They name no body and have no width. `cost` adds to the cost in metres. A link that cannot be made reports its reason in `navigation.inspect.links`: `dropRises`, `levelClimb`, a blocked course or a landing off the mesh.
 
-A profile can also generate them. Set any of the first four distances in its `traversal` block. All default to zero, which generates nothing.
+The bake can also find them by itself. Say how far a walker jumps, drops or climbs: `walker("walk", 0.3, 1.8, drops: 2.5)`. None of the first four is given to begin with, and nothing is generated.
 
-| Field | Default | Meaning |
+| Option of `walker` | Default | Meaning |
 | --- | --- | --- |
-| `jumpDistance` | 0 | Longest horizontal gap to jump, 0–12 m. |
-| `jumpHeight` | 0 | Largest rise or fall between the two landings of a jump, 0–4 m. |
-| `dropHeight` | 0 | Tallest ledge to drop from, 0–8 m. |
-| `climbHeight` | 0 | Tallest face to climb, 0–8 m. |
-| `airSpeed`, `climbSpeed`, `gravity` | 4 m/s, 1.5 m/s, 9.81 m/s² | Shape and timing of the course. |
-| `jumpCost`, `dropCost`, `climbCost` | 1, 0.5, 2 | Metres added to the link's length, so a walk of similar length is preferred. |
+| `jumps` | 0 | Longest horizontal gap to jump, 0–12 m. |
+| `jump_height` | 0 | Largest rise or fall between the two landings of a jump, 0–4 m. |
+| `drops` | 0 | Tallest ledge to drop from, 0–8 m. |
+| `climbs` | 0 | Tallest face to climb, 0–8 m. |
+| `jump_speed`, `climb_speed`, `gravity` | 4 m/s, 1.5 m/s, 9.81 m/s² | Shape and timing of the course. |
+| `jump_cost`, `drop_cost`, `climb_cost` | 1, 0.5, 2 | Metres added to the link's length, so a walk of similar length is preferred. |
 
 The bake looks outward from every floor cell that has no walkable neighbour on one of the four grid axes. It offers the nearest landing on that axis within reach and keeps the link only if the whole capsule sweeps the course without touching static geometry or terrain. `stats.traversals` counts kept links, `stats.rejected` the ones that failed the sweep and `stats.truncated` any past the limit of 4,096 per profile. Page them with `navigation.inspect {table:"traversals"}` for IDs such as `jump-812-840`, both landings, cost and whether the course is open now.
 
@@ -233,7 +231,7 @@ Generated links run along the four grid axes only. Authored hop links apply to e
 A static body that the bake included can move, be disabled or come back during a run. The engine notices on the next navigation tick and repairs the affected part of the mesh instead of baking again.
 
 1. Every grid column the body touched, at its old and its new pose, is emptied at once. No route can use floor that may be gone. A mesh with `triangle_sections`, such as a breakable building, that only lost or changed sections in place empties just the columns under those sections.
-2. Each tick rebuilds up to `rebakePerTick` of those columns: floors, clearance, edges and links to the columns around them. Generated traversal links near the change are offered again in the same budget.
+2. Each tick rebuilds up to `rebakePerTick` (`rebakes`) of those columns: floors, clearance, edges and links to the columns around them. Generated traversal links near the change are offered again in the same budget.
 3. Polygons and portals are merged again when something next asks for them.
 
 A world is repaired once. The followers of a plugin that has its own walk on the same repaired mesh as those of the scripts: whichever pass comes first in a tick does the work, and the other takes it over. Only where a plugin moves the water does each do its own.
@@ -247,7 +245,7 @@ Limits to know about:
 - Detection runs inside the navigation pass. A query made from outside a tick in the one tick between the change and the first pass reports `static navigation input changed`.
 - Polygons, portals and the polygon overlay are unavailable while a repair is `busy`. Routes, followers and cell pages keep working.
 - A static body that was not in the bake, such as one enabled for the first time during the run, stays a live blocker. It closes routes but adds no floor.
-- With `rebakePerTick:0` a moved baked body is an error, as it was before this feature.
+- With `rebakes: 0.0` a moved baked body is an error, as it was before this feature.
 
 ## Many walkers, one goal
 
@@ -309,20 +307,18 @@ Whether floors are joined depends on `cell` and `stepHeight`. The stairs of the 
 
 ## Flying and swimming
 
-A profile with `medium:"fly"` or `medium:"swim"` routes through a volume. Its layer is a lattice of open cells in place of floors. Every cell is a pose the whole body fits in, joined to its neighbours across faces and edges.
+`flier` and `swimmer` name who moves through a volume. Its layer is a lattice of open cells in place of floors. Every cell is a pose the whole body fits in, joined to its neighbours across faces and edges.
 
-```json
-{"bounds":[-6,-4,6,4],"profiles":{
-  "walk":{},
-  "fly":{"medium":"fly","radius":0.3,"height":0.6,
-         "volume":{"cell":1,"floor":0.5,"ceiling":6,"clearance":0.1}}
-}}
+```venom
+navigation([-6.0, -4.0], [6.0, 4.0])
+walker("walk", 0.3, 1.8)
+flier("fly", 0.3, 0.6, low: 0.5, high: 6.0)
 ```
 
-| `volume` field | Default | Meaning |
+| Option | Default | Meaning |
 | --- | --- | --- |
 | `cell` | 1 m | Horizontal spacing of the lattice, 0.25–8 m. Independent of the walk grid. |
-| `floor`, `ceiling` | 0, 8 | Lowest and highest height of the body's centre. Up to 64 levels of at most `cell` each. |
+| `low`, `high` | 0, 8 | Lowest and highest height of the body's centre. Up to 64 levels of at most `cell` each. |
 | `clearance` | 0.1 m | Gap kept above terrain or the bed. |
 
 A flyer keeps above the ground and above any water surface. A swimmer keeps between the bed and the still-water surface, with its centre at or below the surface. Static geometry blocks cells and passages exactly as it does for a walker, with the full capsule or sphere. The actor is the same kind of body as any follower: an enabled solid kinematic capsule or sphere that matches the profile.
@@ -358,7 +354,7 @@ The exit is chosen by one bounded search: the cell past the boundary with the sm
 
 For the hand-off to be seamless the two levels must agree on the ground near their shared side:
 
-- Let each level's navigation `bounds` reach past the cell by at least the agent radius plus two navigation cells, so there is floor on the far side of the boundary and the carried pose lands on the next level's mesh. Where the bounds stop at the cell edge, the follower holds in the last row inside it and the next level must cover that pose.
+- Let each level's `navigation` reach past the cell by at least the agent radius plus two navigation cells, so there is floor on the far side of the boundary and the carried pose lands on the next level's mesh. Where it stops at the cell edge, the follower holds in the last row inside it and the next level must cover that pose.
 - Use [`cells.terrain`](cells.md#ground) and [`cells.collision`](cell-collision.md) so both levels see the same ground and the same solids near the side.
 
 Levels that share no grid have no common frame. There the goal names where to leave: `navigate:{to:[1,0,1], toLevel:"cellar", exit:[4.25,0,2.25]}`. The follower walks to `exit`, holds with `handoff.level` set to `toLevel`, and the script chooses the arrival `place`. `exit` also overrides the boundary choice in a grid. It is ignored once `toLevel` is loaded.
@@ -409,7 +405,7 @@ At the default cell of 0.5 m the whole landscape would have 67 million cells, or
 
 ## Streamed worlds
 
-In a [streamed world](streaming.md), each cell bakes its own walk tile in its own frame. The bake covers the cell plus a margin of `radius + padding` and two columns, with the ground and static bodies of the eight neighbouring cells, and keeps the spans inside the cell. An edge that leaves the cell keeps its target column and floor height. A live region holds the tiles of its cells by reference, with an offset for each, and resolves each seam edge against the neighbouring tile within 2 cm of height. When cells come or go, only the seams of these cells and of the ones around them are resolved again, so the cost depends on how many cells change and hardly on the size of the region. Everything else is shared with the region before, which also makes the old one cheap to free. Merging, which waits until something asks for polygons, then builds polygons and portals across the whole region, so a path crosses cell boundaries without a break. `navigation.cell` must divide the cell size into 4–256 columns. Tiles are pure functions of the catalogue, cached per cell and warmed with cell content. The `bounds` of `play.navigation` are ignored. Authored links and live blockers work across cells. Generated jumps, drops and climbs, and fly or swim profiles are not supported yet. Validation rejects them. Runtime repair has nothing to do in a tiled region, because tiles keep no baked body poses.
+In a [streamed world](streaming.md), each cell bakes its own walk tile in its own frame. The bake covers the cell plus a margin of `radius + padding` and two columns, with the ground and static bodies of the eight neighbouring cells, and keeps the spans inside the cell. An edge that leaves the cell keeps its target column and floor height. A live region holds the tiles of its cells by reference, with an offset for each, and resolves each seam edge against the neighbouring tile within 2 cm of height. When cells come or go, only the seams of these cells and of the ones around them are resolved again, so the cost depends on how many cells change and hardly on the size of the region. Everything else is shared with the region before, which also makes the old one cheap to free. Merging, which waits until something asks for polygons, then builds polygons and portals across the whole region, so a path crosses cell boundaries without a break. The `cell` of `navigation` must divide the cell size into 4–256 columns. Tiles are pure functions of the catalogue, cached per cell and warmed with cell content. The two corners of `navigation` are ignored. Authored links and live blockers work across cells. Generated jumps, drops and climbs, and fly or swim profiles are not supported yet. Validation rejects them. Runtime repair has nothing to do in a tiled region, because tiles keep no baked body poses.
 
 `navigate:{to,cell:[x,y,z]}` gives a destination in the frame of any cell, live or not. `toLevel` with the name of a named or implicit cell, such as `"c9_0_-2"`, means the same thing. No script swap or `exit` is involved. Once that cell is live, the destination snaps to the nearest walk floor at that point. Before then, the follower plans a coarse route over the cell grid. Unloaded cells count as passable. Two live cells are adjacent only where a seam edge of their tiles leads from one to the other. A seam the follower failed to cross is remembered and avoided. The follower walks to the seam at the end of the live prefix of the route. When the live set changes, the route is planned again. A route is limited to 16,384 cell expansions. Every input is committed state, so a delayed load never changes the result. `actor.navigation.longRange` reports the goal cell, route length, next cell, current seam, remembered blocked seams, status (`local`, `seam`, `outside` or `noRoute`) and the number of replans. A rebase shifts stored targets with the frame. A follower replans when the region mesh changes.
 

@@ -128,58 +128,9 @@ pub fn heard_from_arcade(a: world.Arcade) -> sound.SoundScene {
     heard_with_hud(a, hud)
 }
 
-priv fn hud_bus_gains(hud: std.json.Value) -> Option<view std.json.Value> {
-    if hud.get_view("camera") is .Some(cam) && cam.get_view("gains") is .Some(gains) {
-        return .Some(gains)
-    }
-    hud.get_view("gains")
-}
-
 fn heard_with_hud(a: world.Arcade, hud: std.json.Value) -> sound.SoundScene {
-    let ear = listener_ear(a.camera, sound_origin(a))
-    let scene = sound.SoundScene.new()
-    scene.ear = .Some(ear)
-
-    // 1. Music tension: sound runtime parameter -> gameplay ParamStore -> UI HUD JSON (`play.tension` / `tension`).
-    let tension: Option<f64> = match a.runtime.sound_rt.parameters.get_cloned("tension") {
-        .Some(v) => .Some(v.to_f64())
-        .None => match a.params.get("tension") {
-            .Some(.Number { v }) => .Some(v.to_f64())
-            _ => .None
-        }
-    }
-    if tension is .None {
-        if hud.get_view("play") is .Some(pv) && pv.get_view("tension") is .Some(tv) {
-            tension = tv.as_f64()
-        }
-        if tension is .None && hud.get_view("tension") is .Some(tv) { tension = tv.as_f64() }
-    }
-    if tension is .Some(t) && std.f64.is_finite(t) {
-        scene.tension = std.f64.clamp(t, 0.0f64, 1.0f64)
-    }
-
-    // 2. Cutscene bus gains (`[music, ambient, effects, dialogue, ui, master]`).
-    let bus_names: [str; 6] = ["music", "ambient", "effects", "dialogue", "ui", "master"]
-    let explicit_gain = false
-    if hud_bus_gains(hud) is .Some(gv) {
-        for i in 0u64..6u64 {
-            if gv.get_view(bus_names[i]) is .Some(v) && v.as_f64() is .Some(g) && std.f64.is_finite(g) {
-                scene.gains[i] = std.f64.clamp(g, 0.0f64, 4.0f64)
-                explicit_gain = true
-            }
-        }
-    }
-    for i in 0u64..6u64 {
-        if a.runtime.sound_rt.parameters.get_cloned("gain.${bus_names[i]}") is .Some(g) && std.f32.is_finite(g) {
-            scene.gains[i] = std.f64.clamp(g.to_f64(), 0.0f64, 4.0f64)
-            explicit_gain = true
-        }
-    }
-    // Active cutscene sequence ducks ambient bed gently when no explicit mix override is provided.
-    if !explicit_gain && a.runtime.sequences.is_active() {
-        scene.gains[1u64] = 0.65f64
-    }
-    scene
+    let mix = sound.mix_of_game(a, hud)
+    sound.SoundScene { ear: .Some(listener_ear(a.camera, sound_origin(a))), gains: mix.gains, tension: mix.tension ?? 0.0f64 }
 }
 
 /// Where the camera of the game listens, with live music `tension` and cutscene `gains`.

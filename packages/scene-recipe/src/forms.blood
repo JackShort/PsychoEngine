@@ -1,0 +1,157 @@
+/// Forms that the engine works out from a line, an outline or a model: roads, walls, pipes, rails, floors of any shape, and bodies that fit a model.
+///
+/// ```
+/// let way = spline([[-5.0, 0.2, 1.0], [0.0, 0.2, 0.0], [5.0, 0.2, 1.0]], on_ground: true, widths: [1.0, 1.25, 1.0])
+/// let road = swept(way, [[-1.0, 0.0], [0.0, 0.03], [1.0, 0.0]], segments: 32)
+/// place("trail", shape(road, color: "#876544"), [0.0, 0.0, 0.0], with: [solid(road)])
+/// let hose = swept(spline([[0.0, 1.0, 0.0], [1.0, 0.4, 0.5], [2.0, 1.0, 0.0]]), ring(0.05, 8), round: true)
+/// place("hose", shape(hose, color: "#2b2b2b"), [4.0, 0.0, 0.0])
+/// ```
+namespace scene_recipe
+
+/// The member of a shape that the engine has yet to work out. `scene.build` puts the finished one there.
+pub const MADE: str = "made"
+
+pub struct SplineMore {
+    /// `catmullRom` goes through the points in a bow, `linear` straight, and `bezier` takes 3n+1 points.
+    kind: str = ""
+    closed: bool = false
+    /// Lies on the ground, each point as far above it as its height says. The points are places in the world then.
+    on_ground: bool = false
+    /// One value for all, or one for each point: times as wide, degrees about the line, and metres higher.
+    widths: Vec<f64> = []
+    twist: Vec<f64> = []
+    lift: Vec<f64> = []
+    /// 0 to 1, how tight a `catmullRom` is.
+    tension: f64 = UNSET
+}
+
+/// A line through points, for [[swept]], [[repeated]] and [[in_a_row]].
+pub fn spline(points: Vec<[f64; 3]>, o: SplineMore = SplineMore {}) -> Data {
+    let row = Row.new()
+    row.text("kind", if o.kind.is_empty() { "catmullRom" } else { o.kind }); row.put("points", list_of([plain_value(p) for p in points]))
+    if o.closed { row.flag("closed", true) }
+    if o.on_ground { row.flag("conform", true) }
+    row.number("tension", o.tension)
+    for (name, all) in [("widths", o.widths.clone()), ("twist", o.twist.clone()), ("elevation", o.lift.clone())] {
+        if all.len() != 0u64 { row.put(name, list_of([std.json.Value.from_f64(v + 0.0) for v in all])) }
+    }
+    Data { row }
+}
+
+priv fn made_form(source: str, d: Row) -> Form {
+    let (row, recipe) = (Row.new(), Row.new())
+    recipe.put(source, d.value())
+    row.put(MADE, recipe.value())
+    Form { row, kind: "mesh", size: UNSET3 }
+}
+
+pub struct SweptMore {
+    /// How many pieces it has along the line.
+    segments: f64 = UNSET
+    /// The profile is a ring, as for a pipe.
+    round: bool = false
+    /// Closes the two ends of a round one.
+    caps: bool = false
+    /// Only this stretch of the line, in metres from its beginning.
+    from: f64 = UNSET
+    to: f64 = UNSET
+    /// How many metres one picture of the material covers, across and along.
+    meters: [f64; 2] = UNSET2
+}
+
+/// A profile drawn along a line: `swept(way, [[-1.0, 0.0], [1.0, 0.0]])` is a flat road two metres wide. The pairs are
+/// to the right and up. The same form goes into `shape` and `solid`.
+pub fn swept(along: Data, profile: Vec<[f64; 2]>, o: SweptMore = SweptMore {}) -> Form {
+    let row = Row.new()
+    row.data("curve", along); row.put("profile", list_of([plain_value(p) for p in profile])); row.count("segments", o.segments)
+    if o.round { row.flag("closedProfile", true) }
+    if o.caps { row.flag("caps", true) }
+    row.number("start", o.from); row.number("end", o.to); row.numbers("uvMeters", o.meters)
+    made_form("sweep", row)
+}
+
+/// The corners of a ring, as the profile of a pipe.
+pub fn ring(radius: f64, corners: u64) -> Vec<[f64; 2]> {
+    let out: Vec<[f64; 2]> = []
+    for i in 0u64..corners {
+        let a = std.f64.PI * 2.0 * i.to_f64() / corners.to_f64()
+        out.push([std.f64.cos(a) * radius, std.f64.sin(a) * radius])
+    }
+    out
+}
+
+pub struct FacetsMore {
+    /// For each corner: the way out of the surface, and the place in the picture of the material.
+    normals: Vec<[f64; 3]> = []
+    uv: Vec<[f64; 2]> = []
+}
+
+/// A form of triangles: the corners, and three numbers of corners for each triangle, counter-clockwise from outside.
+pub fn facets(corners: Vec<[f64; 3]>, triangles: Vec<u64>, o: FacetsMore = FacetsMore {}) -> Form {
+    made_form("mesh", mesh_row(corners, triangles, o))
+}
+
+priv fn mesh_row(corners: [[f64; 3]], triangles: [u64], o: FacetsMore) -> Row {
+    let row = Row.new()
+    row.put("positions", list_of([plain_value(p) for p in corners]))
+    row.put("indices", list_of([std.json.Value.from_u64(t) for t in triangles]))
+    if o.normals.len() != 0u64 { row.put("normals", list_of([plain_value(p) for p in o.normals])) }
+    if o.uv.len() != 0u64 { row.put("uv", list_of([plain_value(p) for p in o.uv])) }
+    row
+}
+
+pub struct RepeatedMore {
+    /// Each copy stays as it is. Else it bends with the line and is stretched so that no gap is left.
+    stiff: bool = false
+}
+
+/// One form of [[facets]] again and again along a line, such as the planks of a bridge. Its way forward is -Z.
+pub fn repeated(form: Form, along: Data, count: u64, o: RepeatedMore = RepeatedMore {}) -> Form {
+    let row = Row.new()
+    row.data("curve", along); row.put("mesh", Row.of(form.row.value_of(MADE)).value_of("mesh")); row.put("count", std.json.Value.from_u64(count))
+    if o.stiff { row.flag("deform", false); row.flag("stretch", false) }
+    made_form("repeat", row)
+}
+
+pub struct PlateMore {
+    holes: Vec<Vec<[f64; 2]>> = []
+    /// Metres above the thing, or above the ground with `on_ground`.
+    height: f64 = UNSET
+    /// Lies on the ground. The corners are places in the world then.
+    on_ground: bool = false
+    meters: [f64; 2] = UNSET2
+}
+
+/// A level surface inside of an outline, by the x and z of its corners.
+pub fn plate(outline: Vec<[f64; 2]>, o: PlateMore = PlateMore {}) -> Form {
+    let (row, edge) = (Row.new(), Row.new())
+    edge.put("outer", list_of([plain_value(p) for p in outline]))
+    edge.put("holes", list_of([list_of([plain_value(p) for p in h]) for h in o.holes]))
+    row.text("op", "triangulate"); row.put("regions", list_of([edge.value()])); row.number("height", o.height)
+    if o.on_ground { row.flag("conform", true) }
+    row.numbers("uvMeters", o.meters)
+    made_form("polygon", row)
+}
+
+pub struct FittedMore {
+    /// `compound` are up to 16 filled pieces, `convex` is one without hollows, and `mesh` is the surface itself, for
+    /// what stands still.
+    kind: str = ""
+    /// At most so many pieces of a `compound`.
+    pieces: f64 = UNSET
+    /// The least part of a piece that another cut has to take away, 0 to 1.
+    tolerance: f64 = UNSET
+    /// Goes by the simplest level of the model.
+    coarse: bool = false
+}
+
+/// The form of an imported model for its body: `place("gate", model("gate"), at, with: [solid(fitted("gate"))])`. A
+/// model of `built` has its own bodies.
+pub fn fitted(asset: str, o: FittedMore = FittedMore {}) -> Form {
+    let (row, how) = (Row.new(), Row.new())
+    how.text("kind", if o.kind.is_empty() { "compound" } else { o.kind }); how.count("maxShapes", o.pieces); how.number("tolerance", o.tolerance)
+    row.text("asset", asset); row.put("settings", how.value())
+    if o.coarse { row.flag("coarse", true) }
+    made_form("fit", row)
+}

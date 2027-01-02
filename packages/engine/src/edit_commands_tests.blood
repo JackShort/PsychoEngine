@@ -13,7 +13,7 @@ priv fn yard_service() -> Option<(EngineService, str)> needs { std.sys.Fs } {
 /// Asks at the head of `main`. The answer, or the code of the error with its message.
 priv fn edit_with(mut svc: EngineService, sid: str, op: str, more: str) -> str {
     let head = match svc.store.branch_head("main") { .Ok(r) => r, .Err(_) => "" }
-    match svc.call(op, "{\"session\":\"${sid}\",\"base\":\"${head}\"${more}}") {
+    match svc.call(op, "{\"session\":\"${sid}\",\"byHand\":true,\"base\":\"${head}\"${more}}") {
         .Ok(answer) => answer
         .Err(f) => "${f.code}\n${f.message}"
     }
@@ -22,31 +22,10 @@ priv fn edit_with(mut svc: EngineService, sid: str, op: str, more: str) -> str {
 test "each command that is a step of a patch is listed, and its example runs" {
     provide { std.sys.SystemFs } {
         let .Some((svc, sid)) = yard_service() else { assert false; return }
-        // What the later ones need
-        let first = ",\"requestKey\":\"first\",\"ops\":[{\"op\":\"prefab.define\",\"prefab\":\"post\",\"components\":{\"Visual\":{\"kind\":\"box\"}}},{\"op\":\"level.configure\",\"value\":{\"version\":1,\"initial\":\"courtyard\",\"shared\":[\"camera\"],\"scenes\":{\"courtyard\":{},\"cellar\":{}}}}]"
-        assert !value_in(edit_with(mut svc, sid, "scene.patch", first), "revision").is_empty()
-        let steps: [(str, str); 19] = [
-            ("material.set", "\"id\":\"brass\",\"material\":{\"color\":\"#c9a24b\",\"roughness\":0.3}"),
-            ("material.instance", "\"id\":\"worn\",\"instance\":{\"parent\":\"brass\",\"roughness\":0.55}"),
-            ("material.remove", "\"id\":\"worn\""),
-            ("material.function", "\"id\":\"stripes\",\"function\":{\"params\":[{\"name\":\"at\",\"type\":\"vec2f\"}],\"returns\":\"f32\",\"body\":\"return fract(at.x * 4.0);\"}"),
-            ("prefab.define", "\"prefab\":\"post\",\"components\":{\"Visual\":{\"kind\":\"box\",\"color\":\"#806040\"}}"),
-            ("prefab.instantiate", "\"prefab\":\"post\",\"id\":\"post-9\",\"at\":[1,0,0]"),
-            ("prefab.pool", "\"prefab\":\"post\",\"count\":4"),
-            ("scene.generate", "\"recipe\":\"posts\",\"prefab\":\"post\",\"bounds\":[-20,-20,20,20],\"count\":12,\"seed\":7"),
-            ("terrain.configure", "\"value\":{\"form\":\"flat\",\"elevation\":2}"),
-            ("level.set", "\"id\":\"vault\",\"value\":{\"tags\":[\"vault\"]}"),
-            ("level.remove", "\"id\":\"cellar\""),
-            ("level.configure", "\"value\":{\"version\":1,\"initial\":\"courtyard\",\"shared\":[\"camera\"],\"scenes\":{\"courtyard\":{}}}"),
-            ("level.clear", ""),
-            ("audio.set", "\"id\":\"chime\",\"value\":{\"duration\":1}"),
-            ("audio.remove", "\"id\":\"chime\""),
-            ("animation.set", "\"id\":\"door\",\"value\":{\"entry\":\"shut\",\"states\":{\"shut\":{\"clip\":\"shut\"}}}"),
-            ("animation.remove", "\"id\":\"door\""),
+        let steps: [(str, str); 2] = [
             ("kit.apply", "\"manifest\":{\"id\":\"doors\",\"version\":\"1.0.0\",\"engineApi\":1,\"targets\":[\"headless\",\"web\"],\"license\":\"Made for this test\"}"),
             ("kit.remove", "\"id\":\"doors\""),
         ]
-        assert steps.len() == EDIT_STEPS.len()
         for i in 0u64..steps.len() {
             let (op, args) = steps[i]
             assert is_edit_step(op) && find_builtin_command(op) is .Some(_)
@@ -55,7 +34,7 @@ test "each command that is a step of a patch is listed, and its example runs" {
             let head = head_of(svc)
             std.test.assert_eq(op, if edit_with(mut svc, sid, op, "${more},\"dryRun\":true").contains("\"dryRun\":true") { "" } else { "no look" }, "")
             assert head_of(svc) == head
-            let base = "{\"session\":\"${sid}\",\"base\":\"${head}\",\"requestKey\":\"${op}\"${more}}"
+            let base = "{\"session\":\"${sid}\",\"byHand\":true,\"base\":\"${head}\",\"requestKey\":\"${op}\"${more}}"
             let done = match svc.call(op, base) { .Ok(answer) => answer, .Err(f) => "${f.code}: ${f.message} ${f.detail_json}" }
             std.test.assert_eq(op, value_in(done, "revision"), head_of(svc))
             assert head_of(svc) != head
@@ -64,18 +43,28 @@ test "each command that is a step of a patch is listed, and its example runs" {
     }
 }
 
-test "such a command tells what is wrong and changes nothing" {
+test "an edit by hand tells what is wrong and changes nothing" {
     provide { std.sys.SystemFs } {
         let .Some((svc, sid)) = yard_service() else { assert false; return }
         let head = head_of(svc)
-        assert edit_with(mut svc, sid, "level.set", ",\"id\":\"vault\",\"requestKey\":\"a\"").contains("value (object)")
-        assert edit_with(mut svc, sid, "level.remove", ",\"id\":\"vault\",\"requestKey\":\"b\"").contains("level.configure first")
-        assert edit_with(mut svc, sid, "prefab.instantiate", ",\"prefab\":\"nothing\",\"id\":\"one\",\"requestKey\":\"c\"").contains("nothing")
-        assert edit_with(mut svc, sid, "terrain.configure", ",\"value\":{\"form\":\"flat\",\"water\":\"river\"},\"requestKey\":\"d\"").starts_with("validation_failed\n")
+        assert edit_with(mut svc, sid, "scene.patch", ",\"ops\":[{\"op\":\"level.set\",\"id\":\"vault\"}],\"requestKey\":\"a\"").contains("value (object)")
+        assert edit_with(mut svc, sid, "scene.patch", ",\"ops\":[{\"op\":\"level.remove\",\"id\":\"vault\"}],\"requestKey\":\"b\"").contains("level.configure first")
+        assert edit_with(mut svc, sid, "scene.patch", ",\"ops\":[{\"op\":\"prefab.instantiate\",\"prefab\":\"nothing\",\"id\":\"one\"}],\"requestKey\":\"c\"").contains("nothing")
+        assert edit_with(mut svc, sid, "scene.patch", ",\"ops\":[{\"op\":\"terrain.configure\",\"value\":{\"form\":\"flat\",\"water\":\"river\"}}],\"requestKey\":\"d\"").starts_with("validation_failed\n")
         assert head_of(svc) == head
         // The classic valley has its river back
-        assert value_in(edit_with(mut svc, sid, "terrain.configure", ",\"value\":{\"form\":\"valley\"},\"requestKey\":\"e\""), "revision") == head_of(svc)
+        assert value_in(edit_with(mut svc, sid, "scene.patch", ",\"ops\":[{\"op\":\"terrain.configure\",\"value\":{\"form\":\"valley\"}}],\"requestKey\":\"e\""), "revision") == head_of(svc)
         let .Ok(p) = move svc.store.read_revision(head_of(svc)) else { assert false; return }
         assert value_at(p.files, "game.json", "terrain") == "{\"form\":\"valley\",\"water\":\"river\"}"
     }
+}
+
+test "what the code of a game says has no command of its own" {
+    for op in ["material.set", "material.instance", "material.function", "material.remove", "audio.set", "audio.remove", "animation.set", "animation.remove"] {
+        assert find_core_command(op) is .None && find_patch_op(op) is .Some(_)
+    }
+    let told = describe_patch_ops_json()
+    for op in ["create", "game.set", "grading.set", "material.set", "audio.set", "animation.set", "terrain.configure", "crowds.configure"] { assert !told.contains("\"op\":\"${op}\"") }
+    for op in ["script.set", "route.set", "asset.remove", "kit.apply", "ui.set"] { assert told.contains("\"op\":\"${op}\"") }
+    assert writes_settings("crowds.configure") && writes_settings("npc.policy.set") && writes_settings("sequence.create") && !writes_settings("crowds.query") && !writes_settings("sequence.read")
 }

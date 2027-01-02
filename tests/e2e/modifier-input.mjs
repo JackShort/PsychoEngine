@@ -16,7 +16,7 @@ delete env.ENGINE_SESSION
 delete env.ENGINE_SOCKET
 let session,server,browser
 function call(op,data={}){
-  const input=JSON.stringify({session,...data})
+  const input=JSON.stringify({session,byHand:true,...data})
   try{return JSON.parse(execFileSync(process.env.ENGINE_BIN||engineFile(root),[op,'-'],{cwd:root,input,env,encoding:'utf8'}))}
   catch(e){throw Error(op+' '+(e.stdout||e.message))}
 }

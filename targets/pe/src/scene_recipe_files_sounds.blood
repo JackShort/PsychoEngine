@@ -1,0 +1,481 @@
+/// The text of `packages/scene-recipe/src/sounds.blood`.
+/// `scripts/recipe_texts.py` writes this file. Change the file it names, then run it.
+namespace pe
+
+const SCENE_RECIPE_SOUNDS: str = r##"/// The sounds of a game: recordings that it plays, and sounds that the code makes out of waves.
+///
+/// A sound is made like a shape: `oscillator(660.0).envelope(0.004, 0.24, sustain: 0.1)` is a tone that rings
+/// out. Each step gives a new wave, and waves join in `mix`.
+///
+/// ```
+/// sound("bell", 1.2, 0.5, mix([oscillator(660.0).envelope(0.004, 0.9), oscillator(1320.0).envelope(0.002, 0.3).gain(0.4)]).reverb(0.25))
+/// dial("rpm", 0.0, 1.0, 0.2)
+/// sound("engine", FOREVER, 0.4, oscillator(60.0, wave: "sawtooth").follow("hz", "rpm", scale: 140.0, bias: 50.0).filter("lowpass", 900.0))
+/// cue("door", "bell", 0.8)
+/// ```
+/// The script plays one with `f.sound("bell", pe.Plain {})` and turns a dial for all sounds with
+/// `f.sound_parameter("rpm", 0.8, 0u32)`, or for one of them with `f.tune_sound`. `guide audio` has the rest.
+namespace scene_recipe
+
+// Waves.
+
+/// A sound while it is made: its nodes, and the one that it comes out of.
+pub struct Wave { nodes: Vec<Row>, out: str }
+
+/// A name for a node that no other one has. `sound` gives the final ones.
+fn Book.node_name(mut b: Book) -> str {
+    b.waves += 1u64
+    "~${b.waves}"
+}
+
+priv fn own_made_of(kind: str, row: Row, nodes: Vec<Row>) -> Wave needs { Scene } {
+    let out = Wave { nodes: [], out: "" }
+    Scene.open { (mut b: Book) -> () => out.out = b.node_name() }
+    let whole = Row.new()
+    whole.text("id", out.out); whole.text("type", kind)
+    for i in 0u64..row.keys.len() { whole.put(row.keys[i], row.values[i]) }
+    for n in nodes { out.nodes.push(n.clone()) }
+    out.nodes.push(whole)
+    out
+}
+
+/// The nodes of several waves, each one once.
+priv fn own_nodes_of(all: [Wave]) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for w in all {
+        for n in w.nodes {
+            let there = false
+            for o in out { if o.values[0u64].as_str() == n.values[0u64].as_str() { there = true } }
+            if !there { out.push(n.clone()) }
+        }
+    }
+    out
+}
+
+/// The wave through one more node.
+priv fn Wave.through(w: Wave, kind: str, row: Row) -> Wave needs { Scene } {
+    let whole = Row.new()
+    whole.text("input", w.out)
+    for i in 0u64..row.keys.len() { whole.put(row.keys[i], row.values[i]) }
+    own_made_of(kind, whole, w.nodes)
+}
+
+pub struct OscillatorMore {
+    /// `sine`, `triangle`, `square` or `sawtooth`.
+    wave: str = ""
+    /// Where it begins, in turns.
+    phase: f64 = UNSET
+}
+
+/// A tone.
+pub fn oscillator(hz: f64, o: OscillatorMore = OscillatorMore {}) -> Wave needs { Scene } {
+    let row = Row.new()
+    row.text("wave", o.wave); row.number("hz", hz); row.number("phase", o.phase)
+    own_made_of("oscillator", row, [])
+}
+
+pub struct NoiseMore {
+    /// `white`, `pink` or `brown`.
+    color: str = ""
+    seed: f64 = UNSET
+}
+
+pub fn noise(o: NoiseMore = NoiseMore {}) -> Wave needs { Scene } {
+    let row = Row.new()
+    row.text("color", o.color); row.count("seed", o.seed)
+    own_made_of("noise", row, [])
+}
+
+@derive(Copy)
+pub struct RecordingMore {
+    /// The part to play, in samples of the file. One with 44100 a second has 22050 in half a second.
+    start: f64 = UNSET
+    end: f64 = UNSET
+    /// Begins again at the end.
+    again: bool = false
+    /// 2 is twice as fast.
+    rate: f64 = UNSET
+}
+
+/// A recording of the project as a wave, to change it further.
+pub fn recording(file: str, o: RecordingMore = RecordingMore {}) -> Wave needs { Scene } {
+    let row = Row.new()
+    row.text("file", file); row.count("start", o.start); row.count("end", o.end); row.number("rate", o.rate)
+    if o.again { row.flag("loop", true) }
+    own_made_of("sample", row, [])
+}
+
+/// Two or more waves at once.
+pub fn mix(all: [Wave]) -> Wave needs { Scene } {
+    let row = Row.new()
+    row.put("inputs", own_list_of([.Str { value: w.out.clone() } for w in all]))
+    own_made_of("mix", row, own_nodes_of(all))
+}
+
+/// Any other node by its type, such as `clock`. `guide("sound graph nodes")` has them all.
+pub fn node(kind: str, d: Data = own_NO_DATA) -> Wave needs { Scene } { own_made_of(kind, d.row, []) }
+
+/// The wave through any other node, such as `shaper`.
+pub fn Wave.node(w: Wave, kind: str, d: Data = own_NO_DATA) -> Wave needs { Scene } { w.through(kind, d.row) }
+
+@derive(Copy)
+pub struct GainMore {
+    /// -1 is left and 1 is right.
+    pan: f64 = UNSET
+}
+
+/// Louder or softer, and to one side.
+pub fn Wave.gain(w: Wave, gain: f64, o: GainMore = GainMore {}) -> Wave needs { Scene } {
+    let row = Row.new()
+    row.number("gain", gain); row.number("pan", o.pan)
+    w.through("gain", row)
+}
+
+/// Multiplied with another wave, for a tremble or the clang of metal.
+pub fn Wave.times(w: Wave, other: Wave) -> Wave needs { Scene } {
+    let row = Row.new()
+    row.text("a", w.out); row.text("b", other.out)
+    own_made_of("multiply", row, own_nodes_of([w.clone(), other.clone()]))
+}
+
+@derive(Copy)
+pub struct EnvelopeMore {
+    /// The level that is held, 0 to 1.
+    sustain: f64 = UNSET
+    release: f64 = UNSET
+    start: f64 = UNSET
+    /// From the start to the end of the release.
+    duration: f64 = UNSET
+}
+
+/// How it comes and goes, in seconds.
+pub fn Wave.envelope(w: Wave, attack: f64, decay: f64, o: EnvelopeMore = EnvelopeMore {}) -> Wave needs { Scene } {
+    let row = Row.new()
+    row.number("attack", attack); row.number("decay", decay); row.number("sustain", o.sustain); row.number("release", o.release)
+    row.number("start", o.start); row.number("duration", o.duration)
+    w.through("envelope", row)
+}
+
+@derive(Copy)
+pub struct FilterMore {
+    /// How sharp it is, 0.15 to 16.
+    q: f64 = UNSET
+}
+
+/// `lowpass` takes off what is above `hz` and `highpass` what is below. `bandpass` leaves only that, and `notch` all else.
+pub fn Wave.filter(w: Wave, mode: str, hz: f64, o: FilterMore = FilterMore {}) -> Wave needs { Scene } {
+    let row = Row.new()
+    row.text("mode", mode); row.number("hz", hz); row.number("q", o.q)
+    w.through("filter", row)
+}
+
+@derive(Copy)
+pub struct DelayMore {
+    feedback: f64 = UNSET
+    mix: f64 = UNSET
+    /// Each echo on the other side.
+    ping_pong: bool = false
+}
+
+/// An echo after so many seconds.
+pub fn Wave.delay(w: Wave, seconds: f64, o: DelayMore = DelayMore {}) -> Wave needs { Scene } {
+    let row = Row.new()
+    row.number("seconds", seconds); row.number("feedback", o.feedback); row.number("mix", o.mix)
+    if o.ping_pong { row.flag("pingPong", true) }
+    w.through("delay", row)
+}
+
+pub struct ReverbMore {
+    room: f64 = UNSET
+    damping: f64 = UNSET
+    /// A real room: `chamber`, `hall`, `cathedral`, `plate`, `vault` or `cavern`.
+    place: str = ""
+}
+
+/// The sound of a room around it. `mix` is how much of it, 0 to 1.
+pub fn Wave.reverb(w: Wave, mix: f64, o: ReverbMore = ReverbMore {}) -> Wave needs { Scene } {
+    let row = Row.new()
+    row.number("room", o.room); row.number("damping", o.damping); row.number("mix", mix); row.text("ir", o.place)
+    w.through("reverb", row)
+}
+
+@derive(Copy)
+pub struct DriveMore {
+    /// How much of it, 0 to 1.
+    mix: f64 = UNSET
+}
+
+/// Warm distortion, 0 to 32.
+pub fn Wave.drive(w: Wave, amount: f64, o: DriveMore = DriveMore {}) -> Wave needs { Scene } {
+    let row = Row.new()
+    row.number("amount", amount); row.number("mix", o.mix)
+    w.through("drive", row)
+}
+
+// Values of a node that change.
+
+/// The same wave with another value in its last node.
+priv fn Wave.set(w: Wave, field: str, value: std.json.Value) -> Wave {
+    let out = w.clone()
+    let last = out.nodes.len() - 1u64
+    out.nodes[last].put(field, value)
+    out
+}
+
+/// A value of the last step over time: `oscillator(900.0).keys("hz", [[0.0, 900.0], [0.02, 660.0]])` falls.
+pub fn Wave.keys(w: Wave, field: str, keys: [[f64; 2]]) -> Wave {
+    let row = Row.new()
+    row.put("keys", own_list_of([own_list_of([std.json.Value.from_f64(k[0u64]), std.json.Value.from_f64(k[1u64])]) for k in keys]))
+    w.set(field, row.value())
+}
+
+pub struct SteerMore {
+    scale: f64 = UNSET
+    bias: f64 = UNSET
+    /// A further result of that node, such as `beat` of a `clock`.
+    port: str = ""
+}
+
+/// A value of the last step follows another wave, times `scale` plus `bias`.
+pub fn Wave.steer(w: Wave, field: str, by: Wave, o: SteerMore = SteerMore {}) -> Wave {
+    let row = Row.new()
+    row.text("node", own_port_of(by, o.port)); row.number("scale", o.scale); row.number("bias", o.bias)
+    let out = w.set(field, row.value())
+    out.nodes = own_nodes_of([by.clone(), out.clone()])
+    out
+}
+
+/// A value of the last step follows a dial that the script turns (`dial`).
+pub fn Wave.follow(w: Wave, field: str, dial: str, o: SteerMore = SteerMore {}) -> Wave {
+    let row = Row.new()
+    row.text("parameter", dial); row.number("scale", o.scale); row.number("bias", o.bias)
+    w.set(field, row.value())
+}
+
+pub struct FeedMore {
+    /// A further result of that node, such as `beat` of a `clock`.
+    port: str = ""
+}
+
+/// Another wave goes into an input of the last step: `.feed("trigger", clock)`.
+pub fn Wave.feed(w: Wave, input: str, from: Wave, o: FeedMore = FeedMore {}) -> Wave {
+    let out = w.set(input, .Str { value: own_port_of(from, o.port) })
+    out.nodes = own_nodes_of([from.clone(), out.clone()])
+    out
+}
+
+/// The pitch goes up and down with another wave, by up to `depth` Hz. For an `oscillator`.
+pub fn Wave.modulated(w: Wave, by: Wave, depth: f64) -> Wave {
+    let out = w.feed("modulator", by)
+    out.set("depth", std.json.Value.from_f64(depth))
+}
+
+priv fn own_port_of(w: Wave, port: str) -> str { if port.is_empty() { w.out.clone() } else { "${w.out}.$port" } }
+
+// Sounds.
+
+pub struct SoundMore {
+    bus: str = ""
+    pan: f64 = UNSET
+    /// Seconds for both ends to fade.
+    fade: f64 = UNSET
+    seed: f64 = UNSET
+}
+
+/// A sound that the script plays by its name, as long as `seconds`. Without an end (`FOREVER`) it lasts until
+/// the script stops it.
+pub fn sound(name: str, seconds: f64, gain: f64, w: Wave, o: SoundMore = SoundMore {}, @caller site: std.Site) needs { Scene } {
+    let line = own_line_of("$site")
+    if !own_label(name, "A sound", line) { return }
+    let row = Row.new()
+    if seconds == FOREVER { row.flag("continuous", true) } else { row.number("duration", seconds) }
+    row.text("bus", o.bus); row.number("gain", gain); row.number("pan", o.pan); row.number("fade", o.fade); row.count("seed", o.seed)
+    let names = own_final_names(w.nodes)
+    row.text("output", own_named_as(w.out, names))
+    row.put("nodes", own_list_of([own_renamed(n.value(), names) for n in w.nodes]))
+    Scene.open { (mut b: Book) -> () => b.put_sound("graphs", name, row, line) }
+}
+
+/// The length of a sound that goes on.
+pub const FOREVER: f64 = -1.0
+
+/// `filter2` is the second filter of a sound.
+priv fn own_final_names(nodes: Vec<Row>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0u64..nodes.len() {
+        let kind = nodes[i].values[1u64].as_str() ?? ""
+        let before = 0u64
+        for k in 0u64..i { if nodes[k].values[1u64].as_str() == .Some(kind.clone()) { before += 1u64 } }
+        out.push((nodes[i].values[0u64].as_str() ?? "", if before == 0u64 { kind.clone() } else { "$kind${before + 1u64}" }))
+    }
+    out
+}
+
+/// The final name for `~4` or `~4.beat`. Every other text stays.
+priv fn own_named_as(text: str, names: Vec<(str, str)>) -> str {
+    if !text.starts_with("~") { return text.clone() }
+    for (old, new) in names {
+        if text == old { return new.clone() }
+        if text.starts_with("$old.") { return "$new${text[old.len()..]}" }
+    }
+    text.clone()
+}
+
+priv fn own_renamed(v: std.json.Value, names: Vec<(str, str)>) -> std.json.Value {
+    match v {
+        .Str { value } => .Str { value: own_named_as(value, names) }
+        .List { items } => own_list_of([own_renamed(items[i], names) for i in 0u64..items.len()])
+        .Object { keys, values } => {
+            let row = Row.new()
+            for i in 0u64..keys.len() { row.put(keys[i], own_renamed(values[i], names)) }
+            row.value()
+        }
+        _ => v.clone()
+    }
+}
+
+@derive(Copy)
+pub struct DialMore {
+    /// How long it takes to follow, in thousandths of a second.
+    smooth_ms: f64 = UNSET
+}
+
+/// A value of sounds that the script changes while they play, with its range and where it begins.
+pub fn dial(name: str, low: f64, high: f64, begin: f64, o: DialMore = DialMore {}, @caller site: std.Site) needs { Scene } {
+    let row = Row.new()
+    row.number("min", low); row.number("max", high); row.number("default", begin); row.number("smoothMs", o.smooth_ms)
+    Scene.open { (mut b: Book) -> () => b.put_sound("parameters", name, row, own_line_of("$site")) }
+}
+
+/// A push from the script: `f.sound_parameter("hit", 1.0, 0u32)` sets off what takes it with `follow("trigger", "hit")`,
+/// such as an `adsr`.
+pub fn trigger(name: str, @caller site: std.Site) needs { Scene } {
+    let row = Row.new()
+    row.flag("trigger", true)
+    Scene.open { (mut b: Book) -> () => b.put_sound("parameters", name, row, own_line_of("$site")) }
+}
+
+pub struct CueMore {
+    /// How far it is heard, in metres. Without one it is heard everywhere.
+    range: f64 = UNSET
+    /// 1 is as recorded, 2 is twice as fast.
+    pitch: f64 = UNSET
+    /// `effects`, `dialogue`, `ui`, `music` or `ambient`.
+    bus: str = ""
+    /// 0 to 5. A more important sound takes the place of another one when there are too many.
+    priority: f64 = UNSET
+    /// Makes the music softer meanwhile.
+    duck: bool = false
+    caption: str = ""
+}
+
+/// A name by which the script plays a recording of the project, or a `sound` of the code in another way.
+pub fn cue(name: str, source: str, gain: f64, o: CueMore = CueMore {}, @caller site: std.Site) needs { Scene } {
+    let row = Row.new()
+    row.text("file", source); row.number("gain", gain); row.number("range", o.range); row.number("pitch", o.pitch)
+    row.text("bus", o.bus); row.number("priority", o.priority); row.text("caption", o.caption)
+    if o.duck { row.flag("duck", true) }
+    Scene.open { (mut b: Book) -> () => b.put_sound("cues", name, row, own_line_of("$site")) }
+}
+
+/// The sound of the place, over and over: a recording or a `sound` of the code.
+pub fn ambient(source: str, gain: f64, @caller site: std.Site) needs { Scene } { own_bed("ambient", source, gain, own_line_of("$site")) }
+
+pub fn music(source: str, gain: f64, @caller site: std.Site) needs { Scene } { own_bed("music", source, gain, own_line_of("$site")) }
+
+priv fn own_bed(what: str, source: str, gain: f64, line: Option<u32>) needs { Scene } {
+    let row = Row.new()
+    row.text("file", source); row.number("gain", gain)
+    Scene.open { (mut b: Book) -> () => b.put_sound("", what, row, line) }
+}
+
+/// A box in which everything sounds as in a room.
+pub struct RoomMore {
+    /// Metres over which it comes and goes at the walls.
+    fade: f64 = UNSET
+    /// How much of it, 0 to 1.
+    send: f64 = UNSET
+    /// `room`, `chamber`, `hall`, `cathedral`, `plate`, `vault` or `cavern`.
+    place: str = ""
+    /// The thing that it belongs to. The box is then in the space of that.
+    on: str = ""
+}
+
+pub fn sound_room(id: str, center: [f64; 3], half: [f64; 3], o: RoomMore = RoomMore {}) -> Data {
+    let row = Row.new()
+    row.text("id", id); row.text("entity", o.on); row.numbers("center", center); row.numbers("halfExtents", half)
+    row.number("fade", o.fade); row.number("send", o.send); row.text("ir", o.place)
+    Data { row }
+}
+
+pub struct MixerMore {
+    /// How many sounds play at once.
+    voices: f64 = UNSET
+    master: f64 = UNSET
+    music: f64 = UNSET
+    ambient: f64 = UNSET
+    effects: f64 = UNSET
+    dialogue: f64 = UNSET
+    ui: f64 = UNSET
+    /// What is left of the music while something ducks it.
+    duck: f64 = UNSET
+    /// How much the whole game echoes, 0 to 1.
+    reverb: f64 = UNSET
+    rooms: Vec<Data> = []
+    /// Sound in all directions, for headphones: `fields()` for the usual, or its settings.
+    spatial: Option<Data> = .None
+}
+
+/// How loud each kind of sound is.
+pub fn mixer(o: MixerMore, @caller site: std.Site) needs { Scene } {
+    let (row, gains) = (Row.new(), Row.new())
+    row.count("voices", o.voices); row.number("duck", o.duck)
+    gains.number("master", o.master); gains.number("music", o.music); gains.number("ambient", o.ambient)
+    gains.number("effects", o.effects); gains.number("dialogue", o.dialogue); gains.number("ui", o.ui)
+    if !gains.keys.is_empty() { row.put("gains", gains.value()) }
+    row.list("zones", o.rooms)
+    if o.spatial is .Some(s) { row.put("spatial", s.row.value()) }
+    let line = own_line_of("$site")
+    if !row.keys.is_empty() { Scene.open { (mut b: Book) -> () => b.put_sound("", "graphMix", row, line) } }
+    if !std.f64.is_nan(o.reverb) { own_put_setting("play.audio.reverb", std.json.Value.from_f64(o.reverb), line) }
+}
+
+/// Puts a sound into a part of `play.audio`, or into it. Two with the same name are a mistake.
+fn Book.put_sound(mut b: Book, part: str, name: str, row: Row, line: Option<u32>) {
+    let whole = if part.is_empty() { b.sounds.clone() } else { Row.of(b.sounds.value_of(part)) }
+    if whole.has(name) {
+        b.refuse(Mistake { code: "set_twice", message: "There are two sounds `$name`.", fix: "Give one of the two another name.", line })
+        return
+    }
+    b.note_place(if part.is_empty() { "play.audio.$name" } else { "play.audio.$part.$name" }, line)
+    whole.put(name, row.value())
+    if part.is_empty() { b.sounds = whole } else { b.sounds.put(part, whole.value()) }
+}
+
+/// `file` names a recording. Where the code has made a sound of that name, it is this one.
+fn Book.close_sounds(mut b: Book) {
+    if b.sounds.keys.is_empty() { return }
+    let made = Row.of(b.sounds.value_of("graphs"))
+    let whole = Row.new()
+    for name in ["parameters", "graphs", "music", "ambient", "cues", "graphMix"] {
+        if !b.sounds.has(name) { continue }
+        let it = b.sounds.value_of(name)
+        if name == "ambient" || name == "music" { it = own_from_code(it, made) }
+        if name == "cues" {
+            let cues = Row.of(it)
+            for k in 0u64..cues.keys.len() { cues.values[k] = own_from_code(cues.values[k], made) }
+            it = cues.value()
+        }
+        whole.put(name, it)
+    }
+    b.set("play.audio", whole.value(), .None)
+}
+
+priv fn own_from_code(v: std.json.Value, made: Row) -> std.json.Value {
+    let row = Row.of(v)
+    let source = row.value_of("file").as_str() ?? ""
+    if !made.has(source) { return v.clone() }
+    for i in 0u64..row.keys.len() { if row.keys[i] == "file" { row.keys[i] = "graph" } }
+    row.value()
+}
+"##

@@ -200,3 +200,21 @@ test "two runs differ from the tick of the input that only one of them got" {
         assert shorter.contains("\"equal\":false,\"through\":12,\"ticks\":[20,12],")
     }
 }
+
+test "two runs are compared with what was changed in them, at the tick of the change" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid, earth) = service_running()
+        let _ = ask_run(mut svc, "run.step", sid, earth, "a", ",\"ticks\":10")
+        let moon = part_of(ask_run(mut svc, "run.fork", sid, earth, "b", ",\"tick\":10,\"experiment\":true"), "run")
+        let twin = part_of(ask_run(mut svc, "run.fork", sid, earth, "c", ",\"tick\":10,\"experiment\":true"), "run")
+        for (id, key) in [(moon.clone(), "d"), (twin.clone(), "e")] {
+            assert ask_run(mut svc, "run.intervene", sid, id, key, ",\"changes\":{\"gravity\":[0,-1.62,0]}").contains("\"intervention\":")
+        }
+        for (id, key) in [(earth.clone(), "f"), (moon.clone(), "g"), (twin.clone(), "h")] { let _ = ask_run(mut svc, "run.step", sid, id, key, ",\"ticks\":20") }
+        let differs = ask_service(mut svc, "state.diff", sid, ",\"left\":\"${earth}\",\"right\":\"${moon}\"")
+        std.test.assert_eq(differs, differs.contains("\"equal\":false,\"tick\":10,"), true)
+        // The same change in both is no difference
+        let same = ask_service(mut svc, "state.diff", sid, ",\"left\":\"${moon}\",\"right\":\"${twin}\"")
+        std.test.assert_eq(same, same.contains("\"equal\":true,\"through\":30,"), true)
+    }
+}

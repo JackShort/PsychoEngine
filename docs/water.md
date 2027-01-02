@@ -1,32 +1,27 @@
 # Water surfaces
 
-A water body defines a moving height field or vertical sheet in world metres. Its low-frequency waves, current, slope and dry cutouts are shared by the renderer, physics and script queries. Use `water.configure` to set `game.pluginConfigs.ocean`. When migrating an older project, move the contents of `terrain.hydrology` there and remove the old field. Keep the fallback `water` mode, such as `dry` or `sea`, on the terrain.
+A water body defines a moving height field or vertical sheet in world metres. Its low-frequency waves, current, slope and dry cutouts are shared by the renderer, physics and script queries. Write the water in the [code of the scene](scene-recipes.md), with the words `water`, `open_sea` and `dry_box`. `land("flat", water: "dry")` takes the water of the ground away, and `water: "sea"` keeps it.
 
 ## A moving deck and a drifting buoy
 
-Apply these `scene.patch` operations to a blank project, adding a `script.set` for the `game` module below. The bed is two metres below the origin. Root translations are relative to that bed, so the buoy starts one metre above the mean waterline.
+This is the `scene()` of `recipes/main.scene.venom` in a blank project. The module `game` is below. The bed is two metres below the origin. Places are relative to that bed, so the buoy starts one metre above the mean waterline.
 
-```json
-[
-  {"op":"game.set","field":"play","value":{"state":{},"sdk":{"version":1}}},
-  {"op":"game.set","field":"environment.vegetation","value":0},
-  {"op":"terrain.configure","value":{"form":"flat","elevation":-2,"water":"dry","waterColor":"#214e58"}},
-  {"op":"create","id":"buoy","at":[-2,3,-0.42],"components":{
-    "Body":{"kind":"dynamic","buoyancy":2.1,"canSleep":false,"shape":{"type":"sphere","radius":0.47}},
-    "Visual":{"kind":"sphere","size":[0.94,0.94,0.94],"color":"#EB712C","segments":32}}},
-  {"op":"create","id":"skiff","at":[-4,2,-2],"components":{
-    "Body":{"kind":"kinematic","velocity":[3,0,0],"buoyancy":2,"shape":{"type":"box","halfExtents":[1,0.3,0.6]}},
-    "Visual":{"kind":"box","size":[2,0.6,1.2],"color":"#775C3B","bevel":0.1}}},
-  {"op":"water.configure","value":{
-    "bodies":[
-      {"id":"bay","kind":"lake","center":[0,0],"radius":[9,6],"height":0,"flow":[0.2,0.17],"drag":6,
-       "waves":[{"direction":[1,0],"amplitude":0.2,"wavelength":8,"speed":2}]},
-      {"id":"inlet","kind":"river","points":[[12,3,-8],[12,2,0]],"width":2,"speed":1.5},
-      {"id":"cascade","kind":"waterfall","edge":[[11,0],[13,0]],"top":2,"bottom":-1,"speed":5}
-    ],
-    "dry":[{"center":[0,0,0],"size":[1.95,1.6,1.15],"follow":"skiff"}]
-  }}
-]
+```venom
+pub fn scene() needs { Scene } {
+    game("Water", script: "game")
+    environment(weather(vegetation: 0.0))
+    terrain(land("flat", elevation: -2.0, water: "dry").text("waterColor", "#214e58"))
+    place("buoy", shape(ball(0.47), color: "#EB712C", segments: 32.0), [-2.0, 3.0, -0.42],
+        with: [loose(ball(0.47), 200.0).with(r#"{"buoyancy":2.1,"canSleep":false}"#)])
+    place("skiff", shape(box([2.0, 0.6, 1.2]), color: "#775C3B"), [-4.0, 2.0, -2.0],
+        with: [steered(box([2.0, 0.6, 1.2])).with(r#"{"buoyancy":2,"velocity":[3,0,0]}"#)])
+    water([
+        lake("bay", [0.0, 0.0], [9.0, 6.0], height: 0.0, flow: [0.2, 0.17], drag: 6.0, waves: [wave([1.0, 0.0], 0.2, 8.0, 2.0)])
+        river("inlet", 2.0, [[12.0, 3.0, -8.0], [12.0, 2.0, 0.0]], speed: 1.5)
+        waterfall("cascade", [11.0, 0.0], [13.0, 0.0], 2.0, -1.0, speed: 5.0)
+    ])
+    dry_box([0.0, 0.0, 0.0], [1.95, 1.6, 1.15], on: "skiff")
+}
 ```
 
 ```venom
@@ -47,24 +42,24 @@ pub fn step(mut s: State, mut f: pe.Frame) {
 
 A request sent on tick `n` samples the frame's completed state at `(n−1)/60` seconds. Read the answer with `f.result` on the next tick. A dry point answers `null`, so ask for an `Option`. A query sees the whole batch before any changes to actors that tick.
 
-## Authoring and inspection
+## Inspection
 
-Use the same command names through the CLI or in a script. The MCP surface replaces the dot with an underscore. For example, `water.sample` is `water_sample`.
+The command names are the same in the CLI and in a script. The MCP surface replaces the dot with an underscore. For example, `water.sample` is `water_sample`.
 
 | Operation | Input | Result |
 | --- | --- | --- |
-| `water.configure` | `base`, `requestKey`, `value`, optional `level` | Replace the project’s ocean plugin configuration. |
-| `water.clear` | `base`, `requestKey`, optional `level`, `keepSpectral` | Restore fallback water. With spectral water configured, use `keepSpectral: true` to clear only bounded bodies and dry cutouts. |
 | `water.inspect` | optional `revision`, `level` | Configuration, fallback, clock, shader storage and limits. |
 | `water.sample` | `points`, optional `revision`, `level`, `tick` | Authored poses and the wave phase at that tick, default zero. |
 | `water.query` | `run` and `points` | Committed poses, including attached decks and moving hulls, and the current wave phase. |
 | `terrain.sample` or `geometry.sample` | XZ points and optional `tick` | Terrain height, water level, water depth and walkability. Supply `tick` per item for geometry batches. |
 
-Passing a level ID to a water edit validates that the level exists. The plugin configuration is shared across the project. A referenced deck owner must have a Body in every level where its water field is active.
+All levels have the same water. The thing that a dry box moves with must have a Body in every level.
 
 Each water request accepts 1–256 `[x,y,z]` world points within ±10,000 m. Results preserve input order. Samples return `id`, `kind`, `height` (surface Y), `normal`, `velocity` (m/s), `edge` (distance inside a footprint), `depth` (distance below the surface), `waterDepth` (distance from the bed to the surface or `null` over a void baseline such as [Partitioned 3D Mesh Terrain](terrain.md)), `submerged`, `foam` and `wake`. Points above water report zero depth. Below the terrain, within a dry box, outside all water, or over land covering the water surface, the result is `null`. A point within a waterfall reports its top, its horizontal normal and downward speed with zero standing depth. A pool receiving a fall takes over below its waterline. The terrain query instead returns the geometric water level even when the bed is higher.
 
 ## Surface definitions
+
+`water([...])` takes bodies made with `ocean`, `lake`, `river` and `waterfall`. They write the fields below, and `.number("thickness", 0.4)` or `.with("{…}")` after one of them writes a field that has no option of its own. In the words, turns are in degrees and `foam:` is `shoreFoam`. [`open_sea`](../plugins/ocean/README.md) is a sea with waves from the wind.
 
 Each body has a unique `id`. All sizes use metres and all speeds use metres per second. `flow` is an additional constant `[x,z]` velocity, default `[0,0]`. `density` scales lift, default 1. `drag` damps motion relative to the liquid, default 2.5 per second. Increase drag to reduce the first rebound of a floating object. `shoreFoam` sets how much foam the shoreline draws where the water is less than about 24 cm deep, from 0 to 1, default 1. That foam comes without any motion, so set it to 0 for a puddle or a still pond. Foam from wakes and currents stays, and queries do not change.
 
@@ -77,7 +72,7 @@ Each body has a unique `id`. All sizes use metres and all speeds use metres per 
 
 Each nonvertical surface can add up to four `waves`. Each wave uses `amplitude`, `wavelength` and a nonzero XZ `direction`. The optional `phase` is in radians. A positive `speed` moves the wave along its direction. An omitted speed follows deep-water dispersion. The analytic slope and time derivative give the normal and vertical velocity, including motion along the current. The solver, shader and sensors all read the same coefficients. The sum of amplitude times `2π / wavelength` must be at most 1. Keep overlapping sheets simple. The uppermost height governs flotation, and the renderer shades the nearest visible intersection.
 
-A dry box takes `center`, full `size` and optional `yaw`. With `follow` these are body-local and the box inherits all three axes of rotation. Size the box high enough for the largest wave to cross it. It cuts out the surface and prevents water forces inside. The owning hull still displaces water. Give a physical deck a collider for passengers to stand on.
+`dry_box` takes the centre, the full size and optionally `turn:` in degrees. With `on:` these are body-local and the box inherits all three axes of rotation. Size the box high enough for the largest wave to cross it. It cuts out the surface and prevents water forces inside. The owning hull still displaces water. Give a physical deck a collider for passengers to stand on.
 
 ## Simulation and rendering
 

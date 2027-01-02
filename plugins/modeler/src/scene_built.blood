@@ -1,0 +1,159 @@
+/// Models that the code of a scene places with `built(…)`: their bodies, their joints and the scripts that move them.
+namespace pe_modeler
+
+/// A thing that is a built model. `request` is what [[build_placement]] takes, and `body` has the values that the code
+/// gives to its main body.
+priv struct Standing { id: str, asset: str, line: Option<u32>, request: std.json.Value, body: std.json.Value }
+
+/// None for a thing that only shows its model, or is something else.
+priv fn standing_of(t: scene_recipe.Thing) -> Option<Standing> {
+    for c in t.components {
+        if c.name != "Visual" { continue }
+        let .Some(how) = c.value.get_view(scene_recipe.BUILT) else { return .None }
+        let request = scene_edits.Row.of(how)
+        request.put("as", scene_edits.json_text(t.id))
+        let body = request.get("body") ?? std.json.object().finish()
+        request.drop("body")
+        return .Some(Standing { id: t.id.clone(), asset: text_arg(c.value, "asset") ?? "", line: t.line, request: request.value(), body })
+    }
+    .None
+}
+
+/// What the scene keeps of a component that the code made.
+priv fn component_kept(c: scene_recipe.Component) -> std.json.Value {
+    if c.name != "Visual" || c.value.get_view(scene_recipe.BUILT) is .None { return c.value.clone() }
+    scene_edits.json_with(c.value, [scene_recipe.BUILT], .None)
+}
+
+/// A model that is ready to be placed, as often as the code says.
+priv struct ReadyModel { asset: str, model: kernel.Model, record: Record, fits: Vec<Vec<FitRow>> }
+
+priv fn ready_model(mut cache: kernel.eval.Cache, mut ctx: pe_plugin.AuthorCtx, asset: str) -> ReadyModel fails { pe_plugin.PluginError } {
+    let loaded = load_modeler_asset(mut ctx, asset) catch {
+        pe_plugin.PluginError.Refused { code: "unknown_model", .. } => fail pe_plugin.refused("unknown_model", "The project has no model `$asset`.", "{\"fix\":\"Build it first, with model.build.\"}")
+        pe_plugin.PluginError.Refused { code: "not_a_recipe_model", .. } => fail pe_plugin.refused("not_a_recipe_model", "`$asset` was imported, so its parts have no joints of their own.", "{\"fix\":\"Show it with model(…) and give it a body, such as solid(box([1.0, 2.0, 1.0])).\"}")
+        e => fail e
+    }
+    let rebuilt = cached_rebuild(mut cache, mut ctx, loaded.record, .None, false)?
+    let (_, _, fits, _) = model_facts_with_history(rebuilt.model, .Some(loaded.record.clone()))
+    ReadyModel { asset: asset.clone(), model: rebuilt.model.clone(), record: loaded.record.clone(), fits }
+}
+
+/// The scene and the game with the bodies of the models in them.
+priv struct Stood {
+    scene: std.json.Value
+    game: std.json.Value
+    /// The scripts that move them, which are files of the project.
+    scripts: scene_edits.Row
+    /// What to tell about each, by its ID.
+    told: Vec<(str, Fields)> = []
+}
+
+priv fn stand_all(mut cache: kernel.eval.Cache, mut ctx: pe_plugin.AuthorCtx, all: [Standing], scene: std.json.Value, game: std.json.Value) -> Stood fails { pe_plugin.PluginError } {
+    let out = Stood { scene: scene.clone(), game: game.clone(), scripts: scene_edits.Row.new() }
+    let ready: Vec<ReadyModel> = []
+    let living = scene_edits.living(scene)
+    // Each model is placed in a scene with only itself and the cars before it, so a long scene costs no more.
+    let cars: Vec<std.json.Value> = []
+    let made = Map.new<str, Vec<std.json.Value>>()
+    let joints: Vec<std.json.Value> = joints_of(game)
+    for it in all {
+        let at = for i in 0u64..ready.len() { if ready[i].asset == it.asset { break i } } else { ready.len() }
+        if at == ready.len() { ready.push(at_thing(it, try ready_model(mut cache, mut ctx, it.asset))?) }
+        let .Some(own) = living.things.lookup(it.id) else { continue }
+        let here = cars.clone()
+        here.push(own)
+        if living.things.lookup("camera") is .Some(c) { here.push(c) }
+        let into = PlaceInto { game: with_joints(out.game, []), scene: scene_edits.json_with(scene, ["entities"], .Some(scene_edits.json_list(here))) }
+        let none = std.json.object().finish()
+        let placed = at_thing(it, try build_placement(mut ctx, it.asset, ready[at].model, ready[at].record, ready[at].fits.view_of(), it.request, none, .Some(into)))?
+        for i in 0u64..placed.files.len() {
+            let (path, text) = (placed.files.keys_view()[i].clone(), placed.files.values_view()[i].clone())
+            ctx.write(path, text)
+            out.scripts.put(path, scene_edits.json_text(text))
+        }
+        if !placed.game.is_empty() {
+            out.game = parsed_json(placed.game, "game.json")?
+            for j in joints_of(out.game) { joints.push(j.clone()) }
+        }
+        let parts: Vec<std.json.Value> = []
+        let after = scene_edits.living(parsed_json(placed.scene, "The scene")?)
+        for id in after.ids {
+            if id != it.id && !id.starts_with("${it.id}.") { continue }
+            let .Some(e) = after.things.lookup(id) else { continue }
+            parts.push(if id == it.id { with_body(e, it.body) } else { e })
+        }
+        if it.request.get_view("drive") is .Some(_) { for p in parts { cars.push(p.clone()) } }
+        let _ = made.insert(it.id.clone(), parts)
+        let told = Fields.new()
+        told.raw("bodies", placed.bodies_json)
+        if placed.joint_count != 0u64 { told.put("joints", placed.joint_count) }
+        if placed.script is .Some(s) { told.put("script", s) }
+        if placed.drives is .Some(d) { told.raw("drives", d) }
+        if !placed.notices.is_empty() { told.put("notices", placed.notices) }
+        out.told.push((it.id.clone(), told))
+    }
+    let entities: Vec<std.json.Value> = []
+    if scene.get_view("entities") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            match made.lookup(text_arg(items[i], "id") ?? "") {
+                .Some(parts) => for p in parts { entities.push(p.clone()) }
+                .None => entities.push(items[i].clone())
+            }
+        }
+    }
+    out.scene = scene_edits.json_with(scene, ["entities"], .Some(scene_edits.json_list(entities)))
+    if !joints.is_empty() { out.game = with_joints(out.game, joints) }
+    out
+}
+
+/// A refusal with the line of the thing.
+priv fn at_thing<T>(it: Standing, move got: Result<T, pe_plugin.PluginError>) -> T fails { pe_plugin.PluginError } {
+    match move got {
+        .Ok(v) => v
+        .Err(.Refused { code, message, details }) => {
+            let told = scene_edits.Row.of((try std.json.Value.parse(details)).ok() ?? std.json.Value.Null)
+            let place = match it.line { .Some(l) => "Line $l: ", .None => "" }
+            if it.line is .Some(l) { told.put("line", std.json.Value.from_u64(l.to_u64())) }
+            fail pe_plugin.refused(code, "$place`${it.id}`: $message", std.json.encode(told.value()))
+        }
+        .Err(e) => fail e
+    }
+}
+
+priv fn joints_of(game: std.json.Value) -> Vec<std.json.Value> {
+    match place_child(place_child(game, "play"), "physics").get_view("joints") { .Some(.List { items }) => [items[i].clone() for i in 0u64..items.len()], _ => [] }
+}
+
+/// The game with these joints. One that has none, and gets none, stays as it is.
+priv fn with_joints(game: std.json.Value, joints: [std.json.Value]) -> std.json.Value {
+    if joints.is_empty() && joints_of(game).is_empty() { return game.clone() }
+    let (root, play) = (scene_edits.Row.of(game), scene_edits.Row.of(place_child(game, "play")))
+    let physics = scene_edits.Row.of(place_child(place_child(game, "play"), "physics"))
+    if joints.is_empty() { physics.drop("joints") } else { physics.put("joints", scene_edits.json_list([j.clone() for j in joints])) }
+    play.put("physics", physics.value())
+    root.put("play", play.value())
+    root.value()
+}
+
+/// The thing with the values that the code gives to its body.
+priv fn with_body(e: std.json.Value, body: std.json.Value) -> std.json.Value {
+    let said = scene_edits.Row.of(body)
+    if said.keys.is_empty() { return e.clone() }
+    let (root, components) = (scene_edits.Row.of(e), scene_edits.Row.of(place_child(e, "components")))
+    let own = scene_edits.Row.of(place_child(place_child(e, "components"), "Body"))
+    for i in 0u64..said.keys.len() { own.put(said.keys[i], said.values[i]) }
+    components.put("Body", own.value())
+    root.put("components", components.value())
+    root.value()
+}
+
+/// Says that the scene has the bodies of a model as it was before, if the code places it with `built`.
+priv fn note_old_bodies(mut ctx: pe_plugin.AuthorCtx, asset: str, mut notices: Vec<str>) fails { pe_plugin.PluginError } {
+    let game = place_value(ctx.record("game.json")? ?? "{}")?
+    let files = scene_edits.recipe_files(text_arg(game, "scene") ?? "main")
+    let .Some(text) = ctx.record(files.built)? else { return }
+    if !text.contains("\"models\"") { return }
+    let .Some(built) = scene_edits.Built.of_text(text) else { return }
+    if built.models.contains(asset) { notices.push("The scene still has the bodies and joints of `$asset` as it was. Run scene.build, which makes them anew.") }
+}

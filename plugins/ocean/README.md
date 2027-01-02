@@ -4,10 +4,18 @@ Open water with wind waves, swell, breaking surf on a beach, foam, spray and ves
 
 ## Use it
 
-- `water.configure` turns the plugin on for a project and `water.clear` removes it. The settings of this plugin are the object `spectral` of its value: `water.configure {value:{spectral:{...}}}`. `ocean.create`, `ocean.edit` and `ocean.compile` work on a document with hulls, rocks and a sea state. The compiled plan has the operations for `scene.patch`.
+- The word `open_sea` in the [code of the scene](../../docs/scene-recipes.md) makes a sea with waves from the wind. [Lakes, rivers and waterfalls](../../docs/water.md) are bodies of `water`. `ripple` throws something in. `ocean.create`, `ocean.edit` and `ocean.compile` work on a document with hulls, rocks and a sea state. The compiled plan has the lines for the code of the scene (`plan.code`).
 - `ocean.trim` finds the draught at which a hull floats, and `ocean.spectrum` describes the waves.
 - Every command is listed by `./pe api`. `sdk.types` lists the methods of the game script with their arguments.
 - In the game script, `f.plugin("ocean")` has the queries and commands. `query` answers at once with the state of the tick before. `call` takes a unique key first, and the answer is in `f.result(key)` on the next tick.
+
+```venom
+open_sea(level: 0.0, wind: [-8.0, 2.0], swell: [-1.0, 0.2, 0.75, 38.0], weather: 0.25, without: ["rock_spray"])
+ripple(2.0, [3.0, 1.0], 0.35, 0.6)
+place("boat", model("boat"), [0.0, 0.5, 0.0], with: [loose(box([2.0, 1.0, 6.0]), 2400.0).with(r#"{"buoyancy":0}"#), hull(bow_minus_z: true)])
+place("crate", model("crate"), [5.0, 1.0, 0.0], with: [loose(box([1.0, 1.0, 1.0]), 300.0).with(r#"{"buoyancy":0}"#), floats()])
+place("crag", model("crag"), [20.0, 0.0, 5.0], with: [surf_rock(2.5, 0.8)])
+```
 
 ## Examples
 
@@ -48,9 +56,9 @@ With ordinary weather coupling, 0 uses the authored wind and 1 uses the local we
 
 ## Author a vessel
 
-Set `Body.buoyancy` to 0 so only the distributed model supplies flotation. Keep the external mass and shape accurate. Local +X points at the bow by default. Set `bowMinusZ:true` for the conventional vehicle frame. A kinematic vessel publishes contact for wake and spray. A dynamic vessel receives forces and moments.
+Set `Body.buoyancy` to 0 so only the distributed model supplies flotation. Keep the external mass and shape accurate. Local +X points at the bow by default. Write `hull(bow_minus_z: true)` for the conventional vehicle frame. A kinematic vessel publishes contact for wake and spray. A dynamic vessel receives forces and moments.
 
-The default twelve-column hull tapers at both ends. A custom `columns` array holds twelve `[x,keelY,z,areaM2]` records. Fill unused slots with zero area. The parallel `heights` array stores sealed heights in metres, with zero selecting the full box height. Coordinates use solver axes with +X toward the bow, even when the visible model faces −Z. Do not overlap displacement columns. Ballast is a vertical offset below the actor origin. Set it to zero for a model authored relative to its centre of mass. The `-1` default selects an automatic value for the default hull.
+The default twelve-column hull tapers at both ends. `columns:` of `hull` has up to twelve `[x, keelY, z, areaM2]` records. The parallel `heights:` has sealed heights in metres, with zero selecting the full box height. Coordinates use solver axes with +X toward the bow, even when the visible model faces −Z. Do not overlap displacement columns. Ballast is a vertical offset below the actor origin. Set it to zero for a model authored relative to its centre of mass. The `-1` default selects an automatic value for the default hull.
 
 `drag` is longitudinal, vertical and lateral form drag. `lift` supplies vertical planing and lateral lift coefficients. `damping` is a fraction of critical heave damping. `friction` and `spin` use inverse seconds. `wake` multiplies the interaction strength. Inspection returns displaced cubic metres, submerged fraction, centre of buoyancy, per-column load and world-space forces in N and moment in N·m. Pressure softening, bounded angular damping and a twelve-times-weight buoyancy cap limit extreme impacts. This is an approximation for sealed hulls. Flooding and structural changes require separate game logic.
 
@@ -66,8 +74,8 @@ A Piece accepts incident waves and pressure from vessels. It never emits its own
 
 | Authoring choice | Method | Limit |
 | --- | --- | --- |
-| `Piece:{}` or `model:0` | Read and clip the closed convex solid. Sample flow at its submerged sections. | Exact geometry relative to the sampled plane. Up to 64 vertices and 124 triangles per body. |
-| `Piece:{model:1,column:[cx,cy,cz,V],halfExtents:[a,b,c]}` | Clip one equivalent rectangular column in body space. Sample flow once at its center and include angular motion at the wetted sections. | Preserves centroid, total volume, height and horizontal aspect ratio. Partial immersion, drag and righting torque can differ from an asymmetric solid. |
+| `floats()` | Read and clip the closed convex solid. Sample flow at its submerged sections. | Exact geometry relative to the sampled plane. Up to 64 vertices and 124 triangles per body. |
+| `floats(fields().count("model", 1.0).numbers("column", [cx, cy, cz, V]).numbers("halfExtents", [a, b, c]))` | Clip one equivalent rectangular column in body space. Sample flow once at its center and include angular motion at the wetted sections. | Preserves centroid, total volume, height and horizontal aspect ratio. Partial immersion, drag and righting torque can differ from an asymmetric solid. |
 
 For the lower-cost model, `[cx,cy,cz]` is the body-local **geometric** centroid in metres, `V` is the full volume in m³, and `[a,b,c]` gives the positive local bounding half-extents. The equivalent prism has half-extents `[a*k,b,c*k]` with `k = sqrt(V/(8*a*b*c))`. It rotates with the body. Its geometry stays separate from ballast. Regenerate the column after editing the collider.
 

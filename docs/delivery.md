@@ -133,11 +133,11 @@ Inspect `job.wait` at `result.reuse`. The build ID under `source` names the prio
 Use the same player binary and scripts for a collection. The optional [collection specification](../examples/collection.json) supplies title, category, control text and the name of an in-play screenshot for each game. Provide one `author.json` folder per project and its matching `-device` folder. A device test logs actual player actions and captures. A screenshot may be taken between two worker results, so the test records the tick and frame numbers on both sides of the screenshot. Use [live capture](live.md) when you need the GPU frame paired with one exact simulation observation.
 
 ```sh
-./scripts/with-env python3 scripts/author.py examples/programs/periastron.venom \
+./scripts/with-env python3 scripts/author.py examples/periastron \
   --session SESSION --out target/flight --browser
 ```
 
-That example assumes a session on the local project with its licensed assets available. The program replaces the entities that its last run made, which have the tag `staged`, and leaves the rest of the project alone. For the complete collection, set the positional arguments to the five receipt directories in any order and run the following from the engine directory. Set `out` to an unused directory.
+That example assumes a session on the local project with its licensed assets available. Without `--session` the script works in a copy of the folder. For the complete collection, set the positional arguments to the five receipt directories in any order and run the following from the engine directory. Set `out` to an unused directory.
 
 ```sh
 set -- target/four-banners12 target/periastron16 target/after-hours10 target/witchlight08 target/low-signal06
@@ -161,11 +161,4 @@ The delivery test launches the actual CLI server, measures overflow at three vie
 
 ## Test a change without editing the working checkout
 
-The script for this example has since been removed. It created a private project branch at the supplied receipt, applied a patch, exported a new build and checked that the original revision stayed current. The example makes a very short match where all four rosters are still equal when time expires. Its result describes the fixture only. It never changes the normal time limit.
-
-`REV` is the current revision, which `session.attach` returns as `revision`.
-
-```sh
-pe --session "$SID" scene.patch --base "$REV" --key short-match \
-  --ops '[{"op":"game.set","field":"tickLimit","value":90}]'
-```
+Open a branch of the project with `session.open` and `branch`, change the code of the scene there with `scene.build`, and export that. For a very short match that is one option: `game("…", ticks: 90.0)`. The revision of the other branch stays current. Or try it with `run.start` and `steps`, which saves nothing.

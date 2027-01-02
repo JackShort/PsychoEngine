@@ -55,10 +55,36 @@ pub fn EngineService.run(mut svc: EngineService, op: str, args_json: str) -> Res
     if result is .Ok(_) && svc.folder is .Some(_) && svc.jobs.hold.ours {
         let after_main = match svc.store.branch_head("main") { .Ok(h) => h, .Err(_) => "" }
         if !after_main.is_empty() && after_main != before_main {
-            let _ = svc.flush_workspace_on_commit()
+            svc.write_back()
         }
     }
     result
+}
+
+/// Writes what a command has changed into the folder of the project. The change itself is in the history
+/// by then, so a folder that can't be written is a notice of `workspace.status`, until a write works.
+pub fn EngineService.write_back(mut svc: EngineService) needs { Errands } {
+    let done = svc.flush_workspace_on_commit()
+    svc.drop_notices(UNWRITTEN)
+    if done is .Err(f) { svc.add_notice(StoreNotice { code: UNWRITTEN, message: f.message.clone(), paths: [] }) }
+}
+
+priv const UNWRITTEN: str = "files_not_written"
+
+fn EngineService.add_notice(mut svc: EngineService, move notice: StoreNotice) {
+    let .Some(folder) = svc.folder.take() else { return }
+    folder.notices.push(move notice)
+    svc.folder = .Some(move folder)
+}
+
+fn EngineService.drop_notices(mut svc: EngineService, code: str) {
+    let .Some(folder) = svc.folder.take() else { return }
+    if !folder.notices.is_empty() {
+        let left = Vec.new<StoreNotice>()
+        for i in 0u64..folder.notices.len() { if folder.notices[i].code != code { left.push(folder.notices[i].clone_notice()) } }
+        folder.notices = move left
+    }
+    svc.folder = .Some(move folder)
 }
 
 /// Writes the current `main` head of `svc` into the project's files on disk (or resumes a matching
@@ -334,6 +360,11 @@ priv fn EngineService.workspace_status(svc: EngineService, args_json: str) -> Re
     set_member(mut out, "disk", text_value(folder_digest(disk)))
     set_member(mut out, "dirty", texts_value(changes_in_order(svc.store.checkout_files, disk).view_of()))
     set_member(mut out, "pending", move pending)
+    // What was found on opening, such as files that changed outside or a recipe with a mistake
+    if svc.folder is .Some(folder) && !folder.notices.is_empty() {
+        let told = std.json.Value.parse(folder.notices_json()) catch { why => return .Err(EngineFault.new("storage_error", "The notices of the project can't be read: ${why}")) }
+        set_member(mut out, "notices", move told)
+    }
     .Ok(std.json.encode<std.json.Value>(out))
 }
 
@@ -369,8 +400,10 @@ priv fn EngineService.import_workspace(mut svc: EngineService, args_json: str) -
     let written = svc.store.checkout_revision.clone()
     let original = svc.store.read_revision(written)?
     let ours = svc.store.read_revision(head)?
+    files.settle_recipe(.Some(original.clone_project()), .Some(changed_files(svc.store.checkout_files, disk)), disk)?
     if files.validate() is .Err(_) { files.validate_since(original)? }
     let next = if head == written { files.clone_project() } else { merge_projects(original, ours, files)? }
+    if next.with_hand_edits()? is .Some(p) { next = p.clone_project() }
     if next.validate() is .Err(_) { next.validate_since(ours)? }
 
     let rows = diff_projects(ours, next)?

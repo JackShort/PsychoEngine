@@ -2,7 +2,7 @@
 
 PsychoEngine provides first-class **Master Materials** (`Material`), zero-compile **Material Instances** (`MaterialInstance`), and reusable WGSL **Material Functions** (`MaterialFunction`) stored directly in the project (`materials`, `materialInstances`, `materialFunctions`). Authored materials participate natively in PBR shading (opaque and masked Masters via a decoupled 32 B/sample thin G-buffer + unified lighting pass; translucent, `Deep`/`Living`/`Hair`, and specialized surfaces via lazy forward shading), World Position Offset (`vertex`) displacement, clearcoat/sheen slabs, shadows, alpha cutouts, translucency, virtual textures, and deterministic 60 Hz gameplay overrides — and materials that hold still can be stored as texture assets with `material.bake`.
 
-Run `pe guide materials` for a quick interactive summary, or `pe describe material.<op>` for exact JSON schemas. For built-in PBR surface families (`clearcoat`, `glass`, `skin`, `hair`, `fabric`, `foliage`, `eye`), relief maps, and per-actor overrides, see [Surface response](materials.md). For full-screen compute and linear post-processing chains, see [Author a WebGPU pass](graphics.md).
+The [code of the scene](scene-recipes.md) makes them, each with one call. Run `pe guide materials` for a quick summary. For built-in PBR surface families (`clearcoat`, `glass`, `skin`, `hair`, `fabric`, `foliage`, `eye`), relief maps, and per-actor overrides, see [Surface response](materials.md). For full-screen compute and linear post-processing chains, see [Author a WebGPU pass](graphics.md).
 
 ## Core concepts
 
@@ -17,27 +17,39 @@ Run `pe guide materials` for a quick interactive summary, or `pe describe materi
 - **Per-Master compilation & decoupled opaque G-buffer (lifted 64-master cap):** Each unique programmable Master Material compiles its own lean `ShaderModule` and minimal `RenderPipeline` subset cached by BLAKE3 `shaderFingerprint`. Opaque and masked Masters compile only the lighting-free `custom_gbuf.wgsl` thin G-buffer shader and share a single unified `custom_resolve` lighting pass; translucent/`Deep`/`Living`/`Hair` Masters compile forward pipelines lazily on demand. The legacy 64 programmable Master Material cap is lifted; active instances share one parameter table, which grows with what is on screen.
 - **Deterministic identifiers:** Function names and material parameter names must be valid non-reserved ASCII WGSL identifiers (`[A-Za-z_][A-Za-z0-9_]*`, up to 64 chars, not `_`, not starting with `__`, not a WGSL keyword/predeclared type, and not colliding with `oe_*` stdlib or internal prefixes).
 
-## Authoring commands
+## Making a material
 
-All material authoring operations are available through `pe`, MCP (`material_*`), and the `calls` of a Venom script. Edits accept `base`, `requestKey`, and optional `dryRun` / `stage`, and can be batched atomically in `scene.patch`.
+| In the code of the scene | What it makes |
+| --- | --- |
+| `material(name, …)` | A Master `Material`. |
+| `material_instance(name, parent, …)` | A data-only `MaterialInstance` of `parent` (zero shader compile). |
+| `material_function(name, returns, body, takes: [(name, type), …])` | A reusable WGSL `MaterialFunction`. |
+| `scalar_param`, `vector_param`, `color_param`, `texture_param` | The `params` of a material, by name and default, with `range: [least, most]` and `about:`. |
+| `shading(family, …)`, `.coat(…)`, `.sheen(…)` | The [surface family and its slabs](materials.md#composable-material-slabs), for `shading:` of a material or `.shaded(…)` of a thing. |
+| `shape(form, material: name)`, `.painted(name, slot: …)` | Puts a material on a thing, or on one part of its model. |
+
+The order does not matter: a material can name a function that comes later. A material that the code no longer names goes away with the next build. A mistake in the WGSL is told with the line of its material.
+
+These commands help along the way, in `pe` and MCP (`material_*`):
 
 | Operation | Role |
 | --- | --- |
 | `material.validate` | Preflight a `Material`, `MaterialFunction`, or `MaterialInstance` through structural checks and Naga WGSL compilation without mutating the project. Returns `valid`, `programmable`, `hasVertex`, `blend`, `operationsPerPixel`, `operationsPerVertex`, `maxDisplacementMeters`, `shaderFingerprint`, and packed `paramLayout` (plus `vertexSafe` on functions in project validation). |
-| `material.set` | Create or replace a Master `Material` in `materials`. |
-| `material.instance` | Create or replace a data-only `MaterialInstance` in `materialInstances` inheriting from `parent` (zero shader compile). |
-| `material.function` | Create or replace a reusable WGSL `MaterialFunction` in `materialFunctions`. |
-| `material.presets` | List or install the starter library of 4 `MaterialFunction`s and 9 programmable `Material`s (including 3 WPO presets: `wind_flag`, `magma_wave`, `breathing_membrane`). |
+| `material.presets` | Eight plain looks to start from, with their color, roughness, metal and glow. See [starting points](#starting-points-materialpresets). |
 | `material.bake` | Store a `Material` or `MaterialInstance` as a project `"surface"` texture asset (`512`, `1024`, `2048`, `4096` or `8192`, optional `virtual: true` and cutout flags). One with `surface` or `mask` code needs the native player and a graphics card. |
 | `material.inspect` | Inspect stored `materials`, `materialInstances`, and `materialFunctions`, including resolved parameter values, packed `paramLayout`, references, and static op costs. |
-| `material.remove` | Remove a `Material`, `MaterialInstance`, or `MaterialFunction`. Rejects removal if another material, instance, terrain layer, or entity still references it unless updated together in `scene.patch`. |
 
-### End-to-end authoring example
+### A material from start to end
 
 ```venom
-@deterministic
-pub fn run(_state: str, _input: str) -> Result<str, str> {
-    let surface = std.json.encode(r#"
+material_function("patina_band", "f32", r#"return smoothstep(0.35, 0.72, oe_fbm3(at * scale, 4u));"#,
+    takes: [("at", "vec3f"), ("scale", "f32")], about: "World-space patina mask in [0, 1].")
+material("weathered_bronze", roughness: 0.34, metallic: 0.9, functions: ["patina_band"],
+    params: [
+        color_param("metal_color", "#b87a3d"), color_param("patina_color", "#3d7a68"),
+        scalar_param("patina_amount", 0.35, range: [0.0, 1.0]), scalar_param("noise_scale", 1.8, range: [0.1, 32.0])
+    ],
+    surface_code: r#"
         var o = oe_surface(p);
         let mask = patina_band(p.position, params.noise_scale) * params.patina_amount;
         o.base = mix(params.metal_color, params.patina_color, mask);
@@ -46,36 +58,11 @@ pub fn run(_state: str, _input: str) -> Result<str, str> {
         o.normal_tangent = oe_bump_height(mask, p.uv, 0.18);
         return o;
     "#)
-    let bronze = r##"{
-        "blend":"opaque", "roughness":0.34, "metallic":0.9, "functions":["patina_band"],
-        "params":{
-          "metal_color":{"kind":"color","default":"#b87a3d"},
-          "patina_color":{"kind":"color","default":"#3d7a68"},
-          "patina_amount":{"kind":"scalar","default":0.35,"min":0,"max":1},
-          "noise_scale":{"kind":"scalar","default":1.8,"min":0.1,"max":32}
-        },
-        "surface":SURFACE
-    }"##.replace("SURFACE", surface)
-
-    .Ok(r##"{"calls":[
-      {"op":"material.function","args":{"id":"patina_band","function":{
-        "params":[{"name":"p","type":"vec3f"},{"name":"scale","type":"f32"}], "returns":"f32",
-        "body":"return smoothstep(0.35, 0.72, oe_fbm3(p * scale, 4u));",
-        "description":"World-space patina mask in [0, 1]."}}},
-      {"op":"material.validate","args":{"id":"weathered_bronze","material":BRONZE}},
-      {"op":"scene.patch","when":"$calls.1.valid","args":{"ops":[
-        {"op":"material.set","id":"weathered_bronze","material":BRONZE},
-        {"op":"material.instance","id":"aged_statue_bronze","instance":{
-          "parent":"weathered_bronze","params":{"patina_amount":0.82,"patina_color":"#2f6b5c"}}},
-        {"op":"create","id":"statue_plinth","at":[0,0.5,0],"components":{
-          "Visual":{"kind":"box","size":[1.5,1,1.5],"material":"aged_statue_bronze"}}}
-      ]}}
-    ],"return":{"revision":"$revision","valid":"$calls.1.valid",
-      "opsPerPixel":"$calls.1.operationsPerPixel","layout":"$calls.1.paramLayout"}}"##.replace("BRONZE", bronze))
-}
+material_instance("aged_statue_bronze", "weathered_bronze", params: fields().number("patina_amount", 0.82).text("patina_color", "#2f6b5c"))
+place("statue_plinth", shape(box([1.5, 1.0, 1.5]), material: "aged_statue_bronze"), [0.0, 0.5, 0.0])
 ```
 
-Save it as `bronze.venom` and run it with `pe --session "$SID" script.run bronze.venom --key bronze-1`. The first call defines a reusable WGSL helper. The second checks the Master Material. If it is valid, the third commits the Master, a zero-compile child instance and an entity that uses it in one edit.
+The first call defines a reusable WGSL helper, the second the Master Material with it, and the third a zero-compile child that is older. The plinth wears the child. Fields without an option of their own go into `more:`, for example `more: fields().flag("twoSided", true)` on an instance, and `.with(r#"{…}"#)` adds any JSON to a param, a `shading` or `fields()`.
 
 ### Schema reference
 
@@ -98,7 +85,7 @@ Save it as `bronze.venom` and run it with `pe --session "$SID" script.run bronze
 | `opacity` | `f32` in `[0, 1]` | none | Base opacity / coverage factor. |
 | `emission` | `f32` in `[0, 100000]` | none | Base emissive strength multiplier. |
 | `wetness` | `f32` in `[0, 1]` | none | Rain wetness response multiplier (`0` stays dry in rain). |
-| `repeat` | `f32` in `[0.001, 1024]` | none | UV tiling multiplier. |
+| `repeat` | `f32` in `[0.001, 65536]` | none | UV tiling multiplier. |
 | `params` | map of `ParamSpec` (up to 16) | `{}` | Declared typed parameters exposed as `params.<name>` in WGSL and overridable on instances or at 60 Hz. |
 | `functions` | `string[]` | `[]` | `MaterialFunction` IDs imported into this material's WGSL scope (transitive dependencies resolve automatically). |
 | `surface` | ASCII WGSL (`<= 262,144` B) | none | Fragment surface body `(p: MaterialInput, params: OEParams) -> MaterialOutput`. |
@@ -127,11 +114,14 @@ Save it as `bronze.venom` and run it with `pe --session "$SID" script.run bronze
 
 Bake when a look has to serve as a `"surface"` asset, such as for terrain layers and decals, when its code costs too much in each frame, or when you want 4K tile streaming. Keep a material live when it moves, changes from gameplay, or depends on the view or on its place in the world.
 
+```venom
+// A darker, wet version of an imported brick surface
+material("wet_brick", base_surface: "brick", color: "#8a8a8a", roughness: 0.7, wetness: 0.6)
+```
+
 ```sh
-# Store a darker, wet version of an imported brick surface as a 2K virtual surface
-pe --session "$SID" material.set --base "$REV" --id wet_brick \
-  --material '{"baseSurface":"brick","color":"#8a8a8a","roughness":0.7,"wetness":0.6}' --key wet-brick-1
-pe --session "$SID" material.bake --base "$REV2" --id wet_brick_tex --material wet_brick \
+# Store it as a 2K virtual surface
+pe --session "$SID" material.bake --base "$REV" --id wet_brick_tex --material wet_brick \
   --edge 2048 --virtual true --wetness 1 --key bake-wet-brick-1
 ```
 
@@ -143,46 +133,30 @@ Any surface-accepting slot in the engine resolves IDs uniformly across imported 
 
 ### `Visual.material` and per-slot `Visual.materials`
 
-Set `material` on any non-group `Visual` (`box`, `plane`, `sphere`, `cylinder`, `cone`, `capsule`, `tube`, `torus`, `mesh`, or `model`) to apply one material to the whole piece. For multi-material models, set per-slot overrides in `Visual.materials` (up to 32 slots; forbidden on `kind: "group"`):
+`.painted(name)` sets `material` on any non-group `Visual` (`box`, `plane`, `sphere`, `cylinder`, `cone`, `capsule`, `tube`, `torus`, `mesh`, or `model`), which applies one material to the whole piece. `shape(form, material: name)` does the same. For multi-material models, `slot:` sets one slot of `Visual.materials` (up to 32 slots; forbidden on `kind: "group"`):
 
-```json
-{
-  "kind": "model",
-  "asset": "ruin_arch",
-  "materials": {
-    "*": "mossy_rock",
-    "0": "dark_brick_inst",
-    "BronzeTrim": "aged_statue_bronze"
-  }
-}
+```venom
+let ruin = model("ruin_arch").painted("mossy_rock", slot: "*").painted("dark_brick_inst", slot: "0").painted("aged_statue_bronze", slot: "BronzeTrim")
+place("arch", ruin, [0.0, 0.0, 0.0])
 ```
 
 Slot keys resolve in priority order: `"*"` (wildcard) < zero-based piece index (`"0"`..`"31"`) < exact authored `material_name` (preserved from glTF `material.name`, OBJ `usemtl`, FBX material name, and USD material prim name).
 
 ### Procedural geometry & modeler
 
-All procedural geometry tools bind `Material` and `MaterialInstance` IDs directly:
+Everything that the [code of a scene](scene-recipes.md) makes takes the ID of a `Material` or a `MaterialInstance`:
 
-- **`geometry.generate`:** Set `recipe.appearance.material` (and optional `appearance.materials`, `repeat`, `shading`, `roughness`, `metallic`, `opacity`, `emission`, `wetness`) on swept, repeated, junction, polygon, or indexed meshes:
-  ```json
-  {
-    "sweep": { "curve": { "kind": "linear", "points": [[0, 0, 0], [0, 0, -12]] }, "profile": [[-1.5, 0], [1.5, 0]], "segments": 12 },
-    "appearance": { "material": "animated_puddles", "repeat": 2.0 },
-    "collision": true
-  }
-  ```
-- **`geometry.interior`:** Set `material` (plus optional `color`, `roughness`, `metallic`, `uvMeters`, `shading`, `opacity`, `emission`) inside any named `SurfaceStyle` under `blueprint.materials` (`floor`, `wall`, `ceiling`, `stairs`, or custom room/wall style keys):
-  ```json
-  {
-    "materials": {
-      "floor": { "material": "dark_brick_inst", "uvMeters": [2, 2] },
-      "wall": { "material": "triplanar_weathered", "roughness": 0.8 },
-      "glass_panel": { "material": "hologram_energy", "opacity": 0.45 }
-    }
-  }
-  ```
-- **`geometry.instance`:** Supply a `Material` or `MaterialInstance` on `recipe.visual` (via `material` / `materials`) or inside the referenced `recipe.prefab`.
-- **`geometry.pcg`:** Assign materials on the source prefabs spawned by `spawnPrefab`, or specialize individual nodes with `overrides` targeting `Visual.material` / `Visual.materials`. See [Procedural geometry](geometry.md).
+```venom
+let puddles = swept(spline([[0.0, 0.0, 0.0], [0.0, 0.0, -12.0]], kind: "linear"), [[-1.5, 0.0], [1.5, 0.0]], segments: 12.0, meters: [2.0, 2.0])
+place("lane", shape(puddles, material: "animated_puddles"), [0.0, 0.01, 0.0], with: [solid(puddles)])
+scattered("rock", shape(ball(0.4), material: "wet_stone"), 20u64, [-9.0, -9.0, 9.0, 9.0])
+building("house", [storey([chamber("hall", [-3.0, -3.0, 3.0, 3.0])])], [12.0, 0.0, 0.0], looks: [
+    house_look("floor", material: "dark_brick", meters: [2.0, 2.0])
+    house_look("wall", material: "triplanar_weathered", roughness: 0.8)
+])
+```
+
+[Procedural worlds](geometry.md) shows the shapes, copies and buildings.
 
 ### Imported models (`settings.materials.<slot>.material`)
 
@@ -209,16 +183,9 @@ Assign a `Material` or `MaterialInstance` directly to named slots of an imported
 
 Terrain tile roles (`ground`, `trail`, `variation`, `rock`, `shore`) accept any `"surface"` asset, `Material`, or `MaterialInstance` in `material`. Terrain `cover` entries require either an alpha-cutout `"surface"` asset or a resolved `Material` / `MaterialInstance` with `blend: "masked"` (such as `foliage_cutout`):
 
-```json
-{
-  "surfaces": {
-    "ground": { "material": "animated_puddles", "meters": 4.0 },
-    "rock": { "material": "mossy_rock", "meters": 6.0 },
-    "cover": [
-      { "material": "foliage_cutout", "density": 3.0, "height": [0.18, 0.42] }
-    ]
-  }
-}
+```venom
+terrain(land("hills", ground: surface("animated_puddles", 4.0), trail: surface("mossy_rock", 6.0),
+    cover: [cover("foliage_cutout", density: 3.0, height: [0.18, 0.42])]))
 ```
 
 ### 60 Hz gameplay overrides
@@ -385,45 +352,26 @@ struct VertexOutput {
 - **Vertex-stage constraints:** `vertex` hooks may call only `Both`-stage `oe_*` helpers and `vertexSafe` `MaterialFunction`s. Fragment-only helpers (`oe_sample`, `oe_triplanar`, `oe_bump_height`, `oe_depth_fade`, `oe_near_fade`, `oe_bend_scene`), screen-space derivatives (`dpdx`, `dpdy`, `fwidth`), `discard`, and texture sampling are rejected at validation time. A Master Material can still list both fragment-only helpers (used in `surface`/`mask`) and pure helpers (used in `vertex`) in `functions` — vertex validation only pulls functions transitively referenced by `vertex`.
 
 ```venom
-// Author a swaying cloth banner with WPO + zero-compile instance override
-@deterministic
-pub fn run(_state: str, _input: str) -> Result<str, str> {
-    let vertex = std.json.encode(r#"
+// A swaying cloth banner, and a child of it for a gale
+material("storm_banner", roughness: 0.82, two_sided: true, max_displacement: 0.45,
+    params: [color_param("cloth_color", "#b8292f"), scalar_param("amplitude", 0.22, range: [0.0, 1.0]), scalar_param("speed", 4.0, range: [0.0, 20.0])],
+    vertex_code: r#"
         var o = oe_vertex(v);
         let pin = clamp(v.uv.x, 0.0, 1.0);
         let phase = v.uv.x * 16.0 - v.seconds * params.speed * max(0.35, v.wind);
         let ripple = sin(phase) * params.amplitude * pin * pin;
         o.offset = normalize(v.normal + vec3f(0.0, 0.0, 1e-6)) * ripple;
         return o;
-    "#)
-    let surface = std.json.encode(r#"
+    "#,
+    surface_code: r#"
         var o = oe_surface(p);
         o.base = params.cloth_color * (0.9 + 0.1 * oe_fbm2(p.uv * 8.0, 3u));
         o.sheen_weight = 0.35;
         o.sheen_roughness = 0.65;
         return o;
     "#)
-    let banner = r##"{
-        "blend":"opaque", "twoSided":true, "roughness":0.82, "maxDisplacementMeters":0.45,
-        "params":{
-          "cloth_color":{"kind":"color","default":"#b8292f"},
-          "amplitude":{"kind":"scalar","default":0.22,"min":0,"max":1},
-          "speed":{"kind":"scalar","default":4,"min":0,"max":20}
-        },
-        "vertex":VERTEX, "surface":SURFACE
-    }"##.replace("VERTEX", vertex).replace("SURFACE", surface)
-
-    .Ok(r##"{"calls":[
-      {"op":"material.validate","args":{"id":"storm_banner","material":BANNER}},
-      {"op":"scene.patch","when":"$calls.0.hasVertex","args":{"ops":[
-        {"op":"material.set","id":"storm_banner","material":BANNER},
-        {"op":"material.instance","id":"gale_banner","instance":{
-          "parent":"storm_banner","maxDisplacementMeters":0.8,
-          "params":{"amplitude":0.55,"speed":7.5,"cloth_color":"#1e4d8c"}}}
-      ]}}
-    ],"return":{"revision":"$revision","vertexOps":"$calls.0.operationsPerVertex",
-      "pixelOps":"$calls.0.operationsPerPixel","fingerprint":"$calls.0.shaderFingerprint"}}"##.replace("BANNER", banner))
-}
+material_instance("gale_banner", "storm_banner", max_displacement: 0.8,
+    params: fields().number("amplitude", 0.55).number("speed", 7.5).text("cloth_color", "#1e4d8c"))
 ```
 
 ### Named typed `params.<name>`
@@ -552,7 +500,7 @@ Every `MaterialFunction` and programmable `Material` is validated standalone (in
 - **Validation report fields:**
   - On `Material`: `valid`, `programmable`, `hasVertex`, `blend`, `operationsPerPixel`, `operationsPerVertex`, `paramLayout`, optional `maxDisplacementMeters`, and a 64-hex-char BLAKE3 `shaderFingerprint` (for programmable masters).
   - On `MaterialFunction` (project validation): `valid`, `operationsPerPixel`, and `vertexSafe` (`true` when the function and all transitive callees pass pure vertex-stage validation).
-- **Warnings:** `warnings` in the reports of `material.validate`, `material.set`, `material.function`, `gpu.validate` and `project.validate` lists what compiles and may still go wrong on some computers, with a `rule`, a `path` and what to do instead.
+- **Warnings:** `warnings` in the reports of `material.validate`, `gpu.validate` and `project.validate` lists what compiles and may still go wrong on some computers, with a `rule`, a `path` and what to do instead.
   - `shader.cost`: The material counts more than 250,000 operations for each pixel, given in `operationsPerPixel`. That is about 40 ms a frame on an RTX 4090 Laptop GPU where the material fills a 2560 × 1440 picture. The loop limits allow several hundred times as much, and a driver resets the card when one draw runs for about two seconds. Use fewer turns, or `material.bake`.
   - `shader.lost_store`, with `line` and `column`: With Vulkan, a value stored in a component that the shader picks while it runs (`v[k] = x`) can get lost without an error. Write `v.x` or `v.y` by name, use an array, or pick the whole vector: `v = select(v, vec3f(x), vec3u(0u, 1u, 2u) == vec3u(k));`. The counter of a loop up to a number is fine as an index.
 - **Source bounds:** Non-empty ASCII WGSL up to `262,144` bytes (`256 KiB`) per body, with no `@` attributes.
@@ -564,34 +512,24 @@ Every `MaterialFunction` and programmable `Material` is validated standalone (in
 - **Pure shader scope:** No extra function declarations, module-scope constants, global variables, bindings, overrides, or entry points. No barriers, atomics, storage texture writes, workgroup operations, direct texture ops (use `oe_sample` / `oe_triplanar` in fragment hooks), ray queries, or subgroup ops.
 - **Complexity caps:** At most `512` mutable local variables and control-flow nesting depth `<= 64`.
 
-## Starter presets (`material.presets`)
+## Starting points (`material.presets`)
 
-Install ready-to-use building blocks and reference materials via `material.presets`. All presets pass structural validation and full Naga compilation with zero external asset dependencies.
+`material.presets` lists eight plain looks without shader code. Take the numbers of one into a `material` and change them from there:
 
-### Starter functions (4)
-
-All 4 starter functions are pure (`vertexSafe: true`) and usable in both fragment (`surface`/`mask`) and `vertex` WPO hooks.
-
-| Name | Signature | Description |
-| --- | --- | --- |
-| `slope_mask` | `(n: vec3f, bias: f32, sharpness: f32) -> f32` | World-up slope mask in `[0, 1]` controlled by bias and edge sharpness. |
-| `height_blend` | `(mask: f32, height: f32, contrast: f32) -> f32` | Height-contrast blend mask letting secondary layers fill crevices before ridges. |
-| `rain_ripples` | `(uv: vec2f, seconds: f32, scale: f32) -> f32` | Tileable animated concentric raindrop ripple height in `[0, 1]`. |
-| `edge_pulse` | `(n: vec3f, v: vec3f, seconds: f32, speed: f32) -> f32` | Animated Fresnel grazing-angle pulse factor in `[0, 1]`. |
-
-### Starter materials (9)
-
-| Name | Blend / Flags | Imported functions | Key parameters | Best used as |
+| Name | `color` | `roughness` | Other | Looks like |
 | --- | --- | --- | --- | --- |
-| `procedural_brick` | `opaque` | — | `brick_color`, `mortar_color`, `tiling`, `mortar_width`, `bump_strength`, `color_variation` | Static tileable clay brick with mortar recess bump & AO. |
-| `mossy_rock` | `opaque` | `slope_mask`, `height_blend` | `rock_color`, `moss_color`, `moss_amount`, `slope_bias`, `noise_scale`, `bump_strength` | Live world-space stone with slope/crevice moss and velvety sheen (`sheen_weight`). |
-| `triplanar_weathered` | `opaque` | `slope_mask`, `height_blend` | `albedo_surface`, `grime_color`, `scale`, `sharpness`, `grime_amount`, `bump_strength` | Live triplanar-projected surface with world-space grime streaks and RNM detail bump. |
-| `animated_puddles` | `opaque` | `slope_mask`, `rain_ripples` | `puddle_level`, `ripple_scale`, `ripple_strength`, `puddle_tint` | Live dynamic puddles with animated raindrop ripples and glossy clearcoat (`coat_weight`). |
-| `hologram_energy` | `translucent`, `twoSided`, `unlit` | `edge_pulse` | `glow_color`, `core_color`, `intensity`, `scan_density`, `pulse_speed`, `base_opacity` | Live translucent unlit hologram with pulsing Fresnel edges and scrolling scanlines. |
-| `foliage_cutout` | `masked` (`cutoff: 0.5`), `twoSided`, `shading: { family: "foliage" }` | — | `leaf_color`, `tip_color`, `vein_color`, `leaf_scale`, `bump_strength` | Two-sided masked foliage blade with fast `mask` cutout, veins, and relief (live or baked). |
-| `wind_flag` | `opaque`, `twoSided`, `vertex` WPO (`maxDisplacementMeters: 0.5`) | — | `color`, `stripe_color`, `amplitude`, `frequency`, `speed` | Two-sided wind-rippled cloth banner pinned along `uv.x == 0` with woven fabric sheen. |
-| `magma_wave` | `opaque`, `vertex` WPO (`maxDisplacementMeters: 0.35`) | — | `crust_color`, `lava_color`, `amplitude`, `scale`, `speed`, `glow_intensity` | Slow volcanic magma crust heave along world normals with glowing molten Voronoi fissures. |
-| `breathing_membrane` | `translucent`, `twoSided`, `vertex` WPO (`maxDisplacementMeters: 0.25`) | — | `base_color`, `iridescent_color`, `amplitude`, `rate`, `vein_scale`, `base_opacity` | Organic translucent pulsing membrane with radial normal displacement and iridescent Fresnel coat. |
+| `stone` | `#7a7d80` | 0.86 | | Weathered matte masonry and rock |
+| `metal` | `#aeb6bf` | 0.28 | `metallic: 1.0` | Brushed steel |
+| `wood` | `#8a6242` | 0.72 | | Seasoned timber planks |
+| `water` | `#1b5e7a` | 0.06 | | Clear reflective surface |
+| `foliage` | `#3f7a44` | 0.65 | | Leaves |
+| `glass` | `#d9f0ff` | 0.05 | | Window glass. Add `shading: shading("glass")` |
+| `emissive` | `#a4f0ff` | 0.25 | `emission: 3.5` | A lamp or a sign that glows |
+| `fabric` | `#9a4c4c` | 0.92 | | Woven cloth. Add `shading: shading("fabric")` |
+
+```venom
+material("steel", color: "#aeb6bf", roughness: 0.28, metallic: 1.0)
+```
 
 ## Pipeline architecture, thin G-buffer & compile telemetry
 

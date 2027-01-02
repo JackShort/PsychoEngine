@@ -151,6 +151,24 @@ priv fn audited_world_plugin_project(wp: world.Project) -> world.Project {
     filtered
 }
 
+/// Whether the project has anything that a plugin reads.
+priv fn uses_plugins(p: Project) -> bool {
+    if p.game.plugin_configs.len() != 0u64 { return true }
+    for i in 0u64..p.scene.entities.len() {
+        if p.scene.entities[i].components.get_view("PluginData") is .Some(_) { return true }
+    }
+    let game = value_or_empty(p.files, "game.json")
+    let .Some(play) = game.get_view("play") else { return false }
+    play.get_view("npc") is .Some(_) || play.get_view("navigation") is .Some(_)
+}
+
+priv fn add_found(mut out: Vec<PluginCheckIssue>, found: Vec<world.Issue>) {
+    for i in 0u64..found.len() {
+        let (path, message) = (found[i].path.clone(), found[i].message.clone())
+        out.push(PluginCheckIssue { rule: rule_for_world_plugin_issue(path, message), path, message })
+    }
+}
+
 /// Invokes registered `WorldPlugin.validate_project` hooks (`validate_project_hook` and,
 /// when `audio`/`character-animation`/`vfx` is active, `world_hooks.call_start_project` on
 /// a filtered clone) matching Rust `crates/engine/src/project.rs::validate` & `service.rs`.
@@ -162,19 +180,17 @@ pub fn validate_world_plugins_with_hooks(
     let out = Vec.new<PluginCheckIssue>()
     let need_hook = validate_hook is .Some(_)
     let need_wp = world_hooks is .Some(_) && project_uses_audited_world_plugins(p)
-    if !need_hook && !need_wp { return out }
+    let ask_all = world_hooks is .Some(_) && uses_plugins(p)
+    if !need_hook && !need_wp && !ask_all { return out }
     let wp = world.read_world(p.played_json()).project
     if validate_hook is .Some(vh) {
         let f = vh.validate
-        let issues = f(wp.clone_project())
-        for i in 0u64..issues.len() {
-            let iss = issues[i]
-            out.push(PluginCheckIssue {
-                rule: rule_for_world_plugin_issue(iss.path, iss.message)
-                path: iss.path.clone()
-                message: iss.message.clone()
-            })
-        }
+        add_found(mut out, f(wp.clone_project()))
+    }
+    if ask_all && world_hooks is .Some(wh) && wh.mistakes is .Some(f) {
+        add_found(mut out, f(wh.filter_bits, wp))
+        // What starts below would only say the same again.
+        if !out.is_empty() { return out }
     }
     if need_wp {
         if world_hooks is .Some(wh) {
@@ -424,7 +440,7 @@ pub fn missing_plugin_for_operation(op: str) -> Option<str> {
     if family == "fab" || family == "models" { return .Some("importers") }
     // The rest of the `scene.*` family belongs to the engine.
     if op == "scene.bake" || op == "scene.bakes" { return .Some("light-baker") }
-    if family == "model" || op == "scene.lint" { return .Some("modeler") }
+    if family == "model" || op == "scene.lint" || op == "scene.build" || op == "scene.recipe" { return .Some("modeler") }
     if family == "navigation" { return .Some("navigation") }
     if family == "network" { return .Some("network") }
     if family == "npc" { return .Some("npc") }
@@ -436,6 +452,29 @@ pub fn missing_plugin_for_operation(op: str) -> Option<str> {
     if family == "vehicles" { return .Some("vehicles") }
     if family == "vfx" { return .Some("vfx") }
     .None
+}
+
+/// Why nothing answers to this name. A command of a plugin that is not in this engine needs that plugin.
+/// If the plugin is there, it has no command of this name, and the answer says which ones it has.
+pub fn EnginePluginHost.unknown_command(host: EnginePluginHost, op: str) -> EngineFault {
+    let .Some(plugin_id) = missing_plugin_for_operation(op) else {
+        return EngineFault.new("unknown_operation", "unknown operation '${op}'")
+    }
+    let own = Vec.new<str>()
+    for i in 0u64..host.owners.len() {
+        if host.owners.val(i) == plugin_id && host.owners.key_at(i) is .Some(name) { own.push(name.to_owned()) }
+    }
+    let linked = !own.is_empty()
+    for i in 0u64..host.plugins.len() { if host.plugins[i] == plugin_id { linked = true } }
+    let detail = empty_object()
+    set_member(mut detail, "operation", text_value(op))
+    set_member(mut detail, "plugin", text_value(plugin_id))
+    if !linked {
+        return EngineFault.with_detail("missing_plugin", "operation '${op}' requires the '${plugin_id}' plugin", std.json.encode<std.json.Value>(detail))
+    }
+    set_member(mut detail, "commands", texts_value(own.view_of()))
+    let has = if own.is_empty() { "It has no commands." } else { "It has ${std.text.join(own, ", ")}." }
+    EngineFault.with_detail("unknown_operation", "there is no command '${op}'. The '${plugin_id}' plugin is there and does not have it. ${has}", std.json.encode<std.json.Value>(detail))
 }
 
 /// Builds the base `origin/main`-parity JSON Schema `inputSchema` for a plugin command definition.
@@ -454,7 +493,7 @@ pub fn plugin_command_input_schema_json(host: EnginePluginHost, def: pe_plugin.C
     }
     if published_command(def.name) is .Some(_) && host.owners.get_view(def.name) is .Some(owner) {
         if missing_plugin_for_operation(def.name) == .Some(owner.to_owned()) {
-            return linked_schema(host, def.signature, schema)
+            return linked_schema(def.signature, schema)
         }
     }
     move schema

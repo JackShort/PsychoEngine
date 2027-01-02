@@ -18,7 +18,7 @@ Make a model with `model.build`, then check its shape, dimensions and materials 
 - A rig bends the same way: `"pose": {"forearm_right": [0, 0, 90]}` turns a bone about x, y and z, and `"focus": ["forearm_right"]` looks at it closely. `{"forearm_right": {"reach": [0.1, 1.3, -0.3], "pole": [1, -1, 0]}}` puts the wrist there. `{"view": "front", "clip": "wave", "time": 0.5}` draws a clip. Bend elbows, knees, shoulders and hips far before you call a character done.
 - `reference: {"path": "assets/photo.png", "view": "front"}` lays both outlines over each other and scores them. A photograph is better compared through its own camera, `{"path": …, "camera": {…}}`: see `model workflow`.
 - `restore: {"part": "seat", "revision": "r_…"}` brings one part back and leaves the rest alone.
-- `place: {"as": "chair_1", "at": [0, 0, 2], "turn": 90}` puts it in the scene with colliders and working joints. The height in `at` counts from the ground there, also on terrain from `terrain.build`. Grass of the ground stays out of its floor by a `Clearing` component. A model with bones gets a kinematic capsule for `moveAndSlide` and plays its first clip, or `"clip": "walk"`.
+- `place("chair_1", built("chair"), [0.0, 0.0, 2.0], turn: 90.0)` in the code of the scene puts it there with colliders and working joints. Grass of the ground stays out of its floor by a `Clearing` component. A model with bones gets a kinematic capsule for `moveAndSlide` and plays its first clip, or `built("chair", clip: "walk")`. `place: {"as": "chair_1", "at": [0, 0, 2]}` in `model.build` answers with that line, and with the bodies and joints that it makes.
 - `update: true` moves a model to the newest version of the libraries it uses.
 - `variants: 6` makes six more models from the recipe, with other values for the parameters that may vary, and a prefab for each: guide `model variants`.
 - `morphs: {"heavy": {"bulk": 1.2}}` gives the model a slider that a game can move, from other values of its parameters: guide `model morphs`.
@@ -37,7 +37,7 @@ Make a model with `model.build`, then check its shape, dimensions and materials 
 | `what: "walls"` | the thinnest wall of each part, or with `part, at` the thickness at one point |
 | `from: "r_…"` | what changed since that revision, before and after |
 | `what: "recipe"` | the stored recipe and parameters |
-| `what: "place"` | scene edits, colliders and joints to send yourself |
+| `what: "place"` | the line of code that places it, and the colliders and joints that it gets |
 | `views`, `poses`, `reference` | fresh pictures |
 | `look: "game"` | the same views from the game's renderer, also of an earlier `revision` |
 | `look: "traced"` | the same views with exact light, for final pictures |
@@ -589,7 +589,7 @@ Brushed metal: `brushed: 0.7` stretches highlights along the grain, on every fac
 
 ## shared
 
-When several models should share a look, or a surface needs a shader, use a material of the project. Make it once with `material.set` (`guide materials`) and name it in the recipe:
+When several models should share a look, or a surface needs a shader, use a material of the project. Write it once in the code of the scene (`guide "scene materials"`) and name it in the recipe:
 
 ```venom
 pub fn model() needs { Recipe } {
@@ -600,8 +600,8 @@ pub fn model() needs { Recipe } {
 }
 ```
 
-- `shared` takes the ID of a Material or a MaterialInstance. Every face with `hull` then uses it. Change it with `material.set` and every model that names it changes in the game, without a new build.
-- It takes nothing beside `shared`. Set colour, roughness and shader on the project's material, or on a `material.instance` of it for one model. `wear`, `dirt`, `layers` and decals are painted by the modeler, so they need a material of the recipe's own: give those faces one with `.paint()`, or a thin plate.
+- `shared` takes the ID of a Material or a MaterialInstance. Every face with `hull` then uses it. Change it there and every model that names it changes in the game, without a new build.
+- It takes nothing beside `shared`. Set colour, roughness and shader on the project's material, or on a `material_instance` of it for one model. `wear`, `dirt`, `layers` and decals are painted by the modeler, so they need a material of the recipe's own: give those faces one with `.paint()`, or a thin plate.
 - One unit of the texture coordinates is one metre, upright on walls and along the grain where you set one. `repeat: 2` in the project's material therefore shows its image twice a metre.
 - The quick pictures show a plain stand-in with its colour, roughness and metallic. `look: "game"` draws the real material, with its images and shader.
 - `model.export` writes that plain version too, because other programs do not have the material.
@@ -685,7 +685,7 @@ Read `model example pickup` first. Metres.
 
 **What moves**: wheel `spin` x, child of a hub with a `hinge` y, ±32. Right door `hinge` y at the outer skin, 0 to 65, left door -65 to 0. Tailgate `hinge` x, 0 to 90. Steering wheel `hinge` about its tilted column, -180 to 180.
 
-**Drive it**: `place: {"as": "truck", "drive": true}`, then play: W A S D, Space brakes, F opens the doors, and a camera follows. `model driving` has the rest.
+**Drive it**: `place("truck", built("truck", drive: true), [0.0, 0.0, 0.0])` in the code of the scene, then play: W A S D, Space brakes, F opens the doors, and a camera follows. `model driving` has the rest.
 
 **What makes it real**: flares wider than the body, a recessed nose with lamps built in layers, axles and rails below, seats and dashboard, shut lines, a lighter roof. Tyres need cut lugs and rims need depth.
 
@@ -700,7 +700,7 @@ Read `model example pickup` first. Metres.
 
 ## driving
 
-`place: {"as": "truck", "drive": true}` in `model.build` makes a game you can drive at once. It sets up:
+`place("truck", built("truck", drive: true), [0.0, 0.0, 0.0])` in the code of the scene makes a game you can drive at once. It sets up:
 
 - the `vehicles` plugin on the body, in its `PluginData`: tires, brakes, a motor, and springs chosen from the weight so that it stands as modelled
 - the script `vehicle`, which turns and steers the wheels, bound to the body in its `Driver`
@@ -709,13 +709,13 @@ Read `model example pickup` first. Metres.
 
 **What the model needs**: wheels are parts with `spin` about x, on the body or on a hub with a `hinge` about y, which then steers. Wheels behind those that do not steer turn the other way. At most 12. A steering wheel with a hinge that turns both ways goes along. Doors are upright hinges with one limit at 0.
 
-**Place it again** after every change to the model. It goes on driving without `drive`, and takes the new numbers. `"drive": false` makes it stand on its own wheels again. Scripts and settings that you changed stay. `false` drops the settings, and a notice lists them.
+**Run `scene.build` after every change to the model.** The bodies and springs take the new numbers then, and `model.build` reminds you. Scripts that you changed stay as they are. Without `drive: true` it stands on its own wheels.
 
-**Tune it** in `Driver.bindings.vehicle.params.tune`: `power` and `brakes` are 1 as made and 2 at most, `steering` 1 at most, `top` is the highest speed in metres per second. `bounce` is how stiff the springs are, in swings per second: 1.6 as made, 0.8 for a soft old car, 4 to 6 for a machine with solid tires, such as a forklift. `player: false` parks a car. Only the first car listens to the keys. All of these also go into the build, `"drive": {"bounce": 5, "top": 4}`, and are kept when it is placed again. A new `bounce` needs that, since the springs are made then. In `PluginData["vehicles.Vehicle"]`, `abs`, `traction`, `stability`, `steerRate`, `terrain` and `wetLoss` are yours too. Other values there follow the model until you change one. Say in the recipe what the real car weighs, with `mass` on the body, doors and wheels, since a recipe draws sheet metal thick. The springs, motor and brakes are chosen for that, or for the `Body.mass` you set in the scene. Place it again after a change. Never edit `params.car`, which is written again.
+**Tune it** in `built`: `built("truck", drive: true, bounce: 5.0, top: 4.0)`. `power` and `brakes` are 1 as made and 2 at most, `steering` 1 at most, `top` is the highest speed in metres per second. `bounce` is how stiff the springs are, in swings per second: 1.6 as made, 0.8 for a soft old car, 4 to 6 for a machine with solid tires, such as a forklift. `parked: true` parks a car. Only the first car listens to the keys. In `PluginData["vehicles.Vehicle"]`, `abs`, `traction`, `stability`, `steerRate`, `terrain` and `wetLoss` are yours too. Other values there follow the model until you change one. Say in the recipe what the real car weighs, with `mass` on the body, doors and wheels, since a recipe draws sheet metal thick. The springs, motor and brakes are chosen for that, or for the `mass` in `built`. Never edit `params.car`, which is written again.
 
 **Your own rules.** Keep the camera call in the generated script, `follow(mut f, mut s.heading, "truck", [1.8f32, 1.8f32, 4.5f32])`. Its last argument is the vehicle size in metres. The optional `distance` and `height` use car lengths and heights, and `fov` uses degrees. Tune a door with `f.tune_joint` and the motor limits returned by the build.
 
-**Let something else drive.** Set `player: false` and give the body a second behavior with `plugins: ["vehicles"]`. Reuse the typed `Request` record from the generated vehicle behavior. Each tick, call `vehicles.call(mut f, "drive", "drive", Request { target: id, throttle: 0.4f32, steer: 0.0f32, brake: 0.0f32, park: 0.0f32 })` on `f.plugin("vehicles")`. The generated behavior still poses the wheels and doors from telemetry.
+**Let something else drive.** Say `parked: true` and give the body a second behavior with `plugins: ["vehicles"]`. Reuse the typed `Request` record from the generated vehicle behavior. Each tick, call `vehicles.call(mut f, "drive", "drive", Request { target: id, throttle: 0.4f32, steer: 0.0f32, brake: 0.0f32, park: 0.0f32 })` on `f.plugin("vehicles")`. The generated behavior still poses the wheels and doors from telemetry.
 
 **On a hill** it is placed as steep as the ground under its wheels, and its handbrake holds it.
 
@@ -1071,12 +1071,12 @@ A positive angle about `UP` turns the front toward the left by the right-hand ru
 
 `screw(UP, neck.at("top"), 0.004, limits: [0.0, 1800.0])` rises 20 mm in five turns. A placed screw uses a hinge, a slider, an intermediate body and the generated `turn_screws` function. The returned game script shows where to set a speed in radians per second. The slider follows the rotation with one tick of delay. An axial push alone leaves the screw angle unchanged.
 
-`model.build {id, place: {as: "door_1", at: [0, 0, 2]}}` groups rigidly connected pieces into bodies. The base is fixed unless `fixed: false`. Joint IDs take the form `door_1.leaf`. Read the angle in radians and travel in metres from `f.joint` in a game script. Send a typed patch with `f.tune_joint`. A joint can start with `physics: [setting("motorSpeed", 1.0f64), setting("maxTorque", 20.0f64)]`. A zero motor speed with positive torque holds an angle. Use `maxForce` for a slider. A spring takes stiffness, damping and its rest angle or travel. Release a holding motor when the spring takes over.
+`place("door_1", built("door"), [0.0, 0.0, 2.0])` in the code of the scene groups rigidly connected pieces into bodies. The base is fixed unless `built` says `loose: true`. Something can hang on a part: `on: "door_1.leaf"`. Joint IDs take the form `door_1.leaf`. Read the angle in radians and travel in metres from `f.joint` in a game script. Send a typed patch with `f.tune_joint`. A joint can start with `physics: [setting("motorSpeed", 1.0f64), setting("maxTorque", 20.0f64)]`. A zero motor speed with positive torque holds an angle. Use `maxForce` for a slider. A spring takes stiffness, damping and its rest angle or travel. Release a holding motor when the spring takes over.
 
-The build reports resistance under `holds` and mass estimates under `weighs`. Solid volume and the material preset determine the estimated mass. For a hollow object use `part("door", shape, mass: 32.0)` to specify kilograms at model scale. A scene override of `Body.mass` takes priority. Repeat `place` with just `as` to update an existing placement. The result lists conflicts with manual scene edits.
+The build reports resistance under `holds` and mass estimates under `weighs`. Solid volume and the material preset determine the estimated mass. For a hollow object use `part("door", shape, mass: 32.0)` to specify kilograms at model scale. `built("door", mass: 40.0)` goes before that, for the main body. `scene.build` makes the bodies anew after a change of the model, and keeps what somebody changed by hand.
 
 See `model reach` for rods that extend between parts and `model linkage` for joints that follow one another.
 
 ## materials
 
-Quick previews show colors in the sun of a new project. Test the installed model in its scene with the intended light. For metal, provide a reflection probe covering the room or a sky image. Placement adds a probe to an empty scene. Transparent glass and materials with opacity below 0.6 can use an explicit shadow setting. See `model shading` for skin, hair and other special surfaces and `model coats` for geometric fur and feathers.
+Quick previews show colors in the sun of a new project. Test the installed model in its scene with the intended light. For metal, provide a reflection probe covering the room or a sky image. The build of the scene gives the line for one that fits, if there is none. Transparent glass and materials with opacity below 0.6 can use an explicit shadow setting. See `model shading` for skin, hair and other special surfaces and `model coats` for geometric fur and feathers.

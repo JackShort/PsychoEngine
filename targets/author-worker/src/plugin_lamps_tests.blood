@@ -1,0 +1,36 @@
+/// Lamps that plugins bring, in a still of the preview.
+namespace pe_player_desktop
+
+test "a capture shows the light that an effect throws on the ground" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, pe.ffi.wgpu.WgpuRaw, card_turn.Shared, pe.ffi.wgpu.MetalVramObjc, objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        let wdir = std.text.replace(test_folder.fresh("pwe-plugin-lamps"), "\\", "/")
+        let sess = PreviewWorkerSession.open(wdir, 320u32, 180u32, .None)
+        defer { sess.close() }
+        if !sess.backend.has_wgpu_native { return }
+        let scene = r#"{"scene":"main","entities":[{"id":"cam","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,0,0],"fov":50}}}]}"#
+        // One particle that stands over the ground with a lamp on it, which is dark in the first picture.
+        let torch = r#"{"vfx":{"instances":[{}],"effect":{"schema":1,"id":"torch","seed":7,"emitters":[{"id":"flame","capacity":4,"shape":{"type":"point","at":[0,1,0]},"spawn":{"rate":0,"bursts":[{"time":0,"count":1}]},"init":{"life":5,"width":0.1},"render":[{"type":"light","transport":"native","lumens":LUMENS,"radius":8}]}]}}}"#
+        let plugins = [torch.replace("LUMENS", "0"), torch.replace("LUMENS", "20000")]
+        let light = Vec.new<f64>()
+        for i in 0u64..plugins.len() {
+            let dir = std.text.replace(test_folder.fresh("pwe-plugin-lamps-${i}"), "\\", "/")
+            let _ = try std.sys.Fs.make_dir_all("${dir}/scenes")
+            let game = "{\"schema\":1,\"id\":\"lamps${i}\",\"name\":\"Lamps\",\"version\":\"0.1.0\",\"scene\":\"main\",\"seed\":1,\"environment\":{\"sunStrength\":0.05},\"terrain\":{\"form\":\"flat\",\"elevation\":0,\"water\":\"dry\",\"turf\":\"#304030\"},\"pluginConfigs\":${plugins[i]}}"
+            let _ = try std.sys.Fs.write("${dir}/game.json", std.bytes.of_str(game))
+            let _ = try std.sys.Fs.write("${dir}/scenes/main.scene.json", std.bytes.of_str(scene))
+            let png = "${wdir}/${i}.png"
+            let req = "{\"project\":\"${dir}\",\"revision\":\"rev1\",\"stageKey\":\"lamps${i}\",\"session\":\"s1\",\"camera\":{\"eye\":[0,3,9],\"target\":[0,0,0],\"fov\":50},\"tick\":20,\"warmup\":4,\"width\":320,\"height\":180,\"out\":\"${png}\",\"fastReport\":true}"
+            let (answer, _) = pwe_dispatch_request(mut sess, req)
+            let .Ok(said) = try std.json.Value.parse(answer) else { assert false; return }
+            std.test.assert_eq(answer, pww_j_bool(said, "ok", false), true)
+            let .Ok(bytes) = try std.sys.Fs.read(png) else { assert false; return }
+            let .Ok(image) = try art.png_decode_rgba(bytes.view_of()) else { assert false; return }
+            let (sum, count) = (0u64, 0u64)
+            for at in 0u64..image.rgba.len() {
+                if at % 4u64 != 3u64 { sum += image.rgba[at].to_u64(); count += 1u64 }
+            }
+            light.push(sum.to_f64() / count.to_f64())
+        }
+        std.test.assert_eq("light ${light[0u64]}, with the lamp ${light[1u64]}", light[1u64] > light[0u64] + 3.0, true)
+    }
+}

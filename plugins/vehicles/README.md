@@ -4,7 +4,24 @@ Cars, boats, aircraft, hovercraft and tugs built from wheels, engines, propeller
 
 ## Use it
 
-- `vehicles.configure` turns the plugin on for a project and `vehicles.clear` removes it. `vehicles.create` starts a recipe from a preset such as `sports-car`, `vehicles.edit` changes its parts and `vehicles.plan` returns its components and cost. Put them on an entity under `PluginData`, such as `"vehicles.Vehicle"`.
+Write the vehicle in the [code of the scene](../../docs/scene-recipes.md). It is a loose body with wheels, propellers or wings on it:
+
+```venom
+place("car", shape(box([1.76, 0.6, 3.8]), color: "#c8482f"), [0.0, 0.63, 0.0], with: [loose(box([1.76, 0.6, 3.8]), 1450.0), vehicle([
+    axle([0.865, 0.12, -1.29], steer: 1.0)
+    axle([0.865, 0.12, 1.29], brake: 0.7)
+], engine: gearbox([3.42, 2.19, 1.54, 1.16, 0.92], 3.55, differential: "limited"), steer: 32.0, traction: 0.8, abs: 0.9)])
+place("launch", shape(box([1.6, 0.6, 5.0]), color: "#ffffff"), [-8.0, 1.0, 0.0], with: [loose(box([1.6, 0.6, 5.0]), 900.0), vehicle([
+    propeller([0.0, -0.4, 2.15], 2400.0, in_water: true, top_speed: 19.0)
+    rudder([0.0, -0.42, 2.43], 0.29, behind: 1.0)
+])])
+```
+
+- `axle` is a pair of wheels, or one wheel where X is 0. `propeller`, `thruster`, `wing`, `rudder` and `hover` push and carry. `behind: 1.0` puts a rudder or a wing into the stream of the first of them, counted without the axles.
+- Without `engine` the wheels have a fixed electric motor, with `motor`, `power`, `ratio` and `rpm` of `vehicle`. `gearbox` is a combustion engine with gears, and `arcade_motor` drives up to a speed that you name.
+- Angles are in degrees here and in radians in the data that the game reads. Fields without a word go into `vehicle(…).with(r#"{"vehicles.Vehicle":{…}}"#)`.
+- `road_grip` is a part of the ground or a belt: its grip, and how fast it moves. `surface_grip` names the grip of a surface for the whole game, such as ice. A body gets it with `.with(r#"{"surface":"ice"}"#)`.
+- `vehicles.create` shows the data of a preset such as `sports-car`, and `vehicles.plan` the cost of a recipe.
 - Every command is listed by `./pe api`. `sdk.types` lists the methods of the game script with their arguments.
 - In the game script, `f.plugin("vehicles")` has the queries and commands. `query` answers at once with the state of the tick before. `call` takes a unique key first, and the answer is in `f.result(key)` on the next tick.
 
@@ -35,16 +52,16 @@ Command codes are 0 success, 1 missing binding or duplicate fleet target, 2 owne
 
 ### Ground and propulsion
 
-* **Vehicle** supplies mount positions, radii, springs, stops and tire properties. **Ground** adds per-wheel axes, widths, axle groups, tire curves and wetness. A swept spherical patch uses the lesser of half-width and rolling radius, offset to the tread. Ray mode is available. Normal loads include compression, rebound and anti-roll transfer. Five damped passes solve wheel inertia, brake locking and combined slip within the friction disk.
-* **Road** supplies grip, rolling resistance, a material ID and optional world belt velocity. Moving supports contribute angular and linear contact velocity. Apply a dynamic reaction only with a bound Road and `reaction:true`. Otherwise contact limit bit 2 is set. Bit 1 marks an inactive wheel.
-* **Drive** models are 1 combustion, 2 geared electric and 3 arcade. Omitting Drive selects fixed electric. The transmission exposes pending and engaged gears, clutch engagement, slip, shaft speed and torque. Axle rows give left and right torque followed by wheel speeds. Differential modes 0, 1 and 2 are open, locked coupling and limited slip. ABS, traction, stability and arcade assistance occupy consecutive `assisted` slots. Arcade RPM is unavailable.
+* **Vehicle** supplies mount positions, radii, springs, stops and tire properties. **Ground** adds per-wheel axes, widths, axle groups, tire curves and wetness. `vehicle` and its axles write both. A swept spherical patch uses the lesser of half-width and rolling radius, offset to the tread. Ray mode is available. Normal loads include compression, rebound and anti-roll transfer. Five damped passes solve wheel inertia, brake locking and combined slip within the friction disk.
+* **Road** (`road_grip`) supplies grip, rolling resistance, a material ID and optional world belt velocity. Moving supports contribute angular and linear contact velocity. Apply a dynamic reaction only with a bound Road and `pushed: true`, which is the field `reaction`. Otherwise contact limit bit 2 is set. Bit 1 marks an inactive wheel.
+* **Drive** models are 1 combustion, 2 geared electric and 3 arcade. Without `engine` it is a fixed electric motor. The transmission exposes pending and engaged gears, clutch engagement, slip, shaft speed and torque. Axle rows give left and right torque followed by wheel speeds. Differential modes 0, 1 and 2 are open, locked coupling and limited slip. ABS, traction, stability and arcade assistance occupy consecutive `assisted` slots. Arcade RPM is unavailable.
 * Wheel `state` gives suspension length, steer, spin rate and phase. `force` gives forward, lateral, normal and available tangent force. `slip` gives longitudinal ratio, lateral angle and two relative speeds. `torque` gives drive, applied braking, rolling resistance and grip utilization. Point, normal and support velocity are world-space values.
 * **Parts** kinds are 1 vacuum thrust, 2 wing, 3 air propeller, 4 water propeller, 5 submerged foil and 6 hover. `part` reports force, moment about the center, point, medium velocity, point-relative flow, controls, deflection, stall, rotation phase, immersion, thrust and clearance. Limit bits are 1 missing medium, 2 dry, 4 capped, 8 stalled, 16 detached, 32 expired, 64 no support, 128 unavailable reaction and 256 inactive.
 * Use `setMedium` per mount or ID zero for matching slots. Providers are 0 absent or built-in fallback, 1 project, 2 Atmosphere, 3 core water, 4 Ocean and 5 vacuum. Specify source tick, world flow, height, wetness and the water or wheel selector. Samples older than three ticks expire. Fallback wind is authored ambient plus volume drift. Scalar wind has no implicit direction. Water requires an explicit sample. Select one hull flotation provider. Cloth supplies sail loads directly or through a single script relay.
 
 ### Physical separation
 
-A part that breaks off needs its own body, prepared and disabled. Enable it in the tick of `detach`, with the pose and velocity of its mount.
+A part that breaks off needs its own body, prepared and disabled. `vehicles.plan` computes the masses for it. Put its `vehicles.Mass` on the vehicle with `component("PluginData", r#"{"vehicles.Mass":{…}}"#)`. Enable it in the tick of `detach`, with the pose and velocity of its mount.
 
 For a chassis with explicit principal moments in kg·m², supply `inertia:[200,300,440]` and an optional unit XYZW quaternion `inertiaOrientation`. The quaternion maps those principal axes into the chassis frame. All centers and attachment positions stay in chassis coordinates. Without explicit moments the recipe uses the box implied by `halfExtents` and `mass`.
 

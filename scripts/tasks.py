@@ -308,7 +308,7 @@ def cmd_try(selector: str, agent_cmd: str, engine_arg: str | None, timeout: int,
                 + f"- State directory: `{state_dir}` (`$ENGINE_STATE`)\n"
                 + f"- Project path: `{project_dir}` (`$TASK_PROJECT`)\n"
                 + f"- Open session on branch `main`: `{sid}` (`$TASK_SESSION`, base revision `{rev}`)\n"
-                + "- Apply edits with `scene.patch` / `ui.set` / `script.run` against `$TASK_SESSION`.\n"
+                + "- Write the scene with `scene.build`, game scripts with `script.set` in `scene.patch`, and the interface with `ui.set`, in the session `$TASK_SESSION`.\n"
             )
             ask_path = work / "ask.md"
             ask_path.write_text(prompt_text, encoding="utf-8")

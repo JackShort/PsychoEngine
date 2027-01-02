@@ -1,0 +1,458 @@
+/// The cameras, lights, colours and sound of shots while the things that they go by move.
+namespace world
+
+/// An actor that walks and turns, a hat on it without a pose of its own, a post that stands on the
+/// ground and a lamp. The sequence `walk` starts in tick 2.
+fn walk_texts(shots: str, bindings: str = "", hat: str = "", game: str = "") -> ProjectTexts {
+    let walk = """
+        ,"walk":{"version":1,"fps":[60,1],"bindings":{"face":{"entity":"mover","offset":[0,0.7,0.2]}${bindings}},"shots":${shots}}
+        """
+    let things = """
+        ,{"id":"hat","name":"hat","parent":"mover","components":{"Transform":{"translation":[0,0.5,0.1]}${hat}}},
+        {"id":"post","name":"post","components":{"Transform":{"translation":[3,0,-4]}}},
+        {"id":"bulb","name":"Bulb","components":{"Light":{"color":"#ffffff","lumens":60,"radius":4}}}
+        """
+    stage_texts(walk, things, game)
+}
+
+fn walk_run(shots: str, options: str = "", walk: u32 = 1u32) -> Result<Run<StageRules, NoPlugins>, str> needs { std.test.Asserts } {
+    stage_run(stage_project(walk_texts(shots)), StageRules.of([said(1u32, "{\"play\":\"walk\"${options}}")], walk))
+}
+
+const WALK_HAT: str = r##","Visual":{"kind":"box","size":[0.6,0.4,0.6],"color":"#ffffff"}"##
+
+fn v3(x: f32, y: f32, z: f32) -> pe_math.Vec3 { pe_math.Vec3.new(x, y, z) }
+fn of3(a: [f32; 3]) -> pe_math.Vec3 { pe_math.Vec3.from_array(a) }
+
+/// Where the actor stands in a tick, and how it is turned.
+fn stand_of(r: Run<StageRules, NoPlugins>, id: str) -> (pe_math.Vec3, pe_math.Quat) {
+    let .Some(p) = r.state.play.poses.get_view(id) else { return (v3(0.0f32, 0.0f32, 0.0f32), pe_math.Quat.identity()) }
+    (of3(p.at.translation), pe_math.Quat.from_array(p.at.rotation))
+}
+
+fn same_point(what: str, a: [f32; 3], b: pe_math.Vec3, most: f32 = 1e-4f32) needs { std.test.Asserts } {
+    if !(of3(a).sub(b).length() < most) { same_text(what, point_text(a), point_text(b.to_array())) }
+}
+
+/// Right and up of the picture and where it looks, as a renderer finds them.
+fn sides_of(lens: Lens) -> [pe_math.Vec3; 3] {
+    let ahead = of3(lens.target).sub(of3(lens.eye)).normalize()
+    let side = ahead.cross(lens.upright()).normalize()
+    let bank = pe_math.Quat.from_axis_angle(ahead, -lens.roll)
+    [bank.mul_vec3(side), bank.mul_vec3(side.cross(ahead)), ahead]
+}
+
+test "a camera follows and focuses on what moves" {
+    let .Ok(r) = walk_run(r#"[
+        {"id":"a","range":[0,20],"follow":"mover","lookAt":"mover","focusOn":"post","tracks":{"eye":[0,1,4],"aperture":2}},
+        {"id":"b","range":[20,60],"follow":"hat","local":true,"lookAt":"face","focusOn":"face","focusFrom":"post","tracks":{"eye":[0.1,0.2,2],"target":[0.1,0,0],"aperture":2,
+            "focusOffset":[0,0,0.3],"focusMix":{"keys":[{"frame":20,"value":0},{"frame":50,"value":1}]}}},
+        {"id":"c","range":[60,80],"tracks":{"eye":[0,1,-3],"target":[0,1,-9],"aperture":2},"focusOn":"mover"}]"#) else { assert false; return }
+    let post = v3(3.0f32, r.state.play.terrain.height(3.0f32, -4.0f32), -4.0f32)
+    assert post.y == 0.5f32
+    for tick in 2u32..82u32 {
+        stage_to(mut r, tick)
+        let (at, turn) = stand_of(r, "mover")
+        let c = r.state.play.camera
+        let frame = tick - 2u32
+        // Where all stands in this tick, not in the last one.
+        assert std.f32.abs(at.x - tick.to_f32() * 0.05f32) < 1e-5f32
+        let ahead = of3(c.target).sub(of3(c.eye)).normalize()
+        let depth = |p: pe_math.Vec3| -> f32 { p.sub(of3(c.eye)).dot(ahead) }
+        let .Some(optics) = c.optics else { assert false; return }
+        assert c.cut == (frame == 0u32 || frame == 20u32 || frame == 60u32)
+        if frame < 20u32 {
+            same_point("eye", c.eye, at.add(v3(0.0f32, 1.0f32, 4.0f32)))
+            same_point("target", c.target, at)
+            assert std.f32.abs(optics.focus_meters - depth(post)) < 1e-3f32
+            // Between two ticks both go the same way.
+            if frame > 0u32 && r.state.play.poses.before_of("mover") is .Some(old) {
+                let half = of3(old.at.translation).add(at).scale(0.5f32)
+                same_point("halfway", c.interpolated(r.state.play.previous_camera, 0.5f32).eye, half.add(v3(0.0f32, 1.0f32, 4.0f32)))
+            }
+        } else if frame < 60u32 {
+            let face = at.add(turn.mul_vec3(v3(0.0f32, 0.7f32, 0.2f32)))
+            same_point("eye on the hat", c.eye, at.add(turn.mul_vec3(v3(0.1f32, 0.7f32, 2.1f32))))
+            same_point("target beside the face", c.target, face.add(turn.mul_vec3(v3(0.1f32, 0.0f32, 0.0f32))))
+            let u = pe_math.f32_min((frame - 20u32).to_f32() / 30.0f32, 1.0f32)
+            let wanted = 1.0f32 / ((1.0f32 - u) / pe_math.f32_max(depth(post), 0.05f32) + u / depth(face.add(v3(0.0f32, 0.0f32, 0.3f32))))
+            // A post behind the camera counts as the nearest that the lens can show.
+            if depth(post) > 0.1f32 || u == 1.0f32 { assert std.f32.abs(optics.focus_meters - wanted) < 2e-3f32 * wanted }
+        } else {
+            assert optics.focus_meters >= 0.05f32 && optics.focus_meters < 0.1f32 && c.fault() is .None
+        }
+    }
+}
+
+/// How strong a light of the picture is.
+fn power_of(cues: [SequenceLight], name: str) -> f32 {
+    for cue in cues {
+        match cue {
+            .Add { id, lamp } => { if id == name { return lamp.lumens } }
+            .Dim { id, dimmer, .. } => { if id == name { return dimmer } }
+        }
+    }
+    -1.0f32
+}
+
+fn ease_of(k: u32, of: u32) -> f32 {
+    let t = (k + 1u32).to_f32() / (of + 1u32).to_f32()
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+test "a shot brings its lights and takes them away" {
+    let .Ok(r) = walk_run(r##"[{"id":"a","range":[0,20],"tracks":{"eye":[0,2,9],"target":[0,1,0]},"lights":{
+        "key":{"follow":"mover","lookAt":"face","color":"#ff8040","tracks":{"position":[1,2,3],"target":[0,0.1,0],"inner":10,"outer":20,
+            "lumens":{"keys":[{"frame":0,"value":100},{"frame":20,"value":300}]}}},
+        "side":{"follow":"hat","local":true,"tracks":{"position":[0,0,1],"lumens":50}},
+        "eyes":{"cameraRelative":true,"tracks":{"position":[0.2,0.1,1],"lumens":20,"radius":3,"linearRgb":[0.5,0.25,1]}},
+        "dusk":{"source":"bulb","tracks":{"dimmer":{"keys":[{"frame":0,"value":1},{"frame":20,"value":0}]}}}}}]"##, ",\"blendIn\":4,\"blendOut\":4") else { assert false; return }
+    stage_to(mut r, 1u32)
+    assert r.state.play.sequence_lights(1.0f32).is_empty()
+    for frame in 0u32..20u32 {
+        stage_to(mut r, frame + 2u32)
+        let (at, turn) = stand_of(r, "mover")
+        let cues = r.state.play.sequence_lights(1.0f32)
+        assert cues.len() == 4u64
+        // On the way in the lights come up, and the lamp of the scene goes down.
+        let there = if frame < 4u32 { ease_of(frame, 4u32) } else { 1.0f32 }
+        assert std.f32.abs(power_of(cues.view_of(), "key") - there * (100.0f32 + 10.0f32 * frame.to_f32())) < 1e-2f32
+        assert std.f32.abs(power_of(cues.view_of(), "dusk") - (1.0f32 - there * frame.to_f32() / 20.0f32)) < 1e-5f32
+        for cue in cues.view_of() {
+            let .Add { id, lamp } = cue else { continue }
+            assert lamp.camera_relative == (id == "eyes") && lamp.spot is .Some(_) == (id == "key") && lamp.target is .Some(_) == (id == "key")
+            if id == "key" {
+                same_point("key", lamp.position, at.add(v3(1.0f32, 2.0f32, 3.0f32)))
+                if lamp.target is .Some(aim) { same_point("face", aim, at.add(turn.mul_vec3(v3(0.0f32, 0.7f32, 0.2f32))).add(v3(0.0f32, 0.1f32, 0.0f32))) }
+                let (g, b) = (128.0f32 / 255.0f32, 64.0f32 / 255.0f32)
+                same_point("colour", lamp.linear_rgb, v3(1.0f32, g * g, b * b))
+                assert lamp.spot is .Some(s) && s.inner == 10.0f32 && s.outer == 20.0f32 && lamp.radius == 8.0f32
+            } else if id == "side" {
+                same_point("side", lamp.position, at.add(turn.mul_vec3(v3(0.0f32, 0.5f32, 1.1f32))))
+            } else {
+                assert lamp.position == [0.2f32, 0.1f32, 1.0f32] && lamp.linear_rgb == [0.5f32, 0.25f32, 1.0f32] && lamp.radius == 3.0f32
+            }
+        }
+        if frame > 0u32 && r.state.play.poses.before_of("mover") is .Some(old) {
+            // Between two ticks a light stays with what it follows.
+            let half = of3(old.at.translation).add(at).scale(0.5f32)
+            for cue in r.state.play.sequence_lights(0.5f32).view_of() {
+                if cue is .Add { id, lamp } && id == "key" { same_point("halfway", lamp.position, half.add(v3(1.0f32, 2.0f32, 3.0f32))) }
+            }
+        }
+    }
+    for k in 0u32..4u32 {
+        stage_to(mut r, 22u32 + k)
+        let cues = r.state.play.sequence_lights(1.0f32)
+        assert std.f32.abs(power_of(cues.view_of(), "key") - (1.0f32 - ease_of(k, 4u32)) * 300.0f32) < 1e-2f32
+        assert std.f32.abs(power_of(cues.view_of(), "dusk") - ease_of(k, 4u32)) < 1e-5f32
+    }
+    stage_to(mut r, 26u32)
+    assert r.state.play.sequence_lights(1.0f32).is_empty()
+    stage_to(mut r, 27u32)
+    assert StageRules.rests(r)
+}
+
+test "a save in the middle of a shot with lights goes on as the run did" {
+    let p = stage_project(walk_texts(r#"[{"id":"a","range":[0,200],"follow":"mover","lookAt":"face","dampingFrames":9,"tracks":{"eye":[0,1,6]},
+        "stabilization":{"version":1,"mode":"transport"},"lights":{
+        "key":{"follow":"mover","lookAt":"face","tracks":{"position":[1,2,3],"inner":10,"outer":20,"lumens":{"keys":[{"frame":0,"value":100},{"frame":200,"value":300}]}}},
+        "side":{"follow":"hat","local":true,"tracks":{"position":[0,0,1],"lumens":50}},
+        "dusk":{"source":"bulb","tracks":{"dimmer":{"keys":[{"frame":0,"value":1},{"frame":200,"value":0}]}}}}}]"#))
+    let order = r#"{"play":"walk","blendIn":30,"blendOut":30}"#
+    let .Ok(r) = stage_run(p, StageRules.of([said(1u32, order)], 3u32)) else { assert false; return }
+    let digests = Vec.new<str>()
+    digests.push(r.digest())
+    for t in 1u32..261u32 {
+        if t % 17u32 == 0u32 { press(mut r, t, "{\"moveX\":${(t % 9u32).to_f64() / 9.0}}") }
+        stage_to(mut r, t)
+        digests.push(r.digest())
+    }
+    assert StageRules.rests(r)
+    // While the shot blends in, in the middle of it, and on the way back.
+    for tick in [20u32, 150u32, 215u32] {
+        if r.seek(tick) is .Err(why) { same_text("seek to ${tick}", why, ""); return }
+        assert r.state.play.sequence_lights(1.0f32).len() == 3u64
+        same_text("tick ${tick}", r.digest(), digests[tick.to_u64()])
+        for t in (tick + 1u32)..261u32 { stage_to(mut r, t); same_text("tick ${t} from ${tick}", r.digest(), digests[t.to_u64()]) }
+    }
+    let .Ok(again) = stage_run(p, StageRules.of([said(1u32, order)], 3u32)) else { assert false; return }
+    if again.restore(r.saved_recording()) is .Err(why) { same_text("restored", why, ""); return }
+    same_text("restored", again.digest(), digests[260])
+}
+
+test "a damped camera falls behind and catches up" {
+    let .Ok(r) = walk_run(r#"[{"id":"a","range":[0,200],"follow":"mover","dampingFrames":9,"tracks":{"eye":[0,1,4],"target":[0,0,-50]}}]"#, "", 2u32) else { assert false; return }
+    let behind = |r: Run<StageRules, NoPlugins>| -> f32 {
+        let (at, _) = stand_of(r, "mover")
+        at.x - r.state.play.camera.eye[0]
+    }
+    stage_to(mut r, 2u32)
+    assert behind(r) == 0.0f32
+    let last = 0.0f32
+    while r.state.tick < 59u32 {
+        stage_to(mut r, r.state.tick + 1u32)
+        assert behind(r) >= last - 1e-4f32 && !r.state.play.camera.cut
+        last = behind(r)
+    }
+    // 0.4 of ten frames, at 5 cm each.
+    assert std.f32.abs(last - 0.2f32) < 1e-3f32
+    stage_to(mut r, 60u32)
+    assert behind(r) == 0.0f32 && r.state.play.camera.cut
+    stage_to(mut r, 119u32)
+    assert std.f32.abs(behind(r) - 0.2f32) < 1e-3f32
+    stage_to(mut r, 180u32)
+    assert std.f32.abs(behind(r)) < 1e-3f32
+}
+
+test "a shot has its own colours" {
+    let texts = walk_texts(r#"[{"id":"a","range":[0,20],"camera":"high","tracks":{"grade.stops":{"keys":[{"frame":0,"value":1},{"frame":20,"value":2}]}}},
+        {"id":"b","range":[20,40],"camera":"high","grade":{"stops":2,"saturation":0}}]"#, "", "", r#","environment":{"grade":{"contrast":1.5}}"#)
+    let .Ok(r) = stage_run(stage_project(move texts), StageRules.of([said(1u32, r#"{"play":"walk","blendIn":10,"blendOut":10}"#)], 1u32)) else { assert false; return }
+    stage_to(mut r, 1u32)
+    assert r.state.play.camera.grade is .None
+    let last = 0.0f32
+    for tick in 2u32..13u32 {
+        stage_to(mut r, tick)
+        let .Some(g) = r.state.play.camera.grade else { assert false; return }
+        assert g.stops > last && g.stops - last < 0.35f32 && g.contrast == 1.5f32
+        last = g.stops
+    }
+    stage_to(mut r, 30u32)
+    assert r.state.play.camera.grade is .Some(g) && g.stops == 2.0f32 && g.saturation == 0.0f32 && g.contrast == 1.0f32
+    stage_to(mut r, 42u32)
+    last = 2.0f32
+    // And back without a jump.
+    for _ in 0u32..20u32 {
+        let .Some(g) = r.state.play.camera.grade else { break }
+        assert last - g.stops < 0.35f32
+        last = g.stops
+        stage_to(mut r, r.state.tick + 1u32)
+    }
+    assert last < 0.1f32 && r.state.tick < 55u32
+}
+
+test "a shot turns the mix down and gives it back" {
+    let shots = r#"[{"id":"a","range":[0,20],"camera":"high","tracks":{"gain.music":{"keys":[{"frame":0,"value":0.2},{"frame":20,"value":0.6}]},"gain.effects":2}},
+        {"id":"b","range":[20,40],"camera":"high"},
+        {"id":"c","range":[40,60],"follow":"mover","tracks":{"eye":[0,1,4],"target":[0,1,0],"gain.master":0.5}}]"#
+    let .Ok(r) = walk_run(shots, ",\"blendIn\":9,\"blendOut\":9,\"skip\":true") else { assert false; return }
+    let same = |a: f32, b: f32| -> bool { std.f32.abs(a - b) < 1e-5f32 }
+    stage_to(mut r, 1u32)
+    assert r.state.play.sequence_gains(1.0f32) is .None
+    for frame in 0u32..20u32 {
+        stage_to(mut r, frame + 2u32)
+        let there = if frame < 9u32 { ease_of(frame, 9u32) } else { 1.0f32 }
+        // In the order of `SEQUENCE_BUSES`: music, ambience, effects, dialogue, interface and all of it.
+        let .Some(g) = r.state.play.sequence_gains(1.0f32) else { assert false; return }
+        assert same(g[0], 1.0f32 + there * (0.2f32 + 0.02f32 * frame.to_f32() - 1.0f32)) && same(g[2], 1.0f32 + there)
+        assert g[1] == 1.0f32 && g[3] == 1.0f32 && g[4] == 1.0f32 && g[5] == 1.0f32
+    }
+    // The next shot says nothing about it.
+    stage_to(mut r, 22u32)
+    assert r.state.play.sequence_gains(1.0f32) is .None
+    stage_to(mut r, 61u32)
+    assert r.state.play.sequence_gains(1.0f32) is .Some(g) && same(g[5], 0.5f32)
+    for k in 0u32..9u32 {
+        stage_to(mut r, 62u32 + k)
+        assert r.state.play.sequence_gains(1.0f32) is .Some(g) && same(g[5], 0.5f32 + 0.5f32 * ease_of(k, 9u32))
+    }
+    stage_to(mut r, 71u32)
+    assert r.state.play.sequence_gains(1.0f32) is .None
+    // A skip gives everything back at once.
+    let .Ok(s) = stage_run(stage_project(walk_texts(shots)), StageRules.of([said(1u32, r#"{"play":"walk","blendOut":9,"skip":true}"#), said(10u32, r#"{"skip":true}"#)], 1u32)) else { assert false; return }
+    stage_to(mut s, 10u32)
+    assert s.state.play.sequence_gains(1.0f32) is .Some(_)
+    stage_to(mut s, 11u32)
+    assert s.state.play.sequence_gains(1.0f32) is .None
+}
+
+/// `v` after the shortest turn that takes `a` to `b`.
+fn turned_along(a: pe_math.Vec3, b: pe_math.Vec3, v: pe_math.Vec3) -> pe_math.Vec3 {
+    let sum = a.add(b)
+    v.sub(sum.scale(sum.dot(v) / (1.0f32 + a.dot(b)))).add(b.scale(2.0f32 * a.dot(v)))
+}
+
+/// The largest turn of the picture in a tick beyond what the view itself turns, as a cosine, and
+/// the sides of the last picture.
+fn least_steady(shots: str) -> (f32, [pe_math.Vec3; 3]) needs { std.test.Asserts } {
+    let least = 1.0f32
+    let last = [v3(0.0f32, 0.0f32, 0.0f32); 3]
+    let .Ok(r) = walk_run(shots) else { return (least, last) }
+    stage_to(mut r, 2u32)
+    last = sides_of(r.state.play.camera)
+    while r.state.tick < 61u32 {
+        stage_to(mut r, r.state.tick + 1u32)
+        let c = r.state.play.camera
+        assert !c.cut
+        let now = sides_of(c)
+        least = pe_math.f32_min(least, turned_along(last[2], now[2], last[1]).dot(now[1]))
+        // Between two ticks as well.
+        let half = sides_of(c.interpolated(r.state.play.previous_camera, 0.5f32))
+        assert half[1].dot(now[1]) > 0.99f32 || c.up is .None
+        last = now
+    }
+    (least, last)
+}
+
+test "a view from above does not turn over" {
+    let over = |steady: str| -> str { "{\"id\":\"a\",\"range\":[0,60],\"tracks\":{\"target\":[0,1,0],\"eye\":{\"keys\":[{\"frame\":0,\"value\":[0,9,6]},{\"frame\":60,\"value\":[0,9,-6]}]}}${steady}}" }
+    let transport = r#","stabilization":{"version":1,"mode":"transport"}"#
+    let (plain, _) = least_steady("[${over("")}]")
+    assert plain < -0.98f32
+    let (kept, sides) = least_steady("[${over(transport)}]")
+    assert kept > 0.99999f32 && sides[1].y < -0.5f32
+    let (north, map) = least_steady("[${over(r#","stabilization":{"version":1,"mode":"worldUp","up":[0,0,-1]}"#)}]")
+    assert north > 0.99999f32 && map[1].z < -0.5f32
+    // A new shot starts with a horizon of its own, and a bank adds to it without adding up.
+    let .Ok(r) = walk_run("[${over(transport)},{\"id\":\"b\",\"range\":[60,90]${transport},\"tracks\":{\"eye\":[0,2,6],\"target\":[0,1,0],\"roll\":0.5}}]") else { assert false; return }
+    for tick in [63u32, 90u32] {
+        stage_to(mut r, tick)
+        let c = r.state.play.camera
+        assert c.up is .Some(up) && up[1] > 0.9f32 && c.roll == 0.5f32
+        assert std.f32.abs(sides_of(c)[1].y - std.f32.cos(0.5f32)) < 0.03f32
+    }
+    let Reading { issues, .. } = read_project_playable(walk_texts("[{\"id\":\"b\",\"range\":[0,90]${transport},\"tracks\":{\"eye\":[0,2,6],\"rotation\":[0,0,0,1]}}]"))
+    assert issues.len() == 1u64 && issues[0].message.contains("controls a look-at shot")
+}
+
+/// How far the corners of the hat and the post reach in the pictures of ticks 2 to 61, whether the
+/// camera and the lens moved, and the farthest that the camera went.
+struct Reached { inside: bool, moved: f32, still: bool, zooms: bool }
+
+fn framed_of(framing: str, safe: [f32; 4]) -> Reached needs { std.test.Asserts } {
+    let out = Reached { inside: true, moved: 0.0f32, still: true, zooms: false }
+    let texts = walk_texts("[{\"id\":\"a\",\"range\":[0,60],\"framing\":${framing},\"tracks\":{\"eye\":[0,1.5,5],\"target\":[0,1,0],\"focalMm\":50}}]",
+        r#","pole":{"entity":"post","size":[0.4,2,0.4],"center":[0,1,0]}"#, WALK_HAT)
+    let .Ok(r) = stage_run(stage_project(move texts), StageRules.of([said(1u32, r#"{"play":"walk"}"#)], 1u32)) else { return out }
+    let first = 0.0f32
+    for tick in 2u32..62u32 {
+        stage_to(mut r, tick)
+        let c = r.state.play.camera
+        let sides = sides_of(c)
+        let (at, turn) = stand_of(r, "mover")
+        let ground = r.state.play.terrain.height(3.0f32, -4.0f32)
+        let (sine, cosine) = pe_math.libm_sin_cos(c.fov.to_f64() * 0.5 * pe_math.PI_F64 / 180.0)
+        for i in 0u64..16u64 {
+            let x = if i % 2u64 == 0u64 { -1.0f32 } else { 1.0f32 }
+            let y = if i / 2u64 % 2u64 == 0u64 { -1.0f32 } else { 1.0f32 }
+            let z = if i / 4u64 % 2u64 == 0u64 { -1.0f32 } else { 1.0f32 }
+            // The hat rides on the mover, and is all that one sees of it.
+            let corner = if i < 8u64 { at.add(turn.mul_vec3(v3(0.3f32 * x, 0.5f32 + 0.2f32 * y, 0.1f32 + 0.3f32 * z))) }
+                else { v3(3.0f32 + 0.2f32 * x, ground + 1.0f32 + y, -4.0f32 + 0.2f32 * z) }
+            let p = corner.sub(of3(c.eye))
+            let tall = 0.5f32 * (cosine / sine).to_f32() / p.dot(sides[2])
+            let (u, v) = (0.5f32 + p.dot(sides[0]) * tall * 9.0f32 / 16.0f32, 0.5f32 - p.dot(sides[1]) * tall)
+            if u < safe[0] - 1e-4f32 || u > safe[2] + 1e-4f32 || v < safe[1] - 1e-4f32 || v > safe[3] + 1e-4f32 { out.inside = false }
+        }
+        out.moved = pe_math.f32_max(out.moved, of3(c.eye).sub(v3(0.0f32, 1.5f32, 5.0f32)).length())
+        if !(sides[2].dot(v3(0.0f32, -0.5f32, -5.0f32).normalize()) > 0.999999f32) { out.still = false }
+        if first == 0.0f32 { first = c.fov } else if c.fov != first { out.zooms = true }
+    }
+    out
+}
+
+test "a shot keeps two things in the picture" {
+    let same = [0.05f32, 0.05f32, 0.95f32, 0.95f32]
+    // The camera moves parallel to itself.
+    let plain = framed_of(r#"{"subjects":["mover","pole"]}"#, same)
+    assert plain.inside && plain.moved > 0.2f32 && plain.still && !plain.zooms
+    // A lens may take part. Damping never lets anything leave the picture.
+    let zoomed = framed_of(r#"{"subjects":["mover","pole"],"locks":["eye"],"lensMm":[18,60],"safe":[0.02,0.1,0.98,0.9]}"#, [0.02f32, 0.1f32, 0.98f32, 0.9f32])
+    assert zoomed.inside && zoomed.moved < 1e-5f32 && zoomed.zooms
+    let slow = framed_of(r#"{"subjects":["mover","pole"],"dampingFrames":12}"#, same)
+    assert slow.inside && slow.still
+    // Where it can't be done, the camera stops at its limits.
+    let held = framed_of(r#"{"subjects":["mover","pole"],"maxOffset":[0.1,0.1,0.2]}"#, same)
+    assert !held.inside && held.moved < 0.25f32
+}
+
+test "a binding names a point of the box" {
+    let texts = walk_texts(r#"[{"id":"a","range":[0,60],"follow":"top","lookAt":"middle","tracks":{"eye":[0,0,3]}}]"#,
+        r#","top":{"entity":"mover","socket":"top","offset":[0,0.1,0]},"middle":{"entity":"post","socket":"center","size":[1,2,1],"center":[0,1,0.5],"screen":[0.5,0.3],"part":"full"}"#, WALK_HAT)
+    let .Ok(r) = stage_run(stage_project(move texts), StageRules.of([said(1u32, r#"{"play":"walk"}"#)], 1u32)) else { assert false; return }
+    for tick in 2u32..41u32 {
+        stage_to(mut r, tick)
+        let (at, turn) = stand_of(r, "mover")
+        // The hat is all there is to see of the mover, so its top is the top.
+        same_point("eye", r.state.play.camera.eye, at.add(turn.mul_vec3(v3(0.0f32, 0.8f32, 0.1f32))).add(v3(0.0f32, 0.0f32, 3.0f32)))
+        same_point("target", r.state.play.camera.target, v3(3.0f32, r.state.play.terrain.height(3.0f32, -4.0f32) + 1.0f32, -3.5f32))
+    }
+    assert r.state.tick == 40u32
+}
+
+test "a sequence focuses and blends its blur" {
+    let close = r#","close":{"version":1,"fps":[60,1],"shots":[
+        {"id":"a","range":[0,30],"tracks":{"eye":[0,1,4],"target":[0,1,0],"aperture":2.8,"shutter":180}},
+        {"id":"b","range":[30,60],"tracks":{"eye":[0,1,4],"target":[0,1,0],"aperture":2,"focusMeters":{"keys":[{"frame":30,"value":2},{"frame":60,"value":8}]}}}]}"#
+    let .Ok(r) = stage_run(stage_project(stage_texts(close)), StageRules.of([does(0u32, "camera", "still"), said(1u32, r#"{"play":"close","blendIn":10,"blendOut":10}"#)])) else { assert false; return }
+    let last = 128.0f32
+    for tick in 2u32..13u32 {
+        stage_to(mut r, tick)
+        assert r.state.play.camera.optics is .Some(o) && o.aperture < last && o.focus_meters == 4.0f32
+        if r.state.play.camera.optics is .Some(o) { last = o.aperture }
+    }
+    assert r.state.play.camera.optics is .Some(o) && o.aperture == 2.8f32 && o.shutter_angle == 180.0f32 && o.sensor_height_mm == 20.25f32
+    stage_to(mut r, 47u32)
+    assert r.state.play.camera.optics is .Some(o) && o.aperture == 2.0f32 && std.f32.abs(o.focus_meters - 5.0f32) < 1e-5f32 && o.shutter_angle == 0.0f32
+    stage_to(mut r, 66u32)
+    assert r.state.play.camera.optics is .Some(o) && o.aperture > 50.0f32
+    stage_to(mut r, 86u32)
+    assert r.state.play.camera.optics is .None
+}
+
+test "a turn never loses its length" {
+    let h = 0.5
+    // The same turn with opposite signs, half a turn either way, and signs that nearly cancel.
+    let rows = ["[[0.5,-0.5,0.5,0.5],[-0.5,0.5,-0.5,-0.5],[0.5,-0.5,0.5,0.5]]", "[[0,0,0,1],[0,1,0,0],[0,-1,0,0]]", "[[0,0,0,1],[0,0,1e-9,-1],[0,1,0,1e-9]]"]
+    let back = r#"[{"weight":0.5,"keys":[{"frame":0,"value":[0,0,0,1]},{"frame":40,"value":[0,0,0,-1]}]},{"weight":1,"keys":[{"frame":0,"value":[0,1,0,0]},{"frame":40,"value":[0,-1,0,0]}]}]"#
+    for row in rows {
+        for mode in ["hold", "linear", "cubic"] {
+            for add in ["[]", back.clone()] {
+                let .Ok(.List { items }) = json_parse(row) else { assert false; return }
+                let keys = ""
+                for i in 0u64..items.len() { keys = "${keys}${if i > 0u64 { "," } else { "" }}{\"frame\":${i * 20u64},\"value\":${items[i].encode()}}" }
+                let .Ok(raw) = json_parse("{\"interpolation\":\"${mode}\",\"keys\":[${keys}],\"additive\":${add}}") else { assert false; return }
+                let .Ok(curve) = SequenceCurve.read(raw, 0.0, 40.0, 4u8, true) else { assert false; return }
+                for i in 0u32..401u32 {
+                    let q = sequence_quat(curve.value(i.to_f64() * 0.1, true))
+                    assert std.f64.abs(q.length_squared() - 1.0) < 1e-9
+                }
+            }
+        }
+    }
+    // Two signs of one turn show that turn all the way.
+    let .Ok(raw) = json_parse(r#"{"keys":[{"frame":0,"value":[0.5,-0.5,0.5,0.5]},{"frame":20,"value":[-0.5,0.5,-0.5,-0.5]}]}"#) else { assert false; return }
+    let .Ok(curve) = SequenceCurve.read(raw, 0.0, 40.0, 4u8, true) else { assert false; return }
+    let q = sequence_quat(curve.value(10.0, true))
+    assert std.f64.abs(q.x * h - q.y * h + q.z * h + q.w * h) > 0.99999
+    for bad in ["[0,0,0,0]", "[0,0,0,0.5]"] {
+        let .Ok(wrong) = json_parse("{\"keys\":[{\"frame\":0,\"value\":${bad}}]}") else { assert false; return }
+        assert SequenceCurve.read(wrong, 0.0, 40.0, 4u8, true) is .Err(why) && why.contains("unit quaternion")
+    }
+}
+
+test "framing finds the smallest way back" {
+    let points = [pe_math.DVec3.zero(); 16]
+    for i in 0u64..16u64 { points[i] = pe_math.DVec3.new(if i < 8u64 { -2.0 } else { 2.0 }, 0.0, 2.0) }
+    let p = FramingProblem { points, scale: pe_math.DVec2.new(1.0, 1.0), near: 0.07, far: 490.0, limit: [3.0, 2.0, 10.0], safe: [0.05, 0.05, 0.95, 0.95] }
+    // The view opens by 0.45 to each side per metre, so 2 m need 2 / 0.45 m.
+    let parallel = p.adjust(.None, 50.0, pe_math.DVec3.zero())
+    assert parallel.feasible && std.f64.abs(parallel.delta.z - (2.0 / 0.45 - 2.0)) < 1e-9 && parallel.delta.x == 0.0
+    // The depth of the picture sets a limit as well.
+    let shallow = p
+    shallow.far = 4.0
+    assert !shallow.adjust(.None, 50.0, pe_math.DVec3.zero()).feasible
+    let deep = p
+    deep.near = 6.0
+    deep.far = 12.0
+    let gone = deep.adjust(.None, 50.0, pe_math.DVec3.zero())
+    assert gone.feasible && std.f64.abs(gone.delta.z - 4.0) < 1e-9
+    // On a rail without a way back nothing changes, and a wider lens does it alone.
+    let rail = p
+    rail.limit = [0.0, 0.0, 0.0]
+    let stuck = rail.adjust(.None, 50.0, pe_math.DVec3.zero())
+    assert !stuck.feasible && stuck.delta == pe_math.DVec3.zero() && stuck.focal == 50.0
+    let wide = rail.adjust(.Some([10.0, 50.0]), 50.0, pe_math.DVec3.zero())
+    assert wide.feasible && wide.focal < 50.0 && wide.focal >= 10.0
+}

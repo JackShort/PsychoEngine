@@ -23,6 +23,8 @@ pub struct EngineService {
     pub scope: str
     /// File writes wait for every continuation of a script to succeed.
     pub defer_workspace: bool = false
+    /// A program runs whose commands count as made by hand ([[keep_scene_in_code]]).
+    pub by_hand: bool = false
 }
 
 pub fn EngineService.local(root_label: str, initial: Project) -> EngineService {
@@ -181,7 +183,7 @@ pub fn ProjectStore.author_snapshot(st: ProjectStore, mut ctx: pe_plugin.AuthorC
 }
 
 /// Gives a command that places things the documents of the terrain meshes.
-priv fn Project.bring_terrain(p: Project, mut ctx: pe_plugin.AuthorCtx) {
+fn Project.bring_terrain(p: Project, mut ctx: pe_plugin.AuthorCtx) {
     if ctx.terrain_reader is .None { return }
     for key in p.documents.keys_view() {
         if key.starts_with("terrain.mesh.") && p.documents.get_cloned(key) is .Some(doc) {
@@ -224,6 +226,7 @@ priv fn EngineService.prepare_plugin_run(
     ctx.model_reader = svc.plugins.model_reader
     ctx.terrain_reader = svc.plugins.terrain_reader
     ctx.dsp_library = svc.plugins.dsp_library
+    svc.keep_geometry_in_code(revision, op, args)?
     let before = svc.store.author_snapshot(mut ctx, op, args)?
     // 512 candidate models, a coating per candidate and body region, the body itself and its project
     // budget. A film reads every recording of the game.
@@ -247,6 +250,9 @@ priv fn EngineService.answer_plugin_waiting(
         match found { .Some(text) => pe_plugin.Answer.Text { text }, .None => pe_plugin.Answer.Nothing }
     } else if ask is .Script { library, source, input } && library == "ui.test" && op == "ui.test" {
         pe_plugin.Answer.Text { text: svc.inline_ui_trial(revision, input, source, args)? }
+    } else if ask is .Script { library, input, .. } && library == TRIAL_STEPS {
+        if before is .None { before = .Some(svc.store.read_revision(revision)?) }
+        match before { .Some(p) => svc.trial_steps_answer(p, input), .None => pe_plugin.Answer.Nothing }
     } else {
         Errands.run(svc.store.root_label, ask)
     }
@@ -318,23 +324,13 @@ priv fn EngineService.run_plugin<P: pe_plugin.AuthorPlugin>(
 }
 
 /// The commands that are one operation of `scene.patch` each.
-priv const EDIT_STEPS: [str; 19] = [
-    "prefab.define", "prefab.instantiate", "prefab.pool", "scene.generate", "terrain.configure",
-    "level.configure", "level.set", "level.remove", "level.clear", "audio.set", "audio.remove",
-    "animation.set", "animation.remove", "material.set", "material.instance", "material.remove",
-    "material.function", "kit.apply", "kit.remove",
-]
-
-fn is_edit_step(op: str) -> bool {
-    for i in 0u64..EDIT_STEPS.len() { if EDIT_STEPS[i] == op { return true } }
-    false
-}
+fn is_edit_step(op: str) -> bool { op == "kit.apply" || op == "kit.remove" }
 
 /// The operation of `scene.patch` that such a command stands for: its arguments without those that
 /// say where and how it is saved.
 fn step_of(op: str, args: std.json.Value) -> std.json.Value {
     let out = object_value("{}")
-    set_member(mut out, "op", text_value(if op == "scene.generate" { "scatter" } else { op }))
+    set_member(mut out, "op", text_value(op))
     if args is .Object { keys, values } {
         for i in 0u64..keys.len() {
             let own = false
@@ -369,6 +365,9 @@ fn EngineService.save_edit(
     sess.require_grant(.Stage)?
     if !dry && !staged { sess.require_grant(.Commit)? }
     let key = if dry { "" } else { extract_request_key(args)? }
+    if svc.keep_scene_in_code(old, next, op, args)? is .Some(b) {
+        return svc.save_edit(sess, op, args, args_json, base, old, b.next, b.told_in(details), lean, true)
+    }
     let rows = diff_projects(old, next)?
     let gone = JsonOut.with_capacity(256u64)
     let tree_digest = ""
@@ -486,26 +485,8 @@ priv fn EngineService.finish_edit_after_preflight(
     next: Project,
     details: str,
 ) -> Result<str, EngineFault> {
-    if op == "audio.set" || op == "audio.remove" {
-        svc_validate_audio_edit(old, next, op, args, svc.plugins.dsp_library)?
-    }
     next.validate_since_with_host(old, svc.plugins)?
     svc.save_edit(sess, op, args, args_json, base, old, next, details, false, true)
-}
-
-@inline(never)
-priv fn EngineService.validate_batch_audio_edits(
-    svc: EngineService, old: Project, next: Project, args: std.json.Value,
-) -> Result<(), EngineFault> {
-    if args.get_view("ops") is .Some(.List { items }) {
-        for oi in 0u64..items.len() {
-            let sub_op = j_opt_str(items[oi], "op") ?? ""
-            if sub_op == "audio.set" || sub_op == "audio.remove" {
-                svc_validate_audio_edit(old, next, sub_op, items[oi], svc.plugins.dsp_library)?
-            }
-        }
-    }
-    .Ok(())
 }
 
 /// Hosts pass their compiler through Errands so that edits are checked against
@@ -552,7 +533,6 @@ fn EngineService.call_checked(
                                 }
                             }
                         }
-                        svc.validate_batch_audio_edits(old, next, args)?
                         svc.finish_edit_after_preflight(sess, op, args, args_json, base, old, next, details)
                     }
                 }
@@ -579,7 +559,6 @@ fn EngineService.call_checked(
             if op == "sdk.invoke" { return svc.dispatch_sdk_invoke(selected_rev, args) }
             if op == "sky.inspect" { return svc.dispatch_sky_inspect(selected_rev, args) }
             if op == "gpu.inspect" { return svc.dispatch_gpu_inspect(selected_rev) }
-            if op == "gpu.install" { return svc.dispatch_gpu_install(sess, args, args_json) }
             if op == "plugin.animation.bind" { return svc.bind_pose_with_errands(args_json) }
             .Err(EngineFault.new("unknown_operation", "operation '${op}' has no handler"))
         }
@@ -610,14 +589,7 @@ priv fn EngineService.call_checked_core(
             out = svc.store.commit_receipt(svc.actor, op, key, rhash, out)?
             return .Ok(.Done { json: move out })
         }
-        if missing_plugin_for_operation(op) is .Some(plugin_id) {
-            return .Err(EngineFault.with_detail(
-                "missing_plugin",
-                "operation '${op}' requires the '${plugin_id}' plugin",
-                "{\"operation\":\"${op}\",\"plugin\":\"${plugin_id}\"}",
-            ))
-        }
-        return .Err(EngineFault.new("unknown_operation", "unknown operation '${op}'"))
+        return .Err(svc.plugins.unknown_command(op))
     }
     svc.check_change(op, args)?
 
@@ -644,7 +616,7 @@ priv fn EngineService.call_checked_core(
         return .Ok(.NeedsErrandsNoSession { args: move args })
     }
     if op == "material.presets" {
-        return .Ok(.Done { json: material_presets_json() })
+        return .Ok(.Done { json: material_presets_json(j_opt_str(args, "id") ?? "", j_opt_str(args, "kind") ?? "")? })
     }
     if op == "capabilities" {
         let gnames = grant_set_names(svc.allowed_grants)
@@ -770,7 +742,7 @@ priv fn EngineService.call_checked_core(
     if op == "project.validate" || op == "branch.merge" || op == "revision.revert" || op == "tx.commit"
         || op == "scene.plan" || op == "scene.patch" || op == "tx.stage" || is_edit_step(op)
         || op == "build.plan" || op == "route.play" || op == "sdk.invoke"
-        || op == "gpu.inspect" || op == "sky.inspect" || op == "gpu.install" || op == "plugin.animation.bind"
+        || op == "gpu.inspect" || op == "sky.inspect" || op == "plugin.animation.bind"
     {
         return .Ok(.NeedsErrands { sess: move sess, args: move args, head_rev: move head_rev, selected_rev: move selected_rev })
     }

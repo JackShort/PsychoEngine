@@ -2,16 +2,11 @@
 
 A level can use a sky image for visible background, glossy reflections and diffuse ambient illumination. An omitted sky selects the procedural environment. A sky with only a tint and no asset supplies a constant background. The sun, local lights, atmospheric effects, live indirect light and camera exposure have separate controls.
 
-```sh
-pe --session "$SID" scene.patch --base "$REV" --key skyline-1 --ops '[
-  {"op":"game.set","field":"environment.sky","value":{
-    "asset":"skyline", "yaw":1.7, "brightness":0.92, "ambient":1.54,
-    "tint":"#ffffff", "filter":"ggx"
-  }}
-]'
+```venom
+environment(weather(sky: sky("skyline", yaw: 1.7, brightness: 0.92, ambient: 1.54, tint: "#ffffff")))
 ```
 
-`REV` is the `revision` of `session.attach`, and `skyline` is the ID of an imported sky asset. Yaw is in radians. Brightness and ambient are multipliers. Ambient affects illumination without brightening the visible sky. For the complete authored setup see [Witchlight](../examples/programs/witchlight.venom). Its second level rotates the same imported environment, shifts its color and reduces its energy.
+`skyline` is the ID of an imported sky asset. Yaw is in radians. Brightness and ambient are multipliers. Ambient affects illumination without brightening the visible sky. For the complete authored setup see [Witchlight](../examples/witchlight/recipes/main.scene.venom). Its second level rotates the same imported environment, shifts its color and reduces its energy.
 
 Outdoor landscapes, cliffs, caves, and roads are authored as [Partitioned 3D Mesh Terrain](terrain.md) (`pe-terrain`).
 
@@ -19,7 +14,7 @@ Outdoor landscapes, cliffs, caves, and roads are authored as [Partitioned 3D Mes
 
 The default `ggx` cook preserves both sharp backdrop levels. It integrates the lower five reflection levels in linear light with 32, 96, 256, 512 and 1,024 directional samples per texel. A split-sum BRDF lookup handles view angle and material roughness. It occupies the otherwise unused alpha channel of a 128 × 64 level. The Compact profile omits the largest sky image. The nine real spherical-harmonic coefficients describe three bands of diffuse illumination. The diffuse calculation weights rows by solid angle and folds in the cosine kernel. This provides directional ambient light beyond the live irradiance grid.
 
-The packaged image uses the DME2 format. The optional `box` filter retains the DME1 source for comparisons. The player can load either. Switching back requires the original asset. A cooked convolution discards information. The background, image allocation and project source do not change when the cook filter changes. Stored bytes and illumination can change.
+The packaged image uses the DME2 format. The optional `box` filter, `sky("skyline").text("filter", "box")`, retains the DME1 source for comparisons. The player can load either. Switching back requires the original asset. A cooked convolution discards information. The background, image allocation and project source do not change when the cook filter changes. Stored bytes and illumination can change.
 
 ```sh
 pe --session "$SID" sky.inspect --directions '[[1,0,0],[0,1,0],[0,0,-1]]' --roughness 0.25
@@ -33,20 +28,18 @@ The scripts of this comparison have since been removed. The browser check altern
 
 ## Box-projected local reflections
 
-A window or polished surface can reflect an object behind the camera. Add volumes to `environment.reflectionProbes` per level. They can overlap. Use the same project operation from CLI, MCP or a Venom script. This example updates the existing environment without replacing the other weather and sky fields.
+A window or polished surface can reflect an object behind the camera. Add a volume with `reflection` after the `weather` of a level, by its ID, its centre and half its size. They can overlap.
+
+```venom
+environment(weather(fog: 0.2).reflection("hall", [0.0, 1.65, 2.8], [4.5, 2.2, 3.2], from: [1.1, 1.65, 2.8], fade: 0.25, strength: 0.8))
+```
 
 ```sh
-pe --session "$SID" scene.patch --base "$REV" --key hall-1 --ops '[
-  {"op":"game.set","field":"environment.reflectionProbes","value":[{
-    "id":"hall","center":[0,1.65,2.8],"halfExtents":[4.5,2.2,3.2],
-    "capture":[1.1,1.65,2.8],"fade":0.25,"strength":0.8
-  }]}
-]'
 pe --session "$SID" reflection.inspect --profile standard \
   --samples '[{"point":[0,1.65,0],"direction":[0,0,1],"roughness":0.08}]'
 ```
 
-- Use world metres and a unique ID. `center` and `halfExtents` describe an axis-aligned box. Put the capture in open space inside the box. Its default is the center. A point inside an opaque object can lose the reflected scene.
+- Use world metres and a unique ID. The box lies along the axes. `from:` is where the picture is taken. Put it in open space inside the box. Its default is the center. A point inside an opaque object can lose the reflected scene.
 - `fade` measures the inner edge falloff, with a default of 0.5 m or the smallest half extent if smaller. `strength` is 0–1 with default 1. The sum of overlapping weights is capped at one, so overlaps cannot double the energy. The local term fades from roughness 0.32 to 0.68.
 - Inspection accepts up to 128 positions with outgoing reflection directions. It reports the direction from each capture to the ray’s wall crossing. Each weight predicts geometric coverage. Only a rendered frame knows whether an occluder was hit.
 - The renderer traces a six-face map using the terrain, current light sources, shadows, emissive proxies and the previous diffuse field. It projects each reflected ray onto the box before sampling. Coverage misses use the distant environment. The full screen-space pass can add finer reflected details. Geometry uses the same simplified scene as diffuse GI. Thin silhouettes, self-intersections and mirror-close inspection can reveal the approximation.

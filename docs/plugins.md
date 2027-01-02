@@ -49,7 +49,7 @@ A command that changes something names the `Grant` that it needs, or it is refus
 
 Until the host has an answer, the question fails with `PluginError.Waiting`. Pass that on with `?`. The host then runs the command again from the start, so a command must do the same each time.
 
-`scene.patch` offers the edits listed in [plugin_patch_ops.blood](../packages/engine/src/plugin_patch_ops.blood), and `packages/engine/src/edit_ops.blood` runs them. Tests in `packages/engine/src/edit_tests.blood` put them in a patch. Leave out an edit that builds, imports or cooks something, because it can only run on its own.
+Studio and tests change a scene with `scene.patch`. It offers the edits listed in [plugin_patch_ops.blood](../packages/engine/src/plugin_patch_ops.blood), and `packages/engine/src/edit_ops.blood` runs them. Tests in `packages/engine/src/edit_tests.blood` put them in a patch. Leave out an edit that builds, imports or cooks something, because it can only run on its own.
 
 Hosts show the pictures in `thumbnails` and `previews` of an answer next to its text, for the commands named in [author_media.blood](../packages/engine/src/author_media.blood).
 

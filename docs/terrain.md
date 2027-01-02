@@ -4,14 +4,11 @@ PsychoEngine authors outdoor landscapes, cliffs, caves, arches, overhangs, terra
 
 Legacy 2.5D CDLOD heightfield landscapes (`terrain.landscape`, `terrain.paint`, `terrain.hole`, `terrain.brush`, `terrain.path`) are retired. Instead of maintaining a separate heightfield renderer and 2.5D hole hacks, `pe-terrain` evaluates a deterministic, non-destructive JSON modifier stack at author/cook time and emits ordinary spatial **`VMD1` `.model` mesh partitions**, deduplicated **4-layer world-space triplanar PBR `MaterialInstance`s**, and static **`Shape::Mesh` colliders** (with per-triangle physical surfaces). Shipped game players (`targets/player-web` `.wasm` and `targets/player-desktop`) link **0 bytes** of terrain authoring, erosion, or meshing code—every terrain chunk streams, shades, casts shadows, traces GI, collides, and bakes into `pe-navigation` through the standard 3D mesh pipeline.
 
-The simple ground of a scene is still there for a yard, a field or a test level: `terrain.configure` with `form` `flat`, `hills` or `island`. Its paths and brushes are data now, without commands of their own. `schema.describe {"name":"terrain"}` lists all fields, and `game.set` changes one:
+Everything on this page is written in the [code of the scene](scene-recipes.md). The simple ground is still there for a yard, a field or a test level: the word `terrain` with the form `flat`, `hills` or `island`, and its paths. `pe guide "scene game"` lists its options:
 
-```sh
-pe --session "$SID" scene.patch --base "$REV" --key way-to-the-door --ops '[
-  {"op":"game.set","field":"terrain.paths","value":[{"points":[[0,2],[0,12],[6,20]],"width":2.4}]}]'
+```venom
+terrain(land("hills", water: "dry", paths: [path(2.4, [[0.0, 2.0], [0.0, 12.0], [6.0, 20.0]])]))
 ```
-
-`REV` is the current revision, the `revision` that `session.attach` or the last edit returned.
 
 This ground grows its own grass. A [`Clearing`](materials.md#clearings) on a house keeps it out of the rooms.
 
@@ -19,81 +16,53 @@ This ground grows its own grass. A [`Clearing`](materials.md#clearings) on a hou
 
 ## Core Workflow
 
-1. Disable the legacy flat ground plane with `terrain.configure { value: { form: "void", water: "dry" } }` so entity transforms stay purely world-Y and no duplicate ground plane renders underneath.
-2. Preflight partition counts, volumetric vs. projected chunk splits, and BLAKE3 prefix cache reuse with `terrain.plan`.
-3. Cook partitions, colliders, and triplanar materials with `terrain.build` (runs GPU erosion automatically on the warm `psychoengine-player` compute worker, falling back bit-for-bit to CPU if no GPU is available).
-4. Inspect gameplay invariants and render an annotated 2×2 topographic map with `terrain.inspect` (or `scene.audit { checks: ["terrain"] }`), query exact multi-level 3D surfaces with `terrain.sample3d`, and scatter biome foliage/props on top surfaces, cliffs, cave floors, and cave ceilings via `geometry.scatter` / `geometry.pcg`.
+1. Write the ground with `sculpted` in `recipes/<scene>.scene.venom`. `pe guide "scene ground"` has every word and option.
+2. Save the file, or call `scene.build`. The engine cooks the partitions, colliders and materials, and runs the erosion on the graphics card (or bit for bit the same on the CPU). It cooks again only when the ground in the code has changed.
+3. Look at it with `terrain.inspect`, which checks the gameplay rules and draws an annotated 2×2 topographic map. Query exact multi-level 3D surfaces with `terrain.sample3d`.
 
-Write the recipe to a file, here `island.json`:
+A game with sculpted ground has no simple ground below it, unless the code says `terrain(…)` too.
 
-```json
-{
-  "id": "coastal_island",
-  "seed": 42,
-  "bounds": { "min": [-128, -128], "max": [128, 128], "minY": -24, "maxY": 120 },
-  "partitionSize": 64,
-  "resolution": "author",
-  "materials": [
-    { "id": "meadow", "color": "#4f7c3c", "roughness": 0.9, "triplanarMeters": 4.0, "walkable": true },
-    { "id": "cliff_rock", "color": "#645f59", "roughness": 0.84, "triplanarMeters": 6.0, "walkable": false },
-    { "id": "gravel", "color": "#a8987e", "roughness": 0.9, "triplanarMeters": 3.0, "walkable": true },
-    { "id": "river_sand", "color": "#c9b385", "roughness": 0.88, "triplanarMeters": 3.5, "walkable": true },
-    { "id": "cave_floor", "color": "#58514a", "roughness": 0.86, "triplanarMeters": 3.0, "walkable": true }
-  ],
-  "regions": [
-    { "id": "watchtower_ridge", "shape": { "type": "circle", "center": [0, -28], "radius": 13 }, "falloff": 8 },
-    { "id": "harbor_village", "shape": { "type": "circle", "center": [-44, 46], "radius": 14 }, "falloff": 8 }
-  ],
-  "modifiers": [
-    { "kind": "landform", "primitive": "island", "amplitude": 46, "wavelength": 150, "octaves": 4, "offsetY": 2 },
-    { "kind": "landform", "primitive": "ridged", "blend": "add", "amplitude": 12, "wavelength": 72, "octaves": 3 },
-    { "kind": "erosion", "iterations": 48 },
-    { "kind": "pad", "id": "harbor_pad", "region": "harbor_village", "skirtSlopeDeg": 28, "material": "gravel" },
-    { "kind": "pad", "id": "watchtower_pad", "region": "watchtower_ridge", "skirtSlopeDeg": 30, "material": "gravel" },
-    {
-      "kind": "road", "id": "switchback_road", "from": "harbor_pad", "to": "watchtower_pad",
-      "width": 5.0, "maxGrade": 0.09, "autoSwitchback": true, "bankSlopeDeg": 36,
-      "material": "gravel", "clearanceMargin": 2.5
-    },
-    {
-      "kind": "river", "id": "island_river",
-      "source": { "mode": "spline", "points": [[-10, -14], [-8, 14], [4, 42], [18, 76], [28, 108]] },
-      "width": 6.0, "depth": 2.2, "bankSlopeDeg": 32, "monotonic": true,
-      "bedMaterial": "river_sand", "bankMaterial": "river_sand"
-    },
-    {
-      "kind": "cave", "id": "smuggler_cave",
-      "points": [[24, 10, 12], [44, 10, 18], [66, 10, 24]],
-      "radius": 4.2, "radii": [4.6, 3.6, 4.6], "floorFlatness": 0.85, "roughnessAmplitude": 0.12,
-      "wallMaterial": "cliff_rock", "floorMaterial": "cave_floor"
-    },
-    {
-      "kind": "weights",
-      "rules": [
-        { "material": "meadow", "strength": 1.0, "maxSlopeDeg": 30 },
-        { "material": "cliff_rock", "strength": 1.0, "minSlopeDeg": 35 },
-        { "material": "cliff_rock", "strength": 0.9, "minWear": 0.4 },
-        { "material": "river_sand", "strength": 0.85, "minWetness": 0.75, "maxSlopeDeg": 22 },
-        { "material": "cliff_rock", "strength": 1.0, "caveInterior": true, "ceiling": true }
-      ]
-    }
-  ]
+```venom
+pub fn scene() needs { Scene } {
+    camera([0.0, 90.0, 150.0], [0.0, 10.0, 0.0], fov: 50.0)
+    environment(weather(sun: [0.4, 0.8, 0.3], sun_strength: 3.5))
+    sculpted("coastal_island", [-128.0, -128.0], [128.0, 128.0], [
+        landform("island", 46.0, 150.0, octaves: 4.0, lift: 2.0)
+        landform("ridged", 12.0, 72.0, octaves: 3.0, blend: "add")
+        erosion(48.0)
+        pad("harbor", [-44.0, 46.0], 14.0, material: "gravel")
+        pad("watchtower", [0.0, -28.0], 13.0, material: "gravel")
+        roadway("way-up", "harbor", "watchtower", 5.0, steepest: 0.09, switchbacks: true, material: "gravel")
+        riverbed("stream", [[-10.0, -14.0], [-8.0, 14.0], [4.0, 42.0], [18.0, 76.0], [28.0, 108.0]], 6.0, 2.2, bed: "sand", banks: "sand")
+        cave("den", [[24.0, 10.0, 12.0], [44.0, 10.0, 18.0], [66.0, 10.0, 24.0]], 4.2, flat: 0.85, radii: [4.6, 3.6, 4.6], wall: "cliff", floor: "cave_floor")
+        layered([
+            layer("meadow", slope_to: 30.0)
+            layer("cliff", slope_from: 35.0)
+            layer("sand", strength: 0.85, slope_to: 22.0, wet: 0.75)
+            layer("cliff", in_caves: true, ceiling: true)
+        ])
+    ], seed: 42.0, low: -24.0, high: 120.0, piece: 64.0, materials: [
+        ground_material("meadow", "#4f7c3c", roughness: 0.9, meters: 4.0)
+        ground_material("cliff", "#645f59", roughness: 0.84, meters: 6.0, walkable: false)
+        ground_material("gravel", "#a8987e", roughness: 0.9, meters: 3.0)
+        ground_material("sand", "#c9b385", roughness: 0.88, meters: 3.5)
+        ground_material("cave_floor", "#58514a", roughness: 0.86, meters: 3.0)
+    ])
 }
 ```
 
-Then build it and look at the result:
+Then look at the result:
 
 ```sh
-pe --session "$SID" scene.patch --base "$REV" --key void-ground --ops '[
-  {"op":"terrain.configure","value":{"form":"void","water":"dry"}}]'
-pe --session "$SID" terrain.build --base "$REV" --key island-1 --spec "$(cat island.json)"
 pe --session "$SID" terrain.inspect --id coastal_island --topo true --topoMode composite \
   --contourInterval 4 \
-  --sightlines '[{"name":"tower_to_harbor","from":"watchtower_pad","to":"harbor_pad","eyeHeight":6}]' \
-  --profiles '[{"name":"ridge_to_harbor","from":"watchtower_pad","to":"harbor_pad","steps":48}]'
+  --sightlines '[{"name":"tower-to-harbor","from":"watchtower","to":"harbor","eyeHeight":6}]' \
+  --profiles '[{"name":"ridge-to-harbor","from":"watchtower","to":"harbor","steps":48}]'
 ```
 
-For the second command `REV` is the `revision` that the first one returned. The build's reply reports the pads, roads and rivers under `details.constraints`. The inspection has its findings in `audit` and the path of the map in `topoPath`.
+The answer has its findings in `audit`, the pads, roads, rivers and lakes in `constraints`, and the path of the map in `topoPath`.
+
+The engine keeps the plan that the code makes in `documents/terrain.plan.<id>.json`. The fields that this page names, such as `amplitude` or `skirtSlopeDeg`, are those of the plan. Where a word has no option for one, `sculpt("overhang", fields().…)` writes a modifier by its `kind` and fields, and `.with(…)` adds a field to any of them.
 
 ---
 
@@ -101,11 +70,10 @@ For the second command `REV` is the `revision` that the first one returned. The 
 
 | Command | Effect | Purpose |
 | --- | --- | --- |
-| `terrain.plan` | read | Validate a `TerrainSpec` and return the spatial partition grid, volumetric vs. projected chunk split, BLAKE3 prefix digests, and reusable prefix count without mutating the project. |
-| `terrain.build` | edit | Evaluate the ordered modifier stack (with BLAKE3 prefix caching and warm GPU erosion), cook watertight `VMD1` chunk meshes, deduplicated triplanar `MaterialInstance`s, and static `Shape::Mesh` colliders, and return build + constraint telemetry (`pads`, `roads`, `rivers`, `lakes`). It is an edit of its own and not an operation of `scene.patch`. |
+| `terrain.plan` | read | Validate the plan of a ground, by its `id` or as `spec`, and return the spatial partition grid, volumetric vs. projected chunk split, BLAKE3 prefix digests, and reusable prefix count without mutating the project. |
+| `terrain.build` | edit | Cook the ground `id` of the code once more, with BLAKE3 prefix caching and warm GPU erosion. `scene.build` does this by itself when the plan has changed. |
 | `terrain.inspect` | read | Return authored spec, partition lists, constraint reports, automated gameplay audits (pad flatness/flood margin, road grade compliance, river monotonicity, cave vertical headroom, 3D landmark sightlines, slope histogram), cross-section elevation profiles, and optional annotated topographic PNGs (`topo: true`, `topoMode`, `topoSize`, `contourInterval`). Over MCP, the rendered PNG is attached inline. |
 | `terrain.sample3d` | read | Sample up to 4,096 `[x, z]` world points returning `[x, y, z]`, outward normal, slope, curvature, dominant material, blended layer weights, `roadMask`, matching semantic `regions`, physical erosion `masks`, and multi-surface 3D `hits` arrays inside volumetric caves/arches/overhangs. |
-| `terrain.remove` | edit | Remove an authored terrain document and clean up all of its cooked partition entities, `VMD1` assets, and generated triplanar material instances. |
 
 ---
 
@@ -136,16 +104,16 @@ Only spatial partitions overlapped by 3D modifiers allocate narrow-band 3D SDF g
 - **`noise3d`**: Slope-gated 3D rock stratification / overhang displacement.
 
 ### 5. Triplanar Material Layering (`weights`, `paint`) & Resolution (`remesh`)
-- `terrain.build` installs one shared programmable world-space 4-layer triplanar Master `MaterialAsset` (`terrain_triplanar`, working identically on Standard Thin G-Buffer, Compact, shadows, and texture baking with zero UV stretching on vertical cliffs or cave ceilings) and deduplicates per-partition `MaterialInstance`s from up to 16 palette materials.
+- The build installs one shared programmable world-space 4-layer triplanar Master `MaterialAsset` (`terrain_triplanar`, working identically on Standard Thin G-Buffer, Compact, shadows, and texture baking with zero UV stretching on vertical cliffs or cave ceilings) and deduplicates per-partition `MaterialInstance`s from up to 16 palette materials.
 - `weights` rules blend materials automatically using elevation, slope, curvature, `minFlow`/`minWear`/`minSediment`/`minTalus`/`minWetness`, `caveInterior`, `ceiling`, and `region`. Explicit `paint` strokes override on top.
-- Bounce light, reflections and lamps see the ground in its materials' mean colours, mixed by the same weights. The means come from each material's `color` and `surface` when `terrain.build` runs, so build the terrain again after exchanging a surface. A terrain built before 23 December 2026 lit its surroundings in the red, green and blue of its weights until it is built again.
+- Bounce light, reflections and lamps see the ground in its materials' mean colours, mixed by the same weights. The means come from each material's `color` and `surface` when the ground is cooked, so call `terrain.build` after exchanging a surface.
 - `resolution` presets (`draft`, `author`, `final`, or custom `{ minEdge, maxEdge, gridStep, voxelSize }`) and optional `remesh` modifiers control border-locked QEM adaptive simplification and collision triangle caps.
 
 ---
 
-## 3D Terrain ↔ `pe-pcg` Coupling
+## Copies on sculpted ground
 
-`pe-terrain` samples its meshes column by column ([surface_bridge.blood](../plugins/terrain/src/surface_bridge.blood)). Whenever a project has authored mesh terrain, `geometry.scatter`, `geometry.instance`, and `geometry.pcg` (`sample`, `filter`, `transform`) automatically sample 3D multi-surface columns with:
+`pe-terrain` samples its meshes column by column ([surface_bridge.blood](../plugins/terrain/src/surface_bridge.blood)). Whenever a project has authored mesh terrain, `scattered` in the code of the scene, with these names in `more: fields()…`, and `geometry.scatter` sample 3D multi-surface columns with:
 - `surfaceMode`: `"top"` (default), `"all"`, `"caveFloor"`, or `"ceiling"` (downward normals `normal.y < -0.25` for hanging stalactites/vines/lamps)
 - Physical erosion & volumetric filters: `minFlow`/`maxFlow`, `minWear`/`maxWear`, `minSediment`, `minTalus`, `minWetness`/`maxWetness`, `caveInterior`, `overhang`
 - Semantic filters: `terrainMaterial`, `terrainRegion`, and `avoidRoads` (skips `roadMask > 0.25`)
@@ -162,10 +130,10 @@ Call `terrain.inspect` with `topo: true` to render a deterministic top-down PNG 
 - `topoMode: "composite"` (default): 2×2 contact sheet showing **Relief** (material albedo + directional hillshade + sky occlusion + elevation contours + cyan semantic regions + amber roads + blue rivers + dashed magenta caves + cyan arches + red violation crosshairs), **Slope** (`0..60°`), **Flow + Wetness**, and **Wear + Sediment + Talus** RGB.
 - Single-channel modes: `"relief"`, `"slope"`, `"flow"`, `"wear"`, `"sediment"`, `"talus"`, `"wetness"`, `"skyOcclusion"`.
 - `audit` checks pad interior flatness (`<= 3°`) and lake flood clearance (`>= 0.25 m`), road max-grade compliance, river monotonicity, cave vertical floor-to-ceiling headroom (`minCaveHeadroom`, default `2.2 m`), and 3D sightlines (`sightlines` & `profiles` accept `[x, z]` points or named pad/region IDs).
-- `scene.audit { checks: ["floating", "overlaps", "terrain"] }` folds terrain error-severity violations directly into the scene audit summary.
+- `scene.audit` looks at bodies, sightlines and ways only. For the ground ask `terrain.inspect`.
 
 ---
 
-## Simple Flat / Void Baselines (`terrain.configure`)
+## Simple ground
 
-For flat arenas, indoor stages, or unit fixtures that do not need sculpted terrain, `terrain.configure` sets a simple `form: "flat" | "void"` baseline with optional `water` (`dry` | `sea`) and `surfaces`. When authoring with `pe-terrain`, always set `terrain.configure { value: { form: "void", water: "dry" } }`.
+For flat arenas, indoor stages or tests that need no sculpted terrain, write `terrain(land("flat", water: "dry"))`, or `land("void", …)` for none at all. `surface("gravel", 2.0)` puts a material of the project on it.

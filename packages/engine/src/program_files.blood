@@ -1,0 +1,77 @@
+/// The program that makes a scene and the game around it. Beside the scene's own file it may have more, such as
+/// `recipes/sounds.venom`. They count as one program, so any of them may use the functions of another.
+namespace engine
+
+struct Program {
+    main: str
+    /// The other files by their path, in order.
+    others: Vec<(str, str)>
+}
+
+fn Program.whole(p: Program) -> str { scene_edits.whole_program(p.main, p.others) }
+
+/// The paths of a project's files in `folder`, in order. Needs no look at the other files.
+fn paths_under(files: pe_project.ProjectFiles, folder: str) -> Vec<str> {
+    let start = "$folder/"
+    let (low, high) = (0u64, files.files.len())
+    while low < high {
+        let mid = (low + high) / 2u64
+        let before = match files.files.key_at(mid) { .Some(k) => k < start, .None => false }
+        if before { low = mid + 1u64 } else { high = mid }
+    }
+    let out: Vec<str> = []
+    while files.files.key_at(low) is .Some(path) && path.starts_with(start) { out.push(path.to_owned()); low += 1u64 }
+    out
+}
+
+/// The program of a project, or None if it has none for this scene.
+fn program_of(files: pe_project.ProjectFiles, source: str) -> Option<Program> {
+    let .Some(main) = text_of_file(files, source) else { return .None }
+    let others: Vec<(str, str)> = []
+    for path in paths_under(files, "recipes") {
+        if scene_edits.is_more_program(path) { others.push((path.clone(), text_of_file(files, path) ?? "")) }
+    }
+    .Some(Program { main, others })
+}
+
+/// The same as it is in a folder.
+fn program_in_folder(root: str, source: str) -> Option<Program> needs { std.sys.Fs } {
+    let .Some(main) = text_at("$root/$source") else { return .None }
+    let others: Vec<(str, str)> = []
+    for path in more_programs_in(root) { if text_at("$root/$path") is .Some(text) { others.push((path.clone(), text)) } }
+    .Some(Program { main, others })
+}
+
+/// The paths of a folder's other program files, in order.
+priv fn more_programs_in(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let found = std.sys.Fs.list("$root/recipes") catch { std.sys.IoError { .. } => return out }
+    for it in found {
+        let path = "recipes/${it.name}"
+        if scene_edits.is_more_program(path) && pe_project.id_in(path) is .Some(_) { out.push(path) }
+    }
+    out.sort()
+    out
+}
+
+/// The texts of those materials that the code has made.
+fn made_materials(files: pe_project.ProjectFiles, built: Option<str>) -> scene_edits.Row {
+    let out = scene_edits.Row.new()
+    for path in scene_edits.made_paths(built ?? "") { if text_of_file(files, path) is .Some(text) { out.put(path, text_value(text)) } }
+    out
+}
+
+fn made_materials_in_folder(root: str, built: Option<str>) -> scene_edits.Row needs { std.sys.Fs } {
+    let out = scene_edits.Row.new()
+    for path in scene_edits.made_paths(built ?? "") { if text_at("$root/$path") is .Some(text) { out.put(path, text_value(text)) } }
+    out
+}
+
+/// The texts of all files of a project that only code makes.
+fn all_made_files(files: pe_project.ProjectFiles) -> scene_edits.Row {
+    let out = scene_edits.Row.new()
+    for folder in scene_edits.MADE_FOLDERS {
+        for path in paths_under(files, folder) { if scene_edits.id_of_file(path, folder) is .Some(_) { out.put(path, text_value(text_of_file(files, path) ?? "")) } }
+    }
+    out
+}

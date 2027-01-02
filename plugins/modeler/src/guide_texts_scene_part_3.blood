@@ -1,0 +1,724 @@
+/// The pages about the words of game code, from the comments in `packages/scene-recipe/src`.
+/// `scripts/recipe_texts.py` writes this file. Change those, then run it.
+namespace pe_modeler
+
+priv const GUIDE_SCENE_NATURE: str = r###"# Scene code: nature
+
+The sky and the water: weather at one place, clouds, lightning, lakes, rivers, the sea and ships on it.
+
+```venom
+atmosphere(everywhere: air(wind: [4.0, 0.0, 1.0], rain: 0.2))
+weather_area([0.0, 10.0, 0.0], [40.0, 20.0, 40.0], air(rain: 0.9), fade: 12.0)
+cloud_bank([0.0, 90.0, 0.0], [300.0, 50.0, 200.0], kind: "deck")
+lightning([40.0, 0.0, -60.0], 12.0, lumens: 90000.0)
+water([lake("bay", [0.0, 0.0], [9.0, 6.0]), river("inlet", 2.0, [[12.0, 3.0, -8.0], [12.0, 2.0, 0.0]])])
+```
+
+`air(…) -> Data`  
+A weather, for `weather_area` and for `everywhere` in `atmosphere`. How what falls looks is a field of its own, each for rain, snow and hail: `.with("{\"precip\":{\"speed\":[14,1,20],\"splash\":0.5}}")`.
+
+```text
+// Metres in a second along each axis, how much it swells in gusts, and the seconds from one gust to the next.
+wind: [f64; 3]
+gust: [f64; 3]
+period: f64
+// Irregular wind in metres in a second, and the size of its whirls in metres.
+turbulence: f64
+scale: f64
+// How much of the sky has clouds, and how hard it rains, snows and hails, 0 to 1.
+clouds: f64
+rain: f64
+snow: f64
+hail: f64
+// Times the haze that is there, and how much more light each metre takes, 0 to 1.
+haze: f64
+extinction: f64
+// Times the light of the sun and of the sky, 0 to 4.
+sunlight: f64
+skylight: f64
+```
+
+`atmosphere(…)`  
+Turns the weather with places on, and says what holds for all of it.
+
+```text
+// A ready weather, `harbour` or `mountain`. What you name changes it.
+preset: str
+everywhere: Data
+// The box in which the weather is worked out: its middle, its size in metres, and its cells along each axis.
+center: [f64; 3]
+size: [f64; 3]
+cells: [f64; 3]
+fade: f64
+seed: f64
+// The way of the wind of a weather that has only its strength.
+wind_axis: [f64; 3]
+// Layers of clouds that are drawn, 1 or 2, and how bright a flash is, 0 to 1.
+layers: f64
+flash: f64
+// What is not drawn: `clouds`, `rain`, `wet`, `lightning`, `streaks` or `splashes`.
+without: Vec<str>
+```
+
+`weather_area(center: [f64; 3], reach: [f64; 3], a: Data, …)`  
+Another weather in a place, by its centre and its reach along each axis.
+
+```text
+// `box`, `sphere` or `ellipsoid`. Without it a box.
+shape: str
+// Degrees about the upright axis.
+turn: f64
+// Over how many metres inwards it begins. The area with the highest priority wins.
+fade: f64
+priority: f64
+// Wind around an axis, made with `whirl`.
+whirl: Data
+// The thing that it moves with, where from its middle, and whether it turns with it.
+on: str
+offset: [f64; 3]
+turns: bool = true
+// The number by which the script speaks of it. Without one they are counted from 1.
+id: f64
+```
+
+`whirl(speed: f64, radius: f64, …) -> Data`  
+Wind that goes round at `speed` metres in a second within `radius`, such as a dust devil.
+
+```text
+axis: [f64; 3]
+// Metres in a second away from the axis, and towards it with a number below 0.
+outwards: f64
+// How fast it gets weaker away from the axis.
+falloff: f64
+```
+
+`cloud_bank(base: [f64; 3], size: [f64; 3], …)`  
+One cloud, by the middle of its base and its width, thickness and depth in metres.
+
+```text
+// `deck`, `bank`, `cumulus` or `tower`. Without it a cumulus.
+kind: str
+// How much of it is cloud, 0 to 1, and how thick.
+cover: f64
+density: f64
+// How far the top spreads, how ragged and how soft the edge is, and how bent it all is, 0 to 1.
+anvil: f64
+erosion: f64
+softness: f64
+deformation: f64
+// Metres in a second, and how dark the ground below gets, 0 to 1.
+drift: [f64; 3]
+shadow: f64
+seed: f64
+// Many small clouds in the box instead of one, and its layer, 1 or 2.
+scattered: bool
+layer: f64
+on: str
+offset: [f64; 3]
+id: f64
+```
+
+`wet_area(center: [f64; 3], reach: [f64; 3], …)`  
+A box whose surfaces are wet or have snow, by its centre and its reach along each axis.
+
+```text
+// How wet things are, how much water stands on them, and how much snow lies there, 0 to 1.
+wet: f64
+puddles: f64
+snow: f64
+turn: f64
+on: str
+offset: [f64; 3]
+turns: bool = true
+id: f64
+```
+
+`shelter(center: [f64; 3], reach: [f64; 3], …)`  
+A box that no rain, snow or hail falls into, such as the room under a roof.
+The options are those of `wet_area`.
+
+`lightning(at: [f64; 3], seconds: f64, …)`  
+Lightning strikes `at` a place, `seconds` after the start of the game.
+
+```text
+// Light on the things around where it strikes, and how many metres it reaches.
+lumens: f64
+radius: f64
+height: f64
+intensity: f64
+// Ticks until it is brightest, and until it is gone.
+attack_ticks: f64
+decay_ticks: f64
+// Who hears the thunder, and the speed of sound in metres in a second.
+ear: [f64; 3]
+sound_speed: f64
+// A number that the script gets with the thunder.
+cue: f64
+seed: f64
+id: f64
+```
+
+## The sky of a weather
+
+`Data.sky_clouds(w: Data, cover: f64, …) -> Data`  
+Clouds over the whole sky that `cover` 0 to 1 of it: `weather(fog: 0.2).sky_clouds(0.6, kind: 0.8)`. Their fine form is in the fields `detail`, `erosion`, `curl` and `evolution`: `.with("{\"clouds\":{\"erosion\":0.6}}")`.
+
+```text
+// From a flat grey sheet at 0 to towers at 1.
+kind: f64
+density: f64
+// Metres from the sea to the clouds, and how thick they are.
+base: f64
+thickness: f64
+anvil: f64
+// How much of the sky has thin clouds high up, and how high.
+cirrus: f64
+cirrus_height: f64
+// Metres in a second along x and z.
+wind: [f64; 2]
+// How bright their rim is against the sun, and how dark their shadows are, 0 to 1.
+rim: f64
+shadows: f64
+seed: f64
+```
+
+`Data.optics(w: Data, …) -> Data`  
+The air and the lights of the sky: `weather(sun: [0.3, 0.1, -1.0]).optics(haze: 0.2)`.
+
+```text
+// How much dust is in the air, 0.08 on a clear day, and how many metres up it reaches.
+haze: f64
+haze_height: f64
+// How many metres up the `fog` of the weather reaches.
+fog_height: f64
+sun_color: [f64; 3]
+// The light of a full moon in lux, the way to it, and how much brighter than that a night may be.
+moon: f64
+moon_way: [f64; 3]
+moon_color: [f64; 3]
+night_gain: f64
+// How many stops the picture opens at dusk.
+dusk_stops: f64
+// Seconds in which sun and moon go round once, and the axis that they go around.
+day_seconds: f64
+day_axis: [f64; 3]
+```
+
+`Data.reflection(w: Data, id: str, center: [f64; 3], half: [f64; 3], …) -> Data`  
+A room that shiny things in it mirror, by its centre and half its size along each axis.
+
+```text
+// From where the room is seen. Without it from the middle.
+from: [f64; 3]
+fade: f64
+strength: f64
+```
+
+## Water. Each word is one more body for [[water]]
+
+`lake(id: str, center: [f64; 2], radius: [f64; 2], …) -> Data`  
+An ellipse of still water, by its middle and its reach along x and z: a lake, a pond or a pool.
+
+```text
+// Metres. Without it the `water_y` of the weather.
+height: f64
+// Degrees about the upright axis.
+turn: f64
+// Metres in a second, along the water of a river and along x and z.
+speed: f64
+flow: [f64; 2]
+// How much it carries and how much it brakes, and the foam on its shore, 0 to 1.
+density: f64
+drag: f64
+foam: f64
+waves: Vec<Data>
+```
+
+`river(id: str, width: f64, points: Vec<[f64; 3]>, …) -> Data`  
+Water `width` metres wide that runs along points of x, y and z, downstream.
+The options are those of `lake`.
+
+`waterfall(id: str, from: [f64; 2], to: [f64; 2], top: f64, bottom: f64, …) -> Data`  
+Water that falls from `top` to `bottom`, over an edge between two points of x and z. `.number("thickness", 0.4)` is how thick it is.
+The options are those of `lake`.
+
+`open_sea(…)`  
+A sea with waves that the wind makes, surf on its beaches, foam and spray.
+
+```text
+level: f64
+// Metres in a second along x and z, and over how many metres the wind blows.
+wind: [f64; 2]
+fetch: f64
+current: [f64; 2]
+// Two long waves from afar, each as its way along x and z, its height and its length in metres.
+swell: [f64; 4] = [UNSET, 0.0, 0.0, 0.0]
+second_swell: [f64; 4] = [UNSET, 0.0, 0.0, 0.0]
+// How much the wind of the weather counts, 0 to 1.
+weather: f64
+// Times how long foam lasts, and the light patterns on the ground below, 0 to 4.
+foam: f64
+caustics: f64
+// What is not there: `whitecaps`, `surf`, `wakes`, `ripples`, `crest_spray`, `rock_spray`, `bow_spray`,
+// `stern_spray` or `seabed`.
+without: Vec<str>
+seed: f64
+// Any other field, such as `sprayCapacity`.
+more: Data
+```
+
+`dry_box(center: [f64; 3], size: [f64; 3], …)`  
+A box without water, by its centre and size, such as the inside of a boat. `on` is the thing that it moves with.
+
+```text
+on: str
+```"###
+
+priv const GUIDE_SCENE_PLANTS: str = r###"# Scene code: plants
+
+Plants that live: their climate and season, the kinds that there are, groves, grass and what bends it.
+
+```venom
+vegetation(day: 110.0, warmth: 9.0, rain: 3.0)
+species(1.0, 101.0, guild: "broadleaf", mature_days: 9000.0, height: 16.0)
+grove("wood", "woodland", [-30.0, -30.0, 30.0, 10.0], density: 1.4)
+grass(height: [0.1, 0.4])
+place("oak", plant("broadleaf", species: 1.0, grown: 0.6), [4.0, 0.0, 2.0])
+place("hero", steered(capsule(0.35, 1.0)), [0.0, 1.0, 0.0], with: [tramples(0.5)])
+```
+
+`vegetation(…)`  
+Turns living plants on, and says in which climate and season they grow.
+
+```text
+// The day of the year on which the game begins, 0 to 364.
+day: f64
+// Every so many ticks the plants get so many days older, 0 to 7. With 0 they stay as they are.
+every_ticks: f64
+days: f64
+// Degrees Celsius over the year, and how many more or less summer and winter have.
+warmth: f64
+swing: f64
+// Millimetres in a day, and the height in metres at which water stands in the ground.
+rain: f64
+water_table: f64
+// Times the light of the sun, 0 to 2, and how much the weather of the scene counts, 0 to 1.
+sunlight: f64
+weather: f64
+seed: f64
+```
+
+`plant_wind(…)`  
+How plants move in the wind.
+
+```text
+// Metres in a second when nothing else gives a wind, and how much of the weather's wind counts, 0 to 1.
+wind: [f64; 3]
+air: f64
+// How stiff plants are and how much their leaves shake, 0 to 1, and how often, 0.25 to 4.
+stiffness: f64
+flutter: f64
+frequency: f64
+// Ticks until they follow another wind.
+response_ticks: f64
+```
+
+`trampling(…)`  
+How plants bend under what walks over them. `tramples` says what does.
+
+```text
+// Ticks until bent plants stand again, 1 to 600.
+recover_ticks: f64
+// How many things bend them at once.
+most: f64
+// Times the width of a body, and how far down they bend, 0 to 1.
+width: f64
+strength: f64
+```
+
+`grass(…)`  
+Grass of the living plants. For grass that the players draw take `cover` of the land.
+
+```text
+// 0 to 4.
+density: f64
+// The least and the most in metres, and the width of a blade.
+height: [f64; 2]
+width: f64
+// Metres from the camera to the last of it.
+distance: f64
+// The steepest ground that has any, in degrees, and how far it stays from water and from paths.
+slope: f64
+shore: f64
+road: f64
+bend: f64
+// Red, green and blue of a blade and of its tip, and how much light goes through, 0 to 1.
+color: [f64; 3]
+tip: [f64; 3]
+translucency: f64
+```
+
+`grove(id: str, biome: str, bounds: [f64; 4], …)`  
+Plants spread over the ground between two corners, `[x, z, x, z]`: a `woodland`, `pine`, `jungle`, `meadow`, `wetland`, `steppe`, `verge` or `alien` one.
+
+```text
+density: f64
+// Metres up to the treetops, and how wide each one is from its middle.
+height: f64
+radius: f64
+// The steepest ground that has trees, in degrees, and how far they stay from water.
+slope: f64
+shore: f64
+seed: f64
+```
+
+`treetop(id: str, center: [f64; 3], radius: f64, height: f64, …)`  
+The crown of one tree that stands there already, by its middle, its radius and its height in metres.
+
+```text
+// `broadleaf`, `conifer`, `meadow` or `marsh`.
+guild: str
+density: f64
+tint: [f64; 3]
+```
+
+`species(slot: f64, number: f64, …)`  
+A kind of plant in slot 1, 2, …, for `species:` of a `plant`. Its number for the script is 5 or more.
+
+```text
+// How it spreads: `broadleaf`, `conifer`, `meadow` or `marsh`.
+guild: str
+mature_days: f64
+// Of a full-grown plant, in metres.
+height: f64
+radius: f64
+// How much of its size it has at a quarter, half, three quarters and the whole of that time.
+grown: [f64; 4] = [UNSET, 0.0, 0.0, 0.0]
+// The first and the last day of the year on which it gets its leaves, loses them, and flowers.
+leaf_on: [f64; 2]
+leaf_off: [f64; 2]
+flower: [f64; 2]
+// How many leaves stay in winter, 0 to 1.
+winter_cover: f64
+// Times the red, green and blue of its leaves.
+summer: [f64; 3]
+fall: [f64; 3]
+```
+
+## On things
+
+`plant(guild: str, …) -> Part`  
+The thing is a living plant: `broadleaf`, `conifer`, `meadow` or `marsh`, or `""` for what suits the place.
+
+```text
+// The slot of its `species`.
+species: f64
+// How far it has grown at the start, 0 to 1.
+grown: f64
+// How much sky it sees, and how good its soil is, 0 to 1.
+sky: f64
+soil: f64
+// Water that somebody gives it, in millimetres in a day.
+watered: f64
+// Many stems instead of one.
+patch: bool
+// The number by which the script and a save know it again. No two have the same.
+number: f64
+```
+
+`stand(biome: str, radius: f64, …) -> Part`  
+Plants of a biome grow within `radius` metres around the thing. The biomes are those of `grove`.
+
+```text
+density: f64
+height: f64
+// The least and the most height of its grass.
+grass: [f64; 2]
+slope: f64
+tint: [f64; 3]
+// Times the wind.
+wind: f64
+seed: f64
+```
+
+`tramples(radius: f64, …) -> Part`  
+The thing bends the plants within `radius` metres.
+
+```text
+// How far down it bends them, 0 to 1, and up to which height in metres.
+strength: f64
+height: f64
+offset: [f64; 3]
+// Which way they fall, along x and z, when the thing does not move.
+heading: [f64; 2]
+```
+
+## What the words for nature share"###
+
+priv const GUIDE_SCENE_FLUIDS: str = r###"# Scene code: fluids
+
+Small fluids that the game reckons out: a fountain, a flooded room, fire, smoke, lava. Then ships, and cloth.
+
+```venom
+fluid("campfire", "gas3d", "fire", [0.0, 1.6, 0.0], [2.2, 3.2, 2.2], [5.0, 6.0, 5.0], every_ticks: 2.0, top_speed: 6.0
+    open: ["-x", "+x", "+y", "-z", "+z"]
+    inflows: [inflow("embers", [0.0, 0.27, 0.0], 0.32, [0.0, 0.9, 0.0], half: [0.3, 0.2, 0.3], heat: 1.0, smoke: 0.2)]
+    detail: fine_fluid(fuel: 1.5, turbulence: 5.0), light: fire_light(9.0))
+place("boat", loose(box([2.0, 0.8, 5.0]), 900.0).with("{\"buoyancy\":0}"), [0.0, 0.0, 0.0], with: [hull(bow_minus_z: true)])
+```
+
+`fluid(id: str, solver: str, material: str, center: [f64; 3], size: [f64; 3], cells: [f64; 3], …)`  
+A box of fluid, by its middle, its size in metres and its cells along each axis, 2 to 24. `gas3d` is smoke and fire, `shallow` water with a surface, `flip3d` water that sprays. `gas2d` and `flip2d` are flat, with one cell along z, and `shallow` has one along y. The materials are `water`, `mud`, `oil`, `slime`, `lava`, `ink`, `moltenMetal`, `smoke`, `fire`, `steam`, `dust`, `mist`, `magicalVapour` and those of `fluid_material`.
+
+```text
+// `visual` is only seen, `gameplay` is only for the script. Without it both.
+mode: str
+turn: f64
+// Sides through which it gets out: `-x`, `+x`, `-y`, `+y`, `-z` and `+z`.
+open: Vec<str>
+// Where it comes in and goes out, what stands in its way, what pushes it, and where the script measures it.
+inflows: Vec<Data>
+outflows: Vec<Data>
+blocks: Vec<Data>
+forces: Vec<Data>
+gauges: Vec<Data>
+// Cubic metres of water that are there at the start, or smoke and heat, 0 to 1.
+volume: f64
+smoke: f64
+heat: f64
+// Water flows over the ground of the land, or over a slope along x, y and z.
+on_ground: bool
+slope: [f64; 3]
+gravity: [f64; 3]
+// Parcels of `flip2d` and `flip3d`, and after how many seconds water that fell comes out again.
+particles: f64
+returns: f64
+// It is reckoned every so many ticks, for up to this speed in metres in a second, in so many steps and rounds.
+every_ticks: f64
+top_speed: f64
+substeps: f64
+iterations: f64
+seed: f64
+// What is different from the material (`liquid`), the finer picture (`fine_fluid`) and the light of hot gas (`fire_light`).
+look: Data
+detail: Data
+light: Data
+// Any other field.
+more: Data
+```
+
+`inflow(id: str, at: [f64; 3], flow: f64, velocity: [f64; 3], …) -> Data`  
+Fluid comes in at a place: cubic metres in a second, and its speed along each axis in metres in a second.
+
+```text
+// `point`, `box`, `floor` or `socket`, and half its size along each axis. With a size it is a box.
+shape: str
+half: [f64; 3]
+turn: f64
+// How hot it is and how much of the gas is smoke, 0 to 1.
+heat: f64
+smoke: f64
+// Seconds of the game at which it begins and ends, and until it flows in full.
+start: f64
+end: f64
+ramp: f64
+// It stops and goes: seconds from one time to the next, and the part of it in which it flows, 0 to 1.
+pulse: f64
+duty: f64
+// It gives out the water that `returns`.
+again: bool
+// The thing that it moves with. Its place is then from the middle of that thing.
+on: str
+// A smaller opening for the finer picture, made with `nozzle`.
+nozzle: Data
+seed: f64
+```
+
+`outflow(id: str, at: [f64; 3], flow: f64, …) -> Data`  
+Fluid goes out at a place, up to so many cubic metres in a second. The script can open and close it.
+The options are those of `inflow`.
+
+`nozzle(center: [f64; 3], half: [f64; 3], velocity: [f64; 3]) -> Data`  
+The opening of an inflow in the finer picture, by its middle, half its size and its speed.
+
+`flow_block(id: str, center: [f64; 3], half: [f64; 3], …) -> Data`  
+Something that the fluid cannot go through, by its middle and half its size along each axis.
+
+```text
+// `box`, `ball` with its radius as the first of `half`, or `body` for the one of the thing that it is on.
+shape: str
+turn: f64
+velocity: [f64; 3]
+on: str
+```
+
+`flow_force(id: str, kind: str, center: [f64; 3], half: [f64; 3], strength: f64, …) -> Data`  
+Something that moves the fluid in a place: `wind`, `radial` (towards the middle with a number below 0), `swirl`, `turbulence`, `push`, `drag`, `heat`, `density` or `spin`.
+
+```text
+axis: [f64; 3]
+// The speed of `wind`, and the metres in a second squared of `push`.
+vector: [f64; 3]
+// How fast it gets weaker away from the middle, 0 to 12.
+falloff: f64
+// Instead of what was there before it, in the order of their priority.
+replaces: bool
+priority: f64
+start: f64
+end: f64
+```
+
+`flow_gauge(id: str, center: [f64; 3], half: [f64; 3], enter: f64, exit: f64) -> Data`  
+Where the script is told that fluid comes and goes: when more than `enter` of the box is in it, and less than `exit`.
+
+`liquid(…) -> Data`  
+What a fluid is like. More fields are `absorption`, `scattering` and `ior`.
+
+```text
+// Kilograms in a cubic metre, and how thick it flows in square metres in a second.
+density: f64
+viscosity: f64
+drag: f64
+// How fast gas thins out and cools in a second, how hard heat lifts it, and how much it curls.
+fades: f64
+cooling: f64
+lift: f64
+curl: f64
+// Red, green and blue, how much light each metre takes, and how much it glows.
+color: [f64; 3]
+extinction: f64
+glow: f64
+roughness: f64
+```
+
+`fluid_material(name: str, d: Data)`  
+A material for `fluid`, or changes to one of the engine.
+
+`fine_fluid(…) -> Data`  
+A much finer fluid on the graphics card, for the picture. DETAIL.md of the plugin has all fields, such as `yieldStress`.
+
+```text
+// How much burns, how fast, how hot it gets, and how much smoke it makes. Without fuel there is smoke and no flame.
+fuel: f64
+burn_rate: f64
+heat: f64
+soot: f64
+// The colour of the hottest flame in kelvin.
+flame: f64
+turbulence: f64
+// How closely it follows the coarse fluid, and times its cooling and lift.
+follow: f64
+cooling: f64
+lift: f64
+// White water, and how lively it splashes, 0 to 1.
+foam: f64
+splash: f64
+// The most cubic metres of liquid that there will be.
+capacity: f64
+```
+
+`fire_light(radius: f64) -> Data`  
+Hot gas lights things up to `radius` metres away, as brightly as the campfire of the presets. `.number("areaPerM3", 0.9)` makes it twice as bright. More fields are `fullHeatK`, `emissivity`, `cutoffLux` and `priority`.
+
+`fluids(…)`  
+What holds for all fluids: forces in each of them, and how bodies and fluids push each other, `coupling: fields().number("dragScale", 2.0)`.
+
+```text
+forces: Vec<Data>
+coupling: Data
+// The room that the finer pictures have together.
+bricks: f64
+particles: f64
+```
+
+## Ships and other things on the water
+
+`hull(…) -> Part`  
+The thing floats like a ship and leaves a wake. Its body needs `.with("{\"buoyancy\":0}")`, or it floats twice.
+
+```text
+// The bow points along -z, as that of a vehicle, instead of +x.
+bow_minus_z: bool
+// Up to 12 parts of the hull, each as x, the height of its keel, z and its area in square metres, and how high each is.
+columns: Vec<[f64; 4]>
+heights: Vec<f64>
+// Lengthwise, upright and sideways, then upright and sideways.
+drag: [f64; 3]
+lift: [f64; 2]
+damping: f64
+friction: f64
+spin: f64
+// How far below the middle the weight is, in metres.
+ballast: f64
+// Times the waves and the spray that it makes.
+wake: f64
+```
+
+`floats(d: Data = NO_DATA) -> Part`  
+The thing floats by its form and leaves no wake: a crate, a barrel or a piece of a wreck. Its body needs `.with("{\"buoyancy\":0}")`, or it floats twice. Fields are `drag`, `damping`, `spin`, `friction` and `density`.
+
+`surf_rock(radius: f64, top: f64) -> Part`  
+Waves break on the thing: its reach at the water and its height above its place, in metres.
+
+`ripple(seconds: f64, point: [f64; 2], height: f64, radius: f64)`  
+A push on the water, `seconds` after the start of the game, such as a stone that falls in: point of x and z, height and reach.
+
+## Cloth that the script can cut and measure. The players do not draw it. A model with `liveCloth` is cloth that shows
+
+`cloth(…)`  
+What holds for all cloth.
+
+```text
+wind: [f64; 3]
+// How much the wind of the weather counts, 0 to 4.
+weather: f64
+// Times that of each cloth.
+stiffness: f64
+damping: f64
+substeps: f64
+iterations: f64
+```
+
+`fabric(width: f64, height: f64, …) -> Data`  
+A cloth by its width and height in metres, for `sheet` and `hangs`.
+
+```text
+// `banner`, `cloak` or `sail`.
+kind: str
+// Sides that are held: `top`, `left`, `right` and `bottom`. Without this the top.
+held: Vec<str>
+// The width of its lower side.
+hem: f64
+// Kilograms in a square metre.
+density: f64
+friction: f64
+// The pull in newtons at which its seam tears, and how much of its pull its thing feels, 0 to 1.
+tears_at: f64
+pulls: f64
+wind: [f64; 3]
+// Red, green and blue, 0 to 1, and those of its edge.
+color: [f64; 3]
+trim: [f64; 3]
+// Up to two things that it lies on.
+on: Vec<str>
+```
+
+`hangs(f: Data) -> Part`  
+The thing holds a cloth, such as a pole its flag.
+
+`feels_cloth() -> Part`  
+The thing is moved by the pull of a cloth.
+
+`sheet(id: str, at: [f64; 3], f: Data, …)`  
+A cloth at a place, or with `on` at a thing.
+
+```text
+on: str
+```
+
+`cloth_block(id: str, from: [f64; 3], to: [f64; 3], radius: f64, …)`  
+Cloth lies on this and does not go through it: a rod between two points, or a ball where both are the same. With `on` the points are from the middle of a thing.
+
+```text
+on: str
+```"###

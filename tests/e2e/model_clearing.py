@@ -71,7 +71,7 @@ def run(engine, out):
     assert "a floor of 96 m²" in said and "void" in said
     assert "m² in the surface" not in place(HALL, name="hall", at=[0, .06, 0])[1]
     assert "m² in the surface" not in place(STEP, name="hall", at=[0, 0, 0])[1]
-    edit("terrain.configure", value=dict(form="void"))
+    edit("scene.patch", ops=[dict(op="terrain.configure", value=dict(form="void"))])
     above, said = place(HALL, name="hall", at=[0, 0, 0])
     assert not above and "m² in the surface" not in said
 

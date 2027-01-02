@@ -347,6 +347,32 @@ def _read_sequence_sample_rows(cli: EngineClient, res: Dict[str, Any]) -> List[D
     return []
 
 
+def _film_code(timeline: Dict[str, Any]) -> str:
+    """Scene code with the two figures, the pillar and this film."""
+
+    def raw(value: Any) -> str:
+        return 'r##"' + json.dumps(value, separators=(",", ":")) + '"##'
+
+    def rows(values: List[Dict[str, Any]]) -> str:
+        return ", ".join(f"fields().with({raw(v)})" for v in values)
+
+    shots = ",\n        ".join(
+        f'shot("{s["id"]}", {float(s["range"][0])}, {float(s["range"][1])}, []).with({raw({k: v for k, v in s.items() if k not in ("id", "range")})})'
+        for s in timeline["shots"]
+    )
+    fps = ", ".join(str(float(v)) for v in timeline["fps"])
+    return f"""pub fn scene() needs {{ Scene }} {{
+    terrain(land("flat", elevation: 0.0, water: "dry"))
+    place("hero", shape(box([1.0, 2.0, 1.0]), color: "#2fa84f"), [0.0, 1.0, 0.0], with: [driver()])
+    place("villain", shape(box([1.0, 2.0, 1.0]), color: "#aa3344"), [0.0, 1.0, -3.0], with: [driver()])
+    place("pillar", shape(box([0.9, 3.0, 0.9]), color: "#cc8833"), [3.5, 1.5, -1.5])
+    film("bench_film", [
+        {shots}
+    ], fps: [{fps}], sounds: [{rows(timeline["cues"])}], markers: [{rows(timeline["markers"])}], more: fields().text("title", "{timeline["title"]}"))
+}}
+"""
+
+
 def _run_cinema_timeline_cli(ctx: BenchContext, cfg: EngineConfig, sample_idx: int) -> SampleResult:
     # 360 frames full (180 frames quick): wide + orbit (240f transport+damping) + chase (follow/lights/sightline)
     f_wide = 60
@@ -515,47 +541,50 @@ def _run_cinema_timeline_cli(ctx: BenchContext, cfg: EngineConfig, sample_idx: i
         cli("project.create", path=str(proj), template="blank", requestKey="create")
         opened = cli("session.open", project=str(proj), requestKey="open")
         cli.session = opened["session"]
-        patched = cli(
-            "scene.patch",
-            base=opened["revision"],
-            requestKey="scene",
-            ops=[
-                {"op": "terrain.configure", "value": {"form": "flat", "elevation": 0, "water": "dry"}},
-                {
-                    "op": "create",
-                    "id": "hero",
-                    "at": [0, 1, 0],
-                    "components": {
-                        "Visual": {"kind": "box", "size": [1.0, 2.0, 1.0], "color": "#2fa84f"},
-                        "Driver": {},
+        if cfg.is_rust:
+            patched = cli(
+                "scene.patch",
+                base=opened["revision"],
+                requestKey="scene",
+                ops=[
+                    {"op": "terrain.configure", "value": {"form": "flat", "elevation": 0, "water": "dry"}},
+                    {
+                        "op": "create",
+                        "id": "hero",
+                        "at": [0, 1, 0],
+                        "components": {
+                            "Visual": {"kind": "box", "size": [1.0, 2.0, 1.0], "color": "#2fa84f"},
+                            "Driver": {},
+                        },
                     },
-                },
-                {
-                    "op": "create",
-                    "id": "villain",
-                    "at": [0, 1, -3],
-                    "components": {
-                        "Visual": {"kind": "box", "size": [1.0, 2.0, 1.0], "color": "#aa3344"},
-                        "Driver": {},
+                    {
+                        "op": "create",
+                        "id": "villain",
+                        "at": [0, 1, -3],
+                        "components": {
+                            "Visual": {"kind": "box", "size": [1.0, 2.0, 1.0], "color": "#aa3344"},
+                            "Driver": {},
+                        },
                     },
-                },
-                {
-                    "op": "create",
-                    "id": "pillar",
-                    "at": [3.5, 1.5, -1.5],
-                    "components": {
-                        "Visual": {"kind": "box", "size": [0.9, 3.0, 0.9], "color": "#cc8833"},
+                    {
+                        "op": "create",
+                        "id": "pillar",
+                        "at": [3.5, 1.5, -1.5],
+                        "components": {
+                            "Visual": {"kind": "box", "size": [0.9, 3.0, 0.9], "color": "#cc8833"},
+                        },
                     },
-                },
-            ],
-        )
-        created = cli(
-            "sequence.create",
-            base=patched["revision"],
-            requestKey="seq_create",
-            sequence="bench_film",
-            timeline=timeline,
-        )
+                ],
+            )
+            created = cli(
+                "sequence.create",
+                base=patched["revision"],
+                requestKey="seq_create",
+                sequence="bench_film",
+                timeline=timeline,
+            )
+        else:
+            cli("scene.build", base=opened["revision"], requestKey="code", source=_film_code(timeline))
 
         # Timed phase: validate + sample full 300-frame timeline + per-shot orbit timing
         val_res, val_meta = cli.call_timed(
@@ -1580,14 +1609,13 @@ def _run_pcg_graph_interior_poly_cli(ctx: BenchContext, cfg: EngineConfig, sampl
             ops=[{"op": "terrain.configure", "value": {"form": "hills", "water": "sea"}}],
         )["revision"]
         rev = cli(
-            "prefab.define",
+            "scene.patch",
             base=rev,
             requestKey="prefab",
-            prefab="tree",
-            components={
+            ops=[{"op": "prefab.define", "prefab": "tree", "components": {
                 "Transform": {"translation": [0, 1.5, 0], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1]},
                 "Visual": {"kind": "cylinder", "size": [0.7, 3.0, 0.7], "color": "#5a3d24"},
-            },
+            }}],
         )["revision"]
 
         # Timed phase: geometry.pcg + geometry.interior + geometry.polygon

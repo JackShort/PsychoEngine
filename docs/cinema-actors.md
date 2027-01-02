@@ -36,54 +36,36 @@ pe --session "$SID" script.run examples/programs/cinema-attach.venom --input "$(
 }
 ```
 
-The program validates the timeline, samples it and returns the `measures` and, for each frame, where the camera and the mount are. An optional `inspect` array selects arbitrary destination frames. `"preview":true` renders the selected frames and calculates visibility masks. A rig can also be used directly from a timeline.
+The program validates the timeline, samples it and returns the `measures` and, for each frame, where the camera and the mount are. An optional `inspect` array selects arbitrary destination frames. `"preview":true` renders the selected frames and calculates visibility masks. The shots of a film in the game's [code](cinema.md#first-shot) can use a rig as well.
 
-```json
-{
-  "version": 1,
-  "fps": [24, 1],
-  "bindings": {
-    "lamp": {"entity": "pilot", "rig": {"socket": "grip"}, "offset": [0, -0.226, 0]},
-    "face": {"entity": "pilot", "rig": {"role": "head"}}
-  },
-  "shots": [{
-    "id": "lean", "range": [0, 24],
-    "follow": "face", "lookAt": "lamp", "focusOn": "lamp", "local": true,
-    "tracks": {"eye": [-0.35, 0.31, 3.1], "target": [0, 0, 0], "focalMm": 40},
-    "actors": {
-      "pilot": {
-        "clip": "wave",
-        "tracks": {"seconds": 0},
-        "pose": {
-          "inherit": false,
-          "layers": [{"clip": "wave", "mask": "arm.L", "seconds": 0.62}],
-          "joints": [{"node": "arm.R", "rotation": [0, 0, 0, 1], "afterIk": false}],
-          "look": [{"node": "role:head", "target": [0.8, 1.9, 4], "limit": 0.4}],
-          "ik": [{
-            "root": "arm.R", "joint": "elbow.R", "end": "wrist.R",
-            "target": [-0.72, 1.47, 0.062], "pole": [-0.48, 1.1, 0.68]
-          }],
-          "morphs": [{"node": "part.face.0", "target": "blinkLeft", "weight": 0.89}]
-        }
-      }
-    }
-  }]
-}
+```venom
+let pose = fields().flag("inherit", false)
+    .parts("layers", [fields().text("clip", "wave").text("mask", "arm.L").number("seconds", 0.62)])
+    .parts("joints", [fields().text("node", "arm.R").numbers("rotation", [0.0, 0.0, 0.0, 1.0]).flag("afterIk", false)])
+    .parts("look", [fields().text("node", "role:head").numbers("target", [0.8, 1.9, 4.0]).number("limit", 0.4)])
+    .parts("ik", [fields().text("root", "arm.R").text("joint", "elbow.R").text("end", "wrist.R")
+        .numbers("target", [-0.72, 1.47, 0.062]).numbers("pole", [-0.48, 1.1, 0.68])])
+    .parts("morphs", [fields().text("node", "part.face.0").text("target", "blinkLeft").number("weight", 0.89)])
+film("lean", [
+    shot("lean", 0.0, 24.0, [holds("eye", [-0.35, 0.31, 3.1]), holds("target", [0.0, 0.0, 0.0]), holds("focalMm", [40.0])],
+        follow: "face", look_at: "lamp", focus_on: "lamp", turns_along: true)
+        .actor("pilot", [holds("seconds", [0.0])], clip: "wave", pose: pose)
+], bindings: [binding("lamp", "pilot", joint: "grip", offset: [0.0, -0.226, 0.0]), binding("face", "pilot", role: "head")])
 ```
 
 ## Select an attachment
 
-Choose one selector inside `binding.rig`. In a layered scene address the model with `part`, which defaults to `Visual`. A nested address looks like `Visual.parts.0.parts.2`. Leave the outer estimated `socket` and `part` fields unset.
+Choose one option of `binding`, or one field inside `rig` of a finished timeline. In a layered scene address the model with `part`, which defaults to `Visual`. A nested address looks like `Visual.parts.0.parts.2`. Leave the outer estimated `socket` and `part` fields unset.
 
-| Selector | Resolution |
+| In code, in `rig` | Resolution |
 | --- | --- |
-| `node` | A unique name in the sealed model or its stable `#index` |
-| `role` | A prepared role such as `hand.L` resolved from the exact build revision |
-| `socket` | The named mount created by `models.assemble`, including its imported or authored offset |
+| `bone`, `node` | A unique name in the sealed model or its stable `#index` |
+| `role`, `role` | A prepared role such as `hand.L` resolved from the exact build revision |
+| `joint`, `socket` | The named mount created by `models.assemble`, including its imported or authored offset |
 
 Use `models.pose` with `table:"nodes"` to list the hierarchy. For a prepared character use `models.character` with `table:"roles"` or `table:"sockets"`. A socket can have a fixed matrix. Bind the camera to it and direct its parent joint if it needs to move.
 
-The optional `binding.offset` is a point in node-local coordinates. The evaluator applies the animated hierarchy, model correction, part transforms, live controller and entity placement, including authored scale. `local:true` rotates the camera's eye and aim offsets with the sampled orientation. Use this for a chase rig and leave it false for a camera that translates without rolling with the actor. Very strong nonuniform scale or shear can affect the orientation decomposition. The point itself uses the full matrix.
+The optional `offset` of a binding is a point in node-local coordinates. The evaluator applies the animated hierarchy, model correction, part transforms, live controller and entity placement, including authored scale. `turns_along: true` rotates the camera's eye and aim offsets with the sampled orientation. Use this for a chase rig and leave it false for a camera that translates without rolling with the actor. Very strong nonuniform scale or shear can affect the orientation decomposition. The point itself uses the full matrix.
 
 Every shutter sample evaluates the attachment from the recorded pose and the same clip keys, controls and staged joint contributions used in the player. The history retains only queried actors across the replay and has a separate 96 MiB budget. A missing, ambiguous, incompatible or hidden required attachment fails with context. Optional review subjects can report a missing sample.
 
@@ -91,7 +73,7 @@ In `sequence.sample`, look for the subject's `rig`, `worldAnchor`, `anchorRotati
 
 ## Direct a pose
 
-Put controls in `shot.actors[entity].pose`. An actor needs a Driver or Body. A shot overlays an interpolated presentation on a temporary state. Saves, physics, gameplay events and guest state remain unchanged. An explicit base `clip` or `tracks.seconds` detaches the recorded animation controller as in earlier film versions. With `pose.inherit:false` the runtime controller is discarded, leaving the selected base clip and film controls. Committed guest joint contributions are still respected and a film joint edit at the same stage is applied last.
+Give `.actor` its controls as `pose`, as above. An actor needs a Driver or Body. A shot overlays an interpolated presentation on a temporary state. Saves, physics, gameplay events and guest state remain unchanged. An explicit base `clip` or `tracks.seconds` detaches the recorded animation controller as in earlier film versions. With `pose.inherit:false` the runtime controller is discarded, leaving the selected base clip and film controls. Committed guest joint contributions are still respected and a film joint edit at the same stage is applied last.
 
 All controls reuse the [timeline curves](cinema.md). A scalar, vector or unit quaternion may be constant or keyframed. Quaternions use XYZW order with shortest-arc interpolation. The default contribution weight is 1. Resolve node selectors by unique name, `#index` or `role:hand.L` syntax.
 

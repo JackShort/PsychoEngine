@@ -52,13 +52,8 @@ fn pwe_prepare_scene(
         }
     }
 
-    let script_src = proj.scripts.get_cloned(proj.game.rules) ?? ""
-    let v1_seqs_opt = pwe_find_v1_sequences(raw_texts.game)
-    let has_v1_seqs = !(v1_seqs_opt is .None)
-
     // The replay drives the dynamic arcade separately. Only share cooked
     // files while proj_stage itself still comes from the project texts.
-    if has_v1_seqs { raw_texts.cook_key = "" }
     if proj.game.play is .Some(play) && play.levels is .Some(_) { raw_texts.cook_key = "" }
     let digest = ""
     let script_debug = PwDebugDraw.empty()
@@ -72,33 +67,10 @@ fn pwe_prepare_scene(
     let debris = pe_destruction.DebrisFrame {}
     let effects: Vec<pe_vfx.VfxState> = []
     lead.close()
-    match PweRun.open(proj, seed, req, commands_opt, if has_v1_seqs { 0u32 } else { tick }, root) {
+    match PweRun.open(proj, seed, req, commands_opt, tick, root) {
         .Ok(run) => {
             defer { run.close() }
-            let trig_seq_id: Option<str> = .None
-            let trig_start_tick: u32 = 0u32
-            let saved_game_cam = run.state().play.camera
-            if run.state().tick < tick {
-                if has_v1_seqs {
-                    for st in 0u32..tick {
-                        let _ = run.step()?
-                        if st % TICKS_IN_A_STEP == 0u32 { note_work(.Replay) }
-                        let st_v = run.state()
-                        let is_playing = !(st_v.play.runtime.sequences.playing_id is .None)
-                        if !is_playing && st_v.play.camera.is_valid() {
-                            saved_game_cam = st_v.play.camera
-                        }
-                        if trig_seq_id is .None {
-                            if st_v.play.runtime.sequences.playing_id is .Some(pid) {
-                                trig_seq_id = .Some(pid.clone())
-                                trig_start_tick = st_v.play.runtime.sequences.began_tick
-                            }
-                        }
-                    }
-                } else {
-                    let _ = run.play(tick)?
-                }
-            }
+            if run.state().tick < tick { let _ = run.play(tick)? }
             note_work(.Load)
             if run.state().tick != tick { return .Err("The run ended before the requested tick ${tick}") }
             digest = run.digest()
@@ -106,25 +78,7 @@ fn pwe_prepare_scene(
             desktop_scope_project_for_level(mut proj_stage, .Some(run.state().play), raw_texts.game, active_lvl_stage, true)
             let cl_stage = run.state().play.camera.interpolated(run.state().play.previous_camera, alpha)
             if cl_stage.is_valid() { camera = .Some(pe_render.OpeningCamera { lens: cl_stage }) }
-            if !has_v1_seqs {
-                let st_v = run.state()
-                if st_v.play.runtime.sequences.is_active() {
-                    for ci in 0u64..st_v.play.runtime.sequences.active_shot_lights.len() {
-                        let cue = st_v.play.runtime.sequences.active_shot_lights[ci]
-                        if cue.lumens <= 0.0f32 { continue }
-                        let le = pwe_shot_light(proj_stage, cue.id, cue.position)
-                        le.light = .Some(world.LightSpec {
-                            color: cue.color.clone()
-                            lumens: cue.lumens
-                            radius: cue.radius
-                            ..world.LightSpec.default()
-                        })
-                        raw_texts.cook_key = ""
-                        proj_stage.scene.entities.push(move le)
-                    }
-                }
-            }
-            pwe_apply_run_state_to_project(mut proj, run, !has_v1_seqs, alpha)
+            pwe_apply_run_state_to_project(mut proj, run, alpha)
             if stream_root is .Some(_) {
                 desktop_scope_project_for_level(mut proj, .Some(run.state().play), raw_texts.game, active_lvl_stage, true)
             }
@@ -136,45 +90,13 @@ fn pwe_prepare_scene(
                     }
                 }
             }
-            let applied_v1_cutscene = false
-            if v1_seqs_opt is .Some(seqs_v) {
-                if trig_seq_id is .Some(sid) {
-                    let (blend_in, blend_out, skip_ctrl) = pwe_extract_script_seq_meta(script_src)
-                    let skipped = match pwe_commands_skip_at(commands_opt, skip_ctrl, tick) {
-                        .Some(sk_t) => sk_t >= trig_start_tick
-                        .None => false
-                    }
-                    let g_eye = if saved_game_cam.is_valid() { pe_math.Vec3.from_array(saved_game_cam.eye) } else { pe_math.Vec3.new(0.0f32, 5.0f32, 14.0f32) }
-                    let g_tgt = if saved_game_cam.is_valid() { pe_math.Vec3.from_array(saved_game_cam.target) } else { pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32) }
-                    let g_fov = if saved_game_cam.is_valid() { saved_game_cam.fov } else { 45.0f32 }
-                    let game_lens = if saved_game_cam.is_valid() { saved_game_cam }
-                        else { world.Lens.opening(g_eye.to_array(), g_tgt.to_array(), g_fov) }
-                    camera = .Some(pe_render.OpeningCamera { lens: game_lens })
-                    if !skipped {
-                        let shot = pwe_apply_v1_cutscene(
-                            mut proj, seqs_v, sid, trig_start_tick, tick, blend_in, blend_out,
-                            g_eye, g_tgt, g_fov, width, height,
-                        )
-                        if shot is .Some(view) {
-                            let _ = pwe_apply_v1_cutscene(
-                                mut proj_stage, seqs_v, sid, trig_start_tick, tick, blend_in, blend_out,
-                                g_eye, g_tgt, g_fov, width, height,
-                            )
-                            camera = .Some(view)
-                            applied_v1_cutscene = true
-                        }
-                    }
-                }
-            }
             fluids = run.fluid_frame()
             pieces = run.fractures(proj_stage, alpha)
             if run.water_ref() is .Some(water) { ocean.push(water.to_owned()) }
             if run.weather_ref() is .Some(air) { weather.push(air.to_owned()) }
             debris = run.debris_frame()
             if run.effects_ref() is .Some(fx) { effects.push(fx.to_owned()) }
-            if !applied_v1_cutscene {
-                sim_state_opt = .Some(run.state().to_owned())
-            }
+            sim_state_opt = .Some(run.state().to_owned())
             {
                 let st_v = run.state()
                 let parsed_raw_debug = false

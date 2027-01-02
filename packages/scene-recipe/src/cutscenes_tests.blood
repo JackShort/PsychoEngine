@@ -1,0 +1,64 @@
+namespace scene_recipe
+
+priv fn cutscene_told(r: Report, field: str) -> str {
+    for s in r.settings { if s.field == field { return std.json.encode(s.value) } }
+    ""
+}
+
+test "a cutscene is shots one after the other" {
+    let out = Report {}
+    provide { Scene.Live } {
+        cutscene("gate", [
+            shot("approach", 0.0, 48.0, [
+                moves("eye", [key(0.0, [-2.0, 1.0, 3.0]), key(48.0, [0.0, 1.8, 1.8], way: "hold")], way: "cubic")
+                holds("fov", [38.0]), holds("target", [3.0, 1.4, 0.0])
+            ], follow: "hero", look_at: "face", smooth: 6.0).upright("transport")
+            shot("opening", 48.0, 120.0, [holds("eye", [6.5, 0.6, 1.4])])
+                .actor("gate", [moves("emission", [key(48.0, [1.0]), key(54.0, [2.5])])], clip: "idle",
+                    pose: fields().parts("look", [fields().text("node", "role:head").track(moves("weight", [key(48.0, [0.0]), key(60.0, [1.0])]))]))
+                .light("dusk", [holds("dimmer", [0.25])], lamp: "lantern")
+                .framed("hero", "guard", lens: [24.0, 50.0], locks: ["dolly"])
+        ], bindings: [binding("face", "hero", bone: "head", offset: [0.0, 0.05, 0.1])], markers: [marker(54.0, "open")], sounds: [heard(54.0, "rumble", gain: 0.5)]
+            subtitles: [subtitle(8.0, 44.0, "It still works?", others: fields().text("de", "Das geht noch?"))], aspect: [16.0, 9.0])
+        cutscene("end", [shot("wide", 0.0, 24.0, [holds("fov", [45.0])])], fps: [30.0, 1.0])
+        out = report()
+    }
+    assert out.mistakes.is_empty() && out.settings.len() == 1u64
+    let all = cutscene_told(out, "play.sequences")
+    for part in [
+        "{\"gate\":{\"version\":1,\"fps\":[24,1],\"aspect\":[16,9],\"bindings\":{\"face\":{\"entity\":\"hero\",\"offset\":[0.0,0.05,0.1],\"rig\":{\"node\":\"head\"}}}"
+        "{\"id\":\"approach\",\"range\":[0,48],\"follow\":\"hero\",\"lookAt\":\"face\",\"dampingFrames\":6,\"tracks\":{\"eye\":{\"interpolation\":\"cubic\",\"keys\":[{\"frame\":0,\"value\":[-2.0,1.0,3.0]},{\"frame\":48,\"value\":[0.0,1.8,1.8],\"interpolation\":\"hold\"}]},\"fov\":38.0,"
+        "\"stabilization\":{\"version\":1,\"mode\":\"transport\"}"
+        "\"framing\":{\"subjects\":[\"hero\",\"guard\"],\"lensMm\":[24.0,50.0],\"locks\":[\"dolly\"]}"
+        "\"actors\":{\"gate\":{\"clip\":\"idle\",\"tracks\":{\"emission\":{\"keys\":[{\"frame\":48,\"value\":1.0},{\"frame\":54,\"value\":2.5}]}},\"pose\":{\"look\":[{\"node\":\"role:head\",\"weight\":{\"keys\":["
+        "\"lights\":{\"dusk\":{\"source\":\"lantern\",\"tracks\":{\"dimmer\":0.25}}}"
+        "\"subtitles\":[{\"range\":[8,44],\"text\":{\"en\":\"It still works?\",\"de\":\"Das geht noch?\"}}]"
+        "\"markers\":[{\"frame\":54,\"label\":\"open\"}],\"cues\":[{\"frame\":54,\"cue\":\"rumble\",\"gain\":0.5}]"
+        "\"end\":{\"version\":1,\"fps\":[30,1],\"shots\":[{\"id\":\"wide\",\"range\":[0,24],\"tracks\":{\"fov\":45.0}}]}"
+    ] { std.test.assert_eq("$part in $all", all.contains(part), true) }
+}
+
+test "a film is a file of its own" {
+    let out = Report {}
+    provide { Scene.Live } {
+        film("arch", [shot("wide", 0.0, 24.0, [holds("fov", [45.0])], camera: "overhead")])
+        out = report()
+    }
+    assert out.mistakes.is_empty() && out.settings.is_empty() && out.files.len() == 1u64
+    std.test.assert_eq("its path", out.files[0].path, "routes/film.arch.json")
+    std.test.assert_eq("the film", std.json.encode(out.files[0].value),
+        "{\"kind\":\"film\",\"id\":\"film.arch\",\"timeline\":{\"version\":1,\"fps\":[24,1],\"shots\":[{\"id\":\"wide\",\"range\":[0,24],\"camera\":\"overhead\",\"tracks\":{\"fov\":45.0}}]}}")
+}
+
+test "a shot that ends before it begins is told" {
+    let out = Report {}
+    provide { Scene.Live } {
+        cutscene("none", [])
+        cutscene("late", [shot("wide", 48.0, 24.0, [holds("fov", [45.0])])])
+        cutscene("twice", [shot("wide", 0.0, 24.0, [holds("fov", [45.0])])])
+        cutscene("twice", [shot("wide", 0.0, 24.0, [holds("fov", [45.0])])])
+        out = report()
+    }
+    assert out.mistakes.len() == 3u64
+    assert out.mistakes[0].code == "no_shots" && out.mistakes[1].code == "bad_range" && out.mistakes[2].code == "set_twice"
+}

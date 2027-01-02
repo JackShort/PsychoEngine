@@ -1,0 +1,48 @@
+namespace scene_recipe
+
+priv fn ground_told(r: Report, field: str) -> str {
+    for s in r.settings { if s.field == field { return std.json.encode(s.value) } }
+    ""
+}
+
+test "sculpted ground is a plan, and the simple ground is gone" {
+    let out = Report {}
+    provide { Scene.Live } {
+        sculpted("island", [-64.0, -64.0], [64.0, 64.0], [
+            landform("island", 30.0, 100.0, lift: 2.0, octaves: 4.0), erosion(12.0)
+            pad("harbor", [-20.0, 20.0], 8.0, material: "gravel"), pad_in("tower", "ridge", slope: 30.0)
+            roadway("way", "harbor", "tower", 4.0, switchbacks: true), cave("den", [[0.0, 4.0, 0.0], [20.0, 4.0, 4.0]], 3.0)
+            layered([layer("grass", slope_to: 30.0), layer("rock", slope_from: 35.0, in_caves: true)])
+            sculpt("noise3d", fields().number("amplitude", 1.5))
+        ], low: -16.0, high: 60.0, detail: "draft", materials: [ground_material("grass", "#4f7c3c"), ground_material("rock", "#645f59", walkable: false).surface("cliff")],
+            areas: [area("ridge", [0.0, -20.0], 9.0, fade: 4.0)])
+        sculpted("far", [64.0, -64.0], [128.0, 64.0], [landform("flat", 0.0, 10.0)])
+        out = report()
+    }
+    assert out.mistakes.is_empty() && out.files.len() == 2u64
+    std.test.assert_eq("its path", out.files[0].path, "documents/terrain.plan.island.json")
+    std.test.assert_eq("which ground", ground_told(out, "pluginConfigs.terrain"), "{\"enabled\":true,\"terrains\":[\"far\",\"island\"]}")
+    std.test.assert_eq("no other ground", ground_told(out, "terrain"), "{\"form\":\"void\",\"water\":\"dry\"}")
+    let all = std.json.encode(out.files[0].value)
+    for part in [
+        "{\"id\":\"island\",\"bounds\":{\"min\":[-64.0,-64.0],\"max\":[64.0,64.0],\"minY\":-16.0,\"maxY\":60.0},\"resolution\":\"draft\""
+        "{\"id\":\"rock\",\"color\":\"#645f59\",\"walkable\":false,\"surface\":\"cliff\"}"
+        "\"regions\":[{\"id\":\"ridge\",\"shape\":{\"type\":\"circle\",\"center\":[0.0,-20.0],\"radius\":9.0},\"falloff\":4.0}]"
+        "{\"kind\":\"landform\",\"primitive\":\"island\",\"amplitude\":30.0,\"wavelength\":100.0,\"octaves\":4,\"offsetY\":2.0},{\"kind\":\"erosion\",\"iterations\":12}"
+        "{\"kind\":\"road\",\"id\":\"way\",\"from\":\"harbor\",\"to\":\"tower\",\"width\":4.0,\"autoSwitchback\":true}"
+        "{\"kind\":\"weights\",\"rules\":[{\"material\":\"grass\",\"strength\":1.0,\"maxSlopeDeg\":30.0},{\"material\":\"rock\",\"strength\":1.0,\"minSlopeDeg\":35.0,\"caveInterior\":true}]}"
+        "{\"kind\":\"noise3d\",\"amplitude\":1.5}"
+    ] { std.test.assert_eq("$part in $all", all.contains(part), true) }
+}
+
+test "the simple ground stays if the code sets one" {
+    let out = Report {}
+    provide { Scene.Live } {
+        terrain(land("flat", water: "dry"))
+        sculpted("hill", [-8.0, -8.0], [8.0, 8.0], [landform("fbm", 2.0, 10.0)])
+        sculpted("wrong", [8.0, 8.0], [-8.0, -8.0], [])
+        out = report()
+    }
+    assert out.mistakes.len() == 1u64 && out.mistakes[0].code == "bad_range"
+    std.test.assert_eq("the simple one", ground_told(out, "terrain").contains("flat"), true)
+}

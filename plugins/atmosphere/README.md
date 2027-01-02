@@ -4,9 +4,21 @@ Regional weather for a game: wind, gusts, rain, snow, hail, clouds, lightning an
 
 ## Use it
 
-- `atmosphere.configure` turns the plugin on for a project and `atmosphere.clear` removes it. `atmosphere.create` starts a weather document from a preset (`harbour`, `mountain` or `thunder`), and `atmosphere.compile` turns it into the calls for the game script.
+- The word `atmosphere` in the [code of the scene](../../docs/scene-recipes.md) turns the plugin on. `weather_area`, `cloud_bank`, `wet_area`, `shelter` and `lightning` put weather into a place, as below. `atmosphere.create` starts a weather document from a preset (`harbour`, `mountain` or `thunder`), and `atmosphere.compile` turns it into the calls for the game script.
 - Every command is listed by `./pe api`. `sdk.types` lists the methods of the game script with their arguments.
 - In the game script, `f.plugin("atmosphere")` has the queries and commands. `query` answers at once with the state of the tick before. `call` takes a unique key first, and the answer is in `f.result(key)` on the next tick.
+
+```venom
+atmosphere(preset: "harbour", everywhere: air(wind: [4.0, 0.0, 1.0], haze: 1.1), without: ["splashes"])
+weather_area([0.0, 10.0, -60.0], [40.0, 20.0, 40.0], air(rain: 0.9, gust: [3.0, 0.0, 1.0]), shape: "ellipsoid", fade: 12.0)
+weather_area([0.0, 0.0, 40.0], [15.0, 30.0, 15.0], air(), shape: "sphere", whirl: whirl(6.0, 15.0, axis: [0.0, 1.0, 0.0]))
+cloud_bank([0.0, 90.0, -60.0], [120.0, 40.0, 120.0], kind: "bank", cover: 0.8, drift: [2.0, 0.0, 0.0])
+wet_area([0.0, 1.0, 0.0], [10.0, 2.0, 10.0], wet: 0.8, puddles: 0.3)
+shelter([4.0, 1.5, 0.0], [2.0, 1.5, 2.0])
+lightning([40.0, 0.0, -60.0], 12.0, lumens: 90000.0, radius: 60.0)
+```
+
+With `on:` an area, a cloud or a shelter moves with a thing. Each has a number, in the order of the code from 1, or the one of `id:`. The script uses it. A field of the setting that has no word is a setting of its own, such as `setting("pluginConfigs.atmosphere.active", "false")`, and `setting("pluginConfigs.atmosphere", "false")` turns the plugin off.
 
 ## Examples
 
@@ -29,7 +41,7 @@ Power in lumens ranges from 0 to 200,000. Radius in metres ranges from 0.1 to 10
 
 Positions and previous power follow each event through sorting and replay. Zero-power records are removed, and ending the last flash, disabling the provider, clearing bit 8 or reconfiguring clears the channel. Read `events` for the requested fields and `emittedLumens`, then `budget.lightBytes` for total active bytes. These readings describe the publication.
 
-Authored and film lights take precedence. Each tile holds at most eight sources across the scene. A source can miss a tile, be occluded or fall outside a camera's range. The emitter does not reserve its own shadow map. Film and live frames share the same committed packet.
+Authored and film lights take precedence. One picture takes at most 128 lights from all plugins, by priority and then by how large they look from the camera. At most 64 lamps of any kind light one place. The flash has no shadow and gives no bounced light. Film and live frames share the same committed packet.
 
 ## Direct a front
 

@@ -30,12 +30,7 @@ pub fn run(_state: str, _input: str) -> Result<str, str> {
                     "triangles":2200,"coarseTriangles":180,"threshold":84
                 }
             }},
-            {"op":"models.pose","args":{"id":"marker","clip":"rig-check","seconds":0.75,"table":"bones"}},
-            {"op":"scene.patch","args":{"requestKey":"$task/place","ops":[
-                {"op":"create","id":"sign","at":[0,0,0],"components":{
-                    "Visual":{"kind":"model","asset":"marker","clip":"rig-check"}
-                }}
-            ]}}
+            {"op":"models.pose","args":{"id":"marker","clip":"rig-check","seconds":0.75,"table":"bones"}}
         ],
         "return":{
             "revision":"$last.revision","joints":"$calls.1.rows",
@@ -49,7 +44,13 @@ pub fn run(_state: str, _input: str) -> Result<str, str> {
 pe --session "$SID" script.run marker.venom --key marker-1
 ```
 
-Each edit returns a new `revision`. Supply this value as the next `base`. In a script the engine does that for you. Preview an edit with `dryRun:true` before publishing. Give each distinct mutation its own stable request key. Use `scene.patch` to add a `Driver` or `Body` to a root when a game script or physics should move it. Static animated models use simulation time.
+Then place it in the [code of the scene](scene-recipes.md):
+
+```venom
+place("sign", model("marker", clip: "rig-check"), [0.0, 0.0, 0.0])
+```
+
+Each edit returns a new `revision`. Supply this value as the next `base`. In a script the engine does that for you. Preview an edit with `dryRun:true` before publishing. Give each distinct mutation its own stable request key. Give a root `driver()` or a body, such as `loose`, when a game script or physics should move it. Static animated models use simulation time.
 
 ## Visual components
 

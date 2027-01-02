@@ -53,7 +53,7 @@ A client that asked for the list gets `notifications/resources/list_changed` whe
 
 | Name | What it asks for |
 | --- | --- |
-| `author-scene` | Inspect the project and edit it with `scene.patch` |
+| `author-scene` | Inspect the project and write its scene in code |
 | `run-qa` | Check the open project with `qa.check` and report each problem with its place |
 
 `prompts/get` takes the `name` and returns one user text message that asks for this workflow. A request without a name, with a name that is not in the list, or with arguments returns `-32602`, since the prompts take none. `prompts/list` is fixed and contains no project data.

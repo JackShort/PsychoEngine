@@ -1,6 +1,6 @@
 # Cutscenes in a running game
 
-A game can keep camera sequences in `game.play.sequences` and start, skip and stop them from its scripts. The world itself plays them, tick by tick. They are part of its state, so they go through saves, replays, forks, level changes and network games, and a run without a picture gives the same events. The browser player and the desktop player show them without any code of their own.
+A game can have camera sequences and start, skip and stop them from its scripts. They are written in the [code of the scene](scene-recipes.md). The world itself plays them, tick by tick. They are part of its state, so they go through saves, replays, forks, level changes and network games, and a run without a picture gives the same events. The browser player and the desktop player show them without any code of their own.
 
 For films from recorded takes see [cinema.md](cinema.md). A web page that hosts the player can also show a sequence of its own, see [embed.md](embed.md#sequence-playback).
 
@@ -22,33 +22,33 @@ A cutscene has three parts: a sequence that says what is seen, a command that st
 
 ### What is seen
 
-A **sequence** is a list of **shots**, and a shot is one view without a cut. Time is counted in **frames**. `fps: [24, 1]` means 24 frames a second, so frames 0 to 48 are the first two seconds. Sequences have names and are part of `play`:
+A **sequence** is a list of **shots**, and a shot is one view without a cut. Time is counted in **frames**, 24 in a second unless `fps` says otherwise, so frames 0 to 48 are the first two seconds. In the code of the scene the word `cutscene` makes a sequence under the name by which scripts play it:
 
-```json
-{"sequences": {"gate": {
-  "version": 1, "fps": [24, 1],
-  "shots": [
-    {"id": "approach", "range": [0, 48], "tracks": {
-      "fov": 38, "target": [3, 1.4, 0],
-      "eye": {"interpolation": "cubic", "keys": [
-        {"frame": 0, "value": [-2, 1, 3]}, {"frame": 48, "value": [0, 1.8, 1.8]}]}}},
-    {"id": "opening", "range": [48, 120],
-      "tracks": {"eye": [6.5, 0.6, 1.4], "target": [3, 1.4, 0], "fov": 45},
-      "actors": {"gate": {"tracks": {"translation": {"interpolation": "cubic", "keys": [
-        {"frame": 54, "value": [3, 1, 0]}, {"frame": 108, "value": [3, 3.1, 0]}]}}}}}
-  ],
-  "markers": [{"frame": 54, "label": "moving"}, {"frame": 108, "label": "open"}],
-  "cues": [{"frame": 54, "cue": "rumble"}]
-}}}
+```venom
+cutscene("gate", [
+    shot("approach", 0.0, 48.0, [
+        moves("eye", [key(0.0, [-2.0, 1.0, 3.0]), key(48.0, [0.0, 1.8, 1.8])], way: "cubic")
+        holds("target", [3.0, 1.4, 0.0]), holds("fov", [38.0])
+    ])
+    shot("opening", 48.0, 120.0, [holds("eye", [6.5, 0.6, 1.4]), holds("target", [3.0, 1.4, 0.0]), holds("fov", [45.0])])
+        .actor("gate", [moves("translation", [key(54.0, [3.0, 1.0, 0.0]), key(108.0, [3.0, 3.1, 0.0])], way: "cubic")])
+], markers: [marker(54.0, "moving"), marker(108.0, "open")], sounds: [heard(54.0, "rumble")])
 ```
 
-A **track** is one thing that a shot sets. It is a fixed value, or `keys` with values at certain frames. Between two keys the value changes evenly. With `interpolation: "cubic"` it starts and stops gently, and with `"hold"` it jumps at the next key. In the first shot the camera (`eye`) moves and looks at the gate (`target`). The second shot starts at frame 48 from another place, which is the cut. There the camera stands still and the gate rises.
+A **track** is one thing that a shot sets. `holds` gives it a fixed value, and `moves` has keys with values at certain frames. Between two keys the value changes evenly. With `way: "cubic"` it starts and stops gently, and with `"hold"` it jumps at the next key. In the first shot the camera (`eye`) moves and looks at the gate (`target`). The second shot starts at frame 48 from another place, which is the cut. There the camera stands still and the gate rises.
 
-`actors` moves things of the scene by their id. They need a `Driver` component, which can be empty. A **marker** is a name for a frame that scripts hear about. A **cue** plays a sound of `play.audio`.
+`.actor` moves a thing of the scene by its id. The thing needs `with: [driver()]`, or a script of its own. A **marker** is a name for a frame that scripts hear about. `heard` plays a `cue` of the game at a frame, and `fires` one of its triggers.
 
 ### What starts it, and what comes after
 
-A behavior or the world script starts the sequence. If you haven't written one yet, read [sdk.md](sdk.md) first. In the example it sits on an invisible box in front of the gate, whose `Body` has `sensor: true`, so it feels the player come in:
+A behavior or the world script starts the sequence. If you haven't written one yet, read [sdk.md](sdk.md) first. In the example it sits on an invisible box in front of the gate, which feels the player come in:
+
+```venom
+module("director", hooks: ["onTrigger", "onSequence"], state: record([yes_no("seen", false), words("last", "")]))
+place("threshold", solid(box([0.9, 2.0, 2.0])).with("{\"sensor\":true}"), [1.5, 0.0, 0.0], with: [runs("director")])
+```
+
+The script `director` starts the cutscene once:
 
 ```venom
 @derive(std.Json)
@@ -76,8 +76,8 @@ pub fn on_sequence(mut me: pe.Own<State, Params>, mut f: pe.Frame, move note: pe
 
 `f.sequence` is there so that a cutscene that plays isn't started again. The picture takes 20 ticks to go from the game's camera to the first shot, a third of a second, as the world always has 60 ticks a second. `blendOut` would do the same on the way back. The camera goes in a straight line, and here a pillar of the gate is in between, so the example cuts back instead. `holdInput` keeps the player from walking on unseen. `skip: "skip"` lets the control with the id `skip` end it:
 
-```json
-{"controls": {"move": true, "actions": [{"id": "skip", "label": "Skip", "key": "Space"}]}}
+```venom
+controls([action("skip", "Skip", "Space")], walk: true)
 ```
 
 `on_sequence` hears `end` after watching and after a skip. Put what the story needs there, such as an open door or the next task. In the example the world script has the hook too, and leaves the gate open.
@@ -100,10 +100,10 @@ pe --session "$SID" render.sweep --resolution '[640,360]' --columns 2 --key look
 
 | What you see | Why |
 | --- | --- |
-| Nothing happens | The actor's `Driver` doesn't name the behavior in `bindings`, or the behavior has a list of `hooks` without the one that starts it. If `run.events` has a `sequence.start`, it did play. |
-| `end` is never heard | The behavior has a list of `hooks` without `onSequence`, or the sequence was stopped, which gives `stop`. |
+| Nothing happens | The actor has no `runs(…)` for the behavior, or its `module` has a list of `hooks` without the one that starts it. If `run.events` has a `sequence.start`, it did play. |
+| `end` is never heard | The `module` has a list of `hooks` without `onSequence`, or the sequence was stopped, which gives `stop`. |
 | It starts over and over | The command is given in every tick, for example in `step`. Ask `f.sequence` or keep a note in `me.state`. |
-| An actor doesn't move | The shot on screen has no track for it. Each shot has its own `actors`. |
+| An actor doesn't move | The shot on screen has no track for it. Each shot needs an `.actor` of its own. |
 | The picture jumps from the game to the cutscene | `blendIn` is 0, which is a cut. |
 | The camera flies through a wall | It goes in a straight line for `blendIn` and `blendOut`. Leave the option out for a cut. |
 | The key doesn't skip | `skip` is `true`, which allows only the command. Give the control's id. |
@@ -112,79 +112,74 @@ pe --session "$SID" render.sweep --resolution '[640,360]' --columns 2 --key look
 
 A camera can go along with an actor instead of along a path of its own. This shot walks beside the hero, looks at their face and keeps it sharp:
 
-```json
-{
-  "bindings": {"face": {"entity": "hero", "rig": {"node": "head"}, "offset": [0, 0.05, 0.1]}},
-  "shots": [{
-    "id": "beside", "range": [0, 96],
-    "follow": "hero", "lookAt": "face", "focusOn": "face", "dampingFrames": 6,
-    "tracks": {"eye": [1.8, 1.5, 0.6], "fov": 35, "aperture": 2}
-  }]
-}
+```venom
+cutscene("walk", [
+    shot("beside", 0.0, 96.0, [holds("eye", [1.8, 1.5, 0.6]), holds("fov", [35.0]), holds("aperture", [2.0])],
+        follow: "hero", look_at: "face", focus_on: "face", smooth: 6.0)
+], bindings: [binding("face", "hero", bone: "head", offset: [0.0, 0.05, 0.1])])
 ```
 
-| Field of a shot | Meaning |
+| Option of `shot` | Meaning |
 | --- | --- |
 | `follow` | `eye` counts from this thing instead of from the world. |
-| `lookAt` | The camera looks at this thing. With a track for `target`, at a place that far from it. |
-| `local` | If `true`, both offsets turn with the thing. A chase from behind needs it. If you leave it out, they stay along the axes of the world. |
-| `focusOn` | The focus stays on this thing. It takes the place of `focusMeters` and needs an `aperture` as well. The track `focusOffset` moves the point by metres along the axes of the world. |
-| `focusFrom` | Where a change of focus starts. The track `focusMix` goes from 0, which is there, to 1, which is `focusOn`. |
-| `dampingFrames` | 0 to 24. Smooths the way of a camera that follows, for example over the up and down of steps. |
+| `look_at` | The camera looks at this thing. With a track for `target`, at a place that far from it. |
+| `turns_along` | If `true`, both offsets turn with the thing. A chase from behind needs it. If you leave it out, they stay along the axes of the world. |
+| `focus_on` | The focus stays on this thing. It takes the place of `focusMeters` and needs an `aperture` as well. The track `focusOffset` moves the point by metres along the axes of the world. |
+| `focus_from` | Where a change of focus starts. The track `focusMix` goes from 0, which is there, to 1, which is `focus_on`. |
+| `smooth` | 0 to 24 frames. Smooths the way of a camera that follows, for example over the up and down of steps. |
 
-Each takes the id of an entity or a name from `bindings`. A **binding** is a point on an entity, and `offset` goes on from there in metres along its own axes:
+Each takes the id of a thing or the name of a `binding`. A **binding** is a point on a thing, and `offset` goes on from there in metres along its own axes:
 
-| Field of a binding | Where the point is |
+| Option of `binding` | Where the point is |
 | --- | --- |
-| only `entity` | At the origin of the entity, for most actors between their feet. |
-| `socket` | `"center"` or `"top"` of the box around what the entity shows, `"root"` for the origin. The box is that of the model at rest, so a character who ducks doesn't lower it. |
-| `size`, `center` | The box in metres, if it should be another one. An entity that shows nothing has none of its own. |
-| `rig: {node: "head"}` | At a bone of its model, by the name that the [`bone` query](hit-regions.md) takes. |
-| `rig: {role: "hand.L"}` | At the bone that has this role in a [prepared character](characters.md), whatever its name is. |
-| `rig: {socket: "grip"}` | At a socket that `models.assemble` made. |
+| none | At the origin of the thing, for most actors between their feet. |
+| `socket` | `"center"` or `"top"` of the box around what the thing shows, `"root"` for the origin. The box is that of the model at rest, so a character who ducks doesn't lower it. |
+| `size`, `center` | The box in metres, if it should be another one. A thing that shows nothing has none of its own. |
+| `bone: "head"` | At a bone of its model, by the name that the [`bone` query](hit-regions.md) takes. |
+| `role: "hand.L"` | At the bone that has this role in a [prepared character](characters.md), whatever its name is. |
+| `joint: "grip"` | At a socket that `models.assemble` made. |
 
-For all three kinds of `rig` the model needs a pose binding, and `project.validate` says so if it has none or doesn't know the bone. An entity can be an actor, something that rides on one, or a thing that never moves. An actor that isn't drawn works too, so an empty one with a script can carry the camera.
+For the last three the model needs a pose binding, and `scene.build` refuses a bone that it doesn't have. The thing can be an actor, something that rides on one, or one that never moves. An actor that isn't drawn works too, so an empty one with a script can carry the camera.
 
-The camera stands where its things are in the same tick, so a followed actor keeps its place in the picture. With `dampingFrames` the camera falls behind by 0.4 × (`dampingFrames` + 1) frames. At 24 frames a second and 6, that is 0.12 s, or 16 cm behind somebody who walks. A film smooths over the frames before and after instead and doesn't fall behind, but a game can't know what comes next. When the thing jumps more than 8 m in a tick, the camera jumps along and the picture has a cut there.
+The camera stands where its things are in the same tick, so a followed actor keeps its place in the picture. With `smooth` the camera falls behind by 0.4 × (`smooth` + 1) frames. At 24 frames a second and 6, that is 0.12 s, or 16 cm behind somebody who walks. A film smooths over the frames before and after instead and doesn't fall behind, but a game can't know what comes next. When the thing jumps more than 8 m in a tick, the camera jumps along and the picture has a cut there.
 
-If the thing isn't there, because the level doesn't have it, its cell isn't loaded or its slot of a pool is free, the game's own camera shows. Without the thing in `focusOn` the focus is at `target`. What is in focus never counts as nearer than the lens can show, also behind the camera.
+If the thing isn't there, because the level doesn't have it, its cell isn't loaded or its slot of a pool is free, the game's own camera shows. Without the thing in `focus_on` the focus is at `target`. What is in focus never counts as nearer than the lens can show, also behind the camera.
 
 `clearance` is a track in metres that keeps the camera at least so far above the ground of a [terrain](terrain.md). It doesn't see walls or mesh terrain.
 
 ## Keep two things in the picture
 
-Two actors who move seldom stay in a picture that was set up once. `framing` moves the camera of a shot just far enough that both do:
+Two actors who move seldom stay in a picture that was set up once. `.framed` moves the camera of a shot just far enough that both do:
 
-```json
-{
-  "id": "talk", "range": [0, 96],
-  "tracks": {"eye": [2, 1.6, 5], "target": [0, 1.2, 0], "focalMm": 50},
-  "framing": {"subjects": ["hero", "guard"], "safe": [0.1, 0.1, 0.9, 0.85], "dampingFrames": 8}
-}
+```venom
+shot("talk", 0.0, 96.0, [holds("eye", [2.0, 1.6, 5.0]), holds("target", [0.0, 1.2, 0.0]), holds("focalMm", [50.0])])
+    .framed("hero", "guard", safe: [0.1, 0.1, 0.9, 0.85], smooth: 8.0)
 ```
 
-| Field of `framing` | Default | Meaning |
+The two are things by their id or names of bindings. The boxes around them are what stays in the picture.
+
+| Option of `.framed` | Default | Meaning |
 | --- | --- | --- |
-| `subjects` | | Two things, by id or by a name from `bindings`. The boxes around them are what stays in the picture. |
 | `safe` | `[0.05, 0.05, 0.95, 0.95]` | The part of the picture for them: left, top, right and bottom from 0 to 1. |
-| `offsets` | `[4, 3, 12]` | How many metres the camera may go to the side, up or down, and back. |
-| `lensMm` | | The shortest and the longest focal length it may take, as in `[24, 50]`. Without it the lens stays. |
+| `offsets` | `[4.0, 3.0, 12.0]` | How many metres the camera may go to the side, up or down, and back. |
+| `lens` | | The shortest and the longest focal length it may take in millimetres, as in `[24.0, 50.0]`. Without it the lens stays. |
 | `locks` | `[]` | What stays as written: `lens`, `eye` for the whole place, or `truck` (side), `pedestal` (up and down) and `dolly` (back) one by one. |
-| `dampingFrames` | 0 | 0 to 24. The camera comes back more slowly when it has room again. It never lets anything leave the picture for that. |
+| `smooth` | 0 | 0 to 24 frames. The camera comes back more slowly when it has room again. It never lets anything leave the picture for that. |
 
 The camera never turns for this, so the shot keeps its angle. If both can't fit within these limits, it goes as far as the shot lets it. If one of the two isn't there or is hidden by its level, the shot shows as it was written. Lights, focus and sound go by the place where the camera ends up.
 
-The world doesn't know the shape of a player's screen. It reckons with 16:9, or with the `aspect` of the sequence. On a wider screen there is more room at the sides, and on a narrower one the sides are cut off. For a game that people play upright on a phone, set `aspect` to what they see.
+The world doesn't know the shape of a player's screen. It reckons with 16:9, or with the `aspect` of the cutscene. On a wider screen there is more room at the sides, and on a narrower one the sides are cut off. For a game that people play upright on a phone, set `aspect` to what they see, such as `aspect: [9.0, 16.0]`.
 
 ## Look straight down
 
-A camera that flies over something and looks at it all the while turns the picture over in the moment in which it looks straight down, because up in the picture is up in the world. `stabilization` says what is up instead:
+A camera that flies over something and looks at it all the while turns the picture over in the moment in which it looks straight down, because up in the picture is up in the world. `.upright` says what is up instead:
 
-```json
-"stabilization": {"version": 1, "mode": "transport"}
+```venom
+shot("above", 0.0, 96.0, [moves("eye", [key(0.0, [0.0, 30.0, 12.0]), key(96.0, [0.0, 30.0, -12.0])]), holds("target", [0.0, 0.0, 0.0])])
+    .upright("transport")
 ```
 
-With `transport` the horizon goes along with the view, so the picture stays calm on any path. With `worldUp` one axis of the world is up all the time, which suits a map: `{"version": 1, "mode": "worldUp", "up": [0, 0, -1]}` has north at the top. `up` is optional. For `worldUp` it is `[0, 1, 0]` if you leave it out, and for `transport` it says how the shot starts. The camera must not look along the axis of `worldUp`. Where the check can see that it does, it says so, and if it happens in play, the picture takes the usual up for as long. `roll` tilts the picture on top of that. A shot with a track for `rotation` says itself what is up and takes no `stabilization`.
+With `transport` the horizon goes along with the view, so the picture stays calm on any path. With `worldUp` one axis of the world is up all the time, which suits a map: `.upright("worldUp", up: [0.0, 0.0, -1.0])` has north at the top. `up` is optional. For `worldUp` it is `[0.0, 1.0, 0.0]` if you leave it out, and for `transport` it says how the shot starts. The camera must not look along the axis of `worldUp`. Where the check can see that it does, it says so, and if it happens in play, the picture takes the usual up for as long. `roll` tilts the picture on top of that. A shot with a track for `rotation` says itself what is up and takes no `.upright`.
 
 With `transport` the horizon depends on the way so far. It is part of the state, so a saved game goes on with the same picture. A new shot starts with a horizon of its own.
 
@@ -192,13 +187,11 @@ With `transport` the horizon depends on the way so far. It is part of the state,
 
 The tracks `gain.master`, `gain.music`, `gain.ambient`, `gain.effects`, `gain.dialogue` and `gain.ui` say how loud each part of the sound is while a shot is on screen. This one takes the music down for a line and lets it come back:
 
-```json
-"tracks": {"gain.music": {"keys": [
-  {"frame": 0, "value": 1}, {"frame": 12, "value": 0.25},
-  {"frame": 84, "value": 0.25}, {"frame": 96, "value": 1}]}}
+```venom
+moves("gain.music", [key(0.0, [1.0]), key(12.0, [0.25]), key(84.0, [0.25]), key(96.0, [1.0])])
 ```
 
-1 is as loud as the game has it, 0 is silent and 3 is the most. `master` is for everything at once. The value multiplies what is there: `graphMix.gains` of the game, the volumes that players chose in the settings, and the `gain` of each sound. So nobody hears music that they have turned off, and a script that plays a quieter sound still does.
+1 is as loud as the game has it, 0 is silent and 3 is the most. `master` is for everything at once. The value multiplies what is there: the `mixer` of the game, the volumes that players chose in the settings, and the `gain` of each sound. So nobody hears music that they have turned off, and a script that plays a quieter sound still does.
 
 - **A shot without such a track** has the sound of the game. If the music should stay down over a cut, the next shot needs the track too.
 - **A blend** takes the sound along: `blendIn` brings the values in, and `blendOut` leads back to the game.
@@ -209,18 +202,16 @@ The tracks `gain.master`, `gain.music`, `gain.ambient`, `gain.effects`, `gain.di
 
 A clip rarely fits a scene to the last finger. With `pose` a shot turns a head, bends an arm or moves a face on top of the clip that the actor plays. Here the guard looks over to the door, lifts the left arm within half a second and smiles:
 
-```json
-{
-  "id": "greet", "range": [0, 96],
-  "tracks": {"eye": [1.2, 1.6, 2.4], "target": [0, 1.5, 0]},
-  "actors": {"guard": {"clip": "idle", "pose": {
-    "look": [{"node": "role:head", "target": [2, 1.7, 1], "limit": 1.2,
-      "weight": {"interpolation": "cubic", "keys": [{"frame": 0, "value": 0}, {"frame": 12, "value": 1}, {"frame": 84, "value": 1}, {"frame": 96, "value": 0}]}}],
-    "joints": [{"node": "LeftArm", "rotation": [0, 0, 0.383, 0.924],
-      "weight": {"keys": [{"frame": 0, "value": 0}, {"frame": 12, "value": 1}]}}],
-    "morphs": [{"node": "Face", "target": "smile", "weight": 0.7}]
-  }}}
-}
+```venom
+let glance = fields().text("node", "role:head").numbers("target", [2.0, 1.7, 1.0]).number("limit", 1.2)
+    .track(moves("weight", [key(0.0, [0.0]), key(12.0, [1.0]), key(84.0, [1.0]), key(96.0, [0.0])], way: "cubic"))
+let arm = fields().text("node", "LeftArm").numbers("rotation", [0.0, 0.0, 0.383, 0.924])
+    .track(moves("weight", [key(0.0, [0.0]), key(12.0, [1.0])]))
+let smile = fields().text("node", "Face").text("target", "smile").number("weight", 0.7)
+cutscene("hello", [
+    shot("greet", 0.0, 96.0, [holds("eye", [1.2, 1.6, 2.4]), holds("target", [0.0, 1.5, 0.0])])
+        .actor("guard", [], clip: "idle", pose: fields().parts("look", [glance]).parts("joints", [arm]).parts("morphs", [smile]))
+])
 ```
 
 | Part of a pose | What it does |
@@ -236,58 +227,52 @@ Every number, place and rotation can have keys. Each part but the morphs has a `
 
 The pose belongs to the shot. It lies over the `animation` that the script gave the actor, and the script neither sees nor changes it. When the shot ends, also by a skip, it is gone at once, so let `weight` go to 0 for a soft end. While it lasts it counts everywhere: `bone` queries, hit regions, ragdolls, and cameras and lights that are bound to a bone all find the actor as it is seen.
 
-The model needs a pose binding, as for a `rig`. `project.validate` looks every bone, clip and shape up in it.
+The model needs a pose binding, as for a binding to a bone. `scene.build` refuses clips, bones and shapes that it doesn't have. Whether the pose looks right only a picture of the shot says.
 
 ## Light a shot
 
-`lights` belong to one shot. They come and go with its picture, so nothing has to stand in the scene for them. This shot lights a face from the side, adds some blue from the camera and turns a lamp of the scene down:
+`.light` belongs to one shot. Such lights come and go with its picture, so nothing has to stand in the scene for them. This shot lights a face from the side, adds some blue from the camera and turns a lamp of the scene down:
 
-```json
-{
-  "id": "reveal", "range": [0, 96], "lookAt": "face",
-  "tracks": {"eye": [2, 1.6, 3], "fov": 35},
-  "lights": {
-    "key": {"follow": "face", "lookAt": "face", "color": "#ffe3cc", "tracks": {
-      "position": [1.2, 0.6, 1.5], "radius": 4, "inner": 17, "outer": 32,
-      "lumens": {"keys": [{"frame": 0, "value": 30}, {"frame": 96, "value": 90}]}}},
-    "fill": {"cameraRelative": true, "color": "#93baff",
-      "tracks": {"position": [-1.4, 1, 1.8], "lumens": 40, "radius": 4}},
-    "dusk": {"source": "lantern",
-      "tracks": {"dimmer": {"keys": [{"frame": 0, "value": 1}, {"frame": 96, "value": 0.25}]}}}
-  }
-}
+```venom
+shot("reveal", 0.0, 96.0, [holds("eye", [2.0, 1.6, 3.0]), holds("fov", [35.0])], look_at: "face")
+    .light("key", [
+        holds("position", [1.2, 0.6, 1.5]), holds("radius", [4.0]), holds("inner", [17.0]), holds("outer", [32.0])
+        moves("lumens", [key(0.0, [30.0]), key(96.0, [90.0])])
+    ], follow: "face", look_at: "face", color: "#ffe3cc")
+    .light("fill", [holds("position", [-1.4, 1.0, 1.8]), holds("lumens", [40.0]), holds("radius", [4.0])], from_camera: true, color: "#93baff")
+    .light("dusk", [moves("dimmer", [key(0.0, [1.0]), key(96.0, [0.25])])], lamp: "lantern")
 ```
 
-| Field of a light | Meaning |
+| Option of `.light` | Meaning |
 | --- | --- |
-| `follow` | `position` counts from this thing instead of from the world. With `local: true` the offset turns with it. |
-| `cameraRelative` | `position` counts from the camera: metres to the right, up and forward. |
-| `lookAt` | Makes it a spot that points at this thing, or as far from it as the track `target` says. A track for `target` alone makes a spot that points at a place. |
+| `follow` | `position` counts from this thing instead of from the world. With `turns_along: true` the offset turns with it. |
+| `from_camera` | `position` counts from the camera: metres to the right, up and forward. |
+| `look_at` | Makes it a spot that points at this thing, or as far from it as the track `target` says. A track for `target` alone makes a spot that points at a place. |
 | `color` | `#rrggbb`. White if you leave it out. |
-| `source` | Turns a lamp of the scene down instead: the id of an entity with a `Light`. The only track is `dimmer`, from 0 to 1 times what the lamp gives. |
+| `lamp` | Turns a lamp of the scene down instead: the id of a thing with a `light`. The only track is `dimmer`, from 0 to 1 times what the lamp gives. |
 
 The tracks are `position`, `target`, `lumens`, `radius` (8 m), `scattering` (0), `linearRgb` in place of `color`, and `inner` and `outer` for a spot, the angles in degrees between its middle and where it gets weaker and ends (15 and 30). Only `lumens` is needed, and `position` unless the light follows something.
 
-A blend in or out takes the lights along: they come up and go down with it. Between two shots they change with the cut. They cast the same shadows as a `Light` without `shadow: "map"`, so for a sharp shadow dim or move a lamp of the scene. The game itself doesn't notice them. Characters see no better in their light, and scripts don't find them. If what a light follows or looks at isn't there, neither is the light.
+A blend in or out takes the lights along: they come up and go down with it. Between two shots they change with the cut. They cast the same shadows as a `light` without `shadow: true`, so for a sharp shadow dim or move a lamp of the scene. The game itself doesn't notice them. Characters see no better in their light, and scripts don't find them. If what a light follows or looks at isn't there, neither is the light.
 
 ## Subtitles
 
-`subtitles` are lines with the frames that show them. `range` has the first frame with the line and the first without it.
+`subtitles` are lines with the first frame that shows them and the first without them.
 
-```json
-"subtitles": [
-  {"range": [12, 60], "text": "Who's there?"},
-  {"range": [66, 96], "text": {"en": "Only me.", "de": "Nur ich.", "pt-BR": "Sou eu."}}
+```venom
+subtitles: [
+    subtitle(12.0, 60.0, "Who's there?")
+    subtitle(66.0, 96.0, "Only me.", others: fields().text("de", "Nur ich.").text("pt-BR", "Sou eu."))
 ]
 ```
 
-`text` is one text for everybody, or one for each language. The player shows the one for the [`locale` of the interface](portable-ui.md#captions), such as `de-AT`. If there is none, it takes the one without the region (`de`), then `en`, then any other.
+The text is for everybody, or the English one if there are `others` for more languages. The player shows the one for the [`locale` of the interface](portable-ui.md#captions), such as `de-AT`. If there is none, it takes the one without the region (`de`), then `en`, then any other.
 
 A line needs no sound, and it follows the sequence: it waits during a pause, comes back with a saved game and is gone after a skip. Lines are in order and one shows at a time, so put two speakers into one text. A text has up to 640 bytes.
 
 The interface gets the line as [`ui.game.caption`](portable-ui.md#captions) and decides how it looks. The display of a browser game without an interface of its own shows it in the language of the browser, unless captions are off in its settings.
 
-For a voice of a few lines you can also give its cue a [`caption`](presentation.md#sound) in `play.audio`. That one shows for `captionMs`, also outside of sequences. While a subtitle shows, it stays hidden.
+For a voice of a few lines you can also give its `cue` a [`caption`](presentation.md#sound). That one shows for `captionMs`, also outside of sequences. While a subtitle shows, it stays hidden.
 
 ## Commands
 
@@ -303,7 +288,7 @@ For a voice of a few lines you can also give its cue a [`caption`](presentation.
 | `speed` | 1 | 0.05 to 8. Sounds play faster or slower only by their own `pitch`. |
 | `blendIn`, `blendOut` | 0 | Ticks, up to 600, in which the picture goes from the game's camera to the sequence and back. 0 is a cut. |
 | `holdInput` | false | Scripts and plugins see no controls of any player. Interface events still arrive. A key still held at the end counts as pressed only when it is pressed again. So does the control that skips: its press is for the cutscene alone, and the player who skips with the jump button doesn't jump. |
-| `skip` | false | `true` allows the command. The name of a control allows the command and lets that control skip, also while the input is held. It is a control like any other in `play.controls`, so its key, controller button and touch button all work. |
+| `skip` | false | `true` allows the command. The name of a control allows the command and lets that control skip, also while the input is held. It is an `action` like any other in `controls`, so its key, controller button and touch button all work. |
 | `skipBy` | `"one"` | How many players must press the control named in `skip`: `"one"`, `"majority"` for more than half, or `"all"`. See [skipping by vote](#skipping-by-vote). |
 | `prepare` | 0 | Starts so many ticks later, up to 600. Until then the player sees and plays the game as before, with its own camera and input, while a [streamed world](streaming.md) loads around the first shot. To cover the wait, fade out in the interface. `stop_sequence` calls it off. |
 
@@ -313,7 +298,7 @@ The world script has the same calls on its `f`. In `step` it can also read the e
 
 ## Events
 
-`on_sequence` hears of everything the sequence does, also in ticks in which the behavior would rest. If the behavior lists its `hooks`, add `onSequence` there. The world script can have the hook as well. `f.data<T>(note.data)` turns the event into a type of your script.
+`on_sequence` hears of everything the sequence does, also in ticks in which the behavior would rest. If its `module` lists `hooks`, add `onSequence` there. The world script can have the hook as well. `f.data<T>(note.data)` turns the event into a type of your script.
 
 | `type` | When |
 | --- | --- |
@@ -402,25 +387,35 @@ fn show_votes(mut f: pe.Frame) {
 
 ## What a sequence can hold
 
-The format is version 1 of the [film sequences](cinema.md#time-and-tracks), without what needs a recorded take or an offline renderer.
+It takes the same words as a [film](cinema.md#time-and-tracks), without what needs a recorded take or an offline renderer.
 
-| Part | Fields |
+| Part | What it takes |
 | --- | --- |
-| Shot | `id`, `range`, `camera` (a scene camera or `"game"`), `follow`, `lookAt`, `local`, `dampingFrames`, `focusOn`, `focusFrom`, `framing`, `stabilization`, `grade`, `dissolve`, `tracks`, `actors`, `params`, `lights` |
-| Binding | `entity`, `offset`, `socket`, `center`, `size`, `rig` with one of `node`, `role` and `socket` |
+| `shot` | `camera` (a scene camera or `"game"`), `follow`, `look_at`, `turns_along`, `smooth`, `focus_on`, `focus_from`, `dissolve`, and then `.framed`, `.upright`, `.graded`, `.actor`, `.params` and `.light` |
+| `binding` | `offset`, `socket`, `center`, `size`, and one of `bone`, `role` and `joint` |
 | Camera tracks | `eye`, `target`, `rotation`, `focalMm`, `fov`, `roll`, `aperture` (f-number), `focusMeters`, `focusMix`, `focusOffset`, `shutter` (degrees), `nearMeters`, `farMeters`, `clearance` |
 | Colour tracks | `grade.stops`, `grade.whiteBalance`, `grade.contrast`, `grade.saturation`, `grade.lift`, `grade.gain`, `grade.gamma`, `grade.vignette`, `grade.bloom`, `grade.bloomThreshold`, `grade.sharpen`, `grade.grain` |
 | Sound tracks | `gain.master`, `gain.music`, `gain.ambient`, `gain.effects`, `gain.dialogue`, `gain.ui` |
 | Weather tracks | `sun`, `strength`, `fog`, `rain`, `wind`, `exposure` |
-| Light | `follow`, `lookAt`, `local`, `cameraRelative`, `color`, `source` and the tracks `position`, `target`, `lumens`, `radius`, `scattering`, `linearRgb`, `inner`, `outer`, `dimmer`. Up to 16 in a shot. |
-| Actor | `clip`, `pose` and the tracks `translation`, `rotation`, `scale`, `seconds`, `tint`, `emission`, `opacity`. The entity needs a `Driver`, which can be empty. |
-| Cue | `frame`, `cue`, `gain`, `pitch`, `bus`, `at` |
-| Subtitle | `range`, `text` |
+| `.light` | `follow`, `look_at`, `turns_along`, `from_camera`, `color`, `lamp` and the tracks `position`, `target`, `lumens`, `radius`, `scattering`, `linearRgb`, `inner`, `outer`, `dimmer`. Up to 16 in a shot. |
+| `.actor` | `clip`, `pose` and the tracks `translation`, `rotation`, `scale`, `seconds`, `tint`, `emission`, `opacity`. The thing needs a `driver()` or a script. |
+| `heard` | the frame, the cue, and `gain`, `pitch`, `bus`, `at` |
+| `subtitle` | the frames, the text and `others` |
 
-`sensorMm`, `crop` and `aspect` only turn `focalMm` into an angle, so they add no black bars. `aspect` is also the picture that `framing` reckons with. With `aperture` the picture has depth of field. The focus is at `target` unless `focusMeters` or `focusOn` says otherwise. `grade` holds the [colours](grading.md) of the shot. The tracks change single values of it, or of the game's own if the shot has none. A blend in or out takes the colours along. `shutter` adds motion blur. Both show on the quality levels that have them. A `dissolve` becomes a cut at its middle, because a live game draws one view. Per project there are up to 64 sequences. Each has up to 256 shots, 32 triggers, 64 markers and 1,024 cues with 8 on a frame, 1,024 subtitles, and lasts up to an hour.
+`sensorMm`, `crop` (both in `more`) and `aspect` only turn `focalMm` into an angle, so they add no black bars. `aspect` is also the picture that `.framed` reckons with. With `aperture` the picture has depth of field. The focus is at `target` unless `focusMeters` or `focus_on` says otherwise. `.graded` holds the [colours](grading.md) of the shot. The tracks change single values of it, or of the game's own if the shot has none. A blend in or out takes the colours along. `shutter` adds motion blur. Both show on the quality levels that have them. A `dissolve` becomes a cut at its middle, because a live game draws one view. Per project there are up to 64 sequences. Each has up to 256 shots, 32 triggers, 64 markers and 1,024 cues with 8 on a frame, 1,024 subtitles, and lasts up to an hour.
 
-`project.validate` refuses anything else and gives the reason, for example `intro: shot "wide": startTick is for a recorded take`. One thing of a film is among them: `rig.part` finds bones, and `pose.part` bends them, only in the entity's own model. If the model is a part of a bigger visual, make it an entity of its own. `qa.check` also reports cues and clips that the project doesn't have. An export takes the sequences along. `play.inspect` shows what plays as `sequence`, with the `subtitle` of the tick.
+`scene.build` refuses a sequence with a mistake and names the line, the shot and the frame: fields that it doesn't know, wrong frames and values, and things, cameras, bones and triggers that the game doesn't have. A cue that the game doesn't have is silent, and `qa.check` reports it. In a [streamed world](streaming.md) the thing may be in a cell that isn't loaded, so there a wrong name passes and the shot goes on without it. Bones are found and bent only in the thing's own model. If the model is a part of a bigger visual, make it a thing of its own. An export takes the sequences along. `play.inspect` shows what plays as `sequence`, with the `subtitle` of the tick.
 
 ## Cost
 
-A sequence that doesn't play costs nothing in a tick. Measured with 200 actors on Windows, on December 24, 2026, one tick of the world took 426 µs without sequences, 420 µs with some that wait and 441 µs with one that plays and moves ten actors and the camera. The differences between the first two are noise. On an M2 Max, a camera that follows one actor and looks at and focuses on another, with `dampingFrames`, added about 12 µs to that. `framing`, `stabilization` and a `gain` track together added about 3 µs more, comparing the fastest ticks on a busy machine.
+A sequence that doesn't play costs nothing in a tick and takes no memory. The tracks are read once, when the game starts. Measured in a release build on an M3 Max, on January 1, 2027, in a game of 200 actors whose script does nothing:
+
+| What the game does | One tick of the world |
+| --- | --- |
+| has no sequences | 20.9 µs |
+| has four that wait | 20.9 µs |
+| plays one that moves ten actors and the camera | 28.3 µs |
+| the same, and the camera follows one actor, looks at and focuses on another, with `smooth` | 30.8 µs |
+| the same with `.framed`, `.upright` and a `gain` track | 32.6 µs |
+
+`venom test packages/world -k "what a sequence costs" --release` measures it again.

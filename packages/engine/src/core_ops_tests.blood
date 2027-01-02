@@ -74,7 +74,7 @@ priv fn co_before_ops(name: str) -> Vec<str> {
 }
 
 /// Port of `origin/main:crates/engine/src/ops.rs::every_operation_is_described_and_its_example_runs`
-/// plus full 194-command core catalog registration & handler coverage audit.
+/// plus every core command: registered once, described, and with a handler.
 test "every_operation_is_described_and_its_example_runs" {
     provide { std.sys.SystemFs } {
         let (svc, sid, head) = co_open_blank()
@@ -82,7 +82,12 @@ test "every_operation_is_described_and_its_example_runs" {
         // 1. Verify every scene.patch operation is described with fields + example, and every example runs cleanly in scene.plan
         let desc_str = co_call_ok(mut svc, "describe", "{\"name\":\"scene.patch\"}")
         let .Ok(desc) = parse_json_obj(desc_str) else { assert false; return }
-        let .Some(.List { items: rows }) = desc.get_view("operations") else { assert false; return }
+        let .Some(.List { items: told }) = desc.get_view("operations") else { assert false; return }
+        assert told.len() >= 8u64
+        // What only the hand in Studio does is not told, and has an example all the same
+        for i in 0u64..told.len() { assert j_opt_str(told[i], "op") != .Some("create") && j_opt_str(told[i], "op") != .Some("prefab.define") }
+        let whole = object_value("{\"operations\":${format_patch_ops(builtin_patch_ops())}}")
+        let .Some(.List { items: rows }) = whole.get_view("operations") else { assert false; return }
         assert rows.len() >= 34u64
 
         let failed = Vec.new<str>()
@@ -128,10 +133,10 @@ test "every_operation_is_described_and_its_example_runs" {
         let fail_summary = std.text.join(failed, " | ")
         std.test.assert_eq("failed_patch_examples: ${fail_summary}", fail_summary, "")
 
-        // 2. Verify all 194 core commands (191 origin/main + 3 Venom branch ops) are uniquely registered,
+        // 2. Verify that all core commands are uniquely registered,
         //    every one is described with inputSchema & matching schemaDigest, and none lacks a handler.
         let cmds = all_core_commands()
-        assert cmds.len() == 194u64
+        assert cmds.len() == 177u64
         let digest = core_schema_digest()
         let seen = std.Set.new<str>()
         for ci in 0u64..cmds.len() {
@@ -184,7 +189,7 @@ test "every_command_a_guide_names_exists" {
             let _ = known.insert(cmds[i].name.clone())
             if split_once_byte(cmds[i].name, 46u8) is .Some((dom, _)) { let _ = domains.insert(dom) }
         }
-        let pops = builtin_patch_ops()
+        let pops = told_patch_ops()
         for i in 0u64..pops.len() {
             let _ = known.insert(pops[i].name.clone())
             if split_once_byte(pops[i].name, 46u8) is .Some((dom, _)) { let _ = domains.insert(dom) }
@@ -233,7 +238,8 @@ test "every_command_a_guide_names_exists" {
                     continue
                 }
                 if !domains.contains(dom) { continue }
-                if !known.contains(word) && published_command(word) is .None {
+                // What only people in Studio may do is no help to an agent
+                if writes_settings(word) || (!known.contains(word) && published_command(word) is .None) {
                     wrong.push("${topic}: ${word}")
                 }
             }
@@ -497,11 +503,9 @@ test "reference_e2e_protocol_contract" {
         let run_spec = value_below(rdv, ["run"])
         assert j_opt_str(run_spec, "operation") == .Some("script.run")
         let run_args = value_below(run_spec, ["arguments"])
-        set_member(mut run_args, "session", text_value(sid))
-        let ran = co_call_ok(mut svc, "script.run", std.json.encode<std.json.Value>(run_args))
-        assert ran.contains("\"callsExecuted\":1")
-        assert co_call_ok(mut svc, "scene.query", "{\"session\":\"${sid}\",\"id\":\"threshold\"}").contains("\"id\":\"threshold\"")
-        assert co_call_ok(mut svc, "scene.query", "{\"session\":\"${sid}\",\"id\":\"door\"}").contains("\"id\":\"door\"")
+        // `scene.build` comes from a plugin. tests/e2e/reference.py runs the program.
+        let program = j_opt_str(run_args, "source") ?? ""
+        assert program.contains("\"op\": \"scene.build\"") && program.contains("place(\"threshold\"") && program.contains("place(\"door\"")
 
         // 3. Search by kind works across all reference kinds
         for k in ["component", "hook", "gameplay", "operation", "rule", "error"] {
@@ -554,9 +558,7 @@ test "reference_e2e_protocol_contract" {
 test "scene_query_decorates_prefab_instances_from_scene_bindings" {
     provide { std.sys.SystemFs } {
         let (svc, sid, head0) = co_open_playable()
-        let _ = co_call_ok(mut svc, "prefab.define", "{\"session\":\"${sid}\",\"base\":\"${head0}\",\"prefab\":\"pine\",\"components\":{\"Visual\":{\"kind\":\"box\",\"color\":\"#2f6f3e\"}},\"requestKey\":\"pf_def\"}")
-        let head1 = head_of(svc)
-        let _ = co_call_ok(mut svc, "prefab.instantiate", "{\"session\":\"${sid}\",\"base\":\"${head1}\",\"prefab\":\"pine\",\"id\":\"pine_a\",\"at\":[2,0,3],\"requestKey\":\"pf_inst\"}")
+        let _ = co_call_ok(mut svc, "scene.patch", "{\"session\":\"${sid}\",\"base\":\"${head0}\",\"ops\":[{\"op\":\"prefab.define\",\"prefab\":\"pine\",\"components\":{\"Visual\":{\"kind\":\"box\",\"color\":\"#2f6f3e\"}}},{\"op\":\"prefab.instantiate\",\"prefab\":\"pine\",\"id\":\"pine_a\",\"at\":[2,0,3]}],\"requestKey\":\"pf\"}")
         let q_inst = co_call_ok(mut svc, "scene.query", "{\"session\":\"${sid}\",\"id\":\"pine_a\"}")
         assert q_inst.contains("\"id\":\"pine_a\"") && q_inst.contains("\"prefab\":\"pine\"")
         let q_plain = co_call_ok(mut svc, "scene.query", "{\"session\":\"${sid}\",\"id\":\"crate\"}")

@@ -27,7 +27,7 @@ The product `result` is the stereo WAV. `waveform` and `spectrogram` are PNGs, `
 
 [Install a score](arrangements.md#install-a-score) shows a whole example with a game: a walk from a street into a hall with music.
 
-`audio.configure` sets the mix rules, music and rooms that the plugin applies by itself while the game runs, and `audio.clear` removes them.
+The mix rules, music and rooms that the plugin applies by itself while the game runs are `setting("pluginConfigs.audio", …)` in the [code of the scene](../../docs/scene-recipes.md).
 
 ## Edit a recording
 

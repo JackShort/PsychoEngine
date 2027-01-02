@@ -24,10 +24,11 @@ def run(engine, out):
     for name in ("rhythm", "1.0.0"):
         manifest = json.loads((root / f"kits/cadence/{name}.json").read_text())
         c("kit.apply", base=head(), manifest=manifest, requestKey="install-" + name)
-    program, = blocks("kits")
     before = head()
-    ack = c("script.run", source=program, requestKey="apply-line")
-    assert ack["result"]["revision"] == head() != before, ack
+    proposed = c("kit.generate", id="cadence", generator="line", params={"count": 3, "space": 1.5})
+    assert head() == before and len(proposed["code"]) == 3, proposed
+    scene = "pub fn scene() needs { Scene } {\n    camera([0.0, 2.0, 8.0], [0.0, 1.0, 0.0])\n" + "\n".join(proposed["code"]) + "\n}\n"
+    c("scene.build", base=before, source=scene, requestKey="apply-line")
     rows = c("scene.query", component="Driver")["rows"]
     assert len(rows) == 3 and all("cadence.Clock" in row["components"]["Driver"]["components"] for row in rows), rows
     print("Cadence placed three clocks.")
@@ -35,10 +36,35 @@ def run(engine, out):
     recipe = c("fluid.build", source=fire, id="campfire", base=head(), dryRun=True)
     assert recipe["params"] == {"size": .2}, recipe
     print("Campfire defaults verified.")
-    for tag, body, parts in recipes(blocks("modeler")):
+    examples = blocks("modeler")
+    stand_there(c, head, examples)
+    for tag, body, parts in recipes([text for text in examples if not text.startswith("place(")]):
         result = c("model.build", base=head(), id=tag, dryRun=True, views=[], source=body, quality="draft")
         assert result["partCount"] == parts and result["triangles"] > 0, result
         print(tag, result["triangles"], result["size"])
+
+
+RANGER = """pub fn model() needs { Recipe } {
+    part("body", box(0.4, 1.6, 0.3).on(ground()))
+    part("arm", box(0.1, 0.1, 0.6).center_at([0.25, 1.3, -0.3]), parent: "body")
+    clip("wave", [track("arm", [pose(0.0, rotate: [0.0, 0.0, 0.0]), pose(1.0, rotate: [0.0, 0.0, 40.0])])])
+}
+"""
+
+
+def stand_there(c, head, examples):
+    """The lines that put a built model in the scene, with a model for each."""
+    lines = [text for text in examples if text.startswith("place(")]
+    cupboard, = [text for text in examples if "pub fn model()" in text]
+    for id, source in (("cupboard", cupboard), ("ranger", RANGER)):
+        c("model.build", base=head(), id=id, views=[], source=source, quality="draft", requestKey="model-" + id)
+    scene = "pub fn scene() needs { Scene } {\n    camera([0.0, 2.0, 8.0], [0.0, 1.0, 0.0])\n" + "".join(lines) + "}\n"
+    built = c("scene.build", base=head(), source=scene, requestKey="stand")
+    built = built.get("models") or built["details"]["models"]
+    assert set(built) == {"cupboard_1", "ranger_1"}, built
+    rows = {row["id"]: row for row in c("scene.query", component="Visual")["rows"]}
+    assert rows["ranger_1"]["components"]["Visual"]["clip"] == "wave", rows["ranger_1"]
+    print("The built models stand in the scene with", sum(len(one["bodies"]) for one in built.values()), "bodies.")
 
 
 def recipes(examples):

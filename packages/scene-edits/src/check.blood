@@ -1,0 +1,54 @@
+/// Mistakes in a list of hand edits that somebody has written. Without this a wrong word would count as no
+/// edit at all, and the engine would throw away what it stands for.
+namespace scene_edits
+
+/// The first thing in the list that means nothing.
+pub fn list_mistake(list: std.json.Value) -> Option<str> {
+    if !list.is_object() { return .Some("The list needs an object.") }
+    let all = Row.of(list)
+    for i in 0u64..all.keys.len() {
+        let it = all.values[i]
+        let wrong: Option<str> = match all.keys[i] {
+            "things" => mistake_in_things(it)
+            "settings" => mistake_in_edits(it, "settings")
+            "scene" => mistake_in_edits(it, "scene")
+            "removed" => if is_list_of_names(it) { Option<str>.None } else { .Some("`removed` needs a list of IDs, such as [\"lamp\"].") }
+            "own" => mistake_in_own(it)
+            _ => .Some("`${all.keys[i]}` is not a part of the list. It has `things`, `removed`, `own`, `settings` and `scene`.")
+        }
+        if wrong is .Some(_) { return wrong }
+    }
+    .None
+}
+
+priv fn mistake_in_things(v: std.json.Value) -> Option<str> {
+    if !v.is_object() { return .Some("`things` needs an object with the IDs of the things.") }
+    let all = Row.of(v)
+    for i in 0u64..all.keys.len() { if mistake_in_edits(all.values[i], "things/${all.keys[i]}") is .Some(why) { return .Some(why) } }
+    .None
+}
+
+priv fn mistake_in_edits(v: std.json.Value, place: str) -> Option<str> {
+    if !v.is_object() { return .Some("`$place` needs an object with `set` or `unset`.") }
+    let all = Row.of(v)
+    for i in 0u64..all.keys.len() {
+        match all.keys[i] {
+            "set" => if !all.values[i].is_object() { return .Some("`$place/set` needs an object with paths and their values.") }
+            "unset" => if !is_list_of_names(all.values[i]) { return .Some("`$place/unset` needs a list of paths.") }
+            _ => return .Some("`$place` has `${all.keys[i]}`. Values belong into `set`, and paths to take out into `unset`.")
+        }
+    }
+    .None
+}
+
+priv fn mistake_in_own(v: std.json.Value) -> Option<str> {
+    let .List { items } = v else { return .Some("`own` needs a list of whole things.") }
+    for i in 0u64..items.len() { if text_in(items[i], "id").is_empty() { return .Some("Number ${i + 1u64} in `own` needs an `id`.") } }
+    .None
+}
+
+priv fn is_list_of_names(v: std.json.Value) -> bool {
+    let .List { items } = v else { return false }
+    for i in 0u64..items.len() { if items[i].as_str() is .None { return false } }
+    true
+}

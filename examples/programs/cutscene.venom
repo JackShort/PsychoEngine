@@ -67,69 +67,56 @@ pub fn on_sequence(mut me: pe.Own<State, Params>, mut f: pe.Frame, move event: p
 }
 "##
 
-priv const PLAY: str = r##"{
-  "state": {},
-  "controls": {"move": true, "actions": [{"id": "skip", "label": "Skip", "key": "Space"}]},
-  "sequences": {"gate": {
-    "version": 1, "fps": [24, 1],
-    "shots": [
-      {"id": "approach", "range": [0, 48], "tracks": {
-        "fov": 38, "target": [3, 1.4, 0],
-        "eye": {"interpolation": "cubic", "keys": [
-          {"frame": 0, "value": [-2, 1, 3]}, {"frame": 48, "value": [0, 1.8, 1.8]}]}}},
-      {"id": "opening", "range": [48, 120],
-        "tracks": {"eye": [6.5, 0.6, 1.4], "target": [3, 1.4, 0], "fov": 45},
-        "actors": {"gate": {"tracks": {
-          "translation": {"interpolation": "cubic", "keys": [
-            {"frame": 54, "value": [3, 1, 0]}, {"frame": 108, "value": [3, 3.1, 0]}]},
-          "emission": {"keys": [{"frame": 48, "value": 1}, {"frame": 54, "value": 2.5}]}}}}}
-    ],
-    "subtitles": [{"range": [8, 44], "text": {"en": "It still works?", "de": "Das geht noch?"}}],
-    "markers": [{"frame": 54, "label": "moving"}, {"frame": 108, "label": "open"}],
-    "cues": [{"frame": 54, "cue": "rumble"}]
-  }},
-  "audio": {"cues": {"rumble": {"graph": "rumble", "caption": "Stone grinds"}}},
-  "sdk": {"version": 1, "behaviors": {"director": {
-    "script": "director", "hooks": ["onTrigger", "onSequence"],
-    "state": {"type": "object", "properties": {
-      "seen": {"type": "boolean", "default": false}, "last": {"type": "string", "default": ""}}}
-  }}}
-}"##
+// The game as code: what stands in it, its sounds, its one cutscene, and the script on the threshold.
+priv const SCENE: str = r###"/// A post of the gate.
+fn post(id: str, z: f64) needs { Scene } {
+    place(id, shape(box([0.6, 4.4, 0.6]), color: "#8d8578"), [3.0, 2.2, z])
+}
 
-priv const RUMBLE: str = r##"{
-  "duration": 2.4, "gain": 0.5, "bus": "effects", "seed": 5,
-  "nodes": [
-    {"id": "stone", "type": "noise", "color": "brown"},
-    {"id": "low", "type": "filter", "input": "stone", "mode": "lowpass", "hz": 220},
-    {"id": "swell", "type": "envelope", "input": "low", "attack": 0.1, "decay": 0.3, "sustain": 0.7, "release": 0.5, "duration": 1.8}
-  ]
-}"##
+/// The camera comes closer and looks at the gate. After the cut it stands on the other side, and the gate rises.
+fn gate_opens() needs { Scene } {
+    cutscene("gate", [
+        shot("approach", 0.0, 48.0, [
+            moves("eye", [key(0.0, [-2.0, 1.0, 3.0]), key(48.0, [0.0, 1.8, 1.8])], way: "cubic")
+            holds("target", [3.0, 1.4, 0.0]), holds("fov", [38.0])
+        ])
+        shot("opening", 48.0, 120.0, [holds("eye", [6.5, 0.6, 1.4]), holds("target", [3.0, 1.4, 0.0]), holds("fov", [45.0])])
+            .actor("gate", [
+                moves("translation", [key(54.0, [3.0, 1.0, 0.0]), key(108.0, [3.0, 3.1, 0.0])], way: "cubic")
+                moves("emission", [key(48.0, [1.0]), key(54.0, [2.5])])
+            ])
+    ], subtitles: [subtitle(8.0, 44.0, "It still works?", others: fields().text("de", "Das geht noch?"))]
+        markers: [marker(54.0, "moving"), marker(108.0, "open")], sounds: [heard(54.0, "rumble")])
 
-priv const THINGS: str = r##"
-  {"op": "terrain.configure", "value": {"form": "flat", "water": "dry", "turf": "#5b6b52"}},
-  {"op": "create", "id": "traveler", "at": [0, 0.2, 0], "components": {"Driver": {},
-    "Visual": {"kind": "sphere", "size": [0.4, 0.4, 0.4], "color": "#ffa953"},
-    "Body": {"kind": "kinematic", "terrain": false, "shape": {"type": "sphere", "radius": 0.2}}}},
-  {"op": "create", "id": "gate", "at": [3, 1, 0], "components": {"Driver": {},
-    "Visual": {"kind": "box", "size": [0.2, 2, 2], "color": "#579eda"}}},
-  {"op": "create", "id": "left", "at": [3, 2.2, -1.3], "components": {"Driver": {},
-    "Visual": {"kind": "box", "size": [0.6, 4.4, 0.6], "color": "#8d8578"}}},
-  {"op": "create", "id": "right", "at": [3, 2.2, 1.3], "components": {"Driver": {},
-    "Visual": {"kind": "box", "size": [0.6, 4.4, 0.6], "color": "#8d8578"}}},
-  {"op": "create", "id": "threshold", "at": [1.5, 0, 0], "components": {
-    "Driver": {"bindings": {"director": {"module": "director"}}},
-    "Body": {"kind": "static", "terrain": false, "sensor": true, "shape": {"type": "box", "halfExtents": [0.45, 1, 1]}}}}
-"##
+    // Stone that grinds: dark noise that swells and fades.
+    let stone = noise(color: "brown").filter("lowpass", 220.0)
+    sound("rumble", 2.4, 0.5, stone.envelope(0.1, 0.3, sustain: 0.7, release: 0.5, duration: 1.8), bus: "effects", seed: 5.0)
+    cue("rumble", "rumble", 1.0, caption: "Stone grinds")
+}
+
+pub fn scene() needs { Scene } {
+    game("The gate", script: "walk", state: "{}")
+    terrain(land("flat", water: "dry").with(r##"{"turf":"#5b6b52"}"##))
+    controls([action("skip", "Skip", "Space")], walk: true)
+
+    place("traveler", shape(ball(0.2), color: "#ffa953"), [0.0, 0.2, 0.0], with: [steered(ball(0.2)).with("{\"terrain\":false}"), driver()])
+    place("gate", shape(box([0.2, 2.0, 2.0]), color: "#579eda"), [3.0, 1.0, 0.0], with: [driver()])
+    post("left", -1.3)
+    post("right", 1.3)
+
+    // An invisible box in front of the gate feels the traveler come, and its script starts the cutscene.
+    module("director", hooks: ["onTrigger", "onSequence"], state: record([yes_no("seen", false), words("last", "")]))
+    place("threshold", solid(box([0.9, 2.0, 2.0])).with("{\"sensor\":true}"), [1.5, 0.0, 0.0], with: [runs("director")])
+    gate_opens()
+}
+"###
 
 priv fn build() -> str {
-    "{\"op\":\"scene.patch\",\"args\":{\"base\":\"$$revision\",\"requestKey\":\"$$task/scene\",\"ops\":[
-        {\"op\":\"game.set\",\"field\":\"play\",\"value\":${PLAY}},
-        {\"op\":\"game.set\",\"field\":\"rules\",\"value\":\"walk\"},
+    "{\"op\":\"scene.patch\",\"args\":{\"base\":\"$$revision\",\"requestKey\":\"$$task/scripts\",\"ops\":[
         {\"op\":\"script.set\",\"id\":\"walk\",\"source\":${std.json.encode(WALK)}},
-        {\"op\":\"script.set\",\"id\":\"director\",\"source\":${std.json.encode(DIRECTOR)}},
-        {\"op\":\"audio.set\",\"id\":\"rumble\",\"value\":${RUMBLE}},
-        ${THINGS}
-    ]}}"
+        {\"op\":\"script.set\",\"id\":\"director\",\"source\":${std.json.encode(DIRECTOR)}}
+    ]}},
+    {\"op\":\"scene.build\",\"args\":{\"base\":\"$$revision\",\"requestKey\":\"$$task/scene\",\"source\":${std.json.encode(SCENE)}}}"
 }
 
 // One run: walk to the gate, watch or skip, then walk on until the game is won.

@@ -38,7 +38,7 @@ async function serve(t,change=text=>text,game=text=>text){
   let count=0,session
   const ask=async(op,args={})=>{
     const response=await fetch(`http://127.0.0.1:${port}/api/rpc`,{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
-      body:JSON.stringify({api:1,id:++count,actor:'local',op,args:session?{session,...args}:args})})
+      body:JSON.stringify({api:1,id:++count,actor:'local',op,args:{...(session&&{session}),byHand:true,...args}})})
     const {result,error}=await response.json()
     if(error)throw Object.assign(Error(error.message),{code:error.code})
     return result

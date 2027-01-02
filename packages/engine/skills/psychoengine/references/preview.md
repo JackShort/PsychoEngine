@@ -4,7 +4,7 @@ Use a fresh key for a new observation. Identical retries can return the original
 
 ## Capture
 
-Use scene.query to inspect a revision and scene.patch to commit an edit. To undo an edit, pass that edit to revision.revert. Later edits stay. Pass the same tick and lens to each capture for a direct comparison. The following shell examples use a session ID in $SID.
+Write everything that you author in code, in `recipes/<scene>.scene.venom`: what stands in the scene, weather, ground, water, levels, sounds, effects, materials, cutscenes, NPCs and the settings of plugins. Read guide scene recipe first. Use scene.query to inspect a revision and scene.patch to edit game scripts, routes and the files of the interface. To undo an edit, pass that edit to revision.revert. Later edits stay. Pass the same tick and lens to each capture for a direct comparison. The following shell examples use a session ID in $SID.
 
 ```sh
 pe --session "$SID" render.capture --camera '{"eye":[12,1.98,11],"target":[5,1.4,0],"fov":38}' --tick 160 --warmup 16 --key bow-1

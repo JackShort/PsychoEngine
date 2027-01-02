@@ -203,7 +203,9 @@ needs {
                             .None
                         }
                         .Ok(req_svc) => {
-                            let opened = open_project_database(pdir, mut req_svc)
+                            let ready = bring_scene_up(pdir, req_svc.actor, mcp_tool_named(trimmed))
+                            let opened: Result<engine.SqliteProjectStore, engine.EngineFault> = if ready is .Err(f) { .Err(f.clone_fault()) } else { open_project_database(pdir, mut req_svc) }
+                            if ready is .Ok(.Some(f)) { req_svc.note_unbuilt(unbuilt_text(f)) }
                             match move opened {
                                 .Err(f) => if is_optional {
                                     handle_plain_tools(mut mcp, mut svc, bundle, trimmed)
@@ -324,6 +326,9 @@ needs { std.os.Libc, std.sys.Threads, ModelProgress, AuthorCache, engine.Errands
     if !raw_args.is_empty() && raw_args[0u64] == "host" &&
         (extract_flag_value(raw_args, "project") is .Some(_) || extract_flag_value(raw_args, "rooms-file") is .Some(_)) &&
         !has_flag(raw_args, "--help") && !has_flag(raw_args, "-h") {
+        if bring_scene_up_for(folder_named("host", raw_args), "local", "host") is .Err(f) {
+            return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("host")), output_text: .None, pretty }
+        }
         return run_project_host_live(raw_args, stop_sig_fd, pretty)
     }
     execute_cli_core(
@@ -392,6 +397,9 @@ needs { std.os.Libc, std.sys.Threads, ModelProgress, AuthorCache, engine.Errands
     }
     if op == "__trace" {
         return CliOutcome { exit_code: run_trace_cli(args.view_of()[1u64..args.len()]), output_json: .None, output_text: .None, pretty: false }
+    }
+    if op == "host" && bring_scene_up_for(folder_named(op, args.view_of()), "local", op) is .Err(f) {
+        return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json(op)), output_text: .None, pretty }
     }
     if op == "host" || op == "__network" { return run_pe_host_cli(args.view_of(), stop_sig_fd, pretty) }
     if op == "relay" { return run_pe_relay_cli(args.view_of(), stop_sig_fd, pretty) }
@@ -464,6 +472,11 @@ needs { std.os.Libc, std.sys.Threads, ModelProgress, AuthorCache, engine.Errands
         return CliOutcome { exit_code: 0u8, output_json: .Some(reg_summary.to_json(include_cmds)), output_text: .None, pretty }
     }
     if op == "api" { return CliOutcome { exit_code: 0u8, output_json: .Some(cli_api_json(mut svc, reg_summary)), output_text: .None, pretty } }
+    // These read the folder of a project themselves. All other commands open its history
+    let reads_folder = op == "play" || op == "pack" || op == "dev.route" || op == "profile.gpu" || op == "run" || serves || op.starts_with("export")
+    if reads_folder && grants.has(.Commit) && bring_scene_up_for(folder_named(op, args.view_of()), actor, op) is .Err(f) {
+        return CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json(op)), output_text: .None, pretty }
+    }
     if op == "profile.gpu" { return cli_handle_profile_gpu(args.view_of(), home, pretty) }
     if op == "mcp" {
         let domains = parse_mcp_cli_domains(args.view_of(), lead_direct)

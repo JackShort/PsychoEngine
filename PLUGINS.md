@@ -96,7 +96,7 @@ Core systems (such as `world` rigid-body buoyancy) and sibling plugins query eac
 
 1. **`WaterField` / `WaterService`** (`pe-ocean`): `sample(point, seconds) -> Option<WaterSurfaceSample>`, `is_clipped`, `waterfall`, `rest_height`, `bank`, `sand_fraction` (with `validate_water_point` / `validate_water_sample`).
 2. **`AtmosphereField` / `AtmosphereService`** (`pe-atmosphere`): `sample(point, seconds) -> AtmosphereSample` (live wind vector, rain, snow, clouds, fog, wetness, snow cover, sun direction/strength, cloud/mist density).
-3. **`LightFeed` / `LightService`** (`pe-atmosphere`, `pe-vfx`, `pe-fluids`): `collect_lights(mut out: Vec<PluginLight>)` contributing dynamic plugin lights into clustered lighting.
+3. **`LightFeed` / `LightService`** (`pe-atmosphere`, `pe-vfx`, `pe-fluids`): `collect_lights(mut out: Vec<PluginLight>)` gives the scene point lamps that come and go. Both players ask for them at each picture, from the state of the tick, so they are right after a rollback, a seek and in a paused picture. They stand behind the scene's own lamps in the same list. At most 128 of them light a picture: the highest `priority` first, then those that look largest from the camera, then the order in which they came. They cast no shadow and give no bounced light. A game without them pays one empty check per picture and has no code for them in its shaders. A player that links such a plugin says so when a scene opens (`web_plugin_lamps`, `desktop_plugin_lamps`): without that the first lamp makes the shaders anew in the middle of the game.
 4. **`NavProvider` / `NavService`** (`pe-navigation`): `is_walkable(point) -> bool` and `floor(from, to) -> Option<f32>`.
 5. **`PoseProvider` / `PoseService`** (`pe-animation`): `joint_world_matrix(entity, joint) -> Option<pe_math.Mat4>`.
 
@@ -132,7 +132,7 @@ pub struct WaveParamsGpu {
 
 ### Authoring (`AuthorPlugin` & typed `Grant` capabilities)
 
-- **`AuthorPlugin`** registers dynamic CLI/MCP commands (`CommandDef` into `CommandRegistry` with domain, `CommandEffect`, required `Grant`, signature, result shape, and MCP underscore-collision validation), registers JSON component schemas (`SchemaDef` into `SchemaRegistry`), handles `scene.patch` operations, and performs offline asset cooking.
+- **`AuthorPlugin`** registers dynamic CLI/MCP commands (`CommandDef` into `CommandRegistry` with domain, `CommandEffect`, required `Grant`, signature, result shape, and MCP underscore-collision validation), registers JSON component schemas (`SchemaDef` into `SchemaRegistry`), and performs offline asset cooking.
 - **Typed `Grant` enforcement**: Every mutating or live command declares an explicit `Grant` (`read`, `stage`, `commit`, `execute`, `acquire`, `native`), enforced both dynamically by `CommandRegistry.authorize` (`dispatch_author_command`) and statically through Venom effect services (`needs { GrantStage }`, `needs { GrantCommit }`, etc.). See [docs/plugins.md](docs/plugins.md) for authoring hooks.
 
 ### Zero-cost dormancy, project data, and topological ordering
@@ -217,7 +217,7 @@ The following IDs come from the [CLI registry](targets/pe/src/plugin_catalog.blo
 | `pe-physics-debugger` | `plugins/physics-debugger` | `physics-debugger` | — | `2 / 0` | Recordings of a physics run (`CVD1`): body, contact, joint and query telemetry, and the first difference between two runs |
 | `pe-insights` | `plugins/insights` | `insights` | — | `2 / 0` | Frame profiler panel: percentiles, hitches, allocation hot spots, Chrome/Perfetto trace export |
 
-The **26 registered plugins** provide **272 plugin commands** and **116 component schemas**. No commands or MCP tools share a name.
+The **26 registered plugins** provide **274 plugin commands** and **116 component schemas**. No commands or MCP tools share a name.
 
 ---
 

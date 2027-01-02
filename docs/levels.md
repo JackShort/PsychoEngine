@@ -1,39 +1,26 @@
 # Scripted levels
 
-Use `level.configure` to partition a scripted game's scene into independent levels. A transition replaces gameplay, navigation, rigid bodies, actor bindings and scenery at one fixed tick. The outgoing level keeps running during prefetch. The game script decides how to unlock a destination, which values to transfer and when to restart.
+The words `levels` and `level` in the [code of the scene](scene-recipes.md) part the scene of a game into independent levels. A transition replaces gameplay, navigation, rigid bodies, actor bindings and scenery at one fixed tick. The outgoing level keeps running during prefetch. The game script decides how to unlock a destination, which values to transfer and when to restart.
 
 For integer cell coordinates, directional prefetch, rebasing and mission progress while unloaded, see [World cells and distant activity](cells.md). To keep a bridge deck or barrier collidable through a handoff, see [Physical crossings between world cells](cell-collision.md).
 
 ## A two-room example
 
-In a blank project send these `scene.patch` operations together with a `script.set` for the `game` module below. The existing opening camera and one actor are shared. Press Space to collect a pass, E to travel, R to restart the current room or Q to cancel a pending transition.
+Write this into `recipes/main.scene.venom` of a new project, and the script below it into `scripts/game.venom`. The opening camera and one actor are shared. Press Space to collect a pass, E to travel, R to restart the current room or Q to cancel a pending transition.
 
-```json
-[
-  {"op":"game.set","field":"play","value":{
-    "state":{"pass":false},"controls":{"move":false,"actions":[
-      {"id":"collect","key":"Space"},{"id":"travel","key":"KeyE"},
-      {"id":"restartRoom","key":"KeyR"},{"id":"back","key":"KeyQ"}]}}},
-  {"op":"create","id":"hero","at":[0,1,4],"components":{
-    "Driver":{},"Body":{"kind":"kinematic"},
-    "Visual":{"kind":"box","size":[0.7,1.8,0.7],"color":"#EDE7BD"}}},
-  {"op":"create","id":"key","at":[0,2.5,-1],"components":{
-    "Driver":{},"Collider":{"radius":1.2},
-    "Visual":{"kind":"box","size":[7,5,1.4],"color":"#E55525","bevel":0.25}}},
-  {"op":"create","id":"gate","tags":["vault"],"at":[0,3,-1],"components":{
-    "Driver":{},"Body":{"kind":"static"},"Collider":{"radius":2},
-    "Visual":{"kind":"sphere","size":[6,6,6],"color":"#138AD0","segments":32}}},
-  {"op":"level.configure","value":{
-    "version":1,"initial":"shore","shared":["camera","hero"],
-    "references":["hero","key","gate"],"leadTicks":3,"cancelInput":"back",
-    "scenes":{
-      "shore":{"state":{"place":"Shore"}},
-      "vault":{"tags":["vault"],"state":{"place":"Vault"},
-        "terrain":{"elevation":0.3,"turf":"#315B6D"},
-        "environment":{"vegetation":0,"fog":0.12,"sun":[0.3,0.8,-0.5]}}
-    }
-  }}
-]
+```venom
+pub fn scene() needs { Scene } {
+    game("Two rooms", state: "{\"pass\":false}")
+    controls([action("collect", "Collect", "Space"), action("travel", "Travel", "KeyE"), action("restartRoom", "Again", "KeyR"), action("back", "Stay", "KeyQ")])
+    levels("shore", shared: ["camera", "hero"], references: ["hero", "key", "gate"], lead_ticks: 3.0, cancel: "back")
+    level("shore", state: fields().text("place", "Shore"))
+    level("vault", tags: ["vault"], state: fields().text("place", "Vault"),
+        land: land("hills", elevation: 0.3).text("turf", "#315B6D"), weather: weather(vegetation: 0.0, fog: 0.12, sun: [0.3, 0.8, -0.5]))
+    camera([0.0, 5.0, 14.0], [0.0, 2.0, 0.0])
+    place("hero", shape(box([0.7, 1.8, 0.7]), color: "#EDE7BD"), [0.0, 1.0, 4.0], with: [steered(box([0.7, 1.8, 0.7])), driver()])
+    place("key", shape(box([7.0, 5.0, 1.4]), color: "#E55525").with("{\"bevel\":0.25}"), [0.0, 2.5, -1.0], with: [driver()])
+    place("gate", shape(ball(3.0), color: "#138AD0", segments: 32.0), [0.0, 3.0, -1.0], tags: ["vault"], with: [solid(ball(2.0)), driver()])
+}
 ```
 
 ```venom
@@ -93,11 +80,11 @@ In a headless run send `collect:1` on tick 1 and `travel:1` on tick 2. The reque
 
 ## Authoring and inspection
 
-- The version 1 catalog lives at `game.play.levels`. Use `level.configure` to replace it, `level.set` to replace one definition, `level.remove` to remove a definition or `level.clear` to return to one combined scene. A catalog can have 1–32 levels. The project retains its usual stable entity IDs and asset references.
+- The engine keeps the catalog that the code makes at `game.play.levels`, and the names on this page are its fields. A game can have 1–32 levels. Without `levels` it is one scene.
 - A level selects scene roots using `roots` or any matching `tags`. Children follow their root. Unassigned roots belong to `initial`. Shared roots exist in every level as fresh templates. A root cannot belong to conflicting sets. Removing a level sends its unassigned roots back to the opening level. When [`game.play.sdk.sceneGraph`](scene-graph.md) is enabled (or `sdk.version >= 2`), child entities inside a level's roots may host live `Driver` behaviors, kinematic/static `Body` colliders, `Light`s, and `Emitter`s uniformly.
 - `camera` selects an active Camera by ID. Otherwise the first level-local camera wins, followed by a shared camera. `terrain` and `environment` are optional complete overrides with their ordinary schema defaults. `state` overlays the opening game state by top-level field. Rules, typed schemas, controls, UI and sound banks are common to the project.
 - `level.inspect` reports counts, required assets, scripts and package folders. Supply `source:true` for the configuration. `level.members` pages through the effective hierarchy of one `id`. `terrain.sample`, `navigation.path`, `geometry.query`, `geometry.sample` and the authored [3D navigation operations](navigation.md) take an optional `level`, defaulting to the opening level. `play.actors`, `navigation.query` and `physics.query` inspect the actual resident run. Route expectations support `"level":"vault"`, `"level/refs/key/status":"unloaded"` and `"events/level.loaded":1`.
-- Each level uses its own collision and navigation scope. A level with no `navigation` block inherits `play.navigation`. Call `navigation.configure` with a `level` to override the bake. A held `navigate` goal can name a destination in another level with `toLevel`. See [destinations in another level](navigation.md#destinations-in-another-level). Joints need two co-resident bodies. Light links must remain local or shared. An opening camera, valid initial state and valid physical layout are checked before publication. A changed scene assignment is part of recording compatibility.
+- Each level uses its own collision and navigation scope. A level with no `navigation` block inherits `play.navigation`. `navigation(…, level: "vault")` gives one its own. A held `navigate` goal can name a destination in another level with `toLevel`. See [destinations in another level](navigation.md#destinations-in-another-level). Joints need two co-resident bodies. Light links must remain local or shared. An opening camera, valid initial state and valid physical layout are checked before publication. A changed scene assignment is part of recording compatibility.
 
 ## Runtime contract
 

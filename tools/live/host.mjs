@@ -13,6 +13,7 @@ import {installModelHooks,swapModels,swapScene,swapMaterials,swapProgram,swapInt
 import {installUI} from './ui.mjs'
 import {audioHost,audioHook} from './audio.mjs'
 import {createEngine} from './engine.mjs'
+import {watchRecipe} from './recipe.mjs'
 import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
@@ -590,7 +591,7 @@ export function createStudioBroker({
         if(hung.size)return {refused:hand.rehung(rows(hung))}
         const count=new Set(ops.map(op=>op.entity)).size
         const line=message&&moved.size?hand.overtaken(message,rows(moved.keys()),[...fields],count):message
-        const {revision}=await runPe('scene.patch',{base,ops,...(line&&{message:line}),requestKey:nextKey('patch')})
+        const {revision}=await runPe('scene.patch',{base,ops,byHand:true,...(line&&{message:line}),requestKey:nextKey('patch')})
         ours.set(revision,base)
         return {revision,line}
       }catch(e){
@@ -870,7 +871,7 @@ export function createStudioBroker({
         if(!ops.length)return {ok:true,count:0}
         const message=`Baked the poses of ${ops.length} object${ops.length===1?'':'s'}`
         const patched=await alone(async()=>runPe('scene.patch',{
-          base:(await runPe('session.attach',{})).revision,ops,message,requestKey:nextKey('bake')}))
+          base:(await runPe('session.attach',{})).revision,ops,byHand:true,message,requestKey:nextKey('bake')}))
         const {applied,failed}=await showOrTakeBack(patched.revision,'bakeSettled',{what:message})
         if(failed)return notShown(failed,'Bake Pose')
         undoStack.push({toRev:patched.revision,what:message})
@@ -1301,6 +1302,13 @@ const studioBroker=createStudioBroker({
 if(config.editable&&config.controls){
   await page.exposeFunction('__peStudioAction',req=>studioBroker.handleAction(req))
 }
+if(engine&&config.controls&&config.projectRoot)watchRecipe({
+  root:config.projectRoot,runPe,show:()=>studioBroker.handleAction({op:'showNewest'}),
+  tell:news=>{
+    if(news.error)console.error(news.error)
+    return page.evaluate(n=>globalThis.__studioTold?.(n),news).catch(()=>{})
+  },
+})
 async function dispatch({op,args:a={},token}){
   if(token!==config.token)throw Error('Connection refused')
   heartbeat=Date.now()

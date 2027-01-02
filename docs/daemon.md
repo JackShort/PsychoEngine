@@ -37,6 +37,7 @@ pe --socket /tmp/pe/engine.sock project.inspect '{"session":"ID"}'
 - **Sixteen projects** are open at once at most. For one more, the one that nobody has used for longest closes. If all of them have something to do, `session.open` answers `too_many_projects`.
 - **Two builds and four games** run at once at most, for all projects together.
 - **One service for each project.** The first one that opens it can change it, until it closes the project or ends. A second one can open and read it, and has what the first one saves within about a second. Its answers of `session.open` and `session.attach` say `"projectInUse":true`, and it refuses every change and every build with `project_in_use`, before anything of it runs. With `dryRun` it still shows what an edit would do.
+- **Saved by itself.** After each change of `main` the service writes the files of the project. If something stops it, such as a file that somebody else has changed, `workspace.status` has the reason under `notices` as `files_not_written`, and the history has the change all the same. A project with a [scene recipe](scene-recipes.md) also takes in the recipe when somebody saves it.
 - **When the first service ends**, the second one takes over within about a second, also if the first was killed. Until then the sessions of the second one are only in memory. They are saved when it takes over, and are lost if it ends before that. A project with such a session closes after 30 minutes without use.
 - **`pe serve --project DIR`** opens one at the start, which stays open. It answers requests that name neither a project nor a session. Without it, an empty project in memory does, and nothing of that is kept.
 - **`pe serve --root DIR`** only uses projects in that folder. Any other gets `outside_root`.
@@ -135,7 +136,7 @@ pe --socket /tmp/pe/engine.sock runtime.apply '{"session":"...","attachment":"..
 - `runtime.preflight` tells the same without a game: what would change, what speaks against it, and what only counts from the next start.
 - `steps` has a `sceneSwap` for what stands in the scene and a `programSwap` for other scripts. A new script goes on with the state that the old one left.
 - What the revision moved jumps to its new place and stands still there. Everything else goes on where the game has it.
-- `poseMode: "authored"` takes all places from the project. `"bakeSettled"` leaves everything where it came to rest, and `bakedOps` holds the operations for `scene.patch` that write that down.
+- `poseMode: "authored"` takes all places from the project. `"bakeSettled"` leaves everything where it came to rest, and `bakedOps` holds the new places, to write into the code of the scene.
 - `kept` names what differs and has no effect yet: the seed, the length of the game, the state it starts with, the camera of the scene, and whether an object that is there already is seen.
 - `rollback` holds the arguments of a `runtime.apply` that goes back to the old revision. Time does not go back with it.
 - With `fromRevision` or `expectedTick` the change only counts if the game is still there.

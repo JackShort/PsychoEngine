@@ -673,12 +673,14 @@ test "cutscene_sequences_drive_shots_lights_staged_poses_and_voters_skip" {
         "play":{
             "sequences":{
                 "intro":{
-                    "durationTicks":20,"skippable":true,"skipControl":"skip",
+                    "version":1,"fps":[60,1],
                     "shots":[
-                        {"id":"s1","fromTick":0,"toTick":5,"follow":"hero","followOffset":[0,2,6],"lookAt":"hero","fov":50,"steady":true,"lights":[{"id":"key","color":"#ffeecc","lumens":300,"radius":10,"position":[1,4,2]}],"staged":[{"actor":"hero","part":"upper","asset":"hero.glb","clip":"wave","inherit":true}]},
-                        {"id":"s2","fromTick":6,"toTick":20,"eye":[12,6,12],"target":[0,1,0],"fov":35}
+                        {"id":"s1","range":[0,6],"follow":"hero","lookAt":"hero","tracks":{"eye":{"keys":[{"frame":0,"value":[0,2,6]},{"frame":4,"value":[0,2,2]}]},"fov":50},
+                            "lights":{"key":{"color":"#ffeecc","tracks":{"lumens":300,"radius":10,"position":[1,4,2]}}},
+                            "actors":{"hero":{"tracks":{"translation":{"keys":[{"frame":0,"value":[1,0,0]},{"frame":4,"value":[1,2,0]}]},"emission":3}}}},
+                        {"id":"s2","range":[6,20],"tracks":{"eye":[12,6,12],"target":[0,1,0],"fov":35}}
                     ],
-                    "events":[{"tick":6,"name":"cut_to_wide"}]
+                    "markers":[{"frame":6,"label":"cut_to_wide"}]
                 }
             }
         }
@@ -696,25 +698,33 @@ test "cutscene_sequences_drive_shots_lights_staged_poses_and_voters_skip" {
     std.test.assert_eq("cutscene issues", issues.len(), 0u64)
 
     let run = match Run.start(project, "", StillModule.new(), 1u32) { .Ok(r) => move r, .Err(_) => { assert false; return } }
-    assert run.state.play.runtime.sequences.command("{\"action\":\"play\",\"sequence\":\"intro\"}", 0u32) is .Ok(_)
+    assert run.state.play.runtime.sequences.command("{\"play\":\"intro\",\"holdInput\":true,\"skip\":\"skip\"}", 0u32) is .Ok(_)
 
-    // Tick 1: Shot 1 active -> follows hero ([1,2,6] -> [1,0,0]), shot light active, `StagedPose` applied!
+    // Tick 1 shows frame 0: the camera stands behind the hero, and the light of the shot is on.
     match run.step() {
         .Ok(_) => {}
-        .Err(e) => { std.test.assert_eq("pool-cast step 1", e, ""); return }
+        .Err(e) => { std.test.assert_eq("sequence step 1", e, ""); return }
     }
-    std.test.assert_eq("shot1 eye x", run.state.play.camera.eye[0u64], 1.0f32)
+    std.test.assert_eq("shot1 eye", run.state.play.camera.eye, [1.0f32, 2.0f32, 6.0f32])
+    std.test.assert_eq("shot1 target", run.state.play.camera.target, [1.0f32, 0.0f32, 0.0f32])
     std.test.assert_eq("shot1 fov", run.state.play.camera.fov, 50.0f32)
     std.test.assert_eq("shot1 lights", run.state.play.runtime.sequences.active_shot_lights.len(), 1u64)
-    let .Some(hp) = run.state.play.poses.get_view("hero") else { assert false; return }
-    assert hp.look.staged is .Some(sp) && sp.view().part == "upper" && sp.view().layers.len() == 1u64 && sp.view().layers[0u64].clip == "wave"
+    std.test.assert_eq("shot1 color", run.state.play.runtime.sequences.active_shot_lights[0u64].color, "#ffeecc")
 
-    // Advance to tick 7 (elapsed_ticks == 6 from tick 1 start) -> hard cut to Shot 2 (fov 35, cut == true, event `cut_to_wide` emitted!)
-    assert run.step_n(6u32) is .Ok(7u32)
+    // Two frames on the hero has risen by half, and the camera has gone along and half the way in.
+    assert run.step_n(2u32) is .Ok(3u32)
+    let .Some(hp) = run.state.play.poses.get_view("hero") else { assert false; return }
+    std.test.assert_eq("hero", hp.at.translation, [1.0f32, 1.0f32, 0.0f32])
+    std.test.assert_eq("hero glows", hp.look.emission, 3.0f32)
+    std.test.assert_eq("camera of frame 2", run.state.play.camera.eye, [1.0f32, 3.0f32, 4.0f32])
+
+    // Tick 7 shows frame 6, the first of the second shot.
+    assert run.step_n(4u32) is .Ok(7u32)
     std.test.assert_eq("shot2 fov", run.state.play.camera.fov, 35.0f32)
     assert run.state.play.camera.cut
+    std.test.assert_eq("lights go with the shot", run.state.play.runtime.sequences.active_shot_lights.len(), 0u64)
     assert run.state.play.runtime.sequences.tick_events.len() == 1u64
-    std.test.assert_eq("shot2 event", run.state.play.runtime.sequences.tick_events[0u64], "cut_to_wide")
+    assert run.state.play.runtime.sequences.tick_events[0u64].contains("\"label\":\"cut_to_wide\"")
 
     // Press `skip` with `voters: [0]` on tick 8 -> sequence skips cleanly and isolates `skip` from gameplay scripts!
     assert run.input(Command.input("sk", 8u32, 0u32, "{\"skip\":1,\"voters\":[0]}")) is .Ok(_)

@@ -1,0 +1,595 @@
+/// The pages about the words of game code, from the comments in `packages/scene-recipe/src`.
+/// `scripts/recipe_texts.py` writes this file. Change those, then run it.
+namespace pe_modeler
+
+priv const GUIDE_SCENE_EFFECTS: str = r###"# Scene code: effects
+
+Visual effects: fire, smoke, sparks, spray, trails. An effect is a few kinds of particles that are born, move
+and fade together.
+
+```venom
+let fire = particles("fire", 160.0, 0.69, 0.21, rate: 92.0, velocity: [0.0, 1.33, 0.0], tint: "#ff964dad")
+    .born("disc", radius: 0.28)
+    .step("attract", fields().number("strength", 1.65).numbers("origin", [0.0, 1.1, 0.0]))
+    .over_life("size", [[0.0, 0.65], [0.32, 1.12], [1.0, 0.05]])
+    .drawn("sprite", look: "flame", glows: true)
+effect("brazier", [fire], seed: 3267.0)
+place("fire", plays("brazier"), [2.0, 0.0, 1.0])
+```
+
+## Particles
+
+`particles(name: str, most: f64, life: f64, width: f64, …) -> Particles`  
+Up to `most` particles at a time that live `life` seconds and are `width` metres wide.
+
+```text
+// How many are born in a second.
+rate: f64
+// How many are born on each metre that the effect moves.
+per_metre: f64
+// Metres in a second, and how far each axis differs from one particle to the next.
+velocity: [f64; 3]
+spread: [f64; 3]
+// `#rrggbb`, or `#rrggbbaa` with how much it covers.
+tint: str
+// How much longer than wide it is drawn.
+stretch: f64
+// Moves with the thing that the effect is on. Without it the particles stay behind.
+attached: bool
+// Seconds until the first one, for how long they are born, and after which time that begins again.
+start: f64
+duration: f64
+period: f64
+```
+
+`Particles.with(p: Particles, json: str) -> Particles`  
+Any other field of an emitter, as JSON: `.with("{\"overflow\":\"replaceOldest\"}")`.
+
+`Particles.born(p: Particles, shape: str, …) -> Particles`  
+Where they are born: on a `point`, `line`, `box`, `disc`, `sphere`, `cone` or `spline`. Without this at the place of the effect.
+
+```text
+// The middle of a `point`, `disc` or `sphere`.
+at: [f64; 3]
+radius: f64
+// The ends of a `line`, `box` or `cone`.
+from: [f64; 3]
+to: [f64; 3]
+// The corners of a `spline`, `mask` or `mesh`.
+points: Vec<[f64; 3]>
+```
+
+`Particles.burst(p: Particles, seconds: f64, count: f64) -> Particles`  
+`count` of them at once, `seconds` after the effect begins.
+
+`Particles.step(p: Particles, kind: str, d: Data = NO_DATA) -> Particles`  
+What moves or changes them in each step, in this order: `gravity`, `drag`, `speedLimit`, `attract`, `repel`, `vortex`, `orbit`, `curlNoise`, `wind`, `collide`, `followSpline`, `vectorField`, or `custom` with the `module` of a `program`.
+
+`Particles.over_life(p: Particles, field: str, keys: [[f64; 2]]) -> Particles`  
+A value over the life of each one, from 0 at its birth to 1 at its end: `size`, `opacity`, `stretch`, `rotation`, `drag` or `temperature`.
+
+`Particles.colors(p: Particles, keys: [(f64, str)]) -> Particles`  
+Its colour over its life: `.colors([(0.0, "#fff2c0"), (1.0, "#40100000")])`.
+
+`Particles.drawn(p: Particles, kind: str, …) -> Particles`  
+How they look: `sprite`, `mesh`, `ribbon`, `decal`, `distortion`, or `light` for a glow without real light.
+
+```text
+// `generic`, `water`, `flame`, `leaf`, `mist` or `flipbook`.
+look: str
+// `camera`, `velocity` or `axis`.
+align: str
+// `alpha` covers what is behind it, `add` brightens it.
+blend: str
+// Shines by itself instead of in the light of the scene.
+glows: bool
+// Fades where it meets a surface.
+soft: bool
+soft_meters: f64
+```
+
+`Particles.lamps(p: Particles, lumens: f64, radius: f64, …) -> Particles`  
+Each one is a lamp that lights the scene.
+
+```text
+// More important lamps stay when there are too many.
+priority: f64
+scattering: f64
+```
+
+`Particles.when(p: Particles, happens: str, others: str, …) -> Particles`  
+What happens to one makes others of the same effect: on `birth`, `death`, `firstContact` or `contact`. Particles that are born only from this need `.with("{\"spawn\":{\"eventOnly\":true}}")`.
+
+```text
+count: f64
+// How much of the speed goes on to the new ones.
+inherit: f64
+// The new ones have the colour of this one, or stay with it.
+same_tint: bool
+follow: bool
+```
+
+`Particles.follow(p: Particles, field: str, knob: str, …) -> Particles`  
+`rate`, `width` or `tint` follows a knob that the script turns while the effect plays.
+
+```text
+// The value of the knob times this.
+scale: f64
+```
+
+## Effects
+
+`knob(name: str, low: f64, high: f64, begin: f64, …) -> Knob`  
+A number with its range and where it begins.
+
+```text
+// Seconds until it has followed.
+smooth: f64
+```
+
+`color_knob(name: str, begin: str) -> Knob`
+
+`knob_of(name: str, d: Data) -> Knob`  
+Any other kind of knob by its fields: `vector`, `boolean`, `enum`, `curve`, `gradient` or `asset`.
+
+`program(name: str, source: str, writes: Vec<str>, …) -> Data`  
+A step of an effect written as a function `(p, inputs, dt)` that gives the values named in `writes`.
+
+```text
+// Values that each particle keeps, by name.
+attributes: Data
+// Values that the source reads as `inputs`, by name.
+inputs: Data
+```
+
+`effect(name: str, all: Vec<Particles>, …)`  
+An effect by its name. `plays` puts it on a thing, and the script starts it with `f.plugin("vfx")`.
+
+```text
+about: str
+seed: f64
+// Looks the same each time that it plays.
+same_each_time: bool
+// Begins again after `duration` seconds.
+again: bool
+duration: f64
+// `adaptive` has fewer particles far away, `fixed` always has all.
+quality: str
+knobs: Vec<Knob>
+programs: Vec<Data>
+```
+
+`stock_effect(name: str)`  
+One of the effects that the engine brings: `campfire`, `cooling-sparks`, `leaves`, `portal`, `prism-fan`, `trail`, `waterfall` or `wheel-spray`. A game has either this or effects of its own.
+
+`effects(…)`  
+What holds for all effects of the game.
+
+```text
+// How many particles and lamps all effects have together.
+most: f64
+lamps: f64
+// No flashes, for eyes that they hurt.
+calm: bool
+```
+
+## On things
+
+`plays(effect: str, …) -> Part`  
+The thing plays an effect of the game: `place("fire", plays("brazier"), [2.0, 0.0, 1.0])`.
+
+```text
+// Metres from the middle of the thing.
+offset: [f64; 3]
+seed: f64
+priority: f64
+// The script starts it. Without this it plays from the beginning.
+waits: bool
+// The bone that it hangs on.
+socket: str
+```"###
+
+priv const GUIDE_SCENE_MATERIALS: str = r###"# Scene code: materials
+
+Materials: what a surface is made of, by a name that things use with `material:`.
+
+```venom
+material_function("band", "f32", r#"return smoothstep(0.35, 0.72, oe_fbm3(at * size, 4u));"#, takes: [("at", "vec3f"), ("size", "f32")])
+material("bronze", roughness: 0.34, metallic: 0.9, functions: ["band"],
+    params: [color_param("patina", "#3d7a68"), scalar_param("age", 0.35, range: [0.0, 1.0])],
+    surface_code: r#"
+        var o = oe_surface(p);
+        o.base = mix(o.base, params.patina, band(p.position, 1.8) * params.age);
+        return o;
+    "#)
+material_instance("old-bronze", "bronze", params: fields().number("age", 0.8))
+place("plinth", shape(box([1.5, 1.0, 1.5]), material: "old-bronze"), [0.0, 0.5, 0.0])
+```
+
+## Values that a material can change
+
+`scalar_param(name: str, begin: f64, …) -> MaterialParam`  
+A number, `f32` in the code: `scalar_param("wear", 0.2, range: [0.0, 1.0])`.
+
+```text
+// The least and the most of each number.
+range: [f64; 2]
+about: str
+```
+
+`vector_param(name: str, begin: [f64], …) -> MaterialParam`  
+Two, three or four numbers, `vec2f`, `vec3f` or `vec4f` in the code: `vector_param("flow", [0.1, 0.0])`.
+The options are those of `scalar_param`.
+
+`color_param(name: str, begin: str, …) -> MaterialParam`  
+A colour as `#rrggbb`, a linear `vec3f` in the code.
+The options are those of `scalar_param`.
+
+`texture_param(name: str, surface: str, …) -> MaterialParam`  
+The pictures of a surface of the project, for `oe_sample(params.name, p.uv)`. With `""` it is white until an instance names one.
+The options are those of `scalar_param`.
+
+`MaterialParam.with(p: MaterialParam, json: str) -> MaterialParam`  
+The same with other fields, as JSON. A colour brighter than white: `.with("{\"default\":[6.0,2.5,0.4]}")`.
+
+## How light meets it
+
+`shading(family: str, …) -> Data`  
+How light meets the surface: `standard`, `clearcoat`, `glass`, `skin`, `hair`, `fabric`, `foliage` or `eye`. More layers come with `.coat`, `.sheen` and `.with`.
+
+```text
+// How much of it there is, 0 to 1.
+weight: f64
+roughness: f64
+// How strongly it bends light: 1.33 for water, 1.5 for glass.
+ior: f64
+// Skin: how much it reflects, 0 to 1.
+specular: f64
+// Eye: the radius of the iris in the picture, and how deep it lies as a share of that.
+iris: f64
+depth: f64
+```
+
+`Data.coat(d: Data, weight: f64, roughness: f64, …) -> Data`  
+A layer of varnish over it: `shading("fabric").coat(0.8, 0.1)` with its weight and its roughness.
+
+```text
+ior: f64
+// The colour that it gives to what lies under it, as linear red, green and blue from 0 to 1.
+tint: [f64; 3]
+// 0 is smooth, 1 has the bumps of what lies under it.
+bumps: f64
+```
+
+`Data.sheen(d: Data, weight: f64, roughness: f64, color: [f64; 3]) -> Data`  
+The soft shine of fine fibres: its weight, its roughness and its linear colour.
+
+## Materials
+
+`material(name: str, …)`  
+A material by its name. Things use it with `material:`, models with `Part.painted` and the ground with `surface`.
+
+```text
+about: str
+color: str
+roughness: f64
+metallic: f64
+opacity: f64
+// How much it shines by itself.
+emission: f64
+// How wet it gets in the rain, 0 to 1.
+wetness: f64
+// How often its pictures repeat.
+repeat: f64
+// A surface of the project: the pictures that it starts from.
+base_surface: str
+// `opaque`, `masked` with holes, or `translucent`.
+blend: str
+// Masked: from which opacity a point is there.
+cutoff: f64
+two_sided: bool
+// Takes no light, and shows its colour as it is.
+unlit: bool
+// Translucent: a layer that lies on solid surfaces, such as paint or dirt.
+on_surface: bool
+// Translucent: the fog leaves it as it is.
+no_fog: bool
+// Solid: thins out in a fine grain while its thing fades.
+solid_fade: bool
+shading: Data
+// The colour of the light that it throws on others, if the code makes the colour.
+bounce_color: str
+params: Vec<MaterialParam>
+// The functions that the code calls, by name.
+functions: Vec<str>
+// WGSL for each point. It begins with `var o = oe_surface(p);` and ends with `return o;`.
+surface_code: str
+// WGSL that gives how much of a point is there, from 0 to 1. For `blend: "masked"`.
+mask_code: str
+// WGSL that moves the corners. It begins with `var o = oe_vertex(v);`, and needs `max_displacement`.
+vertex_code: str
+// How far the corners move at most, in metres.
+max_displacement: f64
+// Where `p.position` counts from: `world`, or in the model with `bind` and `fitted`.
+mask_space: str
+// The code runs only on things that change a param.
+mask_on_override: bool
+// Any other field.
+more: Data
+```
+
+`material_instance(name: str, parent: str, …)`  
+A material like `parent` with other values. It costs no new shader.
+
+```text
+about: str
+// The values of its params: `fields().number("age", 0.8).text("patina", "#2f6b5c")`.
+params: Data
+color: str
+roughness: f64
+metallic: f64
+opacity: f64
+emission: f64
+wetness: f64
+repeat: f64
+base_surface: str
+blend: str
+cutoff: f64
+shading: Data
+bounce_color: str
+max_displacement: f64
+// Any other field: `more: fields().flag("twoSided", false)`.
+more: Data
+```
+
+`material_function(name: str, returns: str, body: str, …)`  
+A WGSL function that the code of materials calls by its name, if they have it in `functions`. The types are `f32`, `vec2f`, `vec3f`, `vec4f`, `u32` and `bool`.
+
+```text
+// What it takes, each with its type: `[("at", "vec2f"), ("size", "f32")]`.
+takes: Vec<(str, str)>
+about: str
+```
+
+## The whole picture
+
+`screen_pass(name: str, code: str, …) -> Data`  
+Code that makes a new picture out of others, for `screen_passes`. It returns a linear `vec3f`, and reads `p.color`, its neighbours `p.left`, `p.right`, `p.up` and `p.down`, and `p.uv`, `p.size`, `p.seconds` and `p.depth` in metres. It has no loops.
+
+```text
+// One or two pictures, each `scene` or the name of an earlier pass: `p.color` and `p.layer` in the code.
+reads: Vec<str> = ["scene"]
+// Up to four numbers for the code, `p.params`.
+params: Vec<f64>
+```
+
+`screen_passes(passes: Vec<Data>, …)`  
+Changes the picture of the game after all light, one pass after the other. The last one is what the player sees: `screen_passes([screen_pass("cold", "return p.color * vec3f(0.88, 0.96, 1.0);")])`.
+
+```text
+// The widest and the highest picture that they run at. A larger one is shown without them.
+size: [f64; 2]
+// The room for the pictures in between, and the most work for a pixel, 1 to 2048.
+bytes: f64 = 268435456.0
+work: f64 = 512.0
+```
+
+## On things
+
+`Part.painted(p: Part, material: str, …) -> Part`  
+The thing made of a material: `model("car").painted("red-paint", slot: "Body").painted("tinted", slot: "Glass")`.
+
+```text
+// The part of the model with this name, such as `Glass`. Without it the whole thing.
+slot: str
+```
+
+`Part.shaded(p: Part, d: Data) -> Part`  
+The thing with another `shading`: `model("seat").shaded(shading("fabric").sheen(0.6, 0.4, [0.9, 0.8, 0.7]))`."###
+
+priv const GUIDE_SCENE_GROUND: str = r###"# Scene code: ground
+
+Sculpted ground: mountains, islands, cliffs, caves, roads and rivers. The code says what shapes it in which order,
+and the engine makes the meshes, their materials and what things stand on from that. It does this once for each
+change of the plan, which takes a few seconds.
+
+```venom
+sculpted("island", [-128.0, -128.0], [128.0, 128.0], [
+    landform("island", 46.0, 150.0, lift: 2.0)
+    erosion(48.0)
+    pad("harbor", [-44.0, 46.0], 14.0, material: "gravel"), pad("tower", [0.0, -28.0], 13.0)
+    roadway("way-up", "harbor", "tower", 5.0, steepest: 0.09, switchbacks: true, material: "gravel")
+    cave("den", [[24.0, 10.0, 12.0], [66.0, 10.0, 24.0]], 4.2)
+    layered([layer("meadow", slope_to: 30.0), layer("rock", slope_from: 35.0)])
+], low: -24.0, high: 120.0, materials: [ground_material("meadow", "#4f7c3c"), ground_material("rock", "#645f59", walkable: false)])
+```
+
+Without a `terrain(…)` of its own such a game has no other ground below.
+
+`sculpted(id: str, from: [f64; 2], to: [f64; 2], steps: Vec<Data>, …)`  
+Ground between two corners `[x, z]`, shaped by `steps` one after the other.
+
+```text
+seed: f64
+// The lowest and the highest place that it may have.
+low: f64
+high: f64
+// How many metres one piece is wide. Each piece is drawn or left out as a whole.
+piece: f64
+// `draft` while you try things, `author`, or `final`.
+detail: str
+materials: Vec<Data>
+// Named places that shapes and layers can be limited to.
+areas: Vec<Data>
+// Nothing can stand on it.
+no_body: bool
+tags: Vec<str>
+```
+
+## What it is made of
+
+`ground_material(name: str, color: str, …) -> Data`  
+A material of the ground by its name for the layers, with its colour.
+
+```text
+roughness: f64
+metallic: f64
+// How many metres one copy of its pattern is wide.
+meters: f64
+contrast: f64
+// Whether characters find a way over it.
+walkable: bool = true
+```
+
+`Data.surface(d: Data, asset: str) -> Data`  
+The same with the pattern of an imported surface: `ground_material("rock", "#645f59").surface("cliff-rock")`.
+
+`area(name: str, center: [f64; 2], radius: f64, …) -> Data`  
+A named round place.
+
+```text
+// Over how many metres it fades out.
+fade: f64
+height: f64
+tags: Vec<str>
+```
+
+`area_shape(name: str, corners: Vec<[f64; 2]>, …) -> Data`  
+A named place with corners.
+The options are those of `area`.
+
+## What shapes it, in the order of the list
+
+`sculpt(kind: str, d: Data) -> Data`  
+Any shaping by its kind and fields: `overhang`, `noise3d`, `boolean`, `remesh`, and the rest of docs/terrain.md.
+
+`landform(shape: str, height: f64, width: f64, …) -> Data`  
+`flat`, `fbm`, `ridged`, `billow`, `valley`, `island`, `plateau`, `crater` or `terrace`, so many metres high and wide.
+
+```text
+// How it joins what is there: `add`, `replace`, `max`, `min` or `multiply`.
+blend: str
+// Smaller copies on top, how much finer and how much lower each one is.
+octaves: f64
+finer: f64
+lower: f64
+// Metres up or down for the whole.
+lift: f64
+seed: f64
+// For `terrace`.
+steps: f64
+// Only in this `area`.
+only_in: str
+```
+
+`erosion(steps: f64, …) -> Data`  
+Rain and falling stones wear the ground down, step after step.
+
+```text
+// Fields of the water and of the stones that slide, as in docs/terrain.md.
+water: Data
+slides: Data
+// Only in this `area`.
+only_in: str
+```
+
+`pad(name: str, center: [f64; 2], radius: f64, …) -> Data`  
+A level place to build on, which roads can lead to by its name.
+
+```text
+// Its height. Without one as much earth is taken away as is put there.
+height: f64
+// How steep its sides are, in degrees, or how wide.
+slope: f64
+skirt: f64
+material: str
+```
+
+`pad_in(name: str, place: str, …) -> Data`  
+The same with the form of a `area`.
+The options are those of `pad`.
+
+`roadway(name: str, from: str, to: str, width: f64, …) -> Data`  
+A road from one pad or area to another one.
+
+```text
+// Places `[x, z]` on the way.
+over: Vec<[f64; 2]>
+// How much it may rise for each metre, such as 0.09.
+steepest: f64
+// Bends to and fro where the way is too steep.
+switchbacks: bool
+bank: f64
+material: str
+// Metres at its sides that plants keep free.
+clear: f64
+```
+
+`riverbed(name: str, way: Vec<[f64; 2]>, width: f64, depth: f64, …) -> Data`  
+The bed of a river along places `[x, z]`, which always goes down. Water is a word of its own.
+
+```text
+bank: f64
+bed: str
+banks: str
+// It may go up again on its way.
+uneven: bool
+```
+
+`lakebed(name: str, center: [f64; 2], radius: f64, water: f64, depth: f64, …) -> Data`  
+A hollow for a lake, `depth` metres below the height of its water.
+
+```text
+shore: f64
+```
+
+`cave(name: str, way: Vec<[f64; 3]>, radius: f64, …) -> Data`  
+A tunnel through places `[x, y, z]`.
+
+```text
+// Another radius at each of the places.
+radii: Vec<f64>
+// How flat its floor is, from 0 to 1.
+flat: f64
+rough: f64
+wall: str
+floor: str
+```
+
+`arch(name: str, from: [f64; 3], to: [f64; 3], rise: f64, width: f64, thickness: f64, …) -> Data`  
+A bridge of stone from one place to another.
+
+```text
+rough: f64
+```
+
+`layer(material: str, …) -> Data`  
+Where a material lies.
+
+```text
+strength: f64 = 1.0
+// Degrees, metres, and how much the erosion has worn off, from 0 to 1.
+slope_from: f64
+slope_to: f64
+height_from: f64
+height_to: f64
+worn: f64
+wet: f64
+// Only inside of caves, and there only above.
+in_caves: bool
+ceiling: bool
+// Only in this `area`.
+only_in: str
+```
+
+`layered(rules: Vec<Data>) -> Data`  
+Lays the materials by slope, height and wear.
+
+`stroke(material: str, way: Vec<[f64; 2]>, radius: f64, …) -> Data`  
+A stroke of one material along places `[x, z]`, over the layers.
+
+```text
+// How much of the radius is covered entirely, and how strongly.
+core: f64
+weight: f64
+```"###

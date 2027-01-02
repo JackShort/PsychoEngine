@@ -302,13 +302,11 @@ Only the opaque scene is refracted. Another transparent surface, a particle or w
 
 A `Decal` component turns its entity into a box that paints the surfaces inside it. Its colour replaces the base colour of lit opaque and blended surfaces before any light reaches them, so a decal is lit, shadowed and occluded like the surface it covers.
 
-```sh
-pe --session "$SID" scene.patch --base "$REV" --key tag-1 --ops '[
-  {"op":"create","id":"tag","at":[0,0.05,4],"components":{"Decal":
-    {"size":[2,1,2],"color":"#c02010","shape":"disc","edge":0.3,"roughness":0.2}}}]'
+```venom
+place("tag", component("Decal", r##"{"size":[2,1,2],"color":"#c02010","shape":"disc","edge":0.3,"roughness":0.2}"##), [0.0, 0.05, 4.0])
 ```
 
-`REV` is the current revision, the `revision` that `session.attach` or the last edit returned.
+This is a line of the [code of the scene](scene-recipes.md).
 
 | Field | Range | Default | Meaning |
 | --- | --- | --- | --- |
@@ -336,10 +334,8 @@ The box projects along local −Y. On a wall, rotate the brush so its +Y points 
 
 **Textured decals.** `texture` names a surface asset, imported as a PNG or a map archive with `settings.kind:"surface"`. The texture spans the box: its top edge toward the box's −Z and its left toward −X, before the entity's rotation. So `u` of the texture grows along +X and `v` along +Z. On a wall whose outward normal is +Z of the world, `rotation:[0.7071068,0,0,0.7071068]` (90° about X) stands the texture upright. Its opacity multiplies the decal's, its normal map bends the covered surface's normal in the box's own frame, scaled by `normal`, and its roughness and metalness replace the surface's unless `roughness` or `metallic` is set. `emissive` adds light from a second surface, times `color` and `emission`; without it, `emission` makes the decal's own colour glow. The mip level comes from how the box's coordinates change across the pixel, worked out from the surface's position, not from a difference between neighbouring pixels, so the level holds right up to the decal's edge and where the box crosses a corner. A decal whose surface is missing paints its flat colour, and `missingSurfaces` names it.
 
-```sh
-pe --session "$SID" scene.patch --base "$REV" --key sign-1 --ops '[
-  {"op":"create","id":"sign","at":[0,0.04,4],"components":{"Decal":
-    {"size":[1.6,1,1.6],"color":"#ffffff","texture":"hazard-sign","emissive":"hazard-glow","emission":4}}}]'
+```venom
+place("sign", component("Decal", r##"{"size":[1.6,1,1.6],"color":"#ffffff","texture":"hazard-sign","emissive":"hazard-glow","emission":4}"##), [0.0, 0.04, 4.0])
 ```
 
 Decals follow their entities. A running game moves, hides and fades a decal with the presented pose of its entity, parents included, and its `opacity` multiplies the entity's own. Where decals overlap, a later one in scene order paints over an earlier one.

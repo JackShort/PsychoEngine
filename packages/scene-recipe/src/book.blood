@@ -1,0 +1,306 @@
+/// The book that a running recipe writes into. The words of the language open it through the service
+/// [[Scene]]. A mistake is written down and the recipe goes on, so one run tells of every mistake.
+namespace scene_recipe
+
+/// An option that was not given.
+pub const UNSET: f64 = std.f64.NAN
+pub const UNSET2: [f64; 2] = [std.f64.NAN, std.f64.NAN]
+pub const UNSET3: [f64; 3] = [std.f64.NAN, std.f64.NAN, std.f64.NAN]
+
+priv const MOST_THINGS: u64 = 30000u64
+priv const MOST_MISTAKES: u64 = 12u64
+priv const MOST_LOGS: u64 = 20u64
+
+pub struct Book {
+    things: Vec<Thing>
+    /// The place of each thing by its name.
+    named: Map<str, u64>
+    camera: Option<View>
+    settings: Vec<Setting>
+    files: Vec<Record>
+    spreads: Vec<Spread>
+    places: Vec<Place>
+    /// The levels by name. They become one setting.
+    levels: Row
+    levels_line: Option<u32>
+    first_level: Option<Row>
+    /// The parts of `play.audio`. They become one setting.
+    sounds: Row
+    /// How many nodes of sounds there are.
+    waves: u64
+    /// The effects by name, and what holds for all of them. They become one setting.
+    effects: Row
+    effect_settings: Row
+    effects_line: Option<u32>
+    /// Sculpted ground by its name.
+    grounds: Vec<(str, Option<u32>)>
+    /// Settings that several words fill together ([[Book.gather]]).
+    gathered: Vec<Gathered>
+    mistakes: Vec<Mistake>
+    logs: Vec<str>
+}
+
+pub fn Book.new() -> Book {
+    Book {
+        things: [], named: Map.new<str, u64>(), camera: .None, settings: [], files: [], spreads: [], places: [], levels: Row.new(), levels_line: .None, first_level: .None
+        sounds: Row.new(), waves: 0u64, effects: Row.new(), effect_settings: Row.new(), effects_line: .None, grounds: [], gathered: [], mistakes: [], logs: []
+    }
+}
+
+priv fn shared_book() -> std.sync.Shared<std.sync.Mutex<Book>> { std.sync.Shared.new(std.sync.Mutex.new(Book.new())) }
+
+/// Everything a recipe does goes into one book.
+pub service Scene {
+    fn open(f: (mut Book) -> ())
+}
+
+pub layer Scene.Live: Scene {
+    let book: std.sync.Shared<std.sync.Mutex<Book>> = shared_book()
+    fn open(f: (mut Book) -> ()) { book.with_mutex { (mut b: Book) -> () => f(mut b) } }
+}
+
+/// The recipe's line in the place of a call, `file:line`.
+priv fn line_of(site: str) -> Option<u32> {
+    let .Some(i) = (try site.rfind(":")).ok() else { return .None }
+    (try std.num.parse_u32(site[i + 1u64..])).ok()
+}
+
+pub fn Book.refuse(mut b: Book, it: Mistake) {
+    // A mistake in a loop is one mistake.
+    for old in b.mistakes { if old.line == it.line && old.code == it.code { return } }
+    if b.mistakes.len() < MOST_MISTAKES { b.mistakes.push(it.clone()) }
+}
+
+priv fn refuse(code: str, message: str, fix: str, line: Option<u32>) needs { Scene } {
+    let it = Mistake { code: code.clone(), message: message.clone(), fix: fix.clone(), line }
+    Scene.open { (mut b: Book) -> () => b.refuse(it) }
+}
+
+fn Book.set(mut b: Book, field: str, value: std.json.Value, line: Option<u32>) {
+    for old in b.settings {
+        if old.field == field {
+            let first = match old.line { .Some(l) => " on line $l", .None => "" }
+            b.refuse(Mistake { code: "set_twice", message: "`$field` was already set$first.", fix: "Keep one of the two.", line })
+            return
+        }
+    }
+    b.note_place(field, line)
+    b.settings.push(Setting { field: field.clone(), value: value.clone(), line })
+}
+
+/// Notes the line of a part, so that a mistake in it can be told with its line.
+fn Book.note_place(mut b: Book, path: str, line: Option<u32>) { if line is .Some(l) { b.places.push(Place { path: path.clone(), line: l }) } }
+
+fn Book.put_file(mut b: Book, path: str, value: std.json.Value, line: Option<u32>) {
+    for old in b.files {
+        if old.path != path { continue }
+        let first = match old.line { .Some(l) => " on line $l", .None => "" }
+        b.refuse(Mistake { code: "set_twice", message: "`$path` was already made$first.", fix: "Give one of the two another name.", line })
+        return
+    }
+    b.note_place(path, line)
+    b.files.push(Record { path: path.clone(), value: value.clone(), line })
+}
+
+/// Up to 20 lines for the answer, to see what a recipe works out.
+pub fn log(text: str) needs { Scene } {
+    Scene.open { (mut b: Book) -> () => if b.logs.len() < MOST_LOGS { b.logs.push(text.clone()) } }
+}
+
+/// The finished document.
+pub fn report() -> Report needs { Scene } {
+    let out = Report {}
+    Scene.open { (mut b: Book) -> () => out = b.close() }
+    out
+}
+
+fn Book.close(mut b: Book) -> Report {
+    for thing in b.things {
+        if thing.parent is .Some(p) && p == thing.id {
+            b.refuse(Mistake { code: "own_parent", message: "`${thing.id}` cannot hang on itself.", line: thing.line })
+        }
+    }
+    b.close_levels()
+    b.close_sounds()
+    b.close_effects()
+    for g in b.gathered.clone() { b.set(g.field, g.row.value(), g.line) }
+    b.close_ground()
+    b.check_characters()
+    b.join_settings()
+    b.close_systems()
+    Report { things: b.things.clone(), camera: b.camera.clone(), settings: b.settings.clone(), files: b.files.clone(), spreads: b.spreads.clone(), places: b.places.clone(), mistakes: b.mistakes.clone(), logs: b.logs.clone() }
+}
+
+/// A setting that several words fill, such as `pluginConfigs.crowds`, with the line of the first one.
+struct Gathered { field: str, row: Row, line: Option<u32> }
+
+priv fn Book.gathered_at(mut b: Book, field: str, line: Option<u32>) -> u64 {
+    for i in 0u64..b.gathered.len() { if b.gathered[i].field == field { return i } }
+    b.gathered.push(Gathered { field: field.clone(), row: Row.new(), line })
+    b.gathered.len() - 1u64
+}
+
+/// Puts one value into a setting: `gather("pluginConfigs.crowds", ["groups", "fans"], …)`. Once for each place.
+fn Book.gather(mut b: Book, field: str, way: [str], value: std.json.Value, line: Option<u32>) {
+    let i = b.gathered_at(field, line)
+    let here = b.gathered[i].row.value()
+    for name in way { here = Row.of(here).value_of(name) }
+    let path = field.clone()
+    for name in way { path = "$path.$name" }
+    if !(here is .Null) {
+        b.refuse(Mistake { code: "set_twice", message: "`$path` was already set.", fix: "Keep one of the two.", line })
+        return
+    }
+    b.note_place(path, line)
+    b.gathered[i].row = Row.of(with_part(b.gathered[i].row.value(), way, value))
+}
+
+/// Adds one more value to a list in a setting.
+fn Book.gather_item(mut b: Book, field: str, name: str, value: std.json.Value, line: Option<u32>) {
+    let i = b.gathered_at(field, line)
+    let all: Vec<std.json.Value> = []
+    if b.gathered[i].row.value_of(name) is .List { items } { for k in 0u64..items.len() { all.push(items[k].clone()) } }
+    b.note_place("$field.$name[${all.len()}]", line)
+    all.push(value.clone())
+    b.gathered[i].row.put(name, list_of(all))
+}
+
+/// `setting("play.controls.axes", …)` beside `controls(…)` becomes a part of it, so each field has one place.
+fn Book.join_settings(mut b: Book) {
+    let whole: Vec<Setting> = []
+    let parts: Vec<Setting> = []
+    for s in b.settings {
+        let inner = false
+        for t in b.settings { if s.field.starts_with("${t.field}.") { inner = true } }
+        if inner { parts.push(s.clone()) } else { whole.push(s.clone()) }
+    }
+    if parts.is_empty() { return }
+    for s in parts {
+        for i in 0u64..whole.len() {
+            if !s.field.starts_with("${whole[i].field}.") { continue }
+            let rest = s.field[whole[i].field.len() + 1u64..].clone()
+            let way = [part.clone() for part in rest.split(".")]
+            whole[i].value = with_part(whole[i].value, way, s.value)
+        }
+    }
+    b.settings = whole
+}
+
+priv fn with_part(all: std.json.Value, way: [str], value: std.json.Value) -> std.json.Value {
+    if way.len() == 0u64 { return value.clone() }
+    let row = Row.new()
+    let inner: std.json.Value = .Null
+    if all is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            row.put(keys[i], values[i])
+            if keys[i] == way[0u64] { inner = values[i].clone() }
+        }
+    }
+    row.put(way[0u64], with_part(inner, way[1u64..], value))
+    row.value()
+}
+
+// Values.
+
+/// The members of a JSON object, without those that were not given.
+pub struct Row {
+    keys: Vec<str>
+    values: Vec<std.json.Value>
+}
+
+fn Row.new() -> Row { Row { keys: [], values: [] } }
+
+fn Row.put(mut r: Row, name: str, value: std.json.Value) {
+    for i in 0u64..r.keys.len() { if r.keys[i] == name { r.values[i] = value.clone(); return } }
+    r.keys.push(name.clone())
+    r.values.push(value.clone())
+}
+
+fn Row.of(v: std.json.Value) -> Row {
+    let out = Row.new()
+    if v is .Object { keys, values } { for i in 0u64..keys.len() { out.put(keys[i], values[i]) } }
+    out
+}
+
+fn Row.value_of(r: Row, name: str) -> std.json.Value {
+    for i in 0u64..r.keys.len() { if r.keys[i] == name { return r.values[i].clone() } }
+    .Null
+}
+
+fn Row.has(r: Row, name: str) -> bool {
+    for k in r.keys { if k == name { return true } }
+    false
+}
+
+fn Row.text(mut r: Row, name: str, v: str) { if !v.is_empty() { r.put(name, .Str { value: v.clone() }) } }
+
+fn Row.flag(mut r: Row, name: str, v: bool) { r.put(name, .Bool { value: v }) }
+
+fn Row.number(mut r: Row, name: str, v: f64) { if !std.f64.is_nan(v) { r.put(name, std.json.Value.from_f64(v + 0.0)) } }
+
+/// A seed, a count or a button: 7.0 goes out as 7, because the engine wants these whole.
+fn Row.count(mut r: Row, name: str, v: f64) {
+    if v >= 0.0 && v < 4294967296.0 && std.f64.floor(v) == v { r.put(name, std.json.Value.from_u64(v.to_u64())) }
+    else { r.number(name, v) }
+}
+
+fn Row.numbers(mut r: Row, name: str, v: [f64]) {
+    if v.len() == 0u64 || std.f64.is_nan(v[0u64]) { return }
+    r.put(name, list_of([std.json.Value.from_f64(n + 0.0) for n in v]))
+}
+
+fn Row.value(r: Row) -> std.json.Value {
+    let o = std.json.object()
+    for i in 0u64..r.keys.len() { o.push(r.keys[i].clone(), r.values[i]) }
+    o.finish()
+}
+
+priv fn list_of(move items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in move items { out.push(move item) }
+    .List { items: move out }
+}
+
+priv fn texts(all: [str]) -> std.json.Value { list_of([std.json.Value.Str { value: t.clone() } for t in all]) }
+
+/// A value that somebody wrote as JSON.
+priv fn json_of(text: str, what: str, line: Option<u32>) -> std.json.Value needs { Scene } {
+    match try std.json.Value.parse(text) {
+        .Ok(v) => v.clone()
+        .Err(e) => {
+            refuse("bad_json", "The JSON of $what ${e.format_in(text)}.", "", line)
+            .Null
+        }
+    }
+}
+
+/// Places stay within 100 km and numbers are numbers.
+priv fn fine_number(v: f64, what: str, line: Option<u32>) -> f64 needs { Scene } {
+    if std.f64.is_nan(v) {
+        refuse("not_a_number", "$what is NaN, the result of arithmetic without an answer, such as 0.0 / 0.0.", "", line)
+        return 0.0
+    }
+    if std.f64.abs(v) > 100000.0 {
+        refuse("out_of_range", "$what is $v. Places are in metres and stay within 100000.", "", line)
+        return 0.0
+    }
+    v + 0.0
+}
+
+/// Names as the engine takes them: a letter or digit, then letters, digits, `.`, `_` and `-`, up to 96.
+priv fn is_label(v: str) -> bool {
+    let b: [u8] = v
+    if b.len() == 0u64 || b.len() > 96u64 || !std.text.is_ascii_alnum(b[0u64]) { return false }
+    for c in b { if !(std.text.is_ascii_alnum(c) || c == '.' || c == '_' || c == '-') { return false } }
+    true
+}
+
+priv fn label(v: str, what: str, line: Option<u32>) -> bool needs { Scene } {
+    if is_label(v) { return true }
+    let short = v[..std.text.floor_char_boundary(v, 60u64)]
+    refuse("bad_name", "$what cannot be \"$short\". Names begin with a letter or digit and go on with letters, digits, `.`, `_` and `-`, up to 96.", "lamp-3", line)
+    false
+}
+
+/// Radians in degrees, for `turn`.
+pub fn degrees(radians: f64) -> f64 { radians * 180.0 / std.f64.PI }

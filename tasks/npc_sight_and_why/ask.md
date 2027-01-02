@@ -1,20 +1,17 @@
 # Task: NPC Sight Occlusion & Causal Decisions
 
-Build a stealth sightline testbed with declarative NPC perception:
+Build a testbed for a guard whose sight a wall can block:
 
-1. Configure `terrain` as `void` (dry) and `game.play` with `controls: { move: true }`, `physics: { gravity: [0, -9.81, 0] }`, and `npc`:
-   - Profile `guard`: `range: 20`, `fov: 160`, `senseEvery: 1`, `decideEvery: 1`.
-   - Agent `guard`: `profile: "guard"`, `targets: ["player"]`.
-   - `ambient: 1.0`.
-2. Create four solid entities:
-   - `floor` at `[0, -0.25, 0]`: static box (`halfExtents: [10, 0.25, 10]`, `terrain: false`).
-   - `wall` at `[0, 1.5, -2.5]`: static box (`halfExtents: [1.5, 1.5, 0.25]`, `terrain: false`) occluding direct sight from `guard` to `player`.
-   - `guard` at `[0, 0.9, -1.0]`: kinematic capsule (`radius: 0.3`, `halfHeight: 0.6`, `terrain: false`).
-   - `player` at `[0, 0.9, -5.0]`: kinematic capsule (`radius: 0.3`, `halfHeight: 0.6`, `terrain: false`).
-3. Install a gameplay script `game` that:
-   - Moves `player` along `+X` at `6 m/s` scaled by `f.input.moveX || 0` (so moving right steps out from behind `wall`).
-   - Reads `f.npc.agents.guard.visible` and records an NPC decision for `guard`:
-     - `selected: "chase"` when `player` is visible,
-     - `selected: "hold"` when `player` is occluded.
+1. In the code of the scene (`scene.build`) write a `void` land that is dry, controls to walk, gravity `[0, -9.81, 0]` and a game with the script `game`. Write for the NPCs:
+   - the senses `guard` with a range of 20 m and a field of view of 160 degrees, that sense and decide in every tick,
+   - the NPC `guard` with these senses and the target `player`,
+   - an ambient light of 1.
+2. Place four things:
+   - `floor` at `[0, -0.25, 0]`: a solid box of 20 × 0.5 × 20 m.
+   - `wall` at `[0, 1.5, -2.5]`: a solid box of 3 × 3 × 0.5 m. It hides `player` from `guard`.
+   - `guard` at `[0, 0.9, -1]` and `player` at `[0, 0.9, -5]`: capsules with radius 0.3 m and a whole height of 1.8 m that the script steers.
+3. Write the game script `game` (`script.set`):
+   - It moves `player` along `+X` at 6 m/s times the input `moveX`, so that `player` can step out from behind `wall`.
+   - It reads whom `guard` sees and records a decision for `guard`: `chase` if that is `player`, else `hold`.
 
-Verify with `play.why` that `guard` initially selects `"hold"` because `wall` blocks sight, and switches to `"chase"` once `player` moves out from cover.
+Verify with `play.why` that `guard` first selects `hold` because `wall` blocks its sight, and `chase` after `player` has stepped out.

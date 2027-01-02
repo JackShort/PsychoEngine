@@ -40,7 +40,7 @@ fn apply_schema_detail(base: str, detail: Option<str>) -> str {
 fn public_output_schema(host: EnginePluginHost, name: str, result: str) -> str {
     let fields = if result == "object" { "" } else { result.clone() }
     let schema = apply_schema_detail(build_input_schema_from_sig(fields, false, false, false, true), published_output(name))
-    linked_schema(host, fields, schema)
+    linked_schema(fields, schema)
 }
 
 fn linked_command(host: EnginePluginHost, def: pe_plugin.CommandDef) -> CommandSpec {
@@ -67,20 +67,19 @@ fn command_catalog(host: EnginePluginHost) -> Vec<CommandSpec> {
     move rows
 }
 
-// The operation enum depends on which authoring plugins are loaded. Resolve
-// it after registration, so registration order cannot hide later plugins.
-fn linked_schema(host: EnginePluginHost, signature: str, schema: str) -> str {
+// The operations that an agent has a use for.
+fn linked_schema(signature: str, schema: str) -> str {
     if !signature.contains("ops:array") && !signature.contains("ops?:array") { return schema.clone() }
     let jb = JsonOut.with_capacity(2048u64)
     jb.push_raw("{\"properties\":{\"ops\":{\"type\":\"array\",\"items\":")
-    push_ops_items_schema(mut jb, linked_patch_ops(host))
+    push_ops_items_schema(mut jb, told_patch_ops())
     jb.push_raw("}}}")
     apply_schema_detail(schema, .Some(jb.into_str()))
 }
 
 fn public_input_schema(host: EnginePluginHost, spec: CommandSpec) -> str {
     if host.commands.get_view(spec.name) is .Some(def) { return plugin_command_input_schema_json(host, def) }
-    linked_schema(host, spec.signature, ops_enriched_input_schema_json(spec))
+    linked_schema(spec.signature, ops_enriched_input_schema_json(spec))
 }
 
 fn catalog_description(host: EnginePluginHost, spec: CommandSpec, digest: str) -> str {
@@ -108,7 +107,7 @@ fn catalog_description(host: EnginePluginHost, spec: CommandSpec, digest: str) -
     jb.push_raw("],\"errors\":[\"invalid_request\",\"capability_denied\",\"request_key_mismatch\",\"validation_failed\",\"revision_conflict\"]")
     if spec.name == "scene.patch" || spec.name == "scene.plan" {
         jb.push_raw(",\"operations\":")
-        jb.push_raw(linked_patch_ops_json(host))
+        jb.push_raw(describe_patch_ops_json())
     }
     jb.push_raw(",\"schemaDigest\":")
     jb.push_str(digest)
@@ -138,7 +137,7 @@ pub fn EnginePluginHost.catalog_digest(host: EnginePluginHost) -> str {
             hash.update_str(schema.schema_json)
         }
     }
-    hash.update_str(linked_patch_ops_json(host))
+    hash.update_str(describe_patch_ops_json())
     hash.finish_hex()
 }
 
@@ -279,7 +278,7 @@ pub fn profile_gpu_project_json(project_dir: str, scene_name: Option<str>) -> Re
 }
 
 test "profile.gpu is in the catalog with its options" {
-    assert all_core_commands().len() == 194u64
+    assert all_core_commands().len() == 177u64
     let host = EnginePluginHost.new()
     let cat = command_catalog(host)
     let found = false

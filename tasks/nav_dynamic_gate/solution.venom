@@ -1,44 +1,45 @@
-// Pure-Venom reference solution for `tasks/nav_dynamic_gate` (`caps: []`, `@deterministic`).
-// Configures a navigation grid (`bounds: [-6,-6,6,6]`, `cell: 0.5`, `blockers: ["gate"]`) split
-// by `wall_north`, `wall_south`, and a dynamic `gate` toggled by `KeyE` (`open` action).
+// Reference solution: a room with a wall, and a gate in it that the navigation counts as closed until it opens.
 
-priv fn push_vec3(mut out: std.bytes.Bytes, v: Vec3) {
-    out.push_str("[${v.x},${v.y},${v.z}]")
+priv const GAME: str = r##"@derive(std.Json)
+pub struct State { pub gateOpen: bool = false }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    if f.input("open") > 0.0f32 { s.gateOpen = true }
+    f.set_enabled("gate", !s.gateOpen)
+    f.set_visible("gate", !s.gateOpen)
+}
+"##
+
+priv const SCENE: str = r###"fn block(id: str, size: [f64; 3], at: [f64; 3], color: str) needs { Scene } {
+    place(id, shape(box(size), color: color.clone()), at, with: [solid(box(size))])
 }
 
-priv fn push_box(mut out: std.bytes.Bytes, id: str, pos: Vec3, size: Vec3, color: str, driver: bool) {
-    out.push_str(",{\"op\":\"create\",\"id\":\"${id}\",\"at\":")
-    push_vec3(mut out, pos)
-    out.push_str(",\"components\":{")
-    if driver { out.push_str("\"Driver\":{},") }
-    out.push_str("\"Visual\":{\"kind\":\"box\",\"size\":")
-    push_vec3(mut out, size)
-    out.push_str(",\"color\":\"${color}\"},\"Body\":{\"kind\":\"static\",\"terrain\":false,\"shape\":{\"type\":\"box\",\"halfExtents\":")
-    push_vec3(mut out, size * 0.5f32)
-    out.push_str("}}}}")
+pub fn scene() needs { Scene } {
+    game("Gate", about: "Open the gate to get to the other half of the room.", state: r#"{"gateOpen":false}"#)
+    controls([action("open", "Open", "KeyE")], walk: true)
+    physics(gravity: [0.0, -9.81, 0.0])
+    camera([0.0, 12.0, 11.0], [0.0, 0.0, 0.0])
+    terrain(land("void", water: "dry"))
+    navigation([-6.0, -6.0], [6.0, 6.0], cell: 0.5)
+    walker("walk", 0.38, 1.8)
+    blocker("gate")
+    block("floor", [12.0, 0.5, 12.0], [0.0, -0.25, 0.0], "#5e6570")
+    block("wall_north", [0.5, 2.0, 5.0], [0.0, 1.0, -3.5], "#808792")
+    block("wall_south", [0.5, 2.0, 5.0], [0.0, 1.0, 3.5], "#808792")
+    let gate = box([0.5, 2.0, 2.0])
+    place("gate", shape(gate, color: "#c26d38"), [0.0, 1.0, 0.0], with: [solid(gate), driver()])
+    let person = capsule(0.38, 1.8)
+    place("walker", shape(person, color: "#4d98e0"), [-3.5, 0.9, 0.0], with: [steered(person), driver()])
 }
-
-priv fn gameplay_venom_escaped() -> str {
-    "@deterministic\\npub fn step(state: str, input: str) -> Result<str, str> {\\n    let cs = std.json.Cursor.new(state)\\n    let ci = std.json.Cursor.new(input)\\n    let was_open = cs.bool_or(\\\"gateOpen\\\", false) catch { _ => false }\\n    let open_in = ci.f64_or(\\\"open\\\", 0.0f64) catch { _ => 0.0f64 }\\n    let gate_open = was_open || open_in > 0.0f64\\n    let solid = !gate_open\\n    .Ok(\\\"{\\\\\\\"state\\\\\\\":{\\\\\\\"gateOpen\\\\\\\":$${gate_open}},\\\\\\\"actors\\\\\\\":{\\\\\\\"gate\\\\\\\":{\\\\\\\"enabled\\\\\\\":$${solid},\\\\\\\"visible\\\\\\\":$${solid}}}}\\\")\\n}"
-}
+"###
 
 @deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let _ = input
-    let out = std.bytes.Bytes.with_capacity(2048u64)
-    out.push_str("{\"op\":\"scene.patch\",\"requestKey\":\"nav_dynamic_gate/nav-gate\",\"ops\":[")
-    out.push_str("{\"op\":\"terrain.configure\",\"value\":{\"form\":\"void\",\"water\":\"dry\"}},")
-    out.push_str("{\"op\":\"game.set\",\"field\":\"play\",\"value\":{\"state\":{\"gateOpen\":false},\"controls\":{\"move\":true,\"actions\":[{\"id\":\"open\",\"key\":\"KeyE\"}]},\"physics\":{\"gravity\":[0,-9.81,0]},\"navigation\":{\"bounds\":[-6,-6,6,6],\"cell\":0.5,\"blockers\":[\"gate\"]}}},")
-    out.push_str("{\"op\":\"game.set\",\"field\":\"rules\",\"value\":\"game\"},")
-    out.push_str("{\"op\":\"script.set\",\"id\":\"game\",\"source\":\"")
-    out.push_str(gameplay_venom_escaped())
-    out.push_str("\"}")
-    push_box(mut out, "floor", Vec3.new(0.0f32, -0.25f32, 0.0f32), Vec3.new(12.0f32, 0.5f32, 12.0f32), "#5e6570", false)
-    push_box(mut out, "wall_north", Vec3.new(0.0f32, 1.0f32, -3.5f32), Vec3.new(0.5f32, 2.0f32, 5.0f32), "#808792", false)
-    push_box(mut out, "wall_south", Vec3.new(0.0f32, 1.0f32, 3.5f32), Vec3.new(0.5f32, 2.0f32, 5.0f32), "#808792", false)
-    push_box(mut out, "gate", Vec3.new(0.0f32, 1.0f32, 0.0f32), Vec3.new(0.5f32, 2.0f32, 2.0f32), "#c26d38", true)
-    out.push_str(",{\"op\":\"create\",\"id\":\"walker\",\"at\":[-3.5,0.9,0],\"components\":{\"Driver\":{},\"Visual\":{\"kind\":\"capsule\",\"size\":[0.76,1.8,0.76],\"color\":\"#4d98e0\"},\"Body\":{\"kind\":\"kinematic\",\"terrain\":false,\"shape\":{\"type\":\"capsule\",\"radius\":0.38,\"halfHeight\":0.52}}}}")
-    out.push_str("]}")
-    .Ok(out.into_str_lossy())
+pub fn run(_state: str, _input: str) -> Result<str, str> {
+    let calls = r##"{
+  "calls": [
+    {"op": "scene.patch", "args": {"ops": [{"op": "script.set", "id": "game", "source": "GAME"}]}},
+    {"op": "scene.build", "args": {"source": "SCENE"}}
+  ]
+}"##
+    .Ok(calls.replace("\"GAME\"", std.json.encode(GAME)).replace("\"SCENE\"", std.json.encode(SCENE)))
 }

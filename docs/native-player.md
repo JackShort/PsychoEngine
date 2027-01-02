@@ -235,7 +235,7 @@ On macOS, sign, notarize and staple the `.app` in the same place. Only the progr
 }
 ```
 
-In a session, set the object as a whole: `{"op":"game.set","field":"release","value":{…}}`. A single field such as `release.version` can be set once the object is there.
+Write it in the [code of the scene](scene-recipes.md): `setting("release", r#"{"version":"1.2.0","company":"Two Lamps"}"#)`.
 
 | Field | Accepted | Where it shows |
 | --- | --- | --- |

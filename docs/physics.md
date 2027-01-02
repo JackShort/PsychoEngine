@@ -1,6 +1,6 @@
 # Physics for scripted worlds
 
-Set `game.play` to an object to enable scripted play. Place a `Body` on a scene root to give it a collision shape and an authoritative pose. A `Visual` supplies geometry independently. This lets a detailed imported model use a simple collider. The same 60 Hz simulation runs headlessly and in the scripted player.
+In the [code of the scene](scene-recipes.md), `solid`, `loose` and `steered` give a thing a `Body`: a collision shape and an authoritative pose. What is seen is independent of that. This lets a detailed imported model use a simple collider. The same 60 Hz simulation runs headlessly and in the scripted player.
 
 Positions use right-handed metres with Y up and local forward along −Z. Rotations are unit quaternions in XYZW order. An authored root’s Y coordinate is relative to the local terrain height at spawn. From then on, poses, actions and queries use world coordinates. Shape dimensions are absolute metres, independent of visual scale.
 
@@ -10,24 +10,19 @@ Use [synchronous gameplay queries](scene-queries.md) for read-only casts and mov
 
 ## Try a crossing, a wall and a bouncing ball
 
-Start with a blank project and its opening camera. Include the following operations in a `scene.patch` batch. Add a `script.set` operation to the same batch with `id` set to the project’s `game.rules` and `source` set to the Venom module below.
+Write this into `recipes/main.scene.venom` of a new project, and the script below it into `scripts/game.venom`.
 
-```json
-[
-  {"op":"terrain.configure","value":{"form":"flat"}},
-  {"op":"game.set","field":"play","value":{"physics":{"gravity":[0,-9.81,0]}}},
-  {"op":"create","id":"runner","at":[0,0.75,0],"components":{
-    "Body":{"kind":"kinematic","ccd":true,"shape":{"type":"capsule","radius":0.25,"halfHeight":0.5}},
-    "Visual":{"kind":"capsule","size":[0.5,1.5,0.5],"color":"#166b99"}}},
-  {"op":"create","id":"wall","at":[2,1,0],"components":{
-    "Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.1,1,1]}},
-    "Visual":{"kind":"box","size":[0.2,2,2],"color":"#75533d"}}},
-  {"op":"create","id":"gate","at":[0.8,1,0],"components":{
-    "Body":{"kind":"static","sensor":true,"shape":{"type":"box","halfExtents":[0.03,1,1]}}}},
-  {"op":"create","id":"ball","at":[0,1,3],"components":{
-    "Body":{"shape":{"type":"sphere","radius":0.12},"ccd":true,"restitution":0.7},
-    "Visual":{"kind":"sphere","size":[0.24,0.24,0.24],"color":"#df592f"}}}
-]
+```venom
+pub fn scene() needs { Scene } {
+    game("A crossing", state: "{}")
+    terrain(land("flat"))
+    physics(gravity: [0.0, -9.81, 0.0])
+    camera([0.0, 3.0, 9.0], [0.5, 1.0, 0.0])
+    place("runner", shape(capsule(0.25, 1.5), color: "#166b99"), [0.0, 0.75, 0.0], with: [steered(capsule(0.25, 1.5), fast: true)])
+    place("wall", shape(box([0.2, 2.0, 2.0]), color: "#75533d"), [2.0, 1.0, 0.0], with: [solid(box([0.2, 2.0, 2.0]))])
+    place("gate", solid(box([0.06, 2.0, 2.0])).with("{\"sensor\":true}"), [0.8, 1.0, 0.0])
+    place("ball", shape(ball(0.12), color: "#df592f"), [0.0, 1.0, 3.0], with: [loose(ball(0.12), 1.0, restitution: 0.7).with("{\"ccd\":true}")])
+}
 ```
 
 ```venom
@@ -112,7 +107,7 @@ Omitted `Body` fields take defaults. Unknown fields fail validation. At most 8,1
 | `surface` | None | Optional physical surface identifier (`1–64` ASCII alphanumeric/`-`/`_`/`.` characters, e.g. `"wood"`, `"stone"`, `"metal"`). Applies to all shapes on the body unless overridden per part or per triangle. |
 | `partSurfaces` | Empty | Optional per-part surface overrides (`(string \| null)[]`) for `compound` shapes. When nonempty, length must equal `parts.length`; `null` falls back to `surface`. |
 | `surfaces`, `triangleSurfaces` | Empty | Optional surface palette (`string[]`) and per-triangle palette indices (`u16[]`, matching `triangles.length`) for `mesh` shapes. Use `65535` (`NO_SURFACE`) for triangles that fall back to `surface`. |
-| `triangleSections` | Empty | Optional per-triangle piece/section index (`u16[]`, matching `triangles.length`) for `mesh` shapes. Preserved automatically by `geometry.fit` with `settings.kind: "mesh"`. |
+| `triangleSections` | Empty | Optional per-triangle piece/section index (`u16[]`, matching `triangles.length`) for `mesh` shapes. `fitted("gate", kind: "mesh")` in the code of a scene fills them in. |
 | `uvs` | Empty | Optional per-vertex UV coordinates (`[u, v][]`, finite within ±10,000, matching `vertices.length`) for `mesh` shapes. Interpolated via exact barycentric coordinates on hits. |
 
 | Shape | Example | Dimensions |
@@ -409,7 +404,7 @@ Ray, sweep, overlap, `moveAndSlide`, and `wheel` hits report optional surface an
 
 - **Surface precedence**: On `mesh` bodies, `triangleSurfaces[triangle]` indexes `surfaces` (`65535` falls back to `Body.surface`). On `compound` bodies, `partSurfaces[part]` overrides `Body.surface` (`null` falls back to `Body.surface`). Primitives report `Body.surface`.
 - **Terrain surfaces (`@terrain`)**: When `game.terrain.surfaces` is configured, terrain hits deterministically classify steep slopes (`normal.y < 0.73` → `rock`), water banks (`shore`), painted paths (`road < 1` → `trail`), and default ground (`ground`), returning the matching surface asset ID. When `terrain.surfaces` is absent, `game.play.physics.terrainSurface` is used if configured; otherwise `surface` is omitted.
-- **Mesh UV and section preservation**: `geometry.fit` and `geometry.collision` with `settings.kind: "mesh"` automatically carry vertex `uvs` and per-piece `triangleSections` from model/visual sources into the generated `Body`, and accept an optional `sectionSurfaces` map (e.g. `{"0": "wood", "1": "metal"}`) to populate `surfaces` and `triangleSurfaces`. Procedural `geometry.generate` recipes with `collision: true` also carry vertex `uvs`.
+- **Mesh UV and section preservation**: `fitted(…, kind: "mesh")` in the code of a scene and `geometry.collision` with `settings.kind: "mesh"` carry the vertex `uvs` and the `triangleSections` of each piece from the model into the `Body`. `geometry.collision` also takes a `sectionSurfaces` map (e.g. `{"0": "wood", "1": "metal"}`) that fills in `surfaces` and `triangleSurfaces`. Forms such as `swept` carry vertex `uvs` too.
 - **Animated hit regions**: Configure `game.play.physics.hitRegions` to attach primitive `sphere`, `capsule`, `box`, or `cylinder` hit volumes to animated rig bones (via `plugin.animation.bind`) or `"root"`. Queries with `filter.hitRegions: true` evaluate the exact 60 Hz animated skeleton (with per-tick caching), respect `replaceBody: true` so coarse movement capsules are skipped while walls/terrain still occlude, and report `region`, `bone`, and `surface` (`region.surface` → `link.surface` → `Body.surface`). See [Animated hit regions](hit-regions.md).
 - **Determinism**: Barycentric UV interpolation uses pure double-precision vector math in the collider's local frame (clamped to the hit triangle for sweeps and overlaps) and canonicalizes signed zeros so native and WebAssembly queries match bit for bit.
 

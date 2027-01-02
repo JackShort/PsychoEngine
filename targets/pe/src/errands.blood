@@ -18,6 +18,15 @@ pub fn script_libraries() -> Vec<pe_script.ScriptLibrary> {
         entry: "pub fn model("
         call: "{ let out = \"\"; provide { Recipe.Live(params_of(input_str)) } { model(); out = std.json.encode(report()) }; .Ok(out) }"
     })
+    // Scene recipe library
+    let words: Vec<(str, str)> = []
+    for (name, text) in SCENE_RECIPE_FILES { words.push((name.clone(), text.clone())) }
+    libraries.push(pe_script.ScriptLibrary {
+        name: "scene_recipe"
+        files: words
+        entry: "pub fn scene("
+        call: "{ let out = \"\"; provide { Scene.Live } { scene(); out = std.json.encode(report()) }; .Ok(out) }"
+    })
     // Fluid recipe library
     libraries.push(pe_script.ScriptLibrary {
         name: "fluid_recipe"
@@ -115,6 +124,7 @@ fn execute_plugin_job_observed(
         at = engine.j_opt_str(args, "revision") ?? svc.store.default_head()?
     }
 
+    svc.keep_geometry_in_code(at, op, args)?
     if op == "ui.test" { at = svc.ui_trial_revision(sess_opt,at,args)? }
     if op == "scene.lint" && engine.j_opt_str(args, "run") is .Some(run) {
         let .Some(session) = sess_opt else { return .Err(engine.EngineFault.new("unknown_run", "A run belongs to a project session.")) }
@@ -217,6 +227,9 @@ fn execute_plugin_job_observed(
                         .Some(tb) => pe_plugin.Answer.Bytes { bytes: tb.to_owned() }
                         .None => engine.Errands.run(root, ask)
                     }
+                } else if ask is .Script { library, input, .. } && library == engine.TRIAL_STEPS {
+                    if before is .None { before = .Some(svc.store.read_revision(at)?) }
+                    match before { .Some(p) => trial_with_commands(svc, bundle, root, p, input), .None => pe_plugin.Answer.Nothing }
                 } else if ask is .Script {library,source,input} && library=="ui.test" && op=="ui.test" {
                     let trial = svc.ui_trial_project(at,input)?
                     let cooked = engine.cook_project_interface_pui_disk(trial,root,.Some(engine.discover_engine_home(.None)),false)?
@@ -502,7 +515,7 @@ fn run_host_plugin(
     mut svc: engine.EngineService, bundle: StockPluginBundle, home: str, op: str, payload: str,
     run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
 ) -> Result<str, engine.EngineFault> needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if op == "scene.lint" {
+    if op == "scene.lint" || op == "ui.test" {
         let args = engine.parse_json_obj(payload)?
         if engine.j_opt_str(args, "run") is .Some(id) {
             let sid = engine.j_req_str(args, "session")?
@@ -530,14 +543,23 @@ fn run_host_plugin(
     run_plugin_op(mut svc, bundle, op, payload)
 }
 
-priv fn run_plugin_op(
+/// A command of a plugin. What it has changed is in the files of the project afterwards, as after a command
+/// of the engine.
+fn run_plugin_op(
     mut svc: engine.EngineService,
     bundle: StockPluginBundle,
     op: str,
     payload: str,
 ) -> Result<str, engine.EngineFault> needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    execute_plugin_author_loop(mut svc, bundle, op, payload)
+    let before = main_of(svc)
+    let told = execute_plugin_author_loop(mut svc, bundle, op, payload)
+    if op == "scene.build" { told = with_ground(mut svc, bundle, payload, move told) }
+    if told is .Ok(_) && main_of(svc) != before { svc.write_back() }
+    told
 }
+
+/// The newest revision of `main`, or nothing in the store of a script that works on a branch of its own.
+priv fn main_of(svc: engine.EngineService) -> str { svc.store.branch_head("main").unwrap_or("") }
 
 fn network_game_op(op: str) -> bool {
     op == "network.open" || op == "network.advance" || op == "network.query" ||

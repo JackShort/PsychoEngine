@@ -6,32 +6,19 @@ For large worlds, add `cells.stream` to keep every cell near the focus live at o
 
 ## Configure a grid
 
-The following `level.configure` value assumes shared roots `camera` and `hero`. Mark one root with the tag `ridge` and give it ID `gate`. Give another root ID `cart` and tag `kiln`. The hero needs a Driver or Body. Unassigned roots belong to the opening level.
+These lines of the [code of the scene](scene-recipes.md) assume shared roots `camera` and `hero`. Mark one root with the tag `ridge` and give it ID `gate`. Give another root ID `cart` and tag `kiln`. The hero needs a Driver or Body. Unassigned roots belong to the opening level.
 
-```json
-{
-  "version":1, "initial":"shore", "leadTicks":4,
-  "shared":["camera","hero"], "references":["hero","gate","cart"],
-  "scenes":{"shore":{},"ridge":{"tags":["ridge"]},"kiln":{"tags":["kiln"]}},
-  "cells":{
-    "size":32,
-    "origins":{
-      "shore":[2000000000,0,-1900000000],
-      "ridge":[2000000001,0,-1900000000],
-      "kiln":[-1700000000,0,1200000000]
-    },
-    "focus":"hero",
-    "prefetch":{"distance":3,"release":5,"lingerTicks":8,"maxBytes":8388608},
-    "rates":{"neighborTicks":10,"distantTicks":90},
-    "tracks":{
-      "delivery":{"entity":"cart","from":0,"to":19,"step":1,"everyTicks":3},
-      "power":{"entity":"gate","from":0,"to":20,"step":1,"everyTicks":7,"scope":"unloaded"}
-    }
-  }
-}
+```venom
+levels("shore", lead_ticks: 4.0, shared: ["camera", "hero"], references: ["hero", "gate", "cart"], cells: fields().count("size", 32.0).text("focus", "hero")
+    .with(r#"{"origins":{"shore":[2000000000,0,-1900000000],"ridge":[2000000001,0,-1900000000],"kiln":[-1700000000,0,1200000000]}}"#)
+    .with(r#"{"prefetch":{"distance":3,"release":5,"lingerTicks":8,"maxBytes":8388608},"rates":{"neighborTicks":10,"distantTicks":90}}"#)
+    .with(r#"{"tracks":{"delivery":{"entity":"cart","from":0,"to":19,"step":1,"everyTicks":3},"power":{"entity":"gate","from":0,"to":20,"step":1,"everyTicks":7,"scope":"unloaded"}}}"#))
+level("shore")
+level("ridge", tags: ["ridge"])
+level("kiln", tags: ["kiln"])
 ```
 
-Agents can issue `level.configure` through the CLI, MCP or an authoring script. For CLI usage pass the catalog as `value` alongside the session, current `base` and a new `requestKey`. To change the list of cells, update the scene definitions and origin table together in one call. The [authoring fixture](../tests/fixtures/levels_cells.venom) constructs a complete project on a blank template.
+Every cell needs its `level` and its place in `origins`. The code can also work the places out in a loop.
 
 ## Preserve position across a boundary
 
@@ -104,7 +91,7 @@ Water bodies, weather, detailed surface bindings and lights still belong to the 
 
 ### Static neighbors and authority
 
-A level draws its own entities and the shared ones. What stands in a neighboring cell is not drawn, and `level.configure` refuses `cells.visibility`. Put a landmark that is seen from two cells into `shared`, or use [streamed worlds](streaming.md), which draw the cells around the focus.
+A level draws its own entities and the shared ones. What stands in a neighboring cell is not drawn, and the engine refuses `cells.visibility`. Put a landmark that is seen from two cells into `shared`, or use [streamed worlds](streaming.md), which draw the cells around the focus.
 
 For an elevated road or wall near a boundary, enable [static collision across cells](cell-collision.md) with `cells.collision`. The active physics world then includes a bounded selection of neighboring solids. Casts, contact events, controller support and walk surfaces use these bodies. Their actor references remain unloaded until their owner activates.
 
@@ -172,7 +159,7 @@ Cell worlds retain the [level limit](levels.md) of 32 named scenes and one activ
 
 With `cells.stream`, the ground patch of the live region spans every live cell of the origin's stratum. Each cell's package carries its full-detail heights, and catalogue pages carry the same lattice at four samples per cell edge. Both read the global lattice, so near and far ground meet on shared vertices. See [streamed worlds](streaming.md#near-and-far-drawing).
 
-`cells.stream.stamps` supports both flat prefabs and nested [Scene Graph prefabs](scene-graph.md) (including multi-storey buildings compiled by [`geometry.interior`](geometry.md#2d-floorplans-to-11-walkable-3d-interiors-geometryinterior)). Stamped roots keep their child subtrees grouped across coordinate rebasing, and static child `Body` colliders compose their full parent-child world poses automatically when streamed per-cell navigation tiles are baked.
+`cells.stream.stamps` supports both flat prefabs and nested [Scene Graph prefabs](scene-graph.md). Stamped roots keep their child subtrees grouped across coordinate rebasing, and static child `Body` colliders compose their full parent-child world poses automatically when streamed per-cell navigation tiles are baked.
 
 ## Reproduce the proof
 

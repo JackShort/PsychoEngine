@@ -1,0 +1,133 @@
+namespace scene_edits
+
+priv const SCENE: str = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"lamp\",\"components\":{\"Light\":{\"lumens\":300,\"radius\":6}}},{\"id\":\"stone\",\"components\":{}}]}"
+priv const GAME: str = "{\"scene\":\"main\",\"environment\":{\"fog\":0.5},\"play\":{\"levels\":{\"first\":\"a\"}}}"
+
+/// What a recipe with the text "recipe" has made of these two.
+priv fn made() -> Built {
+    let out = Built.none()
+    out.source = pe_codec.digest_str("recipe")
+    let all = living(json_object(SCENE) ?? std.json.Value.Null)
+    for id in all.ids { out.ids.push(id.clone()); if all.things.lookup(id) is .Some(it) { out.things.insert(id.clone(), it.clone()) } }
+    out.settings = settings_of(json_object(GAME) ?? std.json.Value.Null)
+    out
+}
+
+priv fn texts(scene: str, game: str, move edits: Option<str> = .None) -> RecipeTexts {
+    RecipeTexts { source: .Some("recipe"), built: .Some(made().text()), edits, scene: scene.clone(), game: game.clone(), files: Row.new() }
+}
+
+priv fn same(what: str, got: str, wanted: str) needs { std.test.Asserts } { std.test.assert_eq("${what}: ${got}", got, wanted) }
+
+/// The list that fits, or what to do with the one that is there.
+priv fn told(t: RecipeTexts) -> str { match list_now(t) { .Stays => "stays", .Goes => "goes", .Becomes(list) => list } }
+
+test "what a recipe made is read back as it was written" {
+    let back = Built.of_text(made().text()) ?? Built.none()
+    same("text", back.text(), made().text())
+    assert back.ids.len() == 2u64 && back.settings.keys.len() == 2u64
+    assert Built.of_text("{\"version\":1}") is .None && Built.of_text("no JSON") is .None
+}
+
+test "the list holds every value and thing that somebody changed, and nothing else" {
+    same("nothing changed", told(texts(SCENE, GAME)), "stays")
+    same("numbers count by what they are", told(texts(SCENE.replace("300", "300.0"), GAME)), "stays")
+    same("a value", told(texts(SCENE.replace("300", "450"), GAME)), "{\"things\":{\"lamp\":{\"set\":{\"components/Light/lumens\":450}}}}")
+    same("one less", told(texts(SCENE.replace(",\"radius\":6", ""), GAME)), "{\"things\":{\"lamp\":{\"unset\":[\"components/Light/radius\"]}}}")
+    same("an empty component", told(texts(SCENE.replace("\"components\":{}", "\"components\":{\"Driver\":{}}"), GAME)), "{\"things\":{\"stone\":{\"set\":{\"components/Driver\":{}}}}}")
+    same("a thing out", told(texts(SCENE.replace(",{\"id\":\"stone\",\"components\":{}}", ""), GAME)), "{\"removed\":[\"stone\"]}")
+    same("a thing in", told(texts(SCENE.replace("]}", ",{\"id\":\"mine\"}]}"), GAME)), "{\"own\":[{\"id\":\"mine\"}]}")
+    same("settings", told(texts(SCENE, GAME.replace("0.5", "0.9"))), "{\"settings\":{\"set\":{\"environment/fog\":0.9}}}")
+    same("prefabs", told(texts(SCENE.replace("]}", "],\"prefabs\":{\"tree\":{}}}"), GAME)), "{\"scene\":{\"set\":{\"prefabs\":{\"tree\":{}}}}}")
+    same("no prefabs at all", told(texts(SCENE.replace("]}", "],\"prefabs\":{}}"), GAME)), "stays")
+}
+
+test "a list that no longer fits goes or changes, and one that fits is left alone" {
+    let list = "{ \"things\": {\"lamp\": {\"set\": {\"components/Light/lumens\": 450.0}}} }"
+    same("it fits", told(texts(SCENE.replace("300", "450"), GAME, .Some(list.clone()))), "stays")
+    same("nothing is left", told(texts(SCENE, GAME, .Some(list.clone()))), "goes")
+    assert !differs_from_scene(texts(SCENE.replace("300", "450"), GAME, .Some(list.clone())))
+    assert differs_from_scene(texts(SCENE, GAME, .Some(list.clone()))) && differs_from_scene(texts(SCENE.replace("300", "450"), GAME))
+    same("read and written", std.json.encode(HandEdits.of(json_object(list) ?? std.json.Value.Null).value()), "{\"things\":{\"lamp\":{\"set\":{\"components/Light/lumens\":450.0}}}}")
+}
+
+test "a scene waits for a build if its recipe is another one or its list was written by hand" {
+    assert !has_to_build(texts(SCENE, GAME))
+    assert has_to_build(RecipeTexts { source: .Some("another"), ..texts(SCENE, GAME) })
+    assert has_to_build(RecipeTexts { built: .None, ..texts(SCENE, GAME) })
+    assert !has_to_build(RecipeTexts { source: .None, built: .None, ..texts(SCENE, GAME) })
+    let waits = RecipeTexts { built: built_before(made().text()), edits: .Some("{\"removed\":[\"stone\"]}"), ..texts(SCENE, GAME) }
+    assert has_to_build(waits)
+    // Until then the scene says nothing about the list.
+    same("the list", told(waits), "stays")
+}
+
+test "a slip in a list is named, and a list of the engine has none" {
+    let whole = "{\"things\":{\"lamp\":{\"set\":{\"components/Light/lumens\":9},\"unset\":[\"tags\"]}},\"removed\":[\"stone\"],\"own\":[{\"id\":\"mine\"}],\"settings\":{\"set\":{\"environment/fog\":1}},\"scene\":{\"set\":{\"prefabs\":{}}}}"
+    for (from, to, why) in [
+        ("", "", "fine"), ("\"things\"", "\"thing\"", "`thing` is not a part"), ("\"set\":{\"comp", "\"sets\":{\"comp", "`things/lamp` has `sets`")
+        ("[\"tags\"]", "\"tags\"", "`things/lamp/unset` needs a list"), ("[\"stone\"]", "[1]", "`removed` needs a list"), ("\"id\"", "\"ID\"", "Number 1 in `own`")
+        ("{\"environment/fog\":1}", "1", "`settings/set` needs an object")
+    ] {
+        let list = if from.is_empty() { whole.clone() } else { whole.replace(from, to) }
+        let told = scene_edits.list_mistake(json_object(list) ?? std.json.Value.Null) ?? "fine"
+        std.test.assert_eq("${why}: ${told}", told.contains(why), true)
+    }
+}
+
+test "a new thing is told as a line for the recipe" {
+    let .Some(lamp) = json_object(r##"{"id":"lamp","name":"The lamp","tags":["lit"],"parent":"post","components":{"Transform":{"translation":[1,2,0.5],"rotation":[0,0.6,0,0.8],"scale":[1,1,1]},"Light":{"color":"#ffd493"},"Clearing":{}}}"##) else { assert false; return }
+    let told = place_line("lamp", lamp)
+    let wanted = r###"place("lamp", component("Light", r##"{"color":"#ffd493"}"##), [1.0, 2.0, 0.5], rotation: [0.0, 0.6, 0.0, 0.8], with: [component("Clearing", r#"{}"#)], tags: ["lit"], on: "post", title: "The lamp")"###
+    std.test.assert_eq(told, told == wanted, true)
+}
+
+test "a change of what the code says is taken back alone" {
+    let was = RecipeTexts {
+        source: .None, built: .None, edits: .None, scene: r#"{"scene":"main","entities":[{"id":"a"}]}"#
+        game: r#"{"name":"Yard","environment":{"fog":1},"play":{"state":{}}}"#, files: Row.new()
+    }
+    let after = r#"{"name":"Den","environment":{"fog":2},"requirements":["kit"],"play":{"state":{"a":1}},"pluginConfigs":{"ocean":{"bodies":[]}}}"#
+    let (scene, game) = without_scene_changes(was, r#"{"scene":"main","entities":[{"id":"a"},{"id":"b"}],"recipes":{"m":1}}"#, after)
+    assert changes_of_scene(was, scene, game, Row.new()).is_empty()
+    assert scene.contains("recipes") && !scene.contains("\"b\"")
+    // The engine notes this itself
+    assert game.contains("kit")
+    assert !game.contains("\"a\"") && game.contains("Yard") && !game.contains("pluginConfigs")
+}
+
+test "materials of the code are in its tree, and others are files of their own" {
+    let built = made()
+    let brass = Row.new()
+    brass.put("brass", json_object("{\"roughness\":0.3}") ?? std.json.Value.Null)
+    built.settings.put("materials", brass.value())
+    let files = Row.new()
+    files.put("materials/brass.json", json_text("{\"roughness\":0.6}")); files.put("materials/mine.json", json_text("{}"))
+    let t = RecipeTexts { built: .Some(built.text()), files: files.clone(), ..texts(SCENE, GAME) }
+    same("a changed one", told(t), "{\"settings\":{\"set\":{\"materials/brass/roughness\":0.6}}}")
+    let tree = tree_now(json_object(GAME) ?? std.json.Value.Null, files, built)
+    assert files_in(tree).keys.len() == 1u64 && files_in(tree).at("materials/brass.json") is .Some(_)
+    std.test.assert_eq("what differs", std.text.join(fields_changed(built.settings, tree), " "), "materials.brass")
+}
+
+test "a line of the whole program is found in its file" {
+    let others: Vec<(str, str)> = [("recipes/b.venom", "one\ntwo"), ("recipes/c.venom", "three")]
+    assert whole_program("a\nb", others).split("\n").len() == 5u64
+    for (line, name, there) in [(2u32, "", 2u32), (3u32, "recipes/b.venom", 1u32), (4u32, "recipes/b.venom", 2u32), (5u32, "recipes/c.venom", 1u32)] {
+        assert place_in_program("a\nb", others, line) == (name.clone(), there)
+    }
+    assert is_more_program("recipes/sounds.venom") && !is_more_program("recipes/main.scene.venom") && !is_more_program("recipes/main.edits.json")
+}
+
+test "what the engine makes from a plan is neither of the code nor of a hand" {
+    let piece = "{\"id\":\"terrain_part_isle_0_0\",\"tags\":[\"terrain\",\"made.terrain.isle\"]}"
+    let with_ground = SCENE.replace("]}", ",$piece]}")
+    let it = json_object(piece) ?? std.json.Value.Null
+    assert plan_of(it) == .Some("documents/terrain.plan.isle.json")
+    assert plan_of(json_object("{\"id\":\"a\",\"tags\":[\"terrain\"]}") ?? it) is .None && plan_of(json_object("{\"id\":\"a\"}") ?? it) is .None
+    same("the list", told(texts(with_ground, GAME)), "stays")
+    assert living(json_object(with_ground) ?? it).ids.len() == 2u64 && made_things(json_object(with_ground) ?? it).len() == 1u64
+    // A command that moves the lamp beside the code is taken back, and the ground that it brought stays
+    let (scene, _) = without_scene_changes(texts(SCENE, GAME), with_ground.replace("300", "450"), GAME)
+    assert scene.contains("terrain_part_isle_0_0") && scene.contains("300") && !scene.contains("450")
+}

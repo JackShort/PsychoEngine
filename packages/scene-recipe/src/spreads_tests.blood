@@ -1,0 +1,89 @@
+namespace scene_recipe
+
+priv fn told_of(v: std.json.Value) -> str { std.json.encode(v) }
+
+test "a form along a line is described once, for what one sees and for the body" {
+    let out = Report {}
+    provide { Scene.Live } {
+        let way = spline([[-5.0, 0.0, 1.0], [5.0, 0.0, 1.0]], on_ground: true, widths: [1.0, 2.0], lift: [0.5])
+        let road = swept(way, [[-1.0, 0.0], [1.0, 0.0]], segments: 8.0, meters: [2.0, 3.0])
+        place("trail", shape(road, color: "#876544"), [0.0, 0.0, 0.0], with: [solid(road)])
+        out = report()
+    }
+    assert out.mistakes.is_empty()
+    let made = "{\"made\":{\"sweep\":{\"curve\":{\"kind\":\"catmullRom\",\"points\":[[-5.0,0.0,1.0],[5.0,0.0,1.0]],\"conform\":true,\"widths\":[1.0,2.0],\"elevation\":[0.5]},\"profile\":[[-1.0,0.0],[1.0,0.0]],\"segments\":8,\"uvMeters\":[2.0,3.0]}}}"
+    let look = out.things[0u64].components[0u64].clone()
+    let body = out.things[0u64].components[1u64].clone()
+    std.test.assert_eq("kind", told_of(Row.of(look.value).value_of("kind")), "\"mesh\"")
+    std.test.assert_eq("look", "{\"made\":${told_of(Row.of(look.value).value_of(MADE))}}", made)
+    std.test.assert_eq("body", told_of(Row.of(body.value).value_of("shape")), made)
+}
+
+test "facets, their copies along a line, a plate and a ring" {
+    let plank = facets([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], [0u64, 2u64, 1u64])
+    let copies = repeated(plank, spline([[0.0, 0.0, 0.0], [0.0, 0.0, -4.0]], kind: "linear"), 5u64, stiff: true)
+    std.test.assert_eq("repeat", told_of(copies.row.value()), "{\"made\":{\"repeat\":{\"curve\":{\"kind\":\"linear\",\"points\":[[0.0,0.0,0.0],[0.0,0.0,-4.0]]},\"mesh\":{\"positions\":[[0.0,0.0,0.0],[1.0,0.0,0.0],[0.0,0.0,1.0]],\"indices\":[0,2,1]},\"count\":5,\"deform\":false,\"stretch\":false}}}")
+    let yard = plate([[0.0, 0.0], [2.0, 0.0], [0.0, 2.0]], holes: [[[0.2, 0.2], [0.4, 0.2], [0.2, 0.4]]], height: 0.1)
+    std.test.assert_eq("plate", told_of(yard.row.value()), "{\"made\":{\"polygon\":{\"op\":\"triangulate\",\"regions\":[{\"outer\":[[0.0,0.0],[2.0,0.0],[0.0,2.0]],\"holes\":[[[0.2,0.2],[0.4,0.2],[0.2,0.4]]]}],\"height\":0.1}}}")
+    let corners = ring(2.0, 4u64)
+    assert corners.len() == 4u64 && corners[0u64][0u64] == 2.0 && std.f64.abs(corners[1u64][1u64] - 2.0) < 1.0e-9
+}
+
+test "copies keep the components and the rules for their places" {
+    let out = Report {}
+    provide { Scene.Live } {
+        scattered("birch", model("birch"), 60u64, [-9.0, -9.0, 9.0, 9.0], seed: 7.0, spacing: 3.0, steepest: 30.0, off_paths: true, more: fields().text("surfaceMode", "top"), with: [solid(cylinder(0.2, 3.0))], tags: ["tree"])
+        in_a_row("lamp", light("#ffddaa", 200.0, 6.0), spline([[0.0, 2.0, 0.0], [9.0, 2.0, 0.0]]), 4u64)
+        out = report()
+    }
+    assert out.mistakes.is_empty() && out.things.is_empty() && out.spreads.len() == 2u64
+    let trees = out.spreads[0u64].clone()
+    let lamps = out.spreads[1u64].clone()
+    assert trees.op == "geometry.instance" && trees.components.len() == 2u64 && trees.tags == ["tree"] && lamps.components[0u64].name == "Light"
+    std.test.assert_eq("rules", told_of(Row.of(trees.value).value_of("scatter")), "{\"state\":{\"seed\":7,\"stream\":\"birch\"},\"bounds\":[-9.0,-9.0,9.0,9.0],\"count\":60,\"spacing\":3.0,\"maxSlopeDegrees\":30.0,\"clearPaths\":true,\"surfaceMode\":\"top\"}")
+    assert !Row.of(trees.value).has("body") && Row.of(lamps.value).has("path")
+}
+
+test "a building has its floor plans, stairs and what hangs in it" {
+    let out = Report {}
+    provide { Scene.Live } {
+        building("cottage", [
+            storey([chamber("hall", [-3.0, -3.0, 3.0, 3.0])], walls: [house_wall("north", [-3.0, -3.0], [3.0, -3.0], gaps: [door_gap(3.0, width: 1.2), window_gap(5.0, sill: 0.9)])]), storey([chamber("loft", [-3.0, -3.0, 3.0, 3.0])])
+        ], [20.0, 0.0, 0.0], stairs: [stairway("main", [1.5, -2.0], [1.5, 2.5])], looks: [house_look("wall", color: "#d8d2c6")], fittings: [fitting("lamp", 0u64, [0.0, 2.5, 0.0], light("#ffddaa", 240.0, 8.0))])
+        out = report()
+    }
+    assert out.mistakes.is_empty() && out.spreads.len() == 1u64
+    let plan = Row.of(Row.of(out.spreads[0u64].value).value_of("blueprint"))
+    std.test.assert_eq("stairs", told_of(plan.value_of("stairs")), "[{\"id\":\"main\",\"fromFloor\":0,\"toFloor\":1,\"from\":[1.5,-2.0],\"to\":[1.5,2.5]}]")
+    std.test.assert_eq("looks", told_of(plan.value_of("materials")), "{\"wall\":{\"color\":\"#d8d2c6\"}}")
+    std.test.assert_eq("stand", told_of(Row.of(out.spreads[0u64].value).value_of("instantiate")), "{\"id\":\"cottage\",\"at\":[20.0,0.0,0.0]}")
+    assert told_of(plan.value_of("floors")).contains("\"openings\":[{\"kind\":\"door\",\"at\":3.0,\"width\":1.2},{\"kind\":\"window\",\"at\":5.0,\"sillHeight\":0.9}]")
+}
+
+test "copies can be one of several things, and bodies can fit a model" {
+    let out = Report {}
+    provide { Scene.Live } {
+        scattered("birch", built("birch"), 9u64, [-9.0, -9.0, 9.0, 9.0], others: [[built("birch_v1")], [model("birch_v2"), solid(fitted("birch_v2", kind: "mesh", coarse: true))]])
+        place("gate", model("gate"), [0.0, 0.0, 0.0], with: [solid(fitted("gate", pieces: 6.0, tolerance: 0.02))])
+        out = report()
+    }
+    assert out.mistakes.is_empty() && out.spreads.len() == 1u64
+    let trees = out.spreads[0u64].clone()
+    assert trees.components.len() == 1u64 && trees.others.len() == 2u64 && trees.others[1u64].len() == 2u64
+    std.test.assert_eq("another", told_of(Row.of(trees.others[0u64][0u64].value).value_of("asset")), "\"birch_v1\"")
+    let body = told_of(out.things[0u64].components[1u64].value)
+    std.test.assert_eq("fit ${body}", body.contains("{\"made\":{\"fit\":{\"asset\":\"gate\"") && body.contains("\"static\""), true)
+}
+
+test "copies and things share their names, and a car that drives is no copy" {
+    let out = Report {}
+    provide { Scene.Live } {
+        scattered("stone", shape(ball(0.2)), 3u64, [0.0, 0.0, 4.0, 4.0])
+        place("stone", shape(ball(0.2)), [0.0, 0.0, 0.0])
+        scattered("cart", built("cart", drive: true), 3u64, [0.0, 0.0, 4.0, 4.0])
+        out = report()
+    }
+    assert out.mistakes.len() == 2u64
+    std.test.assert_eq("name", out.mistakes[0u64].code, "name_taken")
+    std.test.assert_eq("drives", out.mistakes[1u64].code, "wrong_part")
+}

@@ -233,6 +233,7 @@ priv struct StandProject {
     requested:std.json.Value
     stamps:Fields
     bare:bool=true
+    in_code:bool=false
 }
 
 priv fn placed_component(s:StandProject,key:str,component:str)->std.json.Value {
@@ -307,7 +308,8 @@ fn StandProject.put(mut s:StandProject,key:str,wanted:Fields,mut ops:Vec<str>,pa
     s.next.insert(key.clone(),row.text())
 }
 
-priv fn place_camera(model:kernel.Model,name:str,at:DVec3,rotation:kernel.Quat)->str {
+/// The line of code for a camera that sees all of the model.
+priv fn place_camera(model:kernel.Model,at:DVec3,rotation:kernel.Quat)->str {
     let .Some(bounds)=model.bounds() else {return ""}
     let target=at+rotation.vec(bounds.center())
     let (sa,ca)=pe_math.libm_sin_cos(kernel.radians(38.0))
@@ -315,17 +317,39 @@ priv fn place_camera(model:kernel.Model,name:str,at:DVec3,rotation:kernel.Quat)-
     let (s,_)=pe_math.libm_sin_cos(kernel.radians(20.0))
     let away=kernel.max(0.1,1.05*bounds.size().length()*0.5/s)
     let eye=target+rotation.vec(DVec3.new(sa*ce,se,-ca*ce))*away
-    let fields=Fields.new()
-    let ops:Vec<str>=[]
-    for key in ["translation","target","fov"] {
-        let op=Fields.new()
-        op.put("op","set");op.put("entity",name);op.put("field",key)
-        op.put("component",if key=="translation" {"Transform"} else {"Camera"})
-        if key=="fov" {op.put("value",40.0f64)} else {op.put("value",tidy3(if key=="target" {target} else {eye}))}
-        ops.push(op.text())
+    "camera(${code_numbers(tidy3(eye))}, ${code_numbers(tidy3(target))}, fov: 40.0)"
+}
+
+/// Numbers as the code of a scene writes them, where each needs a decimal point.
+priv fn code_numbers(all:[f64])->str {
+    "[${std.text.join([code_number(n) for n in all],", ")}]"
+}
+
+priv fn code_number(n:f64)->str {
+    let text=std.json.encode(n)
+    if text.contains(".") || text.contains("e") {text} else {"$text.0"}
+}
+
+/// The line of code that puts the model into the scene as `request` of `model.build` or `model.inspect` asks.
+fn place_line(id:str,request:std.json.Value)->str {
+    let how:Vec<str>=[std.json.encode(id)]
+    match request.get_view("fixed") {.Some(.Bool {value})=>how.push(if value {"fixed: true"} else {"loose: true"}),_=>()}
+    match request.get_view("clip") {.Some(.Str {value})=>how.push("clip: ${std.json.encode(value)}"),.Some(.Bool {value:false})=>how.push("still: true"),_=>()}
+    match request.get_view("drive") {
+        .Some(.Bool {value:true})=>how.push("drive: true")
+        .Some(.Object {keys,values})=>{
+            how.push("drive: true")
+            for i in 0..keys.len() {
+                if values[i] is .Bool {value} {if !value {how.push("parked: true")}}
+                else if values[i].as_f64() is .Some(n) {how.push("${keys[i]}: ${code_number(n)}")}
+            }
+        }
+        _=>()
     }
-    fields.raw("ops","[${std.text.join(ops,",")}]")
-    fields.text()
+    let at:[f64;3]=(try std.json.decode<[f64;3]>((request.get("at") ?? std.json.Value.Null).encode())).ok() ?? [0.0,0.0,0.0]
+    let turn=f64_arg(request,"turn",0.0)
+    let turned=if turn==0.0 {""} else {", turn: ${code_number(turn)}"}
+    "place(${std.json.encode(text_arg(request,"as") ?? id.clone())}, built(${std.text.join(how,", ")}), ${code_numbers(at)}$turned)"
 }
 
 priv fn place_game(mut result:PlaceResult,game:std.json.Value,mut project:StandProject,model:kernel.Model,at:DVec3,rotation:kernel.Quat,joints:[str],stale:[str]) fails {pe_plugin.PluginError} {
@@ -380,25 +404,24 @@ priv fn place_game(mut result:PlaceResult,game:std.json.Value,mut project:StandP
     let environment=place_child(game,"environment")
     let sky=place_child(environment,"sky")
     let probes=environment.get_view("reflectionProbes") is .Some(.List {items}) && items.len()>0u64
-    if !project.entries.contains(label) && !probes && text_arg(sky,"asset") is .None
+    if (project.in_code || !project.entries.contains(label)) && !probes && text_arg(sky,"asset") is .None
         && model.materials.any({m=>kernel.preview.metallic(m)}) && model.bounds() is .Some(bounds) {
         let rows="[${material_probe(label,bounds,at)}]"
         let op=Fields.new()
         op.put("op","game.set");op.put("field","environment.reflectionProbes");op.raw("value",rows)
-        if project.bare {
+        if project.bare && !project.in_code {
             let set=place_fields(environment);set.raw("reflectionProbes",rows)
             root.raw("environment",set.text())
             result.ops.push(op.text())
             result.notices.push("The scene had nothing for metal to reflect, so a reflection probe `$label` now surrounds the model.")
-        } else {result.notices.push("The scene has no reflection probe. To add one, send this to `scene.patch`: ${op.text()}")}
+        } else {result.notices.push("Metal has nothing to reflect here. For a reflection probe write: setting(\"environment.reflectionProbes\", r#\"$rows\"#)")}
     }
     for key in project.names {
         let camera=placed_component(project,key,"Camera")
         if camera.get_view("fov") is .None {continue}
         let pos=place_vec(placed_component(project,key,"Transform"),"translation",DVec3.ZERO)?
         if pos==DVec3.new(0.0,8.0,16.0) && place_vec(camera,"target",DVec3.ZERO)?==DVec3.Y {
-            let patch=place_camera(model,key,at,rotation)
-            result.notices.push("The scene's camera still stands where a new project puts it. To see `$label`, send this to `scene.patch`: $patch")
+            result.notices.push("The scene has no camera of its own yet. To see `$label` write: ${place_camera(model,at,rotation)}")
         }
         break
     }

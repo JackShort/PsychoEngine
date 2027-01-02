@@ -44,20 +44,20 @@ def test(binary):
             assert len(compact)==8 and "call" in compact
             domains=link.use("toolset.list",first)
             names={n["domain"] for n in domains["domains"]}
-            assert {"geometry","ui","runtime","toolset"}<=names
+            assert {"model","ui","runtime","toolset"}<=names
             alternate="network" if "network" in names else "runtime"
-            selected=link.use("toolset.load",first,domains=["geometry"],requestKey="one")
-            assert selected["loaded"]==["geometry"]
+            selected=link.use("toolset.load",first,domains=["model"],requestKey="one")
+            assert selected["loaded"]==["model"]
             direct=link.catalog()
-            assert "geometry_generate" in direct and link.changes==1
-            api=link.rpc("tools/call",dict(name="geometry_generate",arguments=dict(session=first,
-                base=created["revision"],recipe={},id="denied",requestKey="write")))
+            assert "model_build" in direct and link.changes==1
+            api=link.rpc("tools/call",dict(name="model_build",arguments=dict(session=first,
+                base=created["revision"],id="denied",requestKey="write")))
             assert api["isError"] and "capability_denied" in api["content"][0]["text"],api
             active=c("toolset.schemas",session=first,limit=128)
-            assert '\ngeometry.generate {"base": str' in "\n"+active["declarations"]
+            assert '\nmodel.build {"base": str' in "\n"+active["declarations"]
             assert "runtime.query" not in active["declarations"]
-            first_schema=next(r for r in active["rows"] if r["name"]=="geometry.generate")
-            assert first_schema["inputSchema"]==direct["geometry_generate"]["inputSchema"]
+            first_schema=next(r for r in active["rows"] if r["name"]=="model.build")
+            assert first_schema["inputSchema"]==direct["model_build"]["inputSchema"]
             assert not first_schema["permitted"] and active["grants"]==["read"]
             via_ps=c("script.run",session=second,source="""@deterministic
 pub fn run(_s: str, _i: str) -> Result<str, str> {
@@ -66,9 +66,9 @@ pub fn run(_s: str, _i: str) -> Result<str, str> {
 """,input={"domains":[alternate]},requestKey="two")["result"]
             assert via_ps["names"]==[alternate] and alternate+"." in via_ps["api"]
             b=link.catalog(second)
-            assert "geometry_generate" not in b and any(k.startswith(alternate+"_") for k in b)
+            assert "model_build" not in b and any(k.startswith(alternate+"_") for k in b)
             assert link.catalog(first)==direct
-            link.use("toolset.unload",first,domains=["geometry"],requestKey="off")
+            link.use("toolset.unload",first,domains=["model"],requestKey="off")
             assert link.catalog()==compact and link.changes==2
         finally:
             link.close()
@@ -84,7 +84,7 @@ pub fn run(_s: str, _i: str) -> Result<str, str> {
             fresh=reconnect.use("toolset.refresh",second,requestKey="version")
             assert fresh["loaded"]==[alternate] and fresh["removed"]==["retired"] and not fresh["stale"]
             assert reconnect.catalog()==b
-            print("PASS",len(domains["domains"]),"domains, geometry and",alternate,
+            print("PASS",len(domains["domains"]),"domains, model and",alternate,
                   "isolated across reconnect, permissions unchanged, stale cache refreshed")
         finally:
             reconnect.close()

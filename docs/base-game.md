@@ -4,7 +4,7 @@ G17 uses the Witchlight reference game. It exercises a third-person character, a
 
 Run the public authoring and browser check from the engine directory, with the approved local Witchlight project assets present. Choose a new folder.
 
-The script creates a blank project and a new service root. It reads only the existing game's licensed asset records and their content-addressed data. It imports the files through `workspace.import`, runs the [scene author](../examples/programs/witchlight.venom), gameplay and JSX/CSS sources through the public CLI and builds a standalone export. No downloads occur. A clean state avoids borrowing a plugin or registry from a global cache.
+The script creates a blank project and a new service root. It reads only the existing game's licensed asset records and their content-addressed data. It imports the files through `workspace.import`, runs the [scene recipe](../examples/witchlight/recipes/main.scene.venom), gameplay and JSX/CSS sources through the public CLI and builds a standalone export. No downloads occur. A clean state avoids borrowing a plugin or registry from a global cache.
 
 ## Trial results
 
@@ -31,4 +31,4 @@ A tower's fine stonework was disappearing when the next level reused the materia
 In the stonework on the right of the transition view, at the same camera pose, the average absolute difference between adjacent luma samples increased from 0.453 to 0.763 in columns 937–1009 and rows 32–248. This is a local measure of contrast. The two playthroughs used different tick numbers, so the comparison excludes the moving player and effects. Dark areas of the arch still lose surface detail.
 ## Measured movement
 
-The [Witchlight program](../examples/programs/witchlight.game.venom) now uses the built-in motion graph for travel, with explicit actions for casting and celebration. A paired route check found identical root positions and transition timing across 539 ticks in each profile. Both builds retained 20 approved asset records and byte-identical credits. See the [reproduction procedure and remaining mesh error](locomotion.md#checking-two-movement-policies). These checks require no extension package.
+The [Witchlight script](../examples/witchlight/scripts/game.venom) now uses the built-in motion graph for travel, with explicit actions for casting and celebration. A paired route check found identical root positions and transition timing across 539 ticks in each profile. Both builds retained 20 approved asset records and byte-identical credits. See the [reproduction procedure and remaining mesh error](locomotion.md#checking-two-movement-policies). These checks require no extension package.

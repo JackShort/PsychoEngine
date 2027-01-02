@@ -65,74 +65,81 @@ pub fn step(mut s: State, mut f: pe.Frame) {
 }
 "##
 
-// A pier of planks on posts, and a shed where the preset has its sheltered surface. Heights in `at` count from the ground,
-// which lies three metres under the water.
-priv fn harbour() -> str {
-    let timber = "#6b4c33"
-    let pier: Vec<str> = []
-    for i in 0u32..26u32 {
-        let color = if i % 3u32 == 0u32 { "#7c5b3f" } else { timber }
-        pier.push("{\"kind\":\"box\",\"size\":[0.92,0.12,7.6],\"translation\":[${i.to_f32() - 7.0f32},1.94,0],\"color\":\"${color}\"}")
-    }
-    for i in 0u32..18u32 {
-        let x = (i / 2u32).to_f32() * 3.0f32 - 6.6f32
-        let z = if i % 2u32 == 0u32 { "-3.4" } else { "3.4" }
-        pier.push("{\"kind\":\"cylinder\",\"size\":[0.34,5,0.34],\"translation\":[${x},-0.1,${z}],\"color\":\"#3d2d22\",\"segments\":12}")
-    }
-    let shed: Vec<str> = ["{\"kind\":\"box\",\"size\":[8.4,0.22,6.8],\"translation\":[12,5.3,0],\"color\":\"#4b5a61\",\"metallic\":0.6,\"roughness\":0.45}"]
-    for at in ["8.2,3.6,-3", "8.2,3.6,3", "15.8,3.6,-3", "15.8,3.6,3"] {
-        shed.push("{\"kind\":\"box\",\"size\":[0.24,3.3,0.24],\"translation\":[${at}],\"color\":\"${timber}\"}")
-    }
-    for at in ["10,2.5,1.6", "11.2,2.5,1.9", "13.4,2.5,-1.8"] {
-        shed.push("{\"kind\":\"box\",\"size\":[1,1,1],\"translation\":[${at}],\"color\":\"#93703f\",\"bevel\":0.03}")
-    }
-    let made: Vec<str> = []
-    for (id, parts) in [("pier", pier), ("shed", shed)] {
-        made.push("{\"op\":\"create\",\"id\":\"${id}\",\"at\":[0,3,0],\"components\":{\"Visual\":{\"kind\":\"group\",\"parts\":[${std.text.join(parts, ",")}]}}}")
-    }
-    std.text.join(made, ",")
+// The weather is that of the preset `harbour`, which atmosphere.create shows, without its second layer of clouds.
+priv const SCENE: str = r###"// The ground lies three metres under the water, and the heights of the pier and the shed count from there.
+const BED: f64 = -3.0
+const TIMBER: str = "#6b4c33"
+
+/// A front of rain in the west that the script sends over the harbour, a cloud, and what gets wet.
+fn front() needs { Scene } {
+    environment(weather(sun: [-0.62, 0.34, -0.7], sun_strength: 1.6, exposure: 1.1, vegetation: 0.0, clouds: 0.7, fog: 0.35, wind: 0.8, water_y: 0.0))
+    atmosphere(center: [0.0, 60.0, 0.0], size: [800.0, 240.0, 600.0], cells: [7.0, 5.0, 7.0], fade: 0.0, seed: 73.0, layers: 1.0)
+    let storm = air(wind: [12.0, 0.0, 3.0], gust: [5.0, 0.0, 1.0], period: 6.0, turbulence: 1.4, scale: 36.0, clouds: 0.84, rain: 0.9, hail: 0.05,
+        haze: 1.23, extinction: 0.007, sunlight: 0.68, skylight: 0.92)
+    weather_area([-240.0, 40.0, 0.0], [120.0, 100.0, 160.0],
+        storm.with(r#"{"precip":{"impact":1,"response":[0.85,1,0.36],"size":[0.029,0.058,0.042],"speed":[11,2.4,14],"splash":0.8}}"#),
+        shape: "ellipsoid", fade: 30.0, priority: 10.0)
+    cloud_bank([0.0, 36.0, 0.0], [210.0, 48.0, 132.0], kind: "bank", cover: 0.78, density: 0.09, anvil: 0.23, erosion: 0.42, softness: 0.22,
+        deformation: 0.16, drift: [0.61, 0.0, 0.27], shadow: 0.86, seed: 29.0, layer: 1.0)
+    wet_area([0.0, 2.0, 0.0], [6.0, 0.35, 4.0], wet: 0.0)
+    shelter([12.0, 4.35, 0.0], [5.0, 2.65, 4.0])
+    wet_area([12.0, 2.0, 0.0], [5.0, 0.35, 4.0], wet: 0.0)
 }
+
+/// A crack that is gone in a third of a second, and a roll that swells and dies away among the hills.
+fn thunder() needs { Scene } {
+    let crack = noise(color: "white").filter("lowpass", 4200.0).keys("hz", [[0.0, 4200.0], [0.024, 1550.0], [0.17, 490.0]])
+        .gain(1.0).keys("gain", [[0.0, 1.1], [0.022, 1.0], [0.04, 0.28], [0.077, 0.68], [0.145, 0.04], [0.32, 0.0]])
+    let roll = noise(color: "brown").filter("lowpass", 185.0, q: 1.22).keys("hz", [[0.0, 185.0], [0.235, 85.0], [0.52, 109.0], [1.46, 56.0], [2.71, 34.0]])
+        .filter("highpass", 26.0)
+        .gain(1.0).keys("gain", [[0.0, 0.0], [0.016, 1.15], [0.09, 1.0], [0.204, 0.38], [0.242, 0.9], [0.375, 0.41], [0.51, 0.72], [0.64, 0.55],
+            [0.87, 0.26], [1.11, 0.47], [1.64, 0.13], [1.95, 0.24], [2.77, 0.0]])
+    let far = mix([crack, roll]).delay(0.192, feedback: 0.34, mix: 0.29, ping_pong: true).reverb(0.12, room: 0.8, damping: 0.31)
+    sound("thunder", 3.36, 0.39, far, bus: "effects", fade: 0.002, seed: 7313.0)
+}
+
+fn slab(size: [f64; 3], at: [f64; 3], color: str) -> Piece needs { Scene } { piece(shape(box(size), color: color.clone()), at) }
+
+/// Planks on posts, and a roof with crates below it where nothing gets wet.
+fn pier() needs { Scene } {
+    let pier: Vec<Piece> = []
+    for i in 0u64..26u64 { pier.push(slab([0.92, 0.12, 7.6], [i.to_f64() - 7.0, 1.94, 0.0], if i % 3u64 == 0u64 { "#7c5b3f" } else { TIMBER })) }
+    for i in 0u64..9u64 {
+        for z in [-3.4f64, 3.4] {
+            pier.push(piece(shape(cylinder(0.17, 5.0), color: "#3d2d22", segments: 12.0), [i.to_f64() * 3.0 - 6.6, -0.1, z]))
+        }
+    }
+    place("pier", group(pier), [0.0, 0.0 - BED, 0.0])
+
+    let shed: Vec<Piece> = [piece(shape(box([8.4, 0.22, 6.8]), color: "#4b5a61", metallic: 0.6, roughness: 0.45), [12.0, 5.3, 0.0])]
+    for x in [8.2f64, 15.8] { for z in [-3.0f64, 3.0] { shed.push(slab([0.24, 3.3, 0.24], [x, 3.6, z], TIMBER)) } }
+    for (x, z) in [(10.0f64, 1.6f64), (11.2, 1.9), (13.4, -1.8)] {
+        shed.push(piece(shape(box([1.0, 1.0, 1.0]), color: "#93703f").with(r#"{"bevel":0.03}"#), [x, 2.5, z]))
+    }
+    place("shed", group(shed), [0.0, 0.0 - BED, 0.0])
+    place("lamp", light("#ffc47a", 1400.0, 12.0), [12.0, 7.8, 0.0])
+}
+
+pub fn scene() needs { Scene } {
+    game("Harbour front", about: "Watch a rain front cross the harbour.")
+    controls([action("strike", "Lightning", "Space", button: 0.0), action("view", "Camera", "KeyC", button: 3.0)])
+    camera([14.0, 5.5, 17.0], [2.0, 3.0, -4.0], fov: 54.0)
+    terrain(land("flat", water: "sea", elevation: BED).with(r##"{"waterColor":"#28454d"}"##))
+    front()
+    thunder()
+    pier()
+}
+"###
 
 @deterministic
 pub fn run(_state: str, _input: str) -> Result<str, str> {
     let calls = r##"{
   "calls": [
-    {"op": "atmosphere.create", "args": {"preset": "harbour"}},
-    {"op": "atmosphere.compile", "args": {"source": "$calls.0.source", "start": 1, "count": 1}},
-    {"op": "atmosphere.configure", "args": {"base": "$revision", "value": "$calls.1.pluginConfig", "requestKey": "$task/plugin"}},
-    {"op": "atmosphere.describe", "args": {}},
     {
       "op": "scene.patch",
       "args": {
-        "base": "$revision", "requestKey": "$task/scene",
+        "base": "$revision", "requestKey": "$task/script",
         "ops": [
-          {"op": "game.set", "field": "name", "value": "Harbour front"},
-          {"op": "game.set", "field": "description", "value": "Watch a rain front cross the harbour."},
-          {
-            "op": "game.set", "field": "environment",
-            "value": {
-              "sun": [-0.62, 0.34, -0.7], "sunStrength": 1.6, "exposure": 1.1, "vegetation": 0,
-              "clouds": 0.7, "fog": 0.35, "wind": 0.8, "waterY": 0
-            }
-          },
-          {"op": "terrain.configure", "value": {"form": "flat", "water": "sea", "elevation": -3, "waterColor": "#28454d"}},
-          {
-            "op": "game.set", "field": "play.controls",
-            "value": {
-              "move": false, "look": false,
-              "actions": [
-                {"id": "strike", "key": "Space", "button": 0, "label": "Lightning"},
-                {"id": "view", "key": "KeyC", "button": 3, "label": "Camera"}
-              ]
-            }
-          },
-          {"op": "game.set", "field": "play.audio", "value": {"graphs": {"thunder": "$calls.3.audioPresets.thunder"}}},
-          {
-            "op": "create", "id": "lamp", "at": [12, 7.8, 0],
-            "components": {"Light": {"color": "#ffc47a", "lumens": 1400, "radius": 12}}
-          },
-          HARBOUR,
-          {"op": "game.set", "field": "rules", "value": "game"},
           {"op": "script.set", "id": "game", "source": "GAME"},
           {
             "op": "route.set", "id": "front",
@@ -147,6 +154,7 @@ pub fn run(_state: str, _input: str) -> Result<str, str> {
         ]
       }
     },
+    {"op": "scene.build", "args": {"base": "$revision", "requestKey": "$task/scene", "source": "SCENE"}},
     {"op": "run.start", "args": {"revision": "$revision", "requestKey": "$task/run"}},
     {
       "op": "run.input",
@@ -160,5 +168,5 @@ pub fn run(_state: str, _input: str) -> Result<str, str> {
   ],
   "return": {"revision": "$revision", "tick": "$last.tick", "state": "$last.state"}
 }"##
-    .Ok(calls.replace("HARBOUR", harbour()).replace("\"GAME\"", std.json.encode(GAME)))
+    .Ok(calls.replace("\"GAME\"", std.json.encode(GAME)).replace("\"SCENE\"", std.json.encode(SCENE)))
 }

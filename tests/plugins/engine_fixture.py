@@ -63,6 +63,8 @@ class Project:
         self.session = self.call("session.open", project=str(self.root), requestKey="open", **grants)["session"]
 
     def call(self, op, reject=None, **args):
+        # Tests change scenes beside the code, as the hand in Studio does
+        args.setdefault("byHand", True)
         if self.session:
             args["session"] = self.session
         p = subprocess.run([self.binary, op, json.dumps(args)], capture_output=True, text=True,

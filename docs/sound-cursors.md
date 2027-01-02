@@ -6,10 +6,10 @@ A named sound has a simulation-owned clock. It advances at 60 Hz in the original
 
 Import an authorized local WAV with `asset.import`, `id:"recording"`, the usual provenance fields and `settings:{cue:"line"}`. The importer measures channel count, original sample rate and frame count in the file and stores them under `settings.pcm`. Reimport older files that lack those fields to use named playback. See [playback budgets](audio.md). An authored [procedural graph](audio.md) supplies its own length at 48 kHz.
 
-Add this cue to `play.audio` with `scene.patch` and `game.set`. Keep gameplay cue IDs separate from UI-only preset aliases.
+Add this cue to the [code of the scene](scene-recipes.md). Keep gameplay cue IDs separate from UI-only preset aliases.
 
-```json
-{"cues":{"line":{"file":"recording","bus":"dialogue","caption":"Count"}}}
+```venom
+cue("line", "recording", 1.0, bus: "dialogue", caption: "Count")
 ```
 
 With `play.sdk.version=1`, a world or entity behavior can control a voice and inspect its clock.

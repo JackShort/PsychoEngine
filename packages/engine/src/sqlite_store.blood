@@ -106,7 +106,9 @@ priv fn open_with(
             .Some(p) => p.clone_project()
             .None => {
                 if on_disk.contains("game.json") {
-                    read_project_dir(root)?
+                    let found = read_sources(root)?
+                    found.settle_recipe(.None, .None, on_disk)?
+                    move found
                 } else {
                     Project.blank("project", "PsychoEngine Project")
                 }
@@ -356,8 +358,13 @@ priv fn take_changed_files(
             paths: changed.clone()
         })
     }
-    let next = read_project_dir(root)?
+    let next = read_sources(root)?
     let current = st.read_revision(head)?
+    next.settle_recipe(.Some(current.clone_project()), .Some(changed.clone()), on_disk)?
+    // The folder does not have the new list yet, so the next save still has to write it
+    let told = next.with_hand_edits()?
+    let as_found = told is .None
+    if told is .Some(p) { next = p.clone_project() }
     let message = "These files of the project have changed outside and were read again."
     if next.to_json() == current.to_json() {
         message = "Only `game.lock` has changed outside. It follows from the other files, and the next save writes it anew."
@@ -371,7 +378,7 @@ priv fn take_changed_files(
             active: true
         }
         let rev = st.commit_tree(sess, head, .None, next, "Imported changed files")?
-        st.checkout_revision = rev.id.clone()
+        if as_found { st.checkout_revision = rev.id.clone() }
     }
     st.checkout_files = on_disk.clone_map()
     write_store(handle, st, true, "")?

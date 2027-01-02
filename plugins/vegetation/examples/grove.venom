@@ -1,10 +1,14 @@
-// A clearing where plants grow. vegetation.create gives the recipe of a species and vegetation.compile its growth profile.
-// Each plant is a plot that the plugin simulates, with a simple model of a trunk and a crown that takes the size of the
-// plot. Press Y to let a year pass in a few seconds: leaves fall in winter. The route `year` holds the key once.
-// Run it with script.run in a blank project. It plays the route and returns what the game script saw.
+// A clearing where plants grow. vegetation.create gives the recipe of a species and vegetation.compile its growth
+// profile. Each plant is a plot that the plugin simulates, with a simple model of a trunk and a crown that takes the size
+// of the plot, both made by the code of the scene. Press Y to let a year pass in a few seconds: leaves fall in winter.
+// The route `year` holds the key once. Run it with script.run in a blank project. It plays the route and returns what the
+// game script saw.
 
 priv const GAME: str = r##"priv const PROFILES: str = r#"PROFILE_LIST"#
-priv const PLOTS: [str; 14] = [PLOT_LIST]
+priv const PLOTS: [str; 14] = [
+    "valley-oak0", "valley-oak1", "valley-oak2", "spruce0", "spruce1", "spruce2", "spruce3"
+    "hazel0", "hazel1", "hazel2", "fern0", "fern1", "fern2", "fern3"
+]
 
 @derive(std.Json)
 struct Pace { interval: u32, days: f32 }
@@ -57,72 +61,50 @@ pub fn step(mut s: State, mut f: pe.Frame) {
 }
 "##
 
-struct Kind {
-    preset: str
-    guild: u32
-    height: f32
-    crown: str
-    places: str
-}
+priv const SCENE: str = r###"/// One crown or a part of it, at its full size.
+fn leaves(form: Form, at: [f64; 3], color: str) -> Piece needs { Scene } { piece(shape(form, color: color.clone()), at) }
 
-/// The species, each with the parts of its crown at full size and the places of its plants.
-priv fn kinds() -> Vec<Kind> {
-    [
-        Kind {
-            preset: "valley-oak", guild: 1u32, height: 18.0f32, places: "-7,-6;6,-9;-1,-14"
-            crown: r##"{"kind":"sphere","size":[9,7,9],"translation":[0,12,0],"color":"#5f7f3a"},{"kind":"sphere","size":[7,6,7],"translation":[2.4,9.6,1.6],"color":"#55752f"}"##
-        }
-        Kind {
-            preset: "spruce", guild: 2u32, height: 17.0f32, places: "-12,-13;11,-15;3,-19;-5,-21"
-            crown: r##"{"kind":"cone","size":[7,7,7],"translation":[0,6,0],"color":"#376f50"},{"kind":"cone","size":[5.4,6,5.4],"translation":[0,10,0],"color":"#3b7655"},{"kind":"cone","size":[3.6,5,3.6],"translation":[0,14,0],"color":"#407c5a"}"##
-        }
-        Kind {
-            preset: "hazel", guild: 1u32, height: 2.7f32, places: "4,-3;-4,-2.5;9,-5"
-            crown: r##"{"kind":"sphere","size":[2.2,1.9,2.2],"translation":[0,1.7,0],"color":"#88ac49"}"##
-        }
-        Kind {
-            preset: "fern", guild: 3u32, height: 1.4f32, places: "1.4,-1;-2,-0.2;2.8,0.4;-3.3,1.1"
-            crown: r##"{"kind":"cone","size":[1.4,0.7,1.4],"translation":[0,0.6,0],"rotation":[1,0,0,0],"color":"#64aa4e"}"##
-        }
-    ]
-}
-
-/// One plot, its trunk and its crown. The crown has a part of its own, so that it can vanish in winter.
-priv fn plant(id: str, place: str, slot: u64, age: f32, kind: Kind) -> str {
-    let at = "\"at\":[${place.replace(",", ",0,")}]"
-    let thick = kind.height * 0.045f32
-    let trunk = "{\"kind\":\"cylinder\",\"size\":[${thick},${kind.height * 0.6f32},${thick}],\"translation\":[0,${kind.height * 0.3f32},0],\"color\":\"#6b5845\"}"
-    let out = "{\"op\":\"create\",\"id\":\"${id}\",${at},\"components\":{\"PluginData\":{\"vegetation.Plot\":{\"guild\":${kind.guild},\"profile\":${slot},\"initial\":${age}}}}}"
-    for (part, shapes) in [("trunk", trunk), ("crown", kind.crown.clone())] {
-        out = "${out},{\"op\":\"create\",\"id\":\"${id}-${part}\",${at},\"components\":{\"Driver\":{},\"Visual\":{\"kind\":\"group\",\"parts\":[${shapes}]}}}"
+/// Plants of one species, each a plot with its trunk and its crown. The crown is a thing of its own, so that it can vanish in winter.
+fn stand_of(name: str, guild: str, slot: f64, height: f64, crown: Vec<Piece>, places: Vec<[f64; 2]>) needs { Scene } {
+    for i in 0u64..places.len() {
+        let (id, at) = ("$name$i", [places[i][0], 0.0, places[i][1]])
+        place(id, plant(guild, species: slot, grown: 0.25 + 0.2 * i.to_f64()), at)
+        place("$id-trunk", group([piece(shape(cylinder(height * 0.0225, height * 0.6), color: "#6b5845"), [0.0, height * 0.3, 0.0])]), at, with: [driver()])
+        place("$id-crown", group(crown), at, with: [driver()])
     }
-    out
 }
 
-priv const SCENE: str = r##"{
+pub fn scene() needs { Scene } {
+    game("Clearing", about: "Watch a clearing grow through the seasons.")
+    controls([action("grow", "Pass a year", "KeyY")])
+    camera([0.0, 3.2, 11.0], [0.0, 3.4, -6.0], fov: 52.0)
+    environment(weather(sun: [-0.43, 0.53, 0.68], sun_strength: 4.3, wind: 0.8, clouds: 0.31, exposure: 1.1, vegetation: 0.05))
+    terrain(land("flat", water: "dry", elevation: 0.0).with(r##"{"turf":"#687348"}"##))
+    vegetation()
+
+    stand_of("valley-oak", "broadleaf", 1.0, 18.0, [
+        leaves(ball(1.0), [0.0, 12.0, 0.0], "#5f7f3a").with(r#"{"size":[9,7,9]}"#)
+        leaves(ball(1.0), [2.4, 9.6, 1.6], "#55752f").with(r#"{"size":[7,6,7]}"#)
+    ], [[-7.0, -6.0], [6.0, -9.0], [-1.0, -14.0]])
+    stand_of("spruce", "conifer", 2.0, 17.0, [
+        leaves(cone(3.5, 7.0), [0.0, 6.0, 0.0], "#376f50"), leaves(cone(2.7, 6.0), [0.0, 10.0, 0.0], "#3b7655")
+        leaves(cone(1.8, 5.0), [0.0, 14.0, 0.0], "#407c5a")
+    ], [[-12.0, -13.0], [11.0, -15.0], [3.0, -19.0], [-5.0, -21.0]])
+    stand_of("hazel", "broadleaf", 3.0, 2.7, [leaves(ball(1.0), [0.0, 1.7, 0.0], "#88ac49").with(r#"{"size":[2.2,1.9,2.2]}"#)],
+        [[4.0, -3.0], [-4.0, -2.5], [9.0, -5.0]])
+    // The cone of a fern stands on its tip
+    stand_of("fern", "meadow", 4.0, 1.4, [piece(shape(cone(0.7, 0.7), color: "#64aa4e"), [0.0, 0.6, 0.0], rotation: [1.0, 0.0, 0.0, 0.0])],
+        [[1.4, -1.0], [-2.0, -0.2], [2.8, 0.4], [-3.3, 1.1]])
+}
+"###
+
+priv const CALLS: str = r##"{
   "calls": [
-    {"op": "vegetation.configure", "args": {"base": "$revision", "value": {}, "requestKey": "$task/plugin"}},
     {
       "op": "scene.patch",
       "args": {
-        "base": "$revision", "requestKey": "$task/scene",
+        "base": "$revision", "requestKey": "$task/script",
         "ops": [
-          {"op": "game.set", "field": "name", "value": "Clearing"},
-          {"op": "game.set", "field": "description", "value": "Watch a clearing grow through the seasons."},
-          {
-            "op": "game.set", "field": "environment",
-            "value": {"sun": [-0.43, 0.53, 0.68], "sunStrength": 4.3, "wind": 0.8, "clouds": 0.31, "exposure": 1.1, "vegetation": 0.05}
-          },
-          {"op": "terrain.configure", "value": {"form": "flat", "water": "dry", "elevation": 0, "turf": "#687348"}},
-          {"op": "set", "entity": "camera", "component": "Transform", "field": "translation", "value": [0, 3.2, 11]},
-          {"op": "set", "entity": "camera", "component": "Camera", "field": "target", "value": [0, 3.4, -6]},
-          {"op": "set", "entity": "camera", "component": "Camera", "field": "fov", "value": 52},
-          PLANTS,
-          {
-            "op": "game.set", "field": "play.controls",
-            "value": {"move": false, "look": false, "actions": [{"id": "grow", "key": "KeyY", "label": "Pass a year"}]}
-          },
-          {"op": "game.set", "field": "rules", "value": "game"},
           {"op": "script.set", "id": "game", "source": "GAME"},
           {
             "op": "route.set", "id": "year",
@@ -131,6 +113,7 @@ priv const SCENE: str = r##"{
         ]
       }
     },
+    {"op": "scene.build", "args": {"base": "$revision", "requestKey": "$task/scene", "source": "SCENE"}},
     {"op": "run.start", "args": {"revision": "$revision", "requestKey": "$task/run"}},
     {
       "op": "run.input",
@@ -145,6 +128,9 @@ priv const SCENE: str = r##"{
   "return": {"revision": "$revision", "tick": "$last.tick", "state": "$last.state"}
 }"##
 
+/// The presets of the species in the order of their slots, and the number of the guild of each.
+priv fn kinds() -> Vec<(str, u32)> { [("valley-oak", 1u32), ("spruce", 2u32), ("hazel", 1u32), ("fern", 3u32)] }
+
 @deterministic
 pub fn run(_state: str, input: str) -> Result<str, str> {
     let req = std.json.Value.parse(input) catch { _ => return .Err("Expected JSON input") }
@@ -153,30 +139,21 @@ pub fn run(_state: str, input: str) -> Result<str, str> {
         // First ask for the recipes and turn each into a profile. The program runs again with the answers.
         let calls: Vec<str> = []
         for i in 0u64..known.len() {
-            calls.push("{\"op\":\"vegetation.create\",\"args\":{\"preset\":\"${known[i].preset}\"}}")
-            calls.push("{\"op\":\"vegetation.compile\",\"args\":{\"source\":\"$$last.source\",\"slot\":${i + 1u64},\"species\":${10u64 + i},\"guild\":${known[i].guild}}}")
+            let (preset, guild) = known[i]
+            calls.push("{\"op\":\"vegetation.create\",\"args\":{\"preset\":\"${preset}\"}}")
+            calls.push("{\"op\":\"vegetation.compile\",\"args\":{\"source\":\"$$last.source\",\"slot\":${i + 1u64},\"species\":${10u64 + i},\"guild\":${guild}}}")
         }
         return .Ok("{\"continue\":true,\"calls\":[${std.text.join(calls, ",")}]}")
     }
     let profiles: Vec<str> = []
     if results is .List { items } {
         for i in 0u64..known.len() {
-            let .Some(made) = items[2u64 * i + 1u64].get_view("result") else { return .Err("No answer for ${known[i].preset}") }
-            let .Some(profile) = made.get_view("profile") else { return .Err("No profile for ${known[i].preset}") }
+            let (preset, _) = known[i]
+            let .Some(made) = items[2u64 * i + 1u64].get_view("result") else { return .Err("No answer for ${preset}") }
+            let .Some(profile) = made.get_view("profile") else { return .Err("No profile for ${preset}") }
             profiles.push(profile.encode())
         }
     }
-    let plants: Vec<str> = []
-    let plots: Vec<str> = []
-    for i in 0u64..known.len() {
-        let n = 0u32
-        for place in known[i].places.split(";") {
-            let id = "${known[i].preset}${n}"
-            plants.push(plant(id, place, i + 1u64, 0.25f32 + 0.2f32 * (n % 4u32).to_f32(), known[i]))
-            plots.push("\"${id}\"")
-            n += 1u32
-        }
-    }
-    let game = GAME.replace("PROFILE_LIST", "[${std.text.join(profiles, ",")}]").replace("PLOT_LIST", std.text.join(plots, ", "))
-    .Ok(SCENE.replace("PLANTS", std.text.join(plants, ",")).replace("\"GAME\"", std.json.encode(game)))
+    let game = GAME.replace("PROFILE_LIST", "[${std.text.join(profiles, ",")}]")
+    .Ok(CALLS.replace("\"GAME\"", std.json.encode(game)).replace("\"SCENE\"", std.json.encode(SCENE)))
 }

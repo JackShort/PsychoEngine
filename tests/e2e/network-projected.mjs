@@ -50,7 +50,7 @@ async function until(label, probe, timeoutMs = 25000, everyMs = 40) {
 
 function cli(op, args = {}, failure, flags = []) {
   const proc = spawnSync(engine, [...flags, op, '-'], {
-    input: JSON.stringify(args),
+    input: JSON.stringify({byHand: true, ...args}),
     encoding: 'utf8',
     maxBuffer: 64e6,
     cwd: root,

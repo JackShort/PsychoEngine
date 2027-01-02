@@ -1,0 +1,70 @@
+/// Patch steps on a copy of the project, for the command of a plugin that has to know what they make.
+namespace engine
+
+/// The name under which a plugin asks for it, with [[pe_plugin.AuthorCtx.script]].
+pub const TRIAL_STEPS: str = "engine.steps"
+
+/// `{"records":{path:text},"ops":[…],"want":[path],"under":[folder]}`: puts the records into a copy of the project,
+/// or takes out those with null, applies the operations as `scene.patch` does and gives the wanted records back,
+/// `{path:text}`, and all those in the folders. With `"check":true` the copy also goes through every check that an edit
+/// goes through, those of the plugins and the shader compiler among them. `"commands":[{"op":…,"args":{…}}]` are commands
+/// of plugins on the same copy, after the operations. Only the host of all plugins runs those
+/// (`targets/pe/src/trial_commands.blood`). Nothing is saved.
+pub fn EngineService.trial_steps(svc: EngineService, p: Project, input: str) -> Result<str, EngineFault> needs { Errands } {
+    let args = parse_json_obj(input)?
+    if args.get_view("commands") is .Some(_) { return .Err(EngineFault.new("unavailable", "This host has no other plugins whose commands it could run on a copy.")) }
+    svc.trial_told(p, trial_project(p, args)?, args)
+}
+
+/// The copy with the records and the operations.
+pub fn trial_project(p: Project, args: std.json.Value) -> Result<Project, EngineFault> {
+    let trial = p.clone_project()
+    if args.get_view("records") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            if values[i] is .Null { trial.put_record(keys[i], .None)?; continue }
+            let .Some(text) = values[i].as_str() else { return .Err(EngineFault.new("invalid_request", "The record `${keys[i]}` needs a text")) }
+            trial.put_record(keys[i], .Some(text))?
+        }
+    }
+    if args.get_view("ops") is .Some(.List { items }) && items.len() != 0u64 { let _ = apply_patch_batch(mut trial, args)? }
+    .Ok(move trial)
+}
+
+/// What a plugin command gets that works on the copy.
+pub fn EngineService.trial_ctx(svc: EngineService, trial: Project, revision: str) -> pe_plugin.AuthorCtx {
+    let ctx = pe_plugin.AuthorCtx.new(svc.allowed_grants, revision)
+    ctx.actor = svc.actor.clone()
+    ctx.model_reader = svc.plugins.model_reader
+    ctx.terrain_reader = svc.plugins.terrain_reader
+    ctx.project_backed = true
+    trial.bring_terrain(mut ctx)
+    ctx
+}
+
+/// The checks of the copy, and the records that were asked for.
+pub fn EngineService.trial_told(svc: EngineService, p: Project, trial: Project, args: std.json.Value) -> Result<str, EngineFault> needs { Errands } {
+    if j_opt_bool(args, "check", false) {
+        preflight_changed_shaders(p, trial)?
+        trial.validate_since_with_host(p, svc.plugins)?
+    }
+    let out = empty_object()
+    if args.get_view("want") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let path = items[i].as_str() ?? ""
+            if trial.record(path) is .Some(text) { set_member(mut out, path, text_value(text)) }
+        }
+    }
+    if args.get_view("under") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            for path in paths_under(trial.files, items[i].as_str() ?? "") {
+                if trial.record(path) is .Some(text) { set_member(mut out, path, text_value(text)) }
+            }
+        }
+    }
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+/// The same as an answer to the plugin.
+pub fn EngineService.trial_steps_answer(svc: EngineService, p: Project, input: str) -> pe_plugin.Answer needs { Errands } {
+    match svc.trial_steps(p, input) { .Ok(text) => .Text { text }, .Err(f) => refusal(f) }
+}

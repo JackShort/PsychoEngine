@@ -1,0 +1,196 @@
+/// The pages about the words of game code, from the comments in `packages/scene-recipe/src`.
+/// `scripts/recipe_texts.py` writes this file. Change those, then run it.
+namespace pe_modeler
+
+priv const GUIDE_SCENE_CUTSCENES: str = r###"# Scene code: cutscenes
+
+Cutscenes that the game plays, and films that are only rendered. Both are shots one after the other, and every
+value in a shot stands still or moves from key to key. Times are frames, 24 in a second.
+
+```venom
+cutscene("gate", [
+    shot("approach", 0.0, 48.0, [
+        moves("eye", [key(0.0, [-2.0, 1.0, 3.0]), key(48.0, [0.0, 1.8, 1.8])], way: "cubic")
+        holds("target", [3.0, 1.4, 0.0]), holds("fov", [38.0])
+    ])
+    shot("opening", 48.0, 120.0, [holds("eye", [6.5, 0.6, 1.4]), holds("target", [3.0, 1.4, 0.0])])
+        .actor("gate", [moves("translation", [key(54.0, [3.0, 1.0, 0.0]), key(108.0, [3.0, 3.1, 0.0])])])
+], subtitles: [subtitle(8.0, 44.0, "It still works?")], markers: [marker(108.0, "open")])
+```
+
+A script starts it with `f.play_sequence("gate", …)`.
+
+## Values over time
+
+`key(frame: f64, value: [f64], …) -> Key`  
+A value at a frame: `key(12.0, [0.25])`, or three numbers for a place.
+
+```text
+// How it goes on from here, if it should be different from the rest: `linear`, `cubic` or `hold`.
+way: str
+// The slopes of the curve before and after this key, for each frame.
+slope_in: Vec<f64>
+slope_out: Vec<f64>
+```
+
+`moves(name: str, keys: Vec<Key>, …) -> Track`  
+A value that goes from key to key.
+
+```text
+// `linear`, `cubic` for a soft start and end, or `hold` to jump at each key.
+way: str
+```
+
+`holds(name: str, value: [f64]) -> Track`  
+A value that stays the same: `holds("fov", [38.0])`.
+
+`Data.track(d: Data, t: Track) -> Data`  
+A value over time inside of other fields, such as the `weight` of a turned head.
+
+## Shots
+
+`shot(id: str, from: f64, to: f64, tracks: Vec<Track>, …) -> Shot`  
+A shot from one frame to another, the last one not included. Its camera has the tracks `eye`, `target` and `fov`, and if needed `rotation`, `focalMm`, `roll`, `aperture`, `focusMeters`, `focusMix`, `focusOffset`, `shutter` and `clearance`. `gain.music` and the like are for the sound, `grade.stops` and the like for the colours, and `sun`, `strength`, `fog`, `rain`, `wind` and `exposure` for the weather.
+
+```text
+// A camera of the scene, or `game` for what the player sees. The tracks go over it.
+camera: str
+// `eye` counts from this thing, and the camera looks at that one. Names of things or of `binding`s.
+follow: str
+look_at: str
+// Both turn with the thing. A chase from behind needs it.
+turns_along: bool
+// What is sharp, and from where the change of focus starts. They need a track for `aperture`.
+focus_on: str
+focus_from: str
+// 0 to 24 frames that smooth the way of a camera that follows.
+smooth: f64
+// For how many frames the shot before shows through.
+dissolve: f64
+```
+
+`Shot.with(s: Shot, json: str) -> Shot`  
+Any other field of a shot, as JSON.
+
+`Shot.actor(s: Shot, thing: str, tracks: Vec<Track>, …) -> Shot`  
+What a thing does in the shot: `translation`, `rotation`, `scale`, `seconds`, `tint`, `emission` or `opacity`. The thing needs a `driver`.
+
+```text
+// A clip of its model that plays from the start of the shot.
+clip: str
+// What goes over the clip: `fields().parts("look", …)` with `look`, `ik`, `joints`, `morphs`, `layers`.
+pose: Data
+```
+
+`Shot.light(s: Shot, name: str, tracks: Vec<Track>, …) -> Shot`  
+A light that is only there in this shot, with the tracks `position` and `lumens`, and if needed `target`, `radius`, `scattering`, `linearRgb`, `inner` and `outer`.
+
+```text
+// `#rrggbb`, white without it.
+color: str
+// `position` counts from this thing, and the light is a spot that points at that one.
+follow: str
+look_at: str
+turns_along: bool
+// `position` counts from the camera: to the right, up and forward.
+from_camera: bool
+// Turns a lamp of the scene down instead. Its only track is `dimmer`, from 0 to 1.
+lamp: str
+```
+
+`Shot.framed(s: Shot, one: str, other: str, …) -> Shot`  
+The camera moves just far enough to keep two things in the picture.
+
+```text
+// The part of the picture for them, from 0 to 1: left, top, right, bottom.
+safe: Vec<f64>
+// How many metres the camera may go to the side, up or down, and back.
+offsets: [f64; 3]
+// The shortest and the longest lens that it may take.
+lens: [f64; 2]
+// What stays as written: `lens`, `eye`, `truck`, `pedestal` or `dolly`.
+locks: Vec<str>
+smooth: f64
+```
+
+`Shot.upright(s: Shot, mode: str, …) -> Shot`  
+What is up in a picture that looks straight down: `transport` lets the horizon go along with the view, and `worldUp` keeps one axis of the world up, as on a map.
+
+```text
+up: [f64; 3]
+```
+
+`Shot.graded(s: Shot, d: Data) -> Shot`  
+The colours of the shot, such as `fields().number("contrast", 1.1)`.
+
+`Shot.params(s: Shot, tracks: Vec<Track>) -> Shot`  
+Values that the game declares for its materials and scripts, over the time of the shot.
+
+## What belongs to the whole sequence
+
+`binding(name: str, thing: str, …) -> Binding`  
+A name for a point on a thing, which shots can follow, look at and keep sharp.
+
+```text
+// Metres from there along the axes of the thing.
+offset: [f64; 3]
+// `center` or `top` of what it shows, or `root`.
+socket: str
+// The box around it, if it should be another one.
+center: [f64; 3]
+size: [f64; 3]
+// A bone of its model by its name, by its role such as `hand.L`, or a socket of the model. One of the three.
+bone: str
+role: str
+joint: str
+```
+
+`subtitle(from: f64, to: f64, text: str, …) -> Data`  
+A line that shows from one frame to another.
+
+```text
+// The same line in other languages: `fields().text("de", "Das geht noch?")`. The text itself is the English one.
+others: Data
+```
+
+`marker(frame: f64, label: str) -> Data`  
+A frame that the script hears of in `on_sequence`.
+
+`heard(frame: f64, cue: str, …) -> Data`  
+A sound of the game that plays at a frame: `heard(54.0, "rumble")`.
+
+```text
+gain: f64
+pitch: f64
+bus: str
+// A place in the world that it comes from.
+at: [f64; 3]
+```
+
+`fires(frame: f64, name: str, …) -> Data`  
+A trigger that the game declares, at a frame.
+
+```text
+detail: Data
+```
+
+`cutscene(name: str, shots: Vec<Shot>, …)`  
+A cutscene of the game, by the name that the script plays it with.
+
+```text
+// Frames in a second, as a fraction: 24 / 1.
+fps: [f64; 2] = [24.0, 1.0]
+// The form of the picture that `Shot.framed` reckons with, such as `[16.0, 9.0]`.
+aspect: [f64; 2]
+bindings: Vec<Binding>
+subtitles: Vec<Data>
+markers: Vec<Data>
+sounds: Vec<Data>
+triggers: Vec<Data>
+// For a film: `title`, `sensorMm`, `shutter`, `audio` and what else docs/cinema.md names.
+more: Data
+```
+
+`film(name: str, shots: Vec<Shot>, …)`  
+A film of the game, which no player sees: `sequence.sample`, `film.plan` and `film.render` take it by its name.
+The options are those of `cutscene`."###

@@ -1,0 +1,129 @@
+/// A scene that is written in code is changed in its code, and by the hand in Studio.
+namespace engine
+
+/// Asks at the head of `main` as an agent does. Empty, or the code of the refusal with its detail.
+priv fn agent_asks(mut svc: EngineService, sid: str, op: str, more: str) -> str {
+    let head = head_of(svc)
+    match svc.call(op, "{\"session\":\"${sid}\",\"base\":\"${head}\",\"requestKey\":\"${head}-${op}\",${more}}") {
+        .Ok(_) => ""
+        .Err(f) => "${f.code} ${f.detail_json}"
+    }
+}
+
+test "a command that would change the scene is told where its code is" {
+    provide { std.sys.SystemFs } {
+        let .Some((svc, sid)) = yard_service() else { assert false; return }
+        let head = head_of(svc)
+        let asked: [(str, str, str); 14] = [
+            ("scene.patch", "\"ops\":[{\"op\":\"set\",\"entity\":\"ball\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[1,2,3]}]", "ball/components/Transform/translation")
+            ("scene.patch", "\"ops\":[{\"op\":\"create\",\"id\":\"stone\",\"at\":[1,2,3]}]", "stone (new)")
+            ("scene.patch", "\"ops\":[{\"op\":\"remove\",\"entity\":\"lamp\"}]", "lamp (removed)")
+            ("scene.patch", "\"ops\":[{\"op\":\"game.set\",\"field\":\"environment.fog\",\"value\":0.1}]", "environment/fog")
+            // Its recipe does not name the water, and sets the gravity
+            ("scene.patch", "\"ops\":[{\"op\":\"water.configure\",\"value\":{\"bodies\":[{\"id\":\"sea\",\"kind\":\"ocean\",\"height\":-3}]}}]", "pluginConfigs")
+            ("scene.patch", "\"ops\":[{\"op\":\"game.set\",\"field\":\"play.physics.substeps\",\"value\":3}]", "play/physics/substeps")
+            ("scene.patch", "\"ops\":[{\"op\":\"terrain.configure\",\"value\":{\"form\":\"hills\"}}]", "terrain/form")
+            ("scene.patch", "\"ops\":[{\"op\":\"level.configure\",\"value\":{\"version\":1,\"initial\":\"yard\",\"scenes\":{\"yard\":{}}}}]", "play/levels")
+            ("scene.patch", "\"ops\":[{\"op\":\"game.set\",\"field\":\"description\",\"value\":\"A yard\"}]", "description")
+            ("scene.patch", "\"ops\":[{\"op\":\"material.set\",\"id\":\"brass\",\"material\":{\"color\":\"#c9a24b\",\"roughness\":0.3}}]", "materials/brass.json")
+            ("scene.patch", "\"ops\":[{\"op\":\"animation.set\",\"id\":\"door\",\"value\":{\"entry\":\"shut\",\"states\":{\"shut\":{\"clip\":\"shut\"}}}}]", "play/animation")
+            ("scene.patch", "\"ops\":[{\"op\":\"audio.set\",\"id\":\"chime\",\"value\":{\"duration\":1,\"nodes\":[{\"id\":\"tone\",\"type\":\"oscillator\",\"hz\":660}]}}]", "play/audio")
+            // A plan that cannot be carried out is no plan
+            ("scene.plan", "\"ops\":[{\"op\":\"remove\",\"entity\":\"lamp\"}]", "lamp (removed)")
+            ("scene.patch", "\"ops\":[{\"op\":\"prefab.define\",\"prefab\":\"post\",\"components\":{\"Visual\":{\"kind\":\"box\"}}}]", "scene/prefabs")
+        ]
+        for (op, more, change) in asked {
+            let told = agent_asks(mut svc, sid, op, more)
+            std.test.assert_eq("${op} ${change}: ${told}", told.starts_with("scene_in_code ") && told.contains("recipes/main.scene.venom") && told.contains(change), true)
+            assert head_of(svc) == head
+        }
+    }
+}
+
+test "commands that made shapes and copies name the words of the code for it" {
+    provide { std.sys.SystemFs } {
+        let .Some((svc, _)) = yard_service() else { assert false; return }
+        let head = head_of(svc)
+        let args = (try std.json.Value.parse("{\"id\":\"road\"}")).ok() ?? std.json.Value.Null
+        for op in ["geometry.generate", "geometry.instance", "geometry.pcg", "geometry.interior", "geometry.layer", "geometry.fit", "geometry.remove"] {
+            let told = match svc.keep_geometry_in_code(head, op, args) { .Ok(_) => "", .Err(f) => "${f.code} ${f.detail_json}" }
+            std.test.assert_eq("${op}: ${told}", told.starts_with("scene_in_code ") && told.contains("recipes/main.scene.venom") && told.contains("scene copies"), true)
+        }
+        // Looking and measuring go on as before, and so does the hand in Studio
+        for op in ["geometry.sweep", "geometry.scatter", "geometry.collision", "geometry.inspect"] { assert svc.keep_geometry_in_code(head, op, args) is .Ok(_) }
+        let hand = (try std.json.Value.parse("{\"id\":\"road\",\"byHand\":true}")).ok() ?? std.json.Value.Null
+        assert svc.keep_geometry_in_code(head, "geometry.generate", hand) is .Ok(_)
+    }
+}
+
+test "what a plugin makes beside the scene stays, and the recipe is told the rest" {
+    provide { std.sys.SystemFs } {
+        let .Some((svc, _)) = yard_service() else { assert false; return }
+        let .Ok(old) = move svc.store.read_revision(head_of(svc)) else { assert false; return }
+        let was = old.record("scenes/main.scene.json") ?? ""
+        let fire = "{\"id\":\"fire\",\"components\":{\"Transform\":{\"translation\":[1,0,2]},\"Emitter\":{\"kind\":\"embers\"}}}"
+        let with_fire = old.clone_project()
+        assert with_fire.put_record("scenes/main.scene.json", .Some(was.replace("\"entities\":[", "\"entities\":[$fire,").replace("\"entities\": [", "\"entities\": [$fire,"))) is .Ok(_)
+        // Only the scene: there is nothing to keep
+        assert svc.keep_scene_in_code(old, with_fire, "fluid.bake", empty_object()) is .Err(_)
+        let both = with_fire.clone_project()
+        assert both.put_record("scripts/flicker.venom", .Some("pub fn step(state: str, input: str) -> Result<str, str> { .Ok(state.clone()) }\n")) is .Ok(_)
+        let .Some(b) = (match svc.keep_scene_in_code(old, both, "fluid.bake", empty_object()) {
+            .Ok(kept) => kept
+            .Err(f) => { std.test.assert_eq("${f.code} ${f.message} ${f.detail_json}", "", "kept"); let no: Option<BesideScene> = .None; no }
+        }) else { assert false; return }
+        assert b.next.record("scenes/main.scene.json") == .Some(was)
+        assert b.next.record("scripts/flicker.venom") is .Some(_)
+        let told = b.told_in("{\"film\":\"fire\"}")
+        std.test.assert_eq(told, told.contains("\"film\":\"fire\"") && told.contains("forRecipe") && told.contains("place(\\\"fire\\\", component(\\\"Emitter\\\""), true)
+        // A film and the plan of some ground are in the code, whoever would write them, and a mesh is not
+        for (path, refused) in [("routes/film.fly.json", true), ("documents/terrain.plan.isle.json", true), ("documents/terrain.mesh.isle.json", false), ("materials/bark.json", false)] {
+            let filmed = old.clone_project()
+            assert filmed.put_record(path, .Some("{\"id\":\"isle\"}")) is .Ok(_)
+            std.test.assert_eq(path, svc.keep_scene_in_code(old, filmed, "sequence.create", empty_object()) is .Err(_), refused)
+        }
+        // A command of the engine itself is refused as a whole
+        assert svc.keep_scene_in_code(old, both, "scene.patch", empty_object()) is .Err(_)
+    }
+}
+
+test "everything else is changed by commands as before" {
+    provide { std.sys.SystemFs } {
+        let .Some((svc, sid)) = yard_service() else { assert false; return }
+        let asked: [(str, str); 3] = [
+            ("scene.patch", "\"ops\":[{\"op\":\"script.set\",\"id\":\"more\",\"source\":\"pub fn step(state: str, _i: str) -> Result<str, str> { .Ok(state.clone()) }\"}]")
+            ("scene.patch", "\"ops\":[{\"op\":\"route.set\",\"id\":\"idle\",\"route\":{\"steps\":[]}}]")
+            ("kit.apply", "\"manifest\":${kit_text("saves/1.1.0")}")
+        ]
+        for (op, more) in asked { let told = agent_asks(mut svc, sid, op, more); std.test.assert_eq("${more}: ${told}", told, "") }
+    }
+}
+
+test "what somebody does by hand goes into the list beside the code" {
+    provide { std.sys.SystemFs } {
+        let .Some((svc, sid)) = yard_service() else { assert false; return }
+        let move_ball = "\"ops\":[{\"op\":\"set\",\"entity\":\"ball\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[1,2,3]}]"
+        std.test.assert_eq("by hand", agent_asks(mut svc, sid, "scene.patch", "\"byHand\":true,${move_ball}"), "")
+        let .Ok(p) = move svc.store.read_revision(head_of(svc)) else { assert false; return }
+        assert (p.record("recipes/main.edits.json") ?? "").contains("\"ball\"")
+        // A command that only reads has no use for the word, and another unknown one is a mistake
+        let .Some(spec) = find_core_command("scene.query") else { assert false; return }
+        let takes = CommandArguments.read(svc.plugins, spec)
+        assert takes.prepare("scene.query", "{\"session\":\"${sid}\",\"byHand\":true}") == .Ok("{\"session\":\"${sid}\"}")
+        assert takes.prepare("scene.query", "{\"session\":\"${sid}\",\"byFoot\":true}") is .Err(_)
+    }
+}
+
+test "a folder from before scenes were code is told to write some" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let root = test_folder.fresh("no-code")
+        let p = Project.starting("old", "Old")
+        assert write_project_dir(root, p) is .Ok(_)
+        assert code_missing_in(root) is .None
+        assert (try std.sys.Fs.remove("${root}/recipes/main.scene.venom")).is_ok()
+        let .Some(f) = code_missing_in(root) else { assert false; return }
+        assert f.code == "scene_without_code" && f.detail_json.contains("recipes/main.scene.venom")
+        // No project is there
+        assert code_missing_in("${root}/ui") is .None
+    }
+}

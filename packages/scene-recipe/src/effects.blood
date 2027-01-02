@@ -1,0 +1,405 @@
+/// Visual effects: fire, smoke, sparks, spray, trails. An effect is a few kinds of particles that are born, move
+/// and fade together.
+///
+/// ```
+/// let fire = particles("fire", 160.0, 0.69, 0.21, rate: 92.0, velocity: [0.0, 1.33, 0.0], tint: "#ff964dad")
+///     .born("disc", radius: 0.28)
+///     .step("attract", fields().number("strength", 1.65).numbers("origin", [0.0, 1.1, 0.0]))
+///     .over_life("size", [[0.0, 0.65], [0.32, 1.12], [1.0, 0.05]])
+///     .drawn("sprite", look: "flame", glows: true)
+/// effect("brazier", [fire], seed: 3267.0)
+/// place("fire", plays("brazier"), [2.0, 0.0, 1.0])
+/// ```
+namespace scene_recipe
+
+// Particles.
+
+/// One kind of particle of an effect.
+pub struct Particles { row: Row, steps: Vec<Row>, draws: Vec<Row>, bursts: Vec<Row>, events: Vec<Row> }
+
+pub struct ParticlesMore {
+    /// How many are born in a second.
+    rate: f64 = UNSET
+    /// How many are born on each metre that the effect moves.
+    per_metre: f64 = UNSET
+    /// Metres in a second, and how far each axis differs from one particle to the next.
+    velocity: [f64; 3] = UNSET3
+    spread: [f64; 3] = UNSET3
+    /// `#rrggbb`, or `#rrggbbaa` with how much it covers.
+    tint: str = ""
+    /// How much longer than wide it is drawn.
+    stretch: f64 = UNSET
+    /// Moves with the thing that the effect is on. Without it the particles stay behind.
+    attached: bool = false
+    /// Seconds until the first one, for how long they are born, and after which time that begins again.
+    start: f64 = UNSET
+    duration: f64 = UNSET
+    period: f64 = UNSET
+}
+
+/// Up to `most` particles at a time that live `life` seconds and are `width` metres wide.
+pub fn particles(name: str, most: f64, life: f64, width: f64, o: ParticlesMore = ParticlesMore {}) -> Particles {
+    let (row, spawn, init) = (Row.new(), Row.new(), Row.new())
+    row.text("id", name); row.count("capacity", most)
+    if o.attached { row.text("space", "local") }
+    row.number("start", o.start); row.number("duration", o.duration); row.number("period", o.period)
+    spawn.number("rate", o.rate); spawn.number("perMetre", o.per_metre)
+    init.number("life", life); init.numbers("velocity", o.velocity); init.numbers("spread", o.spread)
+    init.number("width", width); init.number("stretch", o.stretch); init.text("tint", o.tint)
+    row.put("spawn", spawn.value()); row.put("init", init.value())
+    Particles { row, steps: [], draws: [], bursts: [], events: [] }
+}
+
+/// Any other field of an emitter, as JSON: `.with("{\"overflow\":\"replaceOldest\"}")`.
+pub fn Particles.with(p: Particles, json: str, @caller site: std.Site) -> Particles needs { Scene } {
+    let out = p.clone()
+    out.row.fill(json, "these particles", line_of("$site"))
+    out
+}
+
+pub struct BornMore {
+    /// The middle of a `point`, `disc` or `sphere`.
+    at: [f64; 3] = UNSET3
+    radius: f64 = UNSET
+    /// The ends of a `line`, `box` or `cone`.
+    from: [f64; 3] = UNSET3
+    to: [f64; 3] = UNSET3
+    /// The corners of a `spline`, `mask` or `mesh`.
+    points: Vec<[f64; 3]> = []
+}
+
+/// Where they are born: on a `point`, `line`, `box`, `disc`, `sphere`, `cone` or `spline`. Without this at the
+/// place of the effect.
+pub fn Particles.born(p: Particles, shape: str, o: BornMore = BornMore {}) -> Particles {
+    let row = Row.new()
+    row.text("type", shape); row.numbers("at", o.at); row.number("radius", o.radius); row.numbers("from", o.from); row.numbers("to", o.to)
+    if o.points.len() != 0u64 { row.put("points", list_of([list_of([std.json.Value.from_f64(n + 0.0) for n in q]) for q in o.points])) }
+    let out = p.clone()
+    out.row.put("shape", row.value())
+    out
+}
+
+/// `count` of them at once, `seconds` after the effect begins.
+pub fn Particles.burst(p: Particles, seconds: f64, count: f64) -> Particles {
+    let (out, row) = (p.clone(), Row.new())
+    row.number("time", seconds); row.count("count", count)
+    out.bursts.push(row)
+    out
+}
+
+/// What moves or changes them in each step, in this order: `gravity`, `drag`, `speedLimit`, `attract`, `repel`,
+/// `vortex`, `orbit`, `curlNoise`, `wind`, `collide`, `followSpline`, `vectorField`, or `custom` with the `module`
+/// of a [[program]].
+pub fn Particles.step(p: Particles, kind: str, d: Data = NO_DATA) -> Particles { p.stepped(kind, kind, d.row) }
+
+/// The name of a second step of a kind ends in 2.
+priv fn Particles.stepped(p: Particles, name: str, kind: str, more: Row) -> Particles {
+    let (out, row) = (p.clone(), Row.new())
+    let before = 0u64
+    for s in p.steps { if s.value_of("type").as_str() == .Some(kind.clone()) { before += 1u64 } }
+    row.text("id", if before == 0u64 { name.clone() } else { "$name${before + 1u64}" }); row.text("type", kind)
+    for i in 0u64..more.keys.len() { row.put(more.keys[i], more.values[i]) }
+    out.steps.push(row)
+    out
+}
+
+/// A value over the life of each one, from 0 at its birth to 1 at its end: `size`, `opacity`, `stretch`,
+/// `rotation`, `drag` or `temperature`.
+pub fn Particles.over_life(p: Particles, field: str, keys: [[f64; 2]]) -> Particles {
+    let row = Row.new()
+    row.put("keys", list_of([list_of([std.json.Value.from_f64(k[0u64] + 0.0), std.json.Value.from_f64(k[1u64] + 0.0)]) for k in keys]))
+    p.stepped(field, "${field}OverLife", row)
+}
+
+/// Its colour over its life: `.colors([(0.0, "#fff2c0"), (1.0, "#40100000")])`.
+pub fn Particles.colors(p: Particles, keys: [(f64, str)]) -> Particles {
+    let row = Row.new()
+    row.put("keys", list_of([list_of([std.json.Value.from_f64(k.0 + 0.0), std.json.Value.Str { value: k.1.clone() }]) for k in keys]))
+    p.stepped("color", "colorOverLife", row)
+}
+
+pub struct DrawnMore {
+    /// `generic`, `water`, `flame`, `leaf`, `mist` or `flipbook`.
+    look: str = ""
+    /// `camera`, `velocity` or `axis`.
+    align: str = ""
+    /// `alpha` covers what is behind it, `add` brightens it.
+    blend: str = ""
+    /// Shines by itself instead of in the light of the scene.
+    glows: bool = false
+    /// Fades where it meets a surface.
+    soft: bool = false
+    soft_meters: f64 = UNSET
+}
+
+/// How they look: `sprite`, `mesh`, `ribbon`, `decal`, `distortion`, or `light` for a glow without real light.
+pub fn Particles.drawn(p: Particles, kind: str, o: DrawnMore = DrawnMore {}) -> Particles {
+    let (out, row) = (p.clone(), Row.new())
+    row.text("type", kind); row.text("appearance", o.look); row.text("align", o.align); row.text("blend", o.blend)
+    if o.glows { row.flag("emissive", true) }
+    if o.soft || !std.f64.is_nan(o.soft_meters) { row.flag("soft", true) }
+    row.number("softFadeDistance", o.soft_meters)
+    out.draws.push(row)
+    out
+}
+
+@derive(Copy)
+pub struct LampsMore {
+    /// More important lamps stay when there are too many.
+    priority: f64 = UNSET
+    scattering: f64 = UNSET
+}
+
+/// Each one is a lamp that lights the scene.
+pub fn Particles.lamps(p: Particles, lumens: f64, radius: f64, o: LampsMore = LampsMore {}) -> Particles {
+    let (out, row) = (p.clone(), Row.new())
+    row.text("type", "light"); row.text("transport", "native"); row.number("lumens", lumens); row.number("radius", radius)
+    row.count("priority", o.priority); row.number("scattering", o.scattering)
+    out.draws.push(row)
+    out
+}
+
+@derive(Copy)
+pub struct WhenMore {
+    count: f64 = UNSET
+    /// How much of the speed goes on to the new ones.
+    inherit: f64 = UNSET
+    /// The new ones have the colour of this one, or stay with it.
+    same_tint: bool = false
+    follow: bool = false
+}
+
+/// What happens to one makes others of the same effect: on `birth`, `death`, `firstContact` or `contact`. Particles
+/// that are born only from this need `.with("{\"spawn\":{\"eventOnly\":true}}")`.
+pub fn Particles.when(p: Particles, happens: str, others: str, o: WhenMore = WhenMore {}) -> Particles {
+    let (out, row) = (p.clone(), Row.new())
+    row.text("on", happens); row.text("emit", others); row.count("count", o.count); row.number("inherit", o.inherit)
+    if o.same_tint { row.flag("tint", true) }
+    if o.follow { row.flag("follow", true) }
+    out.events.push(row)
+    out
+}
+
+@derive(Copy)
+pub struct TiedMore {
+    /// The value of the knob times this.
+    scale: f64 = UNSET
+}
+
+/// `rate`, `width` or `tint` follows a knob that the script turns while the effect plays.
+pub fn Particles.follow(p: Particles, field: str, knob: str, o: TiedMore = TiedMore {}) -> Particles {
+    let (out, tie, inner) = (p.clone(), Row.new(), Row.new())
+    tie.text("param", knob); tie.number("scale", o.scale)
+    inner.put(field, tie.value())
+    let group = if field == "rate" { "spawn" } else { "init" }
+    let whole = Row.of(out.row.value_of(group))
+    whole.put(field, tie.value())
+    out.row.put(group, whole.value())
+    out
+}
+
+priv fn Particles.value(p: Particles) -> std.json.Value {
+    let row = p.row.clone()
+    if p.bursts.len() != 0u64 {
+        let spawn = Row.of(row.value_of("spawn"))
+        spawn.put("bursts", rows_of(p.bursts))
+        row.put("spawn", spawn.value())
+    }
+    if p.steps.len() != 0u64 { row.put("update", rows_of(p.steps)) }
+    if p.events.len() != 0u64 { row.put("events", rows_of(p.events)) }
+    row.put("render", rows_of(p.draws))
+    row.value()
+}
+
+priv fn rows_of(all: [Row]) -> std.json.Value { list_of([r.value() for r in all]) }
+
+// Effects.
+
+/// A value of an effect that the script changes while it plays.
+pub struct Knob { name: str, row: Row }
+
+@derive(Copy)
+pub struct KnobMore {
+    /// Seconds until it has followed.
+    smooth: f64 = UNSET
+}
+
+/// A number with its range and where it begins.
+pub fn knob(name: str, low: f64, high: f64, begin: f64, o: KnobMore = KnobMore {}) -> Knob {
+    let row = Row.new()
+    row.text("type", "number"); row.number("min", low); row.number("max", high); row.number("default", begin); row.number("smooth", o.smooth)
+    Knob { name: name.clone(), row }
+}
+
+pub fn color_knob(name: str, begin: str) -> Knob {
+    let row = Row.new()
+    row.text("type", "color"); row.text("default", begin)
+    Knob { name: name.clone(), row }
+}
+
+/// Any other kind of knob by its fields: `vector`, `boolean`, `enum`, `curve`, `gradient` or `asset`.
+pub fn knob_of(name: str, d: Data) -> Knob { Knob { name: name.clone(), row: d.row.clone() } }
+
+pub struct ProgramMore {
+    /// Values that each particle keeps, by name.
+    attributes: Data = NO_DATA
+    /// Values that the source reads as `inputs`, by name.
+    inputs: Data = NO_DATA
+}
+
+/// A step of an effect written as a function `(p, inputs, dt)` that gives the values named in `writes`.
+pub fn program(name: str, source: str, writes: Vec<str>, o: ProgramMore = ProgramMore {}) -> Data {
+    let row = Row.new()
+    row.text("id", name); row.count("version", 1.0); row.text("source", source)
+    row.data("attributes", o.attributes); row.data("inputs", o.inputs); row.put("writes", texts(writes))
+    Data { row }
+}
+
+pub struct EffectMore {
+    about: str = ""
+    seed: f64 = UNSET
+    /// Looks the same each time that it plays.
+    same_each_time: bool = false
+    /// Begins again after `duration` seconds.
+    again: bool = false
+    duration: f64 = UNSET
+    /// `adaptive` has fewer particles far away, `fixed` always has all.
+    quality: str = ""
+    knobs: Vec<Knob> = []
+    programs: Vec<Data> = []
+}
+
+/// An effect by its name. [[plays]] puts it on a thing, and the script starts it with `f.plugin("vfx")`.
+pub fn effect(name: str, all: Vec<Particles>, o: EffectMore = EffectMore {}, @caller site: std.Site) needs { Scene } {
+    let line = line_of("$site")
+    if !label(name, "An effect", line) { return }
+    for p in all {
+        if p.draws.len() != 0u64 { continue }
+        let which = p.row.value_of("id").as_str() ?? ""
+        refuse("not_drawn", "The particles `$which` of `$name` do not say how they look.", ".drawn(\"sprite\")", line)
+        return
+    }
+    let row = Row.new()
+    row.count("schema", 1.0); row.text("id", name); row.text("description", o.about); row.count("seed", o.seed)
+    if o.same_each_time { row.text("seedPolicy", "fixed") }
+    if o.again { row.flag("loop", true) }
+    row.number("duration", o.duration); row.text("quality", o.quality)
+    if o.knobs.len() != 0u64 {
+        let knobs = Row.new()
+        for k in o.knobs { knobs.put(k.name, k.row.value()) }
+        row.put("params", knobs.value())
+    }
+    row.list("modules", o.programs)
+    row.put("emitters", list_of([p.value() for p in all]))
+    Scene.open { (mut b: Book) -> () => b.put_effect(name, row, line) }
+}
+
+/// One of the effects that the engine brings: `campfire`, `cooling-sparks`, `leaves`, `portal`, `prism-fan`, `trail`,
+/// `waterfall` or `wheel-spray`. A game has either this or effects of its own.
+pub fn stock_effect(name: str, @caller site: std.Site) needs { Scene } {
+    Scene.open { (mut b: Book) -> () => b.put_effect_setting("preset", .Str { value: name.clone() }, line_of("$site")) }
+}
+
+@derive(Copy)
+pub struct EffectsMore {
+    /// How many particles and lamps all effects have together.
+    most: f64 = UNSET
+    lamps: f64 = UNSET
+    /// No flashes, for eyes that they hurt.
+    calm: bool = false
+}
+
+/// What holds for all effects of the game.
+pub fn effects(o: EffectsMore, @caller site: std.Site) needs { Scene } {
+    let (line, limits) = (line_of("$site"), Row.new())
+    limits.count("maxSlots", o.most); limits.count("maxLights", o.lamps)
+    Scene.open { (mut b: Book) -> () =>
+        if limits.keys.len() != 0u64 { b.put_effect_setting("budgets", limits.value(), line) }
+        if o.calm { b.put_effect_setting("reducedFlash", .Bool { value: true }, line) }
+    }
+}
+
+fn Book.put_effect(mut b: Book, name: str, row: Row, line: Option<u32>) {
+    if b.effects.has(name) {
+        b.refuse(Mistake { code: "set_twice", message: "There already is an effect `$name`.", fix: "", line })
+        return
+    }
+    if b.effects_line is .None { b.effects_line = line }
+    b.note_place("pluginConfigs.vfx.effect.$name", line)
+    b.effects.put(name, row.value())
+}
+
+priv fn Book.put_effect_setting(mut b: Book, name: str, value: std.json.Value, line: Option<u32>) {
+    if b.effects_line is .None { b.effects_line = line }
+    b.note_place("pluginConfigs.vfx.$name", line)
+    b.effect_settings.put(name, value)
+}
+
+/// The effects are members of one document. Also a single one, because only members are known by their names.
+fn Book.close_effects(mut b: Book) {
+    b.check_players()
+    let whole = b.effect_settings.clone()
+    if b.effects.keys.len() != 0u64 {
+        let (all, members) = (Row.new(), Vec.new<std.json.Value>())
+        for i in 0u64..b.effects.keys.len() {
+            let one = Row.new()
+            one.text("id", b.effects.keys[i]); one.put("source", b.effects.values[i])
+            members.push(one.value())
+        }
+        all.count("schema", 1.0); all.text("id", "effects"); all.put("members", list_of(members))
+        whole.put("effect", all.value())
+    }
+    if whole.keys.len() == 0u64 { return }
+    if whole.has("preset") && whole.has("effect") {
+        b.refuse(Mistake { code: "two_kinds", message: "A game has either an effect of the engine or effects of its own.", fix: "Take `stock_effect` away.", line: b.effects_line })
+        return
+    }
+    b.set("pluginConfigs.vfx", whole.value(), b.effects_line)
+}
+
+/// A thing that plays an effect needs one with that name.
+priv fn Book.check_players(mut b: Book) {
+    let wrong: Vec<Mistake> = []
+    for t in b.things {
+        for c in t.components {
+            if c.name != "PluginData" { continue }
+            let .Some(wish) = Row.of(Row.of(c.value).value_of("vfx.Emitter")).value_of("effect").as_str() else { continue }
+            if b.effects.has(wish) || b.effect_settings.value_of("preset").as_str() == .Some(wish.clone()) { continue }
+            let all = std.text.join(b.effects.keys, ", ")
+            wrong.push(Mistake {
+                code: "unknown_effect", message: "`${t.id}` plays the effect `$wish`, and there is none of that name.", line: t.line
+                fix: if all.is_empty() { "effect(\"$wish\", [particles(…)])" } else { "The effects are $all." }
+            })
+        }
+    }
+    for w in wrong { b.refuse(w) }
+}
+
+// On things.
+
+pub struct PlaysMore {
+    /// Metres from the middle of the thing.
+    offset: [f64; 3] = UNSET3
+    seed: f64 = UNSET
+    priority: f64 = UNSET
+    /// The script starts it. Without this it plays from the beginning.
+    waits: bool = false
+    /// The bone that it hangs on.
+    socket: str = ""
+}
+
+/// The thing plays an effect of the game: `place("fire", plays("brazier"), [2.0, 0.0, 1.0])`.
+pub fn plays(effect: str, o: PlaysMore = PlaysMore {}) -> Part {
+    let row = Row.new()
+    row.text("effect", effect); row.numbers("offset", o.offset); row.count("seed", o.seed); row.count("priority", o.priority)
+    if o.waits { row.flag("autoPlay", false) }
+    row.text("socket", o.socket)
+    plugin_part("vfx.Emitter", row)
+}
+
+/// A component that a plugin reads.
+priv fn plugin_part(name: str, row: Row) -> Part {
+    let whole = Row.new()
+    whole.put(name, row.value())
+    Part { name: "PluginData", row: whole }
+}

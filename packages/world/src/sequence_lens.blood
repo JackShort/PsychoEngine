@@ -1,0 +1,483 @@
+/// The picture of a frame of a sequence: where the camera stands, its lens, its colours, how loud the
+/// mix is and what lights it. Every step gives the same bits on every platform, as the camera is
+/// part of the state.
+namespace world
+
+/// So many parts has the mix, in this order: music, ambient, effects, dialogue, ui and master.
+const SEQUENCE_BUSES: [str; 6] = ["gain.music", "gain.ambient", "gain.effects", "gain.dialogue", "gain.ui", "gain.master"]
+/// An aperture that blurs next to nothing, for a camera without one.
+const PINHOLE: f32 = 128.0f32
+/// Further than this in a tick, a thing was put somewhere else, and a damped camera goes along.
+const SEQUENCE_JUMP: f32 = 8.0f32
+/// The grades that a track can set, apart from the three colours.
+const GRADE_TRACKS: [str; 9] = [
+    "grade.stops", "grade.contrast", "grade.saturation", "grade.gamma", "grade.vignette", "grade.bloom",
+    "grade.bloomThreshold", "grade.sharpen", "grade.grain",
+]
+
+/// A camera with the lights that it brings and with how loud it makes the mix.
+pub struct SequenceLens {
+    pub lens: Lens
+    /// In the order of `SEQUENCE_BUSES`. Without them the mix stays as the game and the player set it.
+    pub gains: Option<[f32; 6]> = .None
+    pub lights: Vec<SequenceLight> = []
+}
+
+/// Where a damped camera takes a thing to be.
+@derive(Copy, Eq, Show)
+pub struct SequenceMark {
+    pub at: [f32; 3]
+    pub turn: [f32; 4]
+    /// Where the thing really was in the last tick.
+    pub seen: [f32; 3]
+}
+
+/// The view of the last tick, and what was to the right of it.
+@derive(Copy, Eq, Show)
+pub struct SequenceHorizon {
+    pub forward: [f32; 3]
+    pub right: [f32; 3]
+}
+
+/// What the camera of a shot keeps from tick to tick: where it takes the things to be that it follows
+/// with `dampingFrames`, its horizon, and how far it goes to keep its subjects in the picture.
+@derive(Eq, Show)
+pub struct SequenceTrail {
+    /// The place of its shot in the list.
+    pub shot: u64
+    pub follow: Option<SequenceMark> = .None
+    pub look_at: Option<SequenceMark> = .None
+    pub horizon: Option<SequenceHorizon> = .None
+    pub fit: Option<[f32; 3]> = .None
+}
+
+/// What a camera has to know besides its tracks.
+struct SequenceSight {
+    spots: SequenceSpots
+    /// The grade of a picture that names none.
+    grade: Grade
+    trail: Option<SequenceTrail> = .None
+}
+
+/// Where the camera of a frame stands.
+struct SequenceStand {
+    eye: pe_math.DVec3
+    target: pe_math.DVec3
+    /// In degrees, with the cosine and sine of its half.
+    fov: f64
+    half: pe_math.DVec2
+    roll: f64
+    up: Option<pe_math.DVec3>
+    near: f64
+    far: f64
+}
+
+@deterministic
+priv fn angle_of(degrees: f64) -> pe_math.DVec2 {
+    let (s, c) = pe_math.libm_sin_cos(degrees * (pe_math.PI_F64 / 180.0))
+    pe_math.DVec2.new(c, s)
+}
+
+@deterministic
+priv fn whole_angle(half: pe_math.DVec2) -> f64 { 2.0 * pe_math.libm_atan2(half.y, half.x) * (180.0 / pe_math.PI_F64) }
+
+/// Go a share of the way to where the thing is now.
+@deterministic
+priv fn SequenceMark.after(old: Option<SequenceMark>, now: SequenceSpot, share: f64) -> SequenceMark {
+    let seen = now.at.as_vec3()
+    let (at, turn) = (now.at, now.turn)
+    if old is .Some(m) && pe_math.Vec3.from_array(m.seen).sub(seen).length() <= SEQUENCE_JUMP {
+        let spot = m.spot()
+        at = spot.at.lerp(now.at, share)
+        turn = cutscene_dquat_slerp(spot.turn, now.turn, share)
+    }
+    SequenceMark { at: arr_f32(at), turn: turn.as_quat().to_array(), seen: seen.to_array() }
+}
+
+@deterministic
+priv fn SequenceMark.spot(m: SequenceMark) -> SequenceSpot { SequenceSpot { at: vec3_d(m.at), turn: quat_d(m.turn).normalize() } }
+
+/// What is to the right of a view that has turned to `ahead` since.
+@deterministic
+priv fn SequenceHorizon.toward(h: SequenceHorizon, ahead: pe_math.DVec3) -> Option<pe_math.DVec3> {
+    match steady_carry(vec3_d(h.forward).normalize(), vec3_d(h.right).normalize(), ahead) { .Ok(right) => .Some(right), .Err(_) => .None }
+}
+
+@deterministic
+fn SequenceStand.ahead(s: SequenceStand) -> Option<pe_math.DVec3> { seq_unit(s.target.sub(s.eye)) }
+
+@deterministic
+fn SequenceShotSpec.number(shot: SequenceShotSpec, key: str, at: f64, default: f64) -> f64 {
+    match shot.tracks.get_view(key) { .Some(curve) => curve.value(at)[0], .None => default }
+}
+
+@deterministic
+fn SequenceShotSpec.vector(shot: SequenceShotSpec, key: str, at: f64, default: pe_math.DVec3) -> pe_math.DVec3 {
+    match shot.tracks.get_view(key) { .Some(curve) => curve_point(curve, at), .None => default }
+}
+
+fn SequenceShotSpec.transports(shot: SequenceShotSpec) -> bool { shot.steady is .Some(c) && c.mode == .Transport }
+
+/// Whether its camera depends on the ticks before.
+fn SequenceShotSpec.trails(shot: SequenceShotSpec) -> bool {
+    shot.damping_frames > 0u32 || shot.transports() || (shot.framing is .Some(f) && f.damping_frames > 0u32)
+}
+
+/// A place that a track gives: in the world, or from the thing that `name` stands for.
+@deterministic
+priv fn SequenceShotSpec.point(
+    shot: SequenceShotSpec, name: Option<str>, spot: Option<SequenceSpot>, mark: Option<SequenceMark>,
+    key: str, base: pe_math.DVec3, at: f64, shift: pe_math.DVec3,
+) -> Option<pe_math.DVec3> {
+    if name is .None {
+        let fixed = match shot.tracks.get_view(key) { .Some(curve) => curve_point(curve, at).add(shift), .None => base }
+        return .Some(fixed)
+    }
+    let found: Option<SequenceSpot> = match mark { .Some(m) => .Some(m.spot()), .None => spot }
+    let .Some(from) = found else { return .None }
+    let offset = shot.vector(key, at, pe_math.DVec3.zero())
+    .Some(from.at.add(if shot.local { from.turn.mul_vec3(offset) } else { offset }))
+}
+
+/// The height of the sensor in millimetres, and the part of it that is used.
+@deterministic
+priv fn SequenceSpec.sensor(spec: SequenceSpec) -> (f64, f64) {
+    (spec.sensor_mm * (spec.crop[2] - spec.crop[0]) / spec.wide, pe_math.f64_max(spec.crop[3] - spec.crop[1], 0.01))
+}
+
+/// The focal length in millimetres of a lens with this cosine and sine of half its angle.
+@deterministic
+priv fn SequenceSpec.focal(spec: SequenceSpec, half: pe_math.DVec2) -> f64 {
+    let (height, used) = spec.sensor()
+    0.5 * height * half.x / (used * half.y)
+}
+
+/// Where the camera of a frame stands before framing moves it. `None` if a thing that it follows or
+/// looks at isn't there.
+priv fn SequenceShotSpec.stand(shot: SequenceShotSpec, spec: SequenceSpec, at: f64, base: Lens, sight: SequenceSight, ground: Terrain) -> Option<SequenceStand> {
+    let marks: [Option<SequenceMark>; 2] = match sight.trail { .Some(t) => [t.follow, t.look_at], .None => [.None, .None] }
+    let shift = sight.spots.shift
+    let .Some(eye) = shot.point(shot.follow, sight.spots.follow, marks[0], "eye", vec3_d(base.eye), at, shift) else { return .None }
+    let .Some(target) = shot.point(shot.look_at, sight.spots.look_at, marks[1], "target", vec3_d(base.target), at, shift) else { return .None }
+    let fov = base.fov.to_f64()
+    let clearance = pe_math.f64_clamp(shot.number("clearance", at, 0.0), 0.0, 20.0)
+    if clearance > 0.0 && ground.form != .Void {
+        let (x, z) = (eye.x.to_f32(), eye.z.to_f32())
+        if !ground.hole(x, z) { eye.y = pe_math.f64_max(eye.y, ground.height(x, z).to_f64() + clearance) }
+    }
+    if shot.tracks.get_view("rotation") is .Some(curve) {
+        target = eye.add(sequence_quat(curve.value(at, true)).mul_vec3(pe_math.DVec3.new(0.0, 0.0, -1.0)))
+    }
+    if shot.has("focalMm") {
+        let focal = pe_math.f64_clamp(shot.number("focalMm", at, 35.0), 4.0, 400.0)
+        let (height, used) = spec.sensor()
+        fov = whole_angle(pe_math.DVec2.new(used * focal, 0.5 * height))
+    } else { fov = shot.number("fov", at, fov) }
+    let up: Option<pe_math.DVec3> = match base.up { .Some(v) => .Some(vec3_d(v)), .None => .None }
+    let stand = SequenceStand {
+        eye, target, fov, half: angle_of(0.5 * pe_math.f64_clamp(fov, 5.0, 155.0))
+        roll: shot.number("roll", at, base.roll.to_f64()), up
+        near: shot.number("nearMeters", at, (base.near_meters ?? 0.07f32).to_f64())
+        far: shot.number("farMeters", at, (base.far_meters ?? 490.0f32).to_f64())
+    }
+    if shot.steady is .Some(control) && stand.ahead() is .Some(ahead) { stand.up = shot.upright(control, ahead, sight.trail) }
+    .Some(stand)
+}
+
+/// The up axis that the shot gives its camera. A view along the axis itself has no horizon of its own.
+priv fn SequenceShotSpec.upright(shot: SequenceShotSpec, control: SteadyControl, ahead: pe_math.DVec3, trail: Option<SequenceTrail>) -> Option<pe_math.DVec3> {
+    let right: Option<pe_math.DVec3> = .None
+    if shot.transports() && trail is .Some(t) && t.horizon is .Some(h) { right = h.toward(ahead) }
+    if right is .None && control.seed(ahead) is .Ok(seeded) { right = .Some(seeded) }
+    match right { .Some(r) => .Some(r.cross(ahead)), .None => .None }
+}
+
+/// What framing has to solve here, with the axes of the camera to its right, up and ahead. `None` if a subject isn't there.
+priv fn SequenceShotSpec.problem(shot: SequenceShotSpec, fit: SequenceFit, spec: SequenceSpec, scene: SequenceScene, s: SequenceStand, spots: SequenceSpots) -> Option<(FramingProblem, [pe_math.DVec3; 3])> {
+    let .Some(ahead) = s.ahead() else { return .None }
+    let side = ahead.cross(s.up ?? steady_pole(ahead))
+    if side.length_squared() <= 1e-10 { side = ahead.cross(steady_pole(ahead)) }
+    side = side.normalize()
+    let (sine, cosine) = pe_math.libm_sin_cos(s.roll)
+    let level = side.cross(ahead)
+    let right = side.scale(cosine).add(level.scale(sine))
+    let up = level.scale(cosine).sub(side.scale(sine))
+    let points = [pe_math.DVec3.zero(); 16]
+    for i in 0u64..2u64 {
+        let .Some(area) = scene.boxes.get_view(fit.subjects[i]) else { return .None }
+        let .Some(m) = spots.subjects[i] else { return .None }
+        if !area.measured() { return .None }
+        for j in 0u64..8u64 {
+            let p = sequence_point(m, area.corner(j)).sub(s.eye)
+            points[i * 8u64 + j] = pe_math.DVec3.new(right.dot(p), -up.dot(p), ahead.dot(p))
+        }
+    }
+    let tall = 0.5 * s.half.x / s.half.y
+    .Some((FramingProblem {
+        points, scale: pe_math.DVec2.new(tall / spec.wide, tall), near: s.near, far: s.far, limit: fit.limit, safe: fit.safe
+    }, [right, up, ahead]))
+}
+
+/// Go where both subjects are in the picture, or as near to that as the shot allows.
+priv fn SequenceShotSpec.fit(shot: SequenceShotSpec, spec: SequenceSpec, scene: SequenceScene, mut s: SequenceStand, sight: SequenceSight) {
+    let .Some(fit) = shot.framing else { return }
+    let .Some((problem, axes)) = shot.problem(fit, spec, scene, s, sight.spots) else { return }
+    let focal = spec.focal(s.half)
+    // Damping is an objective, never permission to leave the safe area.
+    let wish = pe_math.DVec3.zero()
+    if sight.trail is .Some(t) && t.fit is .Some(last) { wish = vec3_d(last) }
+    let now = problem.adjust(fit.lens_mm, focal, wish)
+    let change = axes[0].scale(now.delta.x).sub(axes[1].scale(now.delta.y)).sub(axes[2].scale(now.delta.z))
+    s.eye = s.eye.add(change)
+    s.target = s.target.add(change)
+    if now.focal != focal {
+        s.half = pe_math.DVec2.new(now.focal * s.half.x, focal * s.half.y).normalize()
+        s.fov = whole_angle(s.half)
+    }
+}
+
+/// The trail at a frame, `step` frames after the old one. A film smooths over the frames before and
+/// after. A game knows only those before, so its camera falls behind by 0.4 of these frames and one.
+/// What framing smooths goes over the frames before in a film too.
+priv fn SequenceShotSpec.trail(
+    shot: SequenceShotSpec, place: u64, at: f64, step: f64, spec: SequenceSpec, scene: SequenceScene,
+    base: Lens, mut sight: SequenceSight, ground: Terrain,
+) -> Option<SequenceTrail> {
+    if !shot.trails() { return .None }
+    let share = |behind: f64| -> f64 { step / (behind + step) }
+    let old = SequenceTrail { shot: place }
+    if sight.trail is .Some(t) && t.shot == place { old = t.clone() }
+    let now = SequenceTrail { shot: place }
+    if shot.damping_frames > 0u32 {
+        let part = share(0.4 * (shot.damping_frames + 1u32).to_f64())
+        if sight.spots.follow is .Some(spot) { now.follow = .Some(SequenceMark.after(old.follow, spot, part)) }
+        if sight.spots.look_at is .Some(spot) { now.look_at = .Some(SequenceMark.after(old.look_at, spot, part)) }
+    }
+    sight.trail = .Some(now.clone())
+    if shot.transports() && shot.steady is .Some(control)
+        && shot.stand(spec, at, base, sight, ground) is .Some(s) && s.ahead() is .Some(ahead) {
+        let right: Option<pe_math.DVec3> = match old.horizon { .Some(h) => h.toward(ahead), .None => .None }
+        if right is .None && control.seed(ahead) is .Ok(seeded) { right = .Some(seeded) }
+        if right is .Some(r) { now.horizon = .Some(SequenceHorizon { forward: arr_f32(ahead), right: arr_f32(r) }) }
+        sight.trail = .Some(now.clone())
+    }
+    if shot.framing is .Some(fit) && fit.damping_frames > 0u32
+        && shot.stand(spec, at, base, sight, ground) is .Some(s)
+        && shot.problem(fit, spec, scene, s, sight.spots) is .Some((problem, _)) {
+        let new = problem.adjust(fit.lens_mm, spec.focal(s.half), pe_math.DVec3.zero()).delta
+        let last = match old.fit { .Some(d) => vec3_d(d), .None => new }
+        now.fit = .Some(arr_f32(last.lerp(new, share(fit.damping_frames.to_f64() / 3.0))))
+    }
+    if now.follow is .None && now.look_at is .None && now.horizon is .None && now.fit is .None { return .None }
+    .Some(now)
+}
+
+/// How loud the parts of the mix are, if the shot has a say in it.
+priv fn SequenceShotSpec.gains(shot: SequenceShotSpec, at: f64) -> Option<[f32; 6]> {
+    let out = [1.0f32; 6]
+    let any = false
+    for i in 0u64..6u64 {
+        if shot.tracks.get_view(SEQUENCE_BUSES[i]) is .Some(curve) {
+            out[i] = pe_math.f64_clamp(curve.value(at)[0], 0.0, SEQUENCE_MAX_GAIN).to_f32()
+            any = true
+        }
+    }
+    if any { .Some(out) } else { .None }
+}
+
+/// The grade of a frame, if the shot has a say in it.
+priv fn SequenceShotSpec.graded(shot: SequenceShotSpec, at: f64, base: Grade) -> Option<Grade> {
+    let any = shot.grade is .Some(_)
+    for key in shot.tracks.keys_view() { if key.starts_with("grade.") { any = true; break } }
+    if !any { return .None }
+    let g = shot.grade ?? base
+    let set = |key: str, own: f32| -> f32 { shot.number(key, at, own.to_f64()).to_f32() }
+    g.stops = set("grade.stops", g.stops)
+    g.contrast = set("grade.contrast", g.contrast)
+    g.saturation = set("grade.saturation", g.saturation)
+    g.gamma = set("grade.gamma", g.gamma)
+    g.vignette = set("grade.vignette", g.vignette)
+    g.bloom = set("grade.bloom", g.bloom)
+    g.bloom_threshold = set("grade.bloomThreshold", g.bloom_threshold)
+    g.sharpen = set("grade.sharpen", g.sharpen)
+    g.grain = set("grade.grain", g.grain)
+    g.white_balance = arr_f32(shot.vector("grade.whiteBalance", at, vec3_d(g.white_balance)))
+    g.gain = arr_f32(shot.vector("grade.gain", at, vec3_d(g.gain)))
+    g.lift = arr_f32(shot.vector("grade.lift", at, vec3_d(g.lift)))
+    .Some(g)
+}
+
+/// The nearest focus that a lens of this angle takes, in metres.
+@deterministic
+fn nearest_focus(fov: f32, sensor_height_mm: f32) -> f64 {
+    let half = angle_of(0.5 * fov.to_f64())
+    pe_math.f64_max(0.0005 * sensor_height_mm.to_f64() * half.x / half.y + 0.002, 0.05)
+}
+
+/// How far away the thing in focus is along the view, at least `least`.
+priv fn SequenceShotSpec.focus(shot: SequenceShotSpec, at: f64, lens: Lens, least: f64, spots: SequenceSpots) -> Option<f32> {
+    let .Some(thing) = spots.focus_on else { return .None }
+    let eye = vec3_d(lens.eye)
+    let ahead = seq_unit(vec3_d(lens.target).sub(eye)) ?? pe_math.DVec3.new(0.0, 0.0, -1.0)
+    let depth = |place: pe_math.DVec3| -> f64 { pe_math.f64_clamp(place.sub(eye).dot(ahead), least, 10000.0) }
+    let on = depth(thing.at.add(shot.vector("focusOffset", at, pe_math.DVec3.zero())))
+    let share = pe_math.f64_clamp(shot.number("focusMix", at, 1.0), 0.0, 1.0)
+    // The power of a lens goes with one over the distance.
+    if share < 1.0 && spots.focus_from is .Some(from) { on = 1.0 / ((1.0 - share) / depth(from.at) + share / on) }
+    .Some(on.to_f32())
+}
+
+/// Depth of field and motion blur. The focus is at the target if nothing sets it.
+priv fn SequenceSpec.blur(spec: SequenceSpec, shot: SequenceShotSpec, at: f64, lens: Lens, spots: SequenceSpots) -> Option<CameraOptics> {
+    if lens.optics is .None && !shot.has("aperture") && !shot.has("shutter") { return .None }
+    let (height, _) = spec.sensor()
+    let o = lens.optics ?? CameraOptics {
+        focus_meters: pe_math.Vec3.from_array(lens.eye).sub(pe_math.Vec3.from_array(lens.target)).length()
+        aperture: PINHOLE, sensor_height_mm: height.to_f32(), max_radius_px: 10.0f32, blades: 0u32, shutter_angle: 0.0f32
+    }
+    let least = nearest_focus(lens.fov, o.sensor_height_mm)
+    o.focus_meters = shot.focus(at, lens, least, spots) ?? shot.number("focusMeters", at, o.focus_meters.to_f64()).to_f32()
+    o.aperture = shot.number("aperture", at, o.aperture.to_f64()).to_f32()
+    o.shutter_angle = shot.number("shutter", at, o.shutter_angle.to_f64()).to_f32()
+    .Some(o)
+}
+
+/// The camera of a shot that names none and has no track for something.
+fn Lens.blank() -> Lens {
+    let lens = Lens.opening([0.0f32, 4.0f32, 7.0f32], [0.0f32; 3], 49.0f32)
+    lens.cut = false
+    lens
+}
+
+/// What the tracks of a shot go over. `own` is the game's own camera.
+priv fn SequenceShotSpec.base(shot: SequenceShotSpec, scene: SequenceScene, own: Lens, shift: pe_math.DVec3) -> Lens {
+    let .Some(id) = shot.camera else { return Lens.blank() }
+    if scene.cameras.get_view(id) is .Some(found) {
+        let lens = found.to_owned()
+        lens.translate_opening(arr_f32(shift))
+        return lens
+    }
+    // A camera of another level isn't there.
+    let lens = own
+    if shot.follow is .Some(_) || shot.look_at is .Some(_) || shot.has("eye") || shot.has("target") || shot.has("rotation") { lens.arm = .None }
+    lens
+}
+
+/// The camera of a frame. `own` is the game's own.
+fn SequenceSpec.lens(spec: SequenceSpec, scene: SequenceScene, at: f64, own: Lens, move sight: SequenceSight, ground: Terrain) -> SequenceLens {
+    let place = spec.shot_at(at) ?? 0u64
+    let shot = spec.shots[place]
+    let see = move sight
+    if own.grade is .Some(grade) { see.grade = grade }
+    if see.trail is .Some(t) && t.shot != place { see.trail = .None }
+    // An actor of another level or a free slot of a pool isn't there either. The picture stays the
+    // game's then, but the shot goes on to be heard.
+    let gains = shot.gains(at)
+    let base = shot.base(scene, own, see.spots.shift)
+    let .Some(stand) = shot.stand(spec, at, base, see, ground) else { return SequenceLens { lens: own, gains } }
+    shot.fit(spec, scene, mut stand, see)
+    let lens = base
+    lens.eye = arr_f32(stand.eye)
+    lens.target = arr_f32(stand.target)
+    lens.fov = pe_math.f64_clamp(stand.fov, 5.0, 155.0).to_f32()
+    lens.roll = stand.roll.to_f32()
+    lens.up = match stand.up { .Some(up) => .Some(arr_f32(up)), .None => .None }
+    lens.cut = false
+    lens.focus = pe_math.f64_max(shot.number("focusMeters", at, base.focus.to_f64()), 0.0).to_f32()
+    if shot.has("nearMeters") { lens.near_meters = .Some(stand.near.to_f32()) }
+    if shot.has("farMeters") { lens.far_meters = .Some(stand.far.to_f32()) }
+    let grade = shot.graded(at, base.grade ?? see.grade)
+    if grade is .None { grade = base.grade }
+    if grade is .None { grade = own.grade }
+    lens.grade = grade
+    lens.optics = spec.blur(shot, at, lens, see.spots)
+    SequenceLens { lens, gains, lights: shot.lit(at, see.spots) }
+}
+
+/// What the camera of a frame keeps, one tick after the trail in `sight`.
+fn SequenceSpec.trail(spec: SequenceSpec, scene: SequenceScene, at: f64, speed: f64, own: Lens, move sight: SequenceSight, ground: Terrain) -> Option<SequenceTrail> {
+    let place = spec.shot_at(at) ?? 0u64
+    let shot = spec.shots[place]
+    if !shot.trails() { return .None }
+    let see = move sight
+    let base = shot.base(scene, own, see.spots.shift)
+    shot.trail(place, at, spec.frame(1u32, speed), spec, scene, base, mut see, ground)
+}
+
+/// The frame of the next cut after this one, if one follows.
+fn SequenceSpec.next_cut(spec: SequenceSpec, at: f64) -> Option<f64> {
+    let next = (spec.shot_at(at) ?? 0u64) + 1u64
+    if next < spec.shots.len() { .Some(spec.shots[next].cut_frame) } else { .None }
+}
+
+/// What is wrong with the numbers of a grade that tracks made.
+@deterministic
+fn Grade.fault(g: Grade) -> Option<str> {
+    let rows: [(str, f32, f32, f32); 9] = [
+        ("stops", g.stops, -10.0f32, 10.0f32), ("contrast", g.contrast, 0.0f32, 3.0f32), ("saturation", g.saturation, 0.0f32, 3.0f32),
+        ("gamma", g.gamma, 0.2f32, 5.0f32), ("vignette", g.vignette, 0.0f32, 4.0f32), ("bloom", g.bloom, 0.0f32, 4.0f32),
+        ("bloomThreshold", g.bloom_threshold, 0.0f32, 256.0f32), ("sharpen", g.sharpen, 0.0f32, 1.0f32), ("grain", g.grain, 0.0f32, 16.0f32),
+    ]
+    for (key, v, lo, hi) in rows { if !(v >= lo && v <= hi) { return .Some("grade.${key} is ${v}, but goes from ${lo} to ${hi}") } }
+    let tones: [(str, [f32; 3], f32, f32); 3] = [
+        ("whiteBalance", g.white_balance, 0.05f32, 8.0f32), ("lift", g.lift, -1.0f32, 1.0f32), ("gain", g.gain, 0.0f32, 8.0f32),
+    ]
+    for (key, v, lo, hi) in tones {
+        for x in v { if !(x >= lo && x <= hi) { return .Some("grade.${key} has ${x}, but goes from ${lo} to ${hi}") } }
+    }
+    .None
+}
+
+/// What keeps a camera from being shown.
+@deterministic
+fn Lens.fault(l: Lens) -> Option<str> {
+    if l.grade is .Some(g) && g.fault() is .Some(why) { return .Some(move why) }
+    if l.optics is .Some(o) {
+        let least = nearest_focus(l.fov, o.sensor_height_mm) - 0.001
+        if !(o.aperture >= 0.5f32 && o.aperture <= 128.0f32) { return .Some("aperture is ${o.aperture}, but goes from 0.5 to 128") }
+        if !(o.shutter_angle >= 0.0f32 && o.shutter_angle <= 360.0f32) { return .Some("shutter is ${o.shutter_angle}, but goes from 0 to 360") }
+        if !(o.focus_meters.to_f64() >= least && o.focus_meters >= 0.05f32 && o.focus_meters <= 10000.0f32) {
+            return .Some("the focus is at ${o.focus_meters} m, but has to be 0.05 to 10000 m away and beyond the focal length")
+        }
+        if !(o.sensor_height_mm >= 1.0f32 && o.sensor_height_mm <= 100.0f32 && o.max_radius_px >= 0.0f32 && o.max_radius_px <= 24.0f32) {
+            return .Some("camera optics parameter out of range")
+        }
+    }
+    if l.validate_extras() is .Err(why) { return .Some(move why) }
+    if !l.is_valid() { return .Some("camera requires distinct eye and target, FOV 5–155 degrees and finite roll/focus") }
+    .None
+}
+
+/// Two cameras between which the picture can go without a jump in its blur and its colours. `grade`
+/// is that of a camera without one.
+@deterministic
+priv fn Lens.alike(a: Lens, b: Lens, grade: Grade) -> Lens {
+    let lens = a
+    if lens.optics is .None && b.optics is .Some(o) {
+        let still = o
+        still.aperture = PINHOLE
+        still.shutter_angle = 0.0f32
+        lens.optics = .Some(still)
+    }
+    if lens.grade is .None && b.grade is .Some(_) { lens.grade = .Some(grade) }
+    lens
+}
+
+/// On the way from one picture to another.
+fn SequenceLens.between(now: SequenceLens, old: SequenceLens, grade: Grade, t: f32) -> SequenceLens {
+    let (a, b) = (old.lens.alike(now.lens, grade), now.lens.alike(old.lens, grade))
+    b.cut = false
+    let lens = b.interpolated(a, t)
+    lens.cut = false
+    SequenceLens { lens, gains: blend_sequence_gains(now.gains, old.gains, t), lights: blend_sequence_lights(now.lights.view_of(), old.lights.view_of(), t) }
+}
+
+/// How loud the mix is on the way from one picture to another.
+@deterministic
+pub fn blend_sequence_gains(now: Option<[f32; 6]>, old: Option<[f32; 6]>, t: f32) -> Option<[f32; 6]> {
+    if now is .None && old is .None { return .None }
+    let (to, from) = (now ?? [1.0f32; 6], old ?? [1.0f32; 6])
+    let out = [1.0f32; 6]
+    for i in 0u64..6u64 { out[i] = from[i] + (to[i] - from[i]) * t }
+    .Some(out)
+}

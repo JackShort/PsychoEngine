@@ -72,7 +72,7 @@ def author(p):
     ops=[dict(op="game.set",field="play.audio",value=AUDIO),
          dict(op="game.set",field="play.sdk",value=dict(version=1,actorView="none")),
          dict(op="script.set",id="game",source=SCRIPT)]
-    return p.mcp("scene.patch",base=rev,ops=ops,requestKey="author")["revision"]
+    return p.call("scene.patch",base=rev,ops=ops,requestKey="author")["revision"]
 
 
 def verify(p,rev):

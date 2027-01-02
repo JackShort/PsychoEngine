@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Writes the recipe library into Venom as text, so that the engine can compile a model's
-recipe together with it.
+"""Writes the recipe libraries into Venom as text, so that the engine can compile the recipe of a
+model or a scene together with its library.
 
     python3 scripts/recipe_texts.py          publish the sandbox and stock sources
     python3 scripts/recipe_texts.py --check  verify generated libraries, guides and examples
@@ -20,6 +20,7 @@ OUT = ROOT / "targets/pe/src"
 FLUID = ROOT / "plugins/fluid-studio"
 MODELER = ROOT / "plugins/modeler"
 LIBRARY = ROOT / "packages/recipe/src"
+SCENE_LIBRARY = ROOT / "packages/scene-recipe/src"
 # The files of the stock parts, in the order of their one text.
 STOCK = ("stock.blood", "stock_pipes.blood", "stock_furniture.blood")
 CHAR = re.compile(r"'(\\.|[^\\'])'")
@@ -69,9 +70,9 @@ def pieces(text):
     return out
 
 
-def library():
+def library(folder=LIBRARY):
     """Every file of the library by its name, with the prefix on what is its own."""
-    texts = {p.name: p.read_text(encoding="utf-8") for p in sorted(LIBRARY.glob("*.blood")) if not p.name.startswith("stock") and not p.name.endswith("_tests.blood")}
+    texts = {p.name: p.read_text(encoding="utf-8") for p in sorted(folder.glob("*.blood")) if not p.name.startswith("stock") and not p.name.endswith("_tests.blood")}
     calls, values = set(), set()
     for text in texts.values():
         for kind, name in KEPT.findall(text):
@@ -85,22 +86,23 @@ def library():
     }
 
 
-def written():
+def written(folder=LIBRARY, prefix="recipe", what="recipes"):
     """`recipe_files.blood` has the table, and `recipe_files_*.blood` have the texts. A custom build
-    without the modeler leaves out all of them (targets/pe/src/custom_player.blood)."""
-    items, rows = [], []
-    for file, text in library().items():
+    without the modeler leaves out all of them (targets/pe/src/custom_player_prune.blood). The library
+    of scene recipes has files of the same kind, which begin with `scene_recipe_files`."""
+    items, rows, source, name = [], [], folder.relative_to(ROOT).as_posix(), prefix.upper()
+    for file, text in library(folder).items():
         stem = file.removesuffix(".blood")
-        items.append((stem, "RECIPE_" + stem.upper(), f"packages/recipe/src/{file}", text))
-        rows.append(f'    ("{file}", RECIPE_{stem.upper()}),\n')
-    files = split_shader_files(OUT, "recipe_files_", "pe", items, SCRIPT,
+        items.append((stem, f"{name}_{stem.upper()}", f"{source}/{file}", text))
+        rows.append(f'    ("{file}", {name}_{stem.upper()}),\n')
+    files = split_shader_files(OUT, f"{prefix}_files_", "pe", items, SCRIPT,
                                what="The text of", how="", source="file it names", vis="", marks="##")
-    files[OUT / "recipe_files.blood"] = (
-        "/// The library of recipes as text, which is in `recipe_files_*.blood`.\n"
-        f"/// `{SCRIPT}` writes this file from `packages/recipe/src`. Change that, then run it.\n"
+    files[OUT / f"{prefix}_files.blood"] = (
+        f"/// The library of {what} as text, which is in `{prefix}_files_*.blood`.\n"
+        f"/// `{SCRIPT}` writes this file from `{source}`. Change that, then run it.\n"
         "namespace pe\n\n"
         "/// Every text with its file.\n"
-        f"pub const RECIPE_FILES: [(str, str); {len(rows)}] = [\n{''.join(rows)}]\n"
+        f"pub const {name}_FILES: [(str, str); {len(rows)}] = [\n{''.join(rows)}]\n"
     )
     return files
 
@@ -183,11 +185,18 @@ def recipe_api():
         "}",
         "```", "",
     ]
+    lines.extend(listing_of(LIBRARY, groups))
+    return "\n".join(lines)
+
+
+def listing_of(folder, groups):
+    """The signature of every public function and the record of every option, by heading."""
+    lines = []
     for heading, files, intro in groups:
         lines.extend(["## " + heading, "", intro, "", "```text"])
         records = []
         for stem in files:
-            text = (LIBRARY / (stem + ".blood")).read_text(encoding="utf-8")
+            text = (folder / (stem + ".blood")).read_text(encoding="utf-8")
             for m in re.finditer(r"(?m)^(?:@inline )?pub fn ([\w.]+)([^(]*)(\([^)]*\))([^\n{]*)", text):
                 name, generics, args, ending = m.groups()
                 args = re.sub(r",?\s*@caller site: std\.Site", "", re.sub(r"\s+", " ", args)).replace(", )", ")")
@@ -205,7 +214,101 @@ def recipe_api():
         for record in records:
             lines.extend(["", record])
         lines.extend(["```", ""])
-    return "\n".join(lines)
+    return lines
+
+
+# The pages about the words of game code: a page for each file of the library.
+WORD_PAGES = {
+    "things": "things", "shapes": "shapes", "forms": "forms", "spreads": "copies", "game": "game", "logic": "scripts", "sounds": "sounds", "effects": "effects",
+    "materials": "materials", "ground": "ground", "nature": "nature", "plants": "plants", "liquids": "fluids", "people": "people",
+    "behaviors": "behaviors", "ways": "ways", "machines": "vehicles", "breakables": "breakables", "animation": "animation",
+    "characters": "characters", "cutscenes": "cutscenes",
+}
+WORD = re.compile(r"(?:@inline )?pub fn ([\w.]+)(?:<[^(]*>)?\(")
+OPTION = re.compile(r"\s*(?:pub )?(\w+): (.+?)(?: = (.+?))?,?$")
+# What a field is when nobody names it, which says nothing to a reader.
+NOTHING = re.compile(r'UNSET|NO_DATA|""|false|\[\]|\[std|.*\{\}$')
+
+
+def plain(comment):
+    return re.sub(r"\[\[([\w.]+)\]\]", r"`\1`", comment)
+
+
+def signature(line):
+    """The name, the arguments and the result of a public function on one line, or nothing."""
+    word = WORD.match(line)
+    if not word:
+        return None
+    i, deep = word.end(), 1
+    while deep:
+        deep += (line[i] in "([") - (line[i] in ")]")
+        i += 1
+    return word.group(1), line[word.end():i - 1], line[i:].split("{")[0].split(" needs ")[0].split(" fails ")[0].rstrip()
+
+
+def options_of(text):
+    """The options of every record by its name, with the comments that stand above them."""
+    found = {}
+    for m in re.finditer(r"(?ms)^pub struct (\w+More) \{(.*?)\}$", text):
+        lines = []
+        for line in m.group(2).strip("\n").split("\n"):
+            field = OPTION.match(line)
+            if line.strip().startswith("///"):
+                lines.append("//" + plain(line.strip()[3:]))
+            elif field:
+                name, kind, start = field.groups()
+                lines.append(f"{name}: {kind}" + ("" if start is None or NOTHING.match(start) else f" = {start}"))
+        found[m.group(1)] = lines
+    return found
+
+
+def word_page(stem):
+    """What a file of the library says about itself, and each of its words with its options."""
+    text = (SCENE_LIBRARY / (stem + ".blood")).read_text(encoding="utf-8")
+    top = re.match(r"((?:///.*\n)+)", text).group(1)
+    about = "\n".join(plain(x[3:].removeprefix(" ")) for x in top.strip().split("\n")).replace("```\n", "```venom\n", 1)
+    lines = ["# Scene code: " + WORD_PAGES[stem], "", about, ""]
+    options, told, about = options_of(text), {}, []
+    for line in text[len(top):].split("\n"):
+        if line.startswith("///"):
+            about.append(plain(line[3:].strip()))
+            continue
+        if re.match(r"// [A-Z].*\.$", line):
+            lines.extend(["## " + line[3:-1], ""])
+        word = signature(line)
+        if word:
+            name, args, ending = word
+            args = re.sub(r",?\s*@caller site: std\.Site", "", args)
+            own = re.search(r",?\s*\w+: (\w+More)(?: = \w+More \{\})?$", args)
+            args = args[:own.start()] + (", …" if own.start() else "…") if own else args
+            lines.append(f"`{name}({args}){ending}`" + (f"  \n{' '.join(about)}" if about else ""))
+            if own and own.group(1) in told:
+                lines.append(f"The options are those of `{told[own.group(1)]}`.")
+            elif own and options.get(own.group(1)):
+                told[own.group(1)] = name
+                lines.extend(["", "```text"] + options[own.group(1)] + ["```"])
+            lines.append("")
+        if not line.startswith("@"):
+            about = []
+    return "\n".join(lines).strip()
+
+
+def words_index():
+    """Every page with what it is about and the names of its words."""
+    lines = []
+    for stem, page in WORD_PAGES.items():
+        text = (SCENE_LIBRARY / (stem + ".blood")).read_text(encoding="utf-8")
+        about = re.match(r"((?:///.*\n)+)", text).group(1).replace("///", "").split("```")[0]
+        first = re.split(r"(?<=\.) ", " ".join(about.split()))[0]
+        names = [word[0] for word in map(signature, text.split("\n")) if word]
+        lines.append(f"- `scene {page}`: {plain(first)} " + ", ".join(f"`{n if '.' not in n else '.' + n.split('.')[1]}`" for n in names))
+    return lines
+
+
+def scene_guide():
+    """The guide to the code of a game: what somebody wrote about it, and where each word is."""
+    text = (MODELER / "src/guide_scene.md").read_text(encoding="utf-8").strip()
+    return "\n".join([text, "", "## words", "", "`guide(\"scene sounds\")` and the other pages have each word with its options. These are all of them:", ""] + words_index())
 
 
 def model_guide():
@@ -239,6 +342,9 @@ def model_guide():
         listing.append(f"- `{name}` {source.splitlines()[0].lstrip('/ ')}")
         topics["model example " + name] = source
     topics["model examples"] = "\n".join(listing)
+    topics["scene recipe"] = scene_guide()
+    for stem, page in WORD_PAGES.items():
+        topics["scene " + page] = word_page(stem)
 
     return guide_files(topics)
 
@@ -248,6 +354,7 @@ def guide_files(topics):
     about = {
         "api": "The guide to the recipe API, as `recipes/API.md` has it",
         "examples": "The complete example programs of the modeler's guide, from `recipes/*.venom`",
+        "scene": "The pages about the words of game code, from the comments in `packages/scene-recipe/src`",
         "topics": "The topics of the modeler's guide, from `src/guide.md` and the recipe API",
     }
     files, kinds, rows = {}, {kind: [[]] for kind in about}, []
@@ -257,7 +364,7 @@ def guide_files(topics):
         const = "GUIDE_" + re.sub(r"\W", "_", name).upper()
         pieces, joined = split_texts(const, body, vis="priv ", marks="###")
         rows.append(f'        "{name}" => .Some({const})\n')
-        groups = kinds["api" if name == "model api" else "examples" if name.startswith("model example ") else "topics"]
+        groups = kinds["api" if name == "model api" else "examples" if name.startswith("model example ") else "scene" if name.startswith("scene ") else "topics"]
         for item in [text for _, text in pieces] + ([joined] if joined else []):
             if sum(text.count("\n") + 1 for text in groups[-1]) + item.count("\n") > MAX_CHUNK_LINES + 10:
                 groups.append([])
@@ -300,6 +407,7 @@ if __name__ == "__main__":
     check_only, refresh = "--check" in sys.argv[1:], "python3 " + SCRIPT
     for folder, pattern, files in (
         (OUT, "recipe_files*.blood", written()),
+        (OUT, "scene_recipe_files*.blood", written(SCENE_LIBRARY, "scene_recipe", "scene recipes")),
         (MODELER / "src", "stock_source*.blood", stock_source()),
         (MODELER / "src", "guide_texts*.blood", model_guide()),
         (MODELER / "recipes", "API.md", {API_OUT: recipe_api()}),

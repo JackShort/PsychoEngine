@@ -1,0 +1,122 @@
+/// Compiled scripts of actors start, skip and stop sequences and hear of them.
+namespace world
+
+@derive(std.Json)
+struct EarState { before: str = "", during: str = "", heard: str = "", at: str = "" }
+@derive(std.Json)
+struct EarParams { plays: str = "", skips: u32 = 0u32 }
+@derive(std.Json)
+struct EarOptions { skip: bool = false, holdInput: bool = false, blendIn: u32 = 0u32 }
+@derive(std.Json)
+struct EarNote { r#type: str = "", label: str = "" }
+@derive(std.Json)
+struct EarSeen { name: str = "", shot: str = "", frame: f64 = 0.0, canSkip: bool = false }
+@derive(std.Json)
+struct EarWorld {}
+
+struct EarGame {
+    root: pe.World<EarWorld>
+    host: pe.Cast<EarState, EarParams>
+    ear: pe.Cast<EarState, EarParams>
+}
+
+fn ear_hosts() -> pe.Hooks<EarState, EarParams> {
+    let h = pe.Hooks.none<EarState, EarParams>()
+    h.on_tick = .Some({ mut me: pe.Own<EarState, EarParams>, mut f: pe.Frame =>
+        if f.tick == 1u32 {
+            me.state.before = if f.sequence<EarSeen>() is .Some(_) { "some" } else { "none" }
+            f.play_sequence(me.params.plays, EarOptions { skip: true, holdInput: true })
+        }
+        if f.tick == me.params.skips {
+            if f.sequence<EarSeen>() is .Some(s) { me.state.during = "${s.name} ${s.shot} ${s.frame} ${s.canSkip}" }
+            f.skip_sequence()
+        }
+        if f.tick == 20u32 && me.params.plays == "intro" { f.play_sequence("glide", EarOptions { blendIn: 3u32 }) }
+        if f.tick == 30u32 { f.stop_sequence() }
+    })
+    h
+}
+
+fn ear_listens() -> pe.Hooks<EarState, EarParams> {
+    let h = pe.Hooks.none<EarState, EarParams>()
+    h.on_sequence = .Some({ mut me: pe.Own<EarState, EarParams>, mut f: pe.Frame, move e: pe.Note =>
+        if f.data<EarNote>(e.data) is .Some(note) { me.state.heard = "${me.state.heard}${f.tick}${note.r#type[0u64..1u64]} " }
+        me.state.at = if f.sequence<EarSeen>() is .Some(s) { s.name.clone() } else { "" }
+    })
+    h
+}
+
+impl pe.Game for EarGame {
+    fn enter(mut g: EarGame, move l: pe.Lent) -> i64 {
+        if l.call.mode == pe.MODE_ABOUT {
+            let list: Vec<str> = [ear_listens().about("ear"), ear_hosts().about("host")]
+            return pe.tell_about(l, list)
+        }
+        if l.call.module == 0u32 { return g.root.enter(move l, pe.WorldHooks.of(|| -> EarWorld { EarWorld {} }, |mut _s: EarWorld, mut _f: pe.Frame| -> () {})) }
+        if l.call.module == 1u32 { return g.ear.enter(move l, ear_listens()) }
+        if l.call.module == 2u32 { return g.host.enter(move l, ear_hosts()) }
+        -1i64
+    }
+}
+
+impl GameFork for EarGame { fn fork_game(g: EarGame) -> EarGame { g.clone() } }
+
+/// A game with the host on the mover, an ear on the mover and the lamp, and `more` actors with ears.
+fn ear_run(plays: str, skips: u32, sequences: str, more: u32) -> Result<Run<CompiledProgramModule<pe.BuiltIn<EarGame>>, NoPlugins>, str> needs { std.test.Asserts } {
+    let state = r#""state":{"type":"object","properties":{"before":{"type":"string","default":""},"during":{"type":"string","default":""},"heard":{"type":"string","default":""},"at":{"type":"string","default":""}}}"#
+    let sdk = ",\"sdk\":{\"version\":1,\"behaviors\":{\"host\":{\"script\":\"host\",\"hooks\":[\"onTick\"],\"params\":{\"type\":\"object\",\"properties\":{\"plays\":{\"type\":\"string\",\"default\":\"\"},\"skips\":{\"type\":\"integer\",\"default\":0}}},${state}},\"ear\":{\"script\":\"ear\",\"hooks\":[\"onSequence\"],${state}}}}"
+    let crowd = ""
+    for i in 0u32..more { crowd = "${crowd},{\"id\":\"ear${i}\",\"name\":\"Ear\",\"components\":{\"Driver\":{\"bindings\":{\"b\":{\"module\":\"ear\"}}}}}" }
+    let texts = stage_texts(sequences, crowd, "", sdk)
+    let .Some(scene) = texts.scenes.get_cloned("main") else { return .Err("no scene") }
+    let _ = texts.scenes.insert("main", scene
+        .replace("\"name\":\"Lamp\",\"components\":{\"Driver\":{}}", "\"name\":\"Lamp\",\"components\":{\"Driver\":{\"bindings\":{\"b\":{\"module\":\"ear\"}}}}")
+        .replace("\"name\":\"Actor\",\"components\":{\"Driver\":{}}", "\"name\":\"Actor\",\"components\":{\"Driver\":{\"bindings\":{\"a\":{\"module\":\"host\",\"params\":{\"plays\":\"${plays}\",\"skips\":${skips}}},\"b\":{\"module\":\"ear\"}}}}"))
+    let _ = texts.scripts.insert("host", "")
+    let _ = texts.scripts.insert("ear", "")
+    let game = pe.BuiltIn.new<EarGame>(EarGame {
+        root: pe.World.new<EarWorld>(), host: pe.Cast.new<EarState, EarParams>(), ear: pe.Cast.new<EarState, EarParams>()
+    })
+    match Run.start_compiled<pe.BuiltIn<EarGame>>(stage_project(move texts), "", game, 21u32) {
+        .Ok(run) => .Ok(move run)
+        .Err(why) => { same_text("it starts", why, ""); .Err(why) }
+    }
+}
+
+/// The state of a script of an actor.
+fn ear_state(mut r: Run<CompiledProgramModule<pe.BuiltIn<EarGame>>, NoPlugins>, owner: str) -> std.json.Value {
+    let .Some(o) = r.module.run.plan.owner_named(owner) else { return .Null }
+    if r.module.run.state_of(o) is .Ok((text, _)) && json_parse(text) is .Ok(v) { return v }
+    .Null
+}
+
+test "scripts of actors start sequences and hear of them" {
+    let .Ok(r) = ear_run("intro", 12u32, "", 0u32) else { assert false; return }
+    if r.step_compiled_n(40u32) is .Err(why) { same_text("40 ticks", why, ""); return }
+    let host = ear_state(mut r, "mover/a")
+    same_text("before", word_of(host, "before"), "none")
+    same_text("during", word_of(host, "during"), "intro wide 10.0 true")
+    for owner in ["mover/b", "lamp/b"] {
+        let ear = ear_state(mut r, owner)
+        same_text(owner, word_of(ear, "heard"), "2s 12m 13s 13m 13m 13e 21s 31s ")
+        same_text(owner, word_of(ear, "at"), "")
+    }
+    assert r.state.tick == 40u32
+    r.close_compiled()
+}
+
+test "many scripts hear the largest skip" {
+    let markers = ""
+    for i in 0u32..64u32 { markers = "${markers}${if i > 0u32 { "," } else { "" }}{\"frame\":10,\"label\":\"m${i}\"}" }
+    let triggers = ""
+    for i in 0u32..32u32 { triggers = "${triggers}${if i > 0u32 { "," } else { "" }}{\"frame\":9,\"name\":\"boom\"}" }
+    let full = ",\"full\":{\"version\":1,\"fps\":[60,1],\"triggers\":[${triggers}],\"markers\":[${markers}],\"shots\":[{\"id\":\"a\",\"range\":[0,60],\"camera\":\"high\"}]}"
+    let .Ok(r) = ear_run("full", 3u32, full, 50u32) else { assert false; return }
+    if r.step_compiled_n(10u32) is .Err(why) { same_text("10 ticks", why, ""); return }
+    // Start, skip, 64 markers and the end.
+    let wanted = "2s 4s "
+    for _ in 0u32..64u32 { wanted = "${wanted}4m " }
+    for i in 0u32..50u32 { same_text("ear ${i}", word_of(ear_state(mut r, "ear${i}/b"), "heard"), "${wanted}4e ") }
+    assert r.state.tick == 10u32
+    r.close_compiled()
+}

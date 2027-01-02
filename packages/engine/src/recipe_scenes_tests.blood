@@ -1,0 +1,123 @@
+/// The list of hand edits beside a recipe, through everything that changes a project. What `scene.build` does is
+/// tested in `targets/pe`.
+namespace engine
+
+priv const SOURCE: str = "pub fn scene() needs { Scene } {}\n"
+priv const RECIPE: str = "recipes/main.scene.venom"
+priv const LIST: str = "recipes/main.edits.json"
+priv const MADE: str = "recipes/main.built.json"
+priv const SCENE: str = "scenes/main.scene.json"
+
+/// A service on a folder whose recipe has made a lamp and a stone.
+priv fn service_with_recipe(name: str) -> Result<(EngineService, SqliteProjectStore, str), EngineFault> needs { std.sys.Env, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = checkout_project(name)
+    let p = match move pe_project.ProjectFiles.read(root) { .Ok(files) => Project.of_files(move files)?, .Err(faults) => return .Err(files_fault(faults)) }
+    let _ = apply_patch_batch(mut p, parse_json_obj(r#"{"ops":[{"op":"create","id":"lamp","at":[1,2,3]},{"op":"create","id":"stone","at":[4,5,6]}]}"#)?)?
+    let scene = scene_edits.living(scene_edits.json_object(p.record(SCENE) ?? "") ?? std.json.Value.Null)
+    let built = scene_edits.Built.none()
+    built.source = pe_codec.digest_str(SOURCE)
+    for id in scene.ids { built.ids.push(id.clone()); if scene.things.lookup(id) is .Some(it) { built.things.insert(id.clone(), it.clone()) } }
+    built.settings = scene_edits.tree_made(scene_edits.json_object(p.record("game.json") ?? "") ?? std.json.Value.Null, scene_edits.Row.new(), false)
+    p.put_record(RECIPE, .Some(SOURCE))?
+    p.put_record(MADE, .Some(built.text()))?
+    assert write_project_dir(root, p) is .Ok(_)
+    let db = open_checkout(root)?
+    for i in 0u64..db.notices.len() { std.test.assert_eq("notice", db.notices[i].code, "") }
+    let svc = EngineService.local(db.root, Project.blank("none", "None"))
+    svc.store = db.store.clone_store()
+    svc.folder = .Some(db.folder())
+    let sid = value_in(svc.call("session.open", "{\"branch\":\"main\"}")?, "session")
+    .Ok((move svc, move db, sid))
+}
+
+priv fn moved(id: str, x: str) -> str { "{\"op\":\"set\",\"entity\":\"${id}\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[${x},2,3]}" }
+
+/// The list of a revision on one line.
+priv fn list_of(svc: EngineService, revision: str) -> Result<str, EngineFault> {
+    let p = svc.store.read_revision(revision)?
+    .Ok(match p.record(LIST) { .Some(text) => match scene_edits.json_object(text) { .Some(v) => std.json.encode(v), .None => text }, .None => "none" })
+}
+
+priv fn same(what: str, got: str, wanted: str) needs { std.test.Asserts } { std.test.assert_eq("${what}: ${got}", got, wanted) }
+
+priv const LAMP_AT_7: str = "\"lamp\":{\"set\":{\"components/Transform/translation\":[7.0,2.0,3.0]}}"
+priv const STONE_AT_8: str = "\"stone\":{\"set\":{\"components/Transform/translation\":[8.0,2.0,3.0]}}"
+
+test "the list of hand edits goes along with edits, undo and branches" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, ShaderCompiler.Unavailable, Errands.Folder(words()) } {
+        ended_well(list_goes_along())
+    }
+}
+
+priv fn list_goes_along() -> Result<(), EngineFault> needs { std.sys.Env, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, sid) = service_with_recipe("recipe-list")?
+    let first = svc.store.branch_head("main")?
+    same("nothing yet", list_of(svc, first)?, "none")
+    let _ = svc.call("branch.fork", "{\"session\":\"${sid}\",\"name\":\"other\",\"requestKey\":\"fork\"}")?
+    let here = patch_main(mut svc, sid, moved("lamp", "7"), "here")?
+    same("an edit", list_of(svc, here)?, "{\"things\":{${LAMP_AT_7}}}")
+
+    // Somebody else moves the stone on a branch. Both lists are others than before, and the merge has both edits.
+    let other = value_in(svc.call("session.open", "{\"branch\":\"other\",\"requestKey\":\"o\"}")?, "session")
+    let there = value_in(svc.call("scene.patch", "{\"session\":\"${other}\",\"byHand\":true,\"base\":\"${first}\",\"ops\":[${moved("stone", "8")}],\"requestKey\":\"there\"}")?, "revision")
+    same("the other edit", list_of(svc, there)?, "{\"things\":{${STONE_AT_8}}}")
+    let both = value_in(svc.call("branch.merge", "{\"session\":\"${sid}\",\"base\":\"${here}\",\"from\":\"other\",\"requestKey\":\"merge\"}")?, "revision")
+    same("both", list_of(svc, both)?, "{\"things\":{${LAMP_AT_7},${STONE_AT_8}}}")
+
+    let undone = value_in(svc.call("revision.revert", "{\"session\":\"${sid}\",\"base\":\"${both}\",\"revision\":\"${here}\",\"requestKey\":\"undo\"}")?, "revision")
+    same("without the first", list_of(svc, undone)?, "{\"things\":{${STONE_AT_8}}}")
+    assert !svc.store.read_revision(undone)?.scene_waits()
+    end_service(mut svc, db)
+}
+
+test "files that follow from the recipe come back, and a list that somebody writes counts" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, ShaderCompiler.Unavailable, Errands.Folder(words()) } {
+        ended_well(files_come_back())
+    }
+}
+
+priv fn files_come_back() -> Result<(), EngineFault> needs { std.sys.Env, Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, sid) = service_with_recipe("recipe-files")?
+    let root = db.root.clone()
+    let rev = patch_main(mut svc, sid, moved("lamp", "7"), "a")?
+    let _ = svc.sync_main_to_disk()?
+    let (scene, made, list) = (text_on_disk(root, SCENE), text_on_disk(root, MADE), text_on_disk(root, LIST))
+    assert list.contains("lamp") && !scene_waits_in(root)
+
+    // Deleted while the project is open: the next save writes them again. Another file stays a matter of whoever deleted it.
+    for path in [SCENE, MADE, LIST] { assert (try std.sys.Fs.remove("${root}/${path}")).is_ok() }
+    assert scene_is_gone_in(root)
+    let _ = svc.sync_main_to_disk()?
+    std.test.assert_eq("scene", text_on_disk(root, SCENE), scene)
+    std.test.assert_eq("built", text_on_disk(root, MADE), made)
+    std.test.assert_eq("list", text_on_disk(root, LIST), list)
+    assert (try std.sys.Fs.remove("${root}/${DOOR}")).is_ok()
+    match svc.sync_main_to_disk() { .Ok(_) => assert false, .Err(f) => std.test.assert_eq("a script", f.code, "disk_conflict") }
+    write_text(root, DOOR, script("old"))
+
+    // A recipe with a mistake is only in the folder, so nothing may write over it.
+    write_text(root, RECIPE, "pub fn scene( {\n")
+    svc.write_back()
+    let _ = patch_main(mut svc, sid, moved("stone", "8"), "b")?
+    svc.write_back()
+    std.test.assert_eq("the recipe of somebody", text_on_disk(root, RECIPE), "pub fn scene( {\n")
+    assert svc.run("workspace.status", "{\"session\":\"${sid}\"}")?.contains("files_not_written")
+    let .Some(saved) = svc.recipe_saved_in(root)? else { assert false; return .Ok(()) }
+    // The list in the folder is only older than the one of the project, so the stone stays where it was put.
+    assert saved.args.contains("pub fn scene( {") && !saved.args.contains("edits") && saved.read.len() == 1u64
+    write_text(root, RECIPE, SOURCE)
+    assert svc.recipe_saved_in(root)? is .None
+    svc.write_back()
+    assert !svc.run("workspace.status", "{\"session\":\"${sid}\"}")?.contains("files_not_written") && text_on_disk(root, LIST).contains("stone")
+    end_service(mut svc, db)?
+
+    // Written by hand while nobody has the project: the scene waits to be built from it, and nothing takes it back.
+    write_text(root, LIST, "{\"removed\":[\"stone\"]}")
+    assert scene_waits_in(root)
+    let again = open_checkout(root)?
+    let p = again.store.read_revision(again.store.branch_head("main")?)?
+    assert p.scene_waits() && (p.record(LIST) ?? "").contains("removed")
+    assert rev != again.store.branch_head("main")?
+    again.close()
+    .Ok(())
+}

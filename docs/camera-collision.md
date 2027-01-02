@@ -2,7 +2,7 @@
 
 Supply `arm` on a spatial gameplay camera to bring the eye forward when a body, the ground or a piece of scenery gets between the target and the requested eye. Leave it out for an unrestricted camera. The authored eye and target stay in the script, save and replay. Only the presentation worker moves the eye. No new capabilities, scene data or network requests are required.
 
-The [walking helper](../examples/programs/lib/walk.venom) has the option `use_camera_arm` for a third-person boom. The helper then disables its previous-tick sweep, and the script adds `arm` to the camera. [Witchlight](../examples/programs/witchlight.game.venom) shortens its boom in the script with such a sweep instead. Use [the offline path planner](camera-arm.md) to check static obstacles before recording.
+The [walking helper](../examples/programs/lib/walk.venom) has the option `use_camera_arm` for a third-person boom. The helper then disables its previous-tick sweep, and the script adds `arm` to the camera. [Witchlight](../examples/witchlight/scripts/game.venom) shortens its boom in the script with such a sweep instead. Use [the offline path planner](camera-arm.md) to check static obstacles before recording.
 
 ## A chase camera in Venom
 

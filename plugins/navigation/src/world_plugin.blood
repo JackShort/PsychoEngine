@@ -352,6 +352,20 @@ pub fn parse_goal_json(v: std.json.Value, default_profile: str) -> pe_walk.Goal 
     g
 }
 
+/// A way over a body, such as a door or a lift, needs that body. Otherwise the game would stop at its start.
+priv fn note_lost_bodies(config: pe_walk.WalkConfig, project: world.Project, mut issues: Vec<world.Issue>) {
+    for i in 0u64..config.links.len() {
+        let .Some(body) = config.links[i].body else { continue }
+        let found = false
+        for n in 0u64..project.scene.entities.len() {
+            if project.scene.entities[n].id == body { found = true; break }
+        }
+        if !found {
+            issues.push(world.Issue { path: "game.play.navigation", message: "the link `${config.links[i].id}` goes over `$body`, but no thing has that name" })
+        }
+    }
+}
+
 impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
     fn id(_p: Sim<O>) -> str { pe_walk.NAV_PLUGIN_ID.clone() }
 
@@ -377,8 +391,9 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
             if pl.navigation_json is .Some(ntext) {
                 match try std.json.Value.parse(ntext) {
                     .Ok(val) => {
-                        if (try pe_walk.WalkConfig.from_json_value(val)) is .Err(e) {
-                            issues.push(world.Issue { path: "game.play.navigation", message: e.message })
+                        match try pe_walk.WalkConfig.from_json_value(val) {
+                            .Ok(config) => note_lost_bodies(config, project, mut issues)
+                            .Err(e) => issues.push(world.Issue { path: "game.play.navigation", message: e.message })
                         }
                     }
                     .Err(_) => issues.push(world.Issue { path: "game.play.navigation", message: "invalid JSON" })

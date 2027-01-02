@@ -4,7 +4,7 @@ Editable particle effects: sparks, smoke, fire, spray, ribbons, decals and light
 
 ## Use it
 
-- `vfx.configure {base,value:{preset}}` or `{base,value:{effect}}` puts an effect into the project, and `vfx.clear` removes it. No other command of the plugin changes the project.
+- The [code of the scene](../../docs/scene-recipes.md) says which effect the game has. `stock_effect("waterfall")` takes one that the engine brings, `effect("spray", [particles(…)])` writes one in code, and `setting("pluginConfigs.vfx.effect", …)` takes a whole document as JSON. No command of the plugin changes the project.
 - The tools take `preset`, `effect` or `files:{source:{json}}`. They return a `report` and `products`. The product `source` holds the full effect.
 - In the game script, `f.plugin("vfx")` has the queries and commands. `query` answers at once with the state of the tick before. `call` takes a unique key first, then the command, and the answer is in `f.result(key)` on the next tick. Use a new positive `request` number for each `play` and `burst`, and keep the `handle` that comes back.
 - `vfx.describe {topic}` explains one part of the plugin with the current limits, for example `runtime`, `motion` or `workflow`. The topics `resources` and `decals` return whole programs for `script.run`.
@@ -38,7 +38,7 @@ pub fn run(_state: str, _input: str) -> Result<str, str> {
 
 ## Examples
 
-This game script is [falls.game.venom](examples/falls.game.venom). It needs an effect from `vfx.configure` with `{"preset":"waterfall"}`. It starts the waterfall, turns its flow up with the forward key and counts the falling drops. The two numbers are the `key` of the parameter `flow` and of the emitter `drops` in the answer of `vfx.report`.
+This game script is [falls.game.venom](examples/falls.game.venom). It needs `stock_effect("waterfall")` in the code of the scene. It starts the waterfall, turns its flow up with the forward key and counts the falling drops. The two numbers are the `key` of the parameter `flow` and of the emitter `drops` in the answer of `vfx.report`.
 
 ```venom
 @derive(std.Json)
@@ -85,7 +85,7 @@ One `graphics.geometry` and one `graphics.sheet` serve all emitters of an effect
 - **Mesh.** `fine` holds 3 to 768 corners, three for each triangle. `coarse` is optional and draws particles smaller than 16 pixels. `material` is linear red, green and blue plus the roughness, and the tint of the particle multiplies it. The mesh is centred and scaled to the width of the particle.
 - **Flipbook.** `file` and `sha256` name a PNG that you pass in `files`. Add `tileWidth`, `tileHeight`, `columns` and `rows`, and `padding` if every tile has a border. The whole sheet may have 262,144 pixels. `fps` plays the frames at that rate. Without it they spread over the life of the particle. `loop`, `interpolate` and `colorSpace:"srgb"` are optional. The atlas of `vfx.bake` fits.
 
-`vfx.create` puts the pictures into the effect, as `graphics.sheet.pixels`. Take the effect from its product `source` for `vfx.configure`. No player then opens a file, and the browser and the desktop draw the same texels. [graphics.venom](examples/graphics.venom) does this.
+`vfx.create` puts the pictures into the effect, as `graphics.sheet.pixels`. The code of the scene takes the effect from its product `source`, with `setting("pluginConfigs.vfx.effect", …)`. No player then opens a file, and the browser and the desktop draw the same texels. [graphics.venom](examples/graphics.venom) does this.
 
 ## Project decals onto selected materials
 
@@ -100,7 +100,7 @@ Each positive value is the internal material kind plus one. Several objects can 
 Place this entry in an emitter's `render` list. The projection accepts only the listed receivers. Use `deny` to exclude them, or omit `materialFilter` to project on all eligible receivers. Provide 1–8 distinct positive unsigned 32-bit integers. Each emitter controls its own decal layer, including in composed systems. Other layers, simulation, collision, lifetime and the existing plane and slope checks are independent of this selection.
 
 1. Run the [decals example](examples/decals.venom) through `script.run`. It marks flat ground. Change `mode` to `deny` to exclude that kind, or leave out `materialFilter` for the control.
-2. Put the effect of the product `source` into the scene with `vfx.configure` and look at the picture.
+2. Put the effect of the product `source` into the code of the scene with `setting("pluginConfigs.vfx.effect", …)` and look at the picture.
 
 In a [streamed world](../../docs/streaming.md#floating-frame), forces, collision planes and programs keep working in the frame the level opened in. A program reads and returns positions in that frame. A place in the plan therefore stays where it is in the world after the origin moves. If a script sets such a place as a parameter later, convert it into the opening frame first.
 
@@ -285,7 +285,9 @@ The default `{"type":"light"}` uses screen-space lighting. To light the world, r
 
 Native mode requires `lumens` from 0 to 200000 and `radius` from 0.1 to 100 metres. Optional unsigned 32-bit `priority` and `scattering` from 0 to 4 default to zero. Live alpha scales lumens. Each linear RGB component clamps to 0–1. Add a sprite alongside the light to draw its source. A native light never draws a screen-space light, including when suppressed.
 
-A newly submitted light starts at zero previous lumens. Paused lights hold position. The last particle retiring clears the stream.
+A newly submitted light starts at zero previous lumens, so it fades in over one tick. Paused lights hold position. The last particle retiring clears the stream.
+
+A native light reaches every surface within `radius`, as a point lamp of the scene does, and with `scattering` it also shows in haze. It casts no shadow, so it shines through walls: keep `radius` small indoors. It gives no bounced light. One picture takes at most 128 lights from all plugins together, after the scene's own lamps: the highest `priority` first, then those that look largest from the camera, which is the distance divided by `radius`, then the order in which they came. At most 64 lamps of any kind light one place.
 
 The query `lightStats` counts `submitted` and `suppressed` before host admission. Suppression includes `overCapacity`, `policy` for reduced flash or lower detail, `dark` for zero flux or black tint and `outside` for either endpoint beyond ±10000 metres on any axis.
 

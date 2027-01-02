@@ -1,0 +1,226 @@
+/// A small game for the tests of cutscenes: a camera above, two actors, and rules that do what a
+/// test wants in a tick and write down what they hear.
+namespace world
+
+/// Something that the rules do in one tick, or in every tick if it is 0.
+struct StageOrder {
+    tick: u32
+    kind: str
+    what: str
+}
+
+/// `walk` says how the rules move the actor `mover` in every tick.
+struct StageRules {
+    orders: Vec<StageOrder>
+    walk: u32
+    log: str = ""
+    seen: str = ""
+}
+
+fn said(tick: u32, what: str) -> StageOrder { StageOrder { tick, kind: "sequence", what: what.clone() } }
+fn does(tick: u32, kind: str, what: str) -> StageOrder { StageOrder { tick, kind: kind.clone(), what: what.clone() } }
+
+fn StageRules.of(move orders: Vec<StageOrder>, walk: u32 = 0u32) -> StageRules { StageRules { orders: move orders, walk } }
+
+/// The text in a field, or the number as text.
+fn word_of(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(.Str { value }) => value.clone()
+        .Some(.Null) | .None => ""
+        .Some(other) => other.encode()
+    }
+}
+
+fn StageRules.hear(mut m: StageRules, view: WorldView) {
+    if !view.sequence_events_json.is_empty() && json_parse(view.sequence_events_json) is .Ok(.List { items }) {
+        for i in 0u64..items.len() {
+            let label = word_of(items[i], "label")
+            let named = if label.is_empty() { "" } else { "=${label}" }
+            let skipped = if word_of(items[i], "skipped") == "true" { "!" } else { "" }
+            m.log = "${m.log} ${view.tick}:${word_of(items[i], "type")}${named}${skipped}"
+        }
+    }
+    if !view.triggers_json.is_empty() && json_parse(view.triggers_json) is .Ok(.List { items }) {
+        for i in 0u64..items.len() {
+            let n = match items[i].get_view("detail") { .Some(d) => word_of(d, "n"), .None => "" }
+            m.log = "${m.log} ${view.tick}:${word_of(items[i], "name")}${n}"
+        }
+    }
+    m.seen = if view.sequence_json == "null" { "" } else { view.sequence_json.clone() }
+}
+
+/// What the rules want of the mover in a tick.
+fn stage_walk(walk: u32, tick: u32, controls: ControlsState) -> ActorChange {
+    let change = ActorChange.none()
+    let t = tick.to_f32()
+    if walk == 1u32 || walk == 2u32 || walk == 3u32 {
+        let (s, c) = pe_math.libm_sin_cos(tick.to_f64() * 0.01)
+        change.rotation = .Some([0.0f32, s.to_f32(), 0.0f32, c.to_f32()])
+    }
+    if walk == 1u32 { change.translation = .Some([t * 0.05f32, 1.0f32, 0.0f32]) }
+    if walk == 2u32 {
+        // It jumps far away in tick 60, goes on from there for a second and rests.
+        let x = if tick < 60u32 { t * 0.05f32 } else { 90.0f32 + pe_math.f32_min(t - 60.0f32, 60.0f32) * 0.05f32 }
+        change.translation = .Some([x, 1.0f32, 0.0f32])
+    }
+    if walk == 3u32 {
+        let (s, _) = pe_math.libm_sin_cos(tick.to_f64() * 0.07)
+        change.translation = .Some([s.to_f32() * 4.0f32, 1.0f32, t * 0.02f32 + controls.axis("moveX")])
+    }
+    if walk == 4u32 {
+        change.translation = .Some([9.0f32, 9.0f32, 9.0f32])
+        change.tint = .Some([1.0f32, 0.0f32, 0.0f32])
+    }
+    change
+}
+
+impl GameplayModule for StageRules {
+    fn abi_tag(_m: StageRules) -> ScriptAbiTag { ScriptAbiTag.new("stage", "stage.v1", SCRIPT_FLAG_DETERMINISTIC) }
+    fn module_id(_m: StageRules) -> str { "stage" }
+    fn clone_module(m: StageRules) -> StageRules { m.clone() }
+    fn snapshot_state_json(m: StageRules) -> str { "{\"log\":${std.json.encode(m.log)},\"seen\":${std.json.encode(m.seen)}}" }
+    fn restore_state_json(mut m: StageRules, json: str) -> Result<(), ScriptError> {
+        if json_parse(json) is .Ok(v) {
+            m.log = word_of(v, "log")
+            m.seen = word_of(v, "seen")
+        }
+        .Ok(())
+    }
+    fn step(mut m: StageRules, mut ctx: HookCtx) -> Result<(), ScriptError> {
+        m.hear(ctx.view)
+        let tick = ctx.view.tick
+        if m.walk != 0u32 {
+            let change = stage_walk(m.walk, tick, ctx.view.controls)
+            ctx.wish_actor("mover", move change)
+        }
+        for order in m.orders.view_of() {
+            if order.tick != 0u32 && order.tick != tick { continue }
+            match order.kind {
+                "sequence" => ctx.sequence(order.what)
+                "weather" => ctx.weather(order.what)
+                "level" => ctx.level(order.what)
+                "camera" => {
+                    let x = if order.what == "moves" { tick.to_f32() / 10.0f32 } else { 0.0f32 }
+                    let lens = Lens.opening([x, 4.0f32, 7.0f32], [x, 0.0f32, 0.0f32], 45.0f32)
+                    lens.cut = false
+                    ctx.wish_camera(lens)
+                }
+                "keys" => {
+                    let c = ctx.view.controls
+                    let edge = "${if c.pressed(order.what) { "+" } else { "" }}${if c.released(order.what) { "-" } else { "" }}"
+                    if !edge.is_empty() || c.is_held(order.what) { m.log = "${m.log} ${tick}:${order.what}=${c.axis(order.what)}${edge}" }
+                }
+                "views" => ctx.put_area("views", r#"[{"eye":[1,2,6],"target":[0,1,0],"fov":50},{"eye":[-1,2,6],"target":[0,1,0],"fov":60}]"#)
+                "opacity" => {
+                    let change = ActorChange.none()
+                    change.opacity = .Some(1.0f32)
+                    ctx.wish_actor(order.what, move change)
+                }
+                _ => assert false
+            }
+        }
+        .Ok(())
+    }
+    fn on_world_timer(mut _m: StageRules, mut _ctx: HookCtx, _timer: TimerEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_world_message(mut _m: StageRules, mut _ctx: HookCtx, _msg: MessageEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_spawn(mut _m: StageRules, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_tick(mut _m: StageRules, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_trigger(mut _m: StageRules, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _h: TriggerHit) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_batch(mut _m: StageRules, _mn: str, mut _ctx: HookCtx, mut _rows: [BehaviorRow]) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_message(mut _m: StageRules, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _msg: MessageEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_timer(mut _m: StageRules, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _t: TimerEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_destroy(mut _m: StageRules, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+}
+
+/// Two shots with a dissolve, 30 frames of 1/60 s each, that set everything a sequence can set.
+const STAGE_INTRO: str = r#"{"version":1,"fps":[60,1],"shots":[
+    {"id":"wide","range":[0,30],"camera":"high",
+        "tracks":{"fog":{"keys":[{"frame":0,"value":0.5},{"frame":30,"value":1.5}]}},
+        "params":{"glow":{"keys":[{"frame":0,"value":0},{"frame":29,"value":0.25}]},"heat":0.75},
+        "actors":{"mover":{"tracks":{"translation":{"keys":[{"frame":0,"value":[0,1,0]},{"frame":30,"value":[3,1,0]}]},"emission":2}}}},
+    {"id":"close","range":[26,60],"dissolve":4,
+        "tracks":{"eye":{"keys":[{"frame":26,"value":[2,2,2]},{"frame":60,"value":[4,2,2]}]},"target":[0,1,0],"fov":30},
+        "lights":{"key":{"follow":"mover","lookAt":"mover","tracks":{"position":[1,2,1],"lumens":{"keys":[{"frame":26,"value":90},{"frame":60,"value":500}]}}}},
+        "params":{"glow":{"interpolation":"cubic","keys":[{"frame":26,"value":0.5},{"frame":60,"value":1}]}},
+        "actors":{"mover":{"clip":"wave","tracks":{"rotation":{"keys":[{"frame":26,"value":[0,0,0,1]},{"frame":60,"value":[0,1,0,0]}]}}},
+            "lamp":{"tracks":{"opacity":0.5}}}}],
+    "cues":[{"frame":3,"cue":"hum"},{"frame":40,"cue":"hit"},{"frame":50,"cue":"hum"}],
+    "markers":[{"frame":50,"label":"late"},{"frame":10,"label":"early"},{"frame":60,"label":"last"}],
+    "triggers":[{"frame":45,"name":"boom","detail":{"n":2}},{"frame":0,"name":"door"},{"frame":20,"name":"boom","detail":{"n":1}}]}"#
+
+const STAGE_TAIL: str = r#"{"version":1,"fps":[60,1],
+    "bindings":{"head":{"entity":"mover","socket":"top","size":[1,2,1]},"foot":{"entity":"lamp","size":[0.5,1,0.5]}},"shots":[
+        {"id":"only","range":[0,30],"follow":"mover","lookAt":"lamp","dampingFrames":6,"tracks":{"eye":[0,2,5],"gain.music":0.5},
+            "stabilization":{"version":1,"mode":"transport"},"framing":{"subjects":["head","foot"],"dampingFrames":6}}]}"#
+
+const STAGE_GLIDE: str = r#"{"version":1,"fps":[30,1],"shots":[{"id":"only","range":[0,60],"camera":"high"}]}"#
+
+/// The texts of the game. `sequences` and `entities` go on after those that it has anyway, and
+/// `game` goes into `game.json`, `play` into its `play`.
+fn stage_texts(sequences: str = "", entities: str = "", game: str = "", play: str = "") -> ProjectTexts {
+    let texts = ProjectTexts.new("""
+        {"schema":1,"id":"stage","name":"Stage","scene":"main","seed":119,"tickLimit":6000,"rules":"game",
+        "terrain":{"form":"flat","elevation":0.5}${if game.contains("\"environment\"") { "" } else { ",\"environment\":{}" }}${game},
+        "play":{"state":{},"controls":{"move":false},
+            "params":{"glow":{"type":"number","default":0,"min":0,"max":1},"heat":{"type":"number","default":0,"min":0,"max":1}},
+            "triggers":{"boom":{},"door":{}},
+            "audio":{"graphs":{"hum":{"duration":5,"nodes":[{"id":"o","type":"oscillator","hz":110}],"output":"o"},
+                "hit":{"duration":0.05,"nodes":[{"id":"o","type":"oscillator","hz":440}],"output":"o"}}},
+            "sequences":{"intro":${STAGE_INTRO},"tail":${STAGE_TAIL},"glide":${STAGE_GLIDE}${sequences}}${play}}}
+        """)
+    let _ = texts.scenes.insert("main", """
+        {"schema":1,"scene":"main","entities":[
+        {"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}},
+        {"id":"high","name":"High","components":{"Transform":{"translation":[0,20,1]},"Camera":{"target":[0,0,0],"fov":60}}},
+        {"id":"lamp","name":"Lamp","components":{"Driver":{}}},
+        {"id":"mover","name":"Actor","components":{"Driver":{}}}${entities}]}
+        """)
+    let _ = texts.scripts.insert("game", "")
+    texts
+}
+
+/// The project, or a failed test with the first thing that is wrong with it.
+fn stage_project(move texts: ProjectTexts) -> Project needs { std.test.Asserts } {
+    let Reading { project, issues, .. } = read_project_playable(texts)
+    for issue in issues.view_of() { std.test.assert_eq("no issue", "${issue.path}: ${issue.message}", "") }
+    move project
+}
+
+fn stage_run(p: Project, move rules: StageRules) -> Result<Run<StageRules, NoPlugins>, str> needs { std.test.Asserts } {
+    let started = Run.start(p, "", move rules, 119u32)
+    if started is .Err(why) { std.test.assert_eq("it starts", why, "") }
+    move started
+}
+
+/// Go on up to a tick.
+fn stage_to(mut r: Run<StageRules, NoPlugins>, tick: u32) needs { std.test.Asserts } {
+    while r.state.tick < tick {
+        if r.step() is .Err(why) { std.test.assert_eq("tick ${r.state.tick}", why, ""); return }
+    }
+}
+
+fn press(mut r: Run<StageRules, NoPlugins>, tick: u32, input: str) needs { std.test.Asserts } {
+    if r.input(Command.input("in${tick}", tick, 0u32, input)) is .Err(why) { std.test.assert_eq("input of tick ${tick}", why, "") }
+}
+
+/// What the events of the run say of sequences.
+fn stage_events(r: Run<StageRules, NoPlugins>) -> str {
+    let out = ""
+    for e in r.events.view_of() { if e.kind.starts_with("sequence.") { out = "${out} ${e.tick}:${e.kind.replace("sequence.", "")}" } }
+    out
+}
+
+/// Whether something of a sequence is still there.
+fn StageRules.rests(r: Run<StageRules, NoPlugins>) -> bool { r.state.play.runtime.sequences.rests() }
+
+/// The number in a field.
+fn amount_of(v: std.json.Value, key: str) -> f64 { match v.get_view(key) { .Some(n) => n.as_f64() ?? -1.0, .None => -1.0 } }
+
+/// A failure says what it found.
+fn same_text(what: str, found: str, wanted: str) needs { std.test.Asserts } {
+    if found != wanted { std.test.assert_eq("${what}:\n  found  ${found}\n  wanted ${wanted}\n", false, true) }
+}
+
+fn point_text(v: [f32; 3]) -> str { "[${v[0]}, ${v[1]}, ${v[2]}]" }
+
+fn apart(a: [f32; 3], b: [f32; 3]) -> f32 { pe_math.Vec3.from_array(a).sub(pe_math.Vec3.from_array(b)).length() }

@@ -555,7 +555,7 @@ def _run_modeler_build_inspect(ctx: BenchContext, cfg: EngineConfig, repeat_idx:
             "recipe_param_keys": {
                 pk: sorted(pv.keys()) for pk, pv in sorted((i_rec.get("params") or {}).items())
             },
-            "place_ops_nonempty": len(i_place.get("ops") or []) > 0,
+            "place_ops_nonempty": len(i_place.get("code") or []) > 0,
             "stock_has_rows": len(stock.get("rows") or stock.get("parts") or []) > 0,
             "lint_has_ok_or_findings": ("ok" in lint) or ("findings" in lint),
         }

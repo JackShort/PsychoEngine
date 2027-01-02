@@ -58,7 +58,7 @@ pub fn builtin_patch_ops() -> Vec<OpSpec> {
     out.push(mk_op("set", "entity component field value:any", "{\"op\":\"set\",\"entity\":\"lamp\",\"component\":\"Light\",\"field\":\"lumens\",\"value\":400}"))
     out.push(mk_op("component.set", "entity component value:any", "{\"op\":\"component.set\",\"entity\":\"lamp\",\"component\":\"Light\",\"value\":{\"color\":\"#ffd48a\",\"radius\":6,\"lumens\":300}}"))
     out.push(mk_op("component.remove", "entity component", "{\"op\":\"component.remove\",\"entity\":\"lamp\",\"component\":\"Light\"}"))
-    out.push(mk_op("game.set", "field value:any", "{\"op\":\"game.set\",\"field\":\"environment.sunStrength\",\"value\":3.2}"))
+    out.push(mk_op("game.set", "field value:any", "{\"op\":\"game.set\",\"field\":\"name\",\"value\":\"Harbour at night\"}"))
     out.push(mk_op("script.set", "id source", "{\"op\":\"script.set\",\"id\":\"game\",\"source\":\"pub fn step(s: str, _i: str) -> Result<str, str> { .Ok(s) }\"}"))
     out.push(mk_op("script.remove", "id", "{\"op\":\"script.remove\",\"id\":\"rules\"}"))
     out.push(mk_op("route.set", "id route:object", "{\"op\":\"route.set\",\"id\":\"own-order\",\"route\":{\"steps\":[]}}"))
@@ -112,19 +112,52 @@ pub fn find_patch_op(name: str) -> Option<OpSpec> {
     .None
 }
 
-pub fn describe_patch_ops_json() -> str { format_patch_ops(builtin_patch_ops()) }
+pub fn describe_patch_ops_json() -> str { format_patch_ops(told_patch_ops()) }
 
-fn linked_patch_ops(host: EnginePluginHost) -> Vec<OpSpec> {
-    let ops = builtin_patch_ops()
-    for op in move plugin_patch_ops() {
-        if host.commands.contains(op.name) { ops.push(move op) }
+/// What the hand in Studio changes. An agent writes these things in the code of the game, so no description
+/// names them.
+priv const BY_HAND_ONLY: [str; 30] = [
+    "create", "remove", "duplicate", "rename", "tags", "reparent", "set", "component.set", "component.remove", "scatter",
+    "prefab.define", "prefab.instantiate", "prefab.pool", "prefab.remove", "prefab.detach",
+    "terrain.configure", "level.configure", "level.set", "level.remove", "level.clear", "game.set", "grading.set",
+    "material.set", "material.instance", "material.function", "material.remove",
+    "audio.set", "audio.remove", "animation.set", "animation.remove",
+]
+
+/// The operations of `scene.patch` that an agent has a use for.
+fn told_patch_ops() -> Vec<OpSpec> {
+    let out = Vec.new<OpSpec>()
+    for op in move builtin_patch_ops() {
+        let by_hand = false
+        for name in BY_HAND_ONLY { if name == op.name { by_hand = true } }
+        if !by_hand { out.push(move op) }
     }
-    move ops
+    out
 }
 
-fn linked_patch_ops_json(host: EnginePluginHost) -> str { format_patch_ops(linked_patch_ops(host)) }
+/// Whether a command of a plugin only writes what the code of a game says, such as `crowds.configure` or a film. An
+/// agent writes that into the code, so the lists leave these commands out.
+fn writes_settings(name: str) -> bool {
+    if name == "sequence.create" || name == "sequence.patch" || name == "terrain.remove" || word_of_geometry(name) is .Some(_) { return true }
+    for op in plugin_patch_ops() { if op.name == name { return true } }
+    false
+}
 
-priv fn format_patch_ops(ops: [OpSpec]) -> str {
+/// The words of the code that took the place of a command for forms, copies and buildings.
+fn word_of_geometry(op: str) -> Option<str> {
+    match op {
+        "geometry.generate" => .Some("`swept`, `facets`, `repeated` and `plate` are forms for `shape` and `solid`")
+        "geometry.instance" => .Some("`scattered` and `in_a_row` place copies, and `place` in a loop puts them where you say")
+        "geometry.pcg" => .Some("`scattered` and `in_a_row` place copies by rules, and loops and functions of the code do the rest")
+        "geometry.interior" => .Some("`building` makes one from its floor plans")
+        "geometry.layer" => .Some("`land(…)` takes `path`, `raised` and `levelled`, and `curve` bends a path")
+        "geometry.fit" => .Some("`solid(fitted(…))` and `loose(fitted(…), mass)` are bodies that fit an imported model")
+        "geometry.remove" => .Some("take the line out of the code, and the things go away")
+        _ => .None
+    }
+}
+
+fn format_patch_ops(ops: [OpSpec]) -> str {
     let jb = JsonOut.with_capacity(2048u64)
     jb.push_byte(91u8)
     for i in 0u64..ops.len() {
@@ -263,12 +296,11 @@ pub fn extra_core_commands() -> Vec<CommandSpec> {
     // GPU screen graph & Radiance
     out.push(ops_cmd("gpu.validate", "gpu", .None, "read", "graph:object", "Preflight bounded WGSL, resource dependencies and static costs without a project or GPU. See guide graphics.", false, "valid:boolean stages:array scratchBytes:integer operationsPerPixel:integer timing:object warnings:array"))
     out.push(ops_cmd("gpu.inspect", "gpu", .Some(.Read), "read", "revision? session", "Read authored material, compute and linear post passes, named image dependencies and estimated memory and cost.", true, "enabled:boolean graph:object analysis:object revision"))
-    out.push(ops_cmd("gpu.install", "gpu", .Some(.Stage), "edit", "base graph?:object clear?:boolean session dryRun?:boolean stage?:boolean message? requestKey?", "Validate all GPU stages and atomically install the graph. Pass clear to remove it. An invalid stage preserves the previous revision.", true, "revision details:object"))
     out.push(ops_cmd("reflection.inspect", "radiance", .Some(.Read), "read", "revision? level? profile? samples?:array session", "Inspect local reflection probes. Supply up to 128 {point,direction,roughness} samples with world metres and reflected directions to predict parallax, box overlap, background weights and costs. Profile is compact, standard, high or ultra. Inspect renderer.lighting.reflections for measured scheduling.", true, "revision probes:array rows:array captureRays:number textureBytes:number"))
     out.push(ops_cmd("sky.inspect", "radiance", .Some(.Read), "read", "revision? level? directions?:array roughness?:number profile? eye?:array seconds?:number session", "Inspect HDR sky lighting in linear RGB. Predict filtered reflection radiance and diffuse irradiance divided by pi for up to 128 directions. Procedural and constant skies accept profile (compact, standard or offline), eye [x,y,z] metres and seconds. Images report digest, yaw, mip costs and optional separate backgroundDetail, and only their radiance depends on roughness. See guide lighting.", true, "revision mode rows:array unavailable:array"))
 
     // Scene audit, authoring scripts, kits, audio, pose binding
-    out.push(ops_cmd("scene.audit", "scene", .Some(.Read), "read", "revision? run? level? checks?:array ids?:array floatTolerance?:number maxDrop?:number overlapTolerance?:number includeSensors?:boolean clearance?:array sightlines?:array reachability?:object session", "Run spatial scene audits on an authored revision or committed run: floating bodies, collider overlaps, sweep clearances, eye-height sightlines and navigation reachability. Returns structured findings and concise issue summaries.", true, "source revision tick:integer ok:boolean summary:object checks:object issues:array"))
+    out.push(ops_cmd("scene.audit", "scene", .Some(.Read), "read", "revision? run? level? checks?:array ids?:array floatTolerance?:number maxDrop?:number overlapTolerance?:number includeSensors?:boolean clearance?:array sightlines?:array reachability?:object session", "Run spatial scene audits on an authored revision, or on a run as it is now (needs execute): floating bodies, collider overlaps, sweep clearances, eye-height sightlines and navigation reachability. Uses the real collider shapes with their rotation. Returns structured findings and concise issue summaries. Sculpted ground is checked by terrain.inspect.", true, "source revision tick:integer ok:boolean summary:object checks:object issues:array"))
     out.push(ops_cmd("script.submit", "script", .Some(.Execute), "job", "source requestKey input?:any maxSteps?:integer heapMiB?:integer timeoutMs?:integer session", "Submit a bounded Venom authoring program to a worker and follow it with job.status or job.wait.", true, "id state revision"))
     out.push(ops_cmd("kit.generate", "kit", .Some(.Execute), "read", "id generator revision? seed?:integer params?:object entities?:array session", "Run a bounded Venom kit generator. Optionally select input entity IDs. Check the returned proposal, then pass base and ops to scene.patch with a new requestKey. No project change occurs during generation.", true, "base id generator digest ops:array committed:boolean"))
     out.push(ops_cmd("audio.inspect", "audio", .Some(.Read), "read", "revision? id? value?:object source?:boolean bake?:boolean session", "Check play.audio or an inline configuration. Inspect named graphs, cue aliases, buses, voice budget, convolution IR bindings and expected WAV/stream bytes at source rates. Bake to measure source levels.", true, "revision graphs:array files:object verdict"))
@@ -292,7 +324,7 @@ pub fn extra_core_commands() -> Vec<CommandSpec> {
     out.push(ops_cmd("run.reload", "run", .Some(.Execute), "run", "run expectedTick:integer revision requestKey session", "Adopt presentation edits or atomically migrate compatible SDK state at a committed tick. Preserve the prior world when validation fails.", true, "run tick:integer digest"))
     out.push(ops_cmd("run.profile", "profile", .Some(.Execute), "read", "run start?:integer limit?:integer center?:integer spike? radius?:integer owner? trace?:boolean pairs?:integer session", "Replay committed module costs, shared VM memory and a paused fault if present. Select center tick or spike (cpu.tick, cpu.physics, span.world.burst), radius 0–120, optional owner (world, batch or entity/binding). Request trace for Perfetto, even pairs 2–12 for matched observer overhead.", true, "rows:array tick:integer digest telemetry:object selection:object metrics:object tracked:object samples:array trace:object overhead:object vmMemory:object fault:object"))
     out.push(ops_cmd("play.bindings", "play", .Some(.Execute), "read", "run id? binding? cursor? limit?:integer session", "Inspect active instances, access, timers, pending messages, query responses, prior state and proposed commands.", true, "rows:array tick:integer"))
-    out.push(ops_cmd("play.why", "play", .Some(.Execute), "read", "run id target?:any targets?:array history?:integer session", "Explain why a scripted actor stopped, collided, failed to navigate, could not see a target or made an NPC decision at the committed tick. Combines physics support, local frame, movement blockers, contacts, navigation follower status, NPC probes, facts, policy mode and decision traces.", true, "tick:integer id summary:array physics:object contacts:array blockers:array navigation:any npc:any"))
+    out.push(ops_cmd("play.why", "play", .Some(.Execute), "read", "run id target?:any targets?:array history?:integer session", "Explain why a scripted actor stopped, collided, failed to navigate, could not see a target or made an NPC decision at the committed tick. Combines physics support, local frame, movement blockers, contacts, navigation follower status, NPC probes, facts, policy mode and decision traces.", true, "tick:integer id summary:array physics:object contacts:array blockers:array navigation:any npc:any targetProbes?:array"))
     out.push(ops_cmd("qa.playtest", "qa", .Some(.Execute), "job", "revision? build? seeds?:any ticks?:integer stagnationWindow?:integer actionEvery?:integer exploreUi?:boolean exploreNavigation?:boolean checkAudio?:boolean workers?:integer persist?:boolean minimize?:boolean background?:boolean seat?:any requestKey session", "Play the game and its scripts with random input for several seeds, without a window. Finds ticks that fail, states that no longer change, buttons without a handler and sounds that stop a tick, each with the shortest input that shows it. See docs/qa.md.", true, "mode revision verdict summary:object coverage:object seeds:array findings:array persisted:array execution:object id state"))
 
     // Preview, visual diagnostics, GI, forward & residency profiling
@@ -431,7 +463,7 @@ const OPS_HOOKS: [(str, str, str); 17] = [
 ]
 
 const OPS_ERRORS: [(str, str); 17] = [
-    ("error.validation_failed", "Inspect issues[].rule and path, then describe rule.<code>. Preview a corrected scene.patch with dryRun."),
+    ("error.validation_failed", "Inspect issues[].rule and path, then describe rule.<code>. Preview the corrected edit with dryRun."),
     ("error.unknown_argument", "Use describe with the dotted command name. Remove fields absent from its inputSchema."),
     ("error.bad_type", "Use the JSON value type shown under expected. Objects and arrays must be passed as JSON, not double encoded."),
     ("error.request_key_mismatch", "Reuse a requestKey only for a byte-equivalent intent after normalization. Choose a fresh key for a different intent."),
@@ -441,7 +473,7 @@ const OPS_ERRORS: [(str, str); 17] = [
     ("error.experimental_run", "Use run.snapshot for development experiments. Player proofs accept only ordinary recordings."),
     ("error.conflicting_write", "Resolve the competing owners of the same actor field. Each field has one writer per commit."),
     ("error.stale_reference", "Check a handle with valid before use. IDs can be reused with a new generation."),
-    ("error.pool_exhausted", "Prepare more slots with prefab.pool or limit concurrent spawns."),
+    ("error.pool_exhausted", "Give `pool` in the scene code more copies, or limit concurrent spawns."),
     ("error.migration_rejected", "Inspect the migration error and old schema. The previous state remains valid."),
     ("error.restart_required", "Topology or runtime contracts changed. Start a fresh run from the target revision."),
     ("error.revision_conflict", "The target branch head moved ahead of base. Read the new revision via session.attach and rebase."),
@@ -481,7 +513,7 @@ fn ops_command_example_json(c: CommandSpec) -> str {
             else if f.name == "id" || f.name == "entity" { text_value("hero") }
             else if f.name == "route" { text_value("opening") }
             else if f.name == "ops" {
-                let tmp = object_value("{\"v\":[{\"op\":\"game.set\",\"field\":\"environment.sunStrength\",\"value\":3.2}]}")
+                let tmp = object_value("{\"v\":[{\"op\":\"script.set\",\"id\":\"game\",\"source\":\"pub fn step(s: str, _i: str) -> Result<str, str> { .Ok(s) }\"}]}")
                 match take_member(mut tmp, "v") { .Some(v) => move v, .None => list_value(Vec.new<std.json.Value>()) }
             }
             else if f.kind == "object" { empty_object() }
@@ -517,19 +549,6 @@ fn ops_command_example_json(c: CommandSpec) -> str {
         if take_member(mut res, "v") is .Some(rv) { set_member(mut ex, "resolution", move rv) }
         let ser = object_value("{\"v\":[{\"seed\":7,\"samples\":[{\"tick\":15,\"label\":\"0.25 s\"},{\"tick\":60,\"label\":\"1 s\"}]}]}")
         if take_member(mut ser, "v") is .Some(sv) { set_member(mut ex, "series", move sv) }
-    } else if c.name == "terrain.configure" {
-        set_member(mut ex, "value", object_value("{\"form\":\"flat\"}"))
-    } else if c.name == "prefab.define" {
-        set_member(mut ex, "prefab", text_value("post"))
-        set_member(mut ex, "components", object_value("{\"Visual\":{\"kind\":\"box\",\"color\":\"#806248\"}}"))
-    } else if c.name == "prefab.instantiate" {
-        set_member(mut ex, "prefab", text_value("post"))
-        set_member(mut ex, "id", text_value("post-1"))
-        let at_v = object_value("{\"v\":[1,0,0]}")
-        if take_member(mut at_v, "v") is .Some(av) { set_member(mut ex, "at", move av) }
-    } else if c.name == "prefab.pool" {
-        set_member(mut ex, "prefab", text_value("post"))
-        set_member(mut ex, "count", std.json.Value.from_u64(4u64))
     }
     if c.effect == "edit" || c.name == "workspace.import" {
         set_member(mut ex, "dryRun", std.json.Value.Bool { value: true })

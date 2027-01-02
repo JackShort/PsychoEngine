@@ -1,0 +1,413 @@
+/// How a sequence reaches the world of a tick: it covers the game's own cameras, lays its tracks over
+/// the weather and the actors, and plays its sounds. The scripts see their own cameras all the
+/// while. Everything here returns at once while no sequence is on screen.
+namespace world
+
+/// So many sounds of a sequence can have a name at once, by which a skip stops them.
+priv const SEQUENCE_VOICES: u32 = 16u32
+/// How many ticks ahead a streamed world loads what the next shot shows.
+priv const SEQUENCE_AHEAD: u32 = 180u32
+
+/// The actors as they are now.
+struct SequenceLive {
+    poses: Poses
+    catalog: AnimatedCatalog
+    actors: std.Cow<Vec<std.Cow<SdkActor>>>
+    moved: pe_math.DVec3
+}
+
+/// A free slot of a pool isn't there.
+priv fn SequenceLive.present(w: SequenceLive, id: str) -> bool {
+    let .Some(who) = w.poses.id_of(id) else { return false }
+    let rows: view Vec<std.Cow<SdkActor>> = w.actors.view()
+    let n = who.index.to_u64()
+    if n < rows.len() {
+        let row: view SdkActor = rows[n].view()
+        if row.id == id { return row.active }
+    }
+    for i in 0u64..rows.len() {
+        let row: view SdkActor = rows[i].view()
+        if row.id == id { return row.active }
+    }
+    true
+}
+
+impl SequenceWorld for SequenceLive {
+    fn body(w: SequenceLive, id: str) -> Option<pe_math.Mat4> {
+        if !w.present(id) { return .None }
+        let .Some(pose) = w.poses.get_view(id) else { return .None }
+        .Some(sequence_matrix(pose.at.scale, pose.at.rotation, pose.at.translation))
+    }
+    fn bone(w: SequenceLive, id: str, label: str) -> Option<pe_math.Mat4> {
+        if !w.present(id) { return .None }
+        match w.catalog.bone_world(id, label, w.poses) { .Some(b) => .Some(pe_math.Mat4.from_cols_array(b.matrix)), .None => .None }
+    }
+    fn moved(w: SequenceLive) -> pe_math.DVec3 { w.moved }
+}
+
+/// How far the origin of the world has moved what was there when the level opened.
+fn Arcade.scene_moved(a: Arcade) -> pe_math.DVec3 {
+    let by = pe_math.DVec3.from_array(a.runtime.sequences.moved)
+    if a.runtime.levels is .Some(lv) { by = by.sub(pe_math.DVec3.from_array(lv.frame_shift)) }
+    by
+}
+
+/// The sequences look at the things of this level from now on.
+fn Arcade.open_sequences(mut a: Arcade, p: Project, indices: [u64], placement: SharedPlacement) -> Result<(), str> {
+    if a.runtime.sequences.sequences.is_empty() { return .Ok(()) }
+    // A level may have an environment of its own.
+    let grade = p.game.environment.grade
+    if a.runtime.levels is .Some(lv) && p.game.play is .Some(play) && play.levels is .Some(plan) && plan.scene_environment(lv.active_level)? is .Some(env) { grade = env.grade }
+    a.runtime.sequences.grade = grade
+    let moved = a.scene_moved()
+    a.runtime.sequences.enter_scene(p, indices, placement, a.terrain, a.runtime.levels, a.animated_catalog, moved)
+}
+
+/// The copies are free, as all of it is shared until it changes.
+fn Arcade.sequence_live(a: Arcade) -> SequenceLive {
+    SequenceLive { poses: a.poses.clone(), catalog: a.animated_catalog.clone(), actors: a.sdk.actors.clone(), moved: a.scene_moved() }
+}
+
+/// The game's own camera, whatever is on screen.
+pub fn Arcade.own_camera(a: Arcade) -> Lens {
+    match a.runtime.sequences.own { .Some(own) => own.view().camera, .None => a.camera }
+}
+
+/// Everything of the tick that comes before the scripts.
+fn Arcade.advance_sequence(mut a: Arcade, tick: u32, mut events: Vec<SimEvent>) -> Result<SequenceDue, str> {
+    if a.runtime.frozen("scripts") {
+        // The game stands still, and so does the sequence.
+        a.runtime.sequences.freeze_tick(a.controls)
+        return .Ok(SequenceDue {})
+    }
+    if a.runtime.sequences.rests() {
+        a.runtime.sequences.clear_tick()
+        return .Ok(SequenceDue {})
+    }
+    let world = a.sequence_live()
+    let game = SequenceGame {
+        own: a.own_camera(), shown: if a.runtime.sequences.uncovered { a.previous_camera } else { a.camera }
+        grade: a.runtime.sequences.plain_grade(a.runtime.post_grade)
+    }
+    let due = a.runtime.sequences.advance_noted(tick, a.controls, game, world, a.terrain, mut events, mut a.params)?
+    a.order_sequence_sounds(due, world.moved)
+    .Ok(move due)
+}
+
+priv fn Arcade.sounds_of_sequence(a: Arcade, i: u32) -> bool {
+    let name = "sequence.${i}"
+    for v in a.named_sounds.cursors() { if v.instance == name { return !v.is_over() } }
+    false
+}
+
+priv fn Arcade.order_sequence_sounds(mut a: Arcade, due: SequenceDue, shift: pe_math.DVec3) {
+    if due.hush {
+        for i in 0u32..SEQUENCE_VOICES {
+            if a.sounds_of_sequence(i) { a.effects.order("{\"instance\":\"sequence.${i}\",\"action\":\"stop\"}") }
+        }
+    }
+    let .Some((id, from, to)) = due.heard else { return }
+    let specs = a.runtime.sequences.sequences.clone()
+    let .Some(spec) = specs.get_view(id) else { return }
+    let next = 0u32
+    for i in from..std.num.min<u64>(to, from + 2u64 * SEQUENCE_CUES_PER_FRAME) {
+        let cue = spec.cues[i]
+        let jb = JsonBuf.with_capacity(160u64)
+        jb.push_raw("{\"cue\":")
+        jb.push_str(cue.cue)
+        jb.push_raw(",\"gain\":")
+        jb.push_f64(cue.gain)
+        if cue.bus is .Some(bus) {
+            jb.push_raw(",\"bus\":")
+            jb.push_str(bus)
+        }
+        if cue.at is .Some(at) {
+            jb.push_raw(",\"at\":")
+            jb.push_f32_3(vec3_d(at).add(shift).as_vec3().to_array())
+        }
+        // A sound with a known length gets a name, so that a skip can stop it.
+        let rate = 0.0f64
+        if a.sound_sources.source(cue.cue) is .Some(source) { rate = source.speed * cue.pitch }
+        let named = false
+        if rate >= 0.22f64 && rate <= 4.0f64 {
+            while next < SEQUENCE_VOICES && a.sounds_of_sequence(next) { next += 1u32 }
+            named = next < SEQUENCE_VOICES
+        }
+        if named {
+            jb.push_raw(",\"instance\":\"sequence.${next}\",\"rate\":")
+            jb.push_f64(rate)
+            next += 1u32
+        } else if cue.pitch != 1.0f64 {
+            jb.push_raw(",\"pitch\":")
+            jb.push_f64(cue.pitch)
+        }
+        jb.push_byte(125u8)
+        a.effects.order(jb.into_str())
+    }
+}
+
+/// Give the game its own cameras back for the time in which its scripts change them. What was on
+/// screen is the picture before.
+fn Arcade.uncover(mut a: Arcade) {
+    if a.runtime.sequences.glow is .Some(_) || a.runtime.sequences.glow_before is .Some(_) {
+        a.runtime.sequences.glow_before = a.runtime.sequences.glow.clone()
+    }
+    if a.runtime.sequences.own is .None || a.runtime.frozen("camera") { return }
+    a.previous_camera = a.camera
+    a.take_cover_off()
+}
+
+priv fn Arcade.take_cover_off(mut a: Arcade) {
+    let .Some(own) = std.mem.replace(mut a.runtime.sequences.own, Option<std.Cow<SequenceOwn>>.None) else { return }
+    let kept: view SequenceOwn = own.view()
+    a.camera = kept.camera
+    a.runtime.cameras.now = kept.views.clone()
+    a.runtime.sequences.uncovered = true
+}
+
+@deterministic
+priv fn eased(t: f32) -> f32 {
+    let u = pe_math.f32_clamp(t, 0.0f32, 1.0f32)
+    u * u * (3.0f32 - 2.0f32 * u)
+}
+
+/// What the sequence shows in this tick instead of the game's camera.
+priv fn Arcade.sequence_picture(a: Arcade, tick: u32, world: SequenceLive) -> Option<SequenceLens> {
+    let rt = a.runtime.sequences
+    let grade = rt.plain_grade(a.runtime.post_grade)
+    if rt.playing_id is .Some(id) && rt.sequences.get_view(id) is .Some(spec) {
+        let k = std.u32.saturating_sub(tick, rt.began_tick)
+        let at = spec.frame(k, rt.rate)
+        let shot = spec.shot_at(at) ?? 0u64
+        let .Some(now) = rt.look(id, at, a.camera, rt.kept_trail(), world, a.terrain, grade) else { return .None }
+        let changes = k > 0u32 && (spec.shot_at(spec.frame(k - 1u32, rt.rate)) ?? 0u64) != shot
+        // Several pictures side by side can't turn into one.
+        let blend = if a.runtime.cameras.now.is_empty() || rt.from is .Some(_) { rt.blend_in } else { 0u32 }
+        if k < blend {
+            let game = SequenceLens { lens: a.camera }
+            let t = eased((k + 1u32).to_f32() / (blend + 1u32).to_f32())
+            let mixed = match rt.from { .Some(from) => now.between(from.view(), grade, t), .None => now.between(game, grade, t) }
+            mixed.lens.cut = changes || (rt.from is .None && a.camera.cut)
+            return .Some(move mixed)
+        }
+        // What the camera follows may jump, or come and go.
+        now.lens.cut = changes || k == 0u32 || (spec.shots[shot].bound() && now.lens.leaped(a.previous_camera))
+        return .Some(move now)
+    }
+    let .Some(l) = rt.leaving else { return .None }
+    let game = SequenceLens { lens: a.camera }
+    let k = std.u32.saturating_sub(tick, l.view().since)
+    let mixed = game.between(l.view().from, grade, eased((k + 1u32).to_f32() / (l.view().ticks + 1u32).to_f32()))
+    mixed.lens.cut = a.camera.cut
+    .Some(move mixed)
+}
+
+/// Show the sequence in place of the game's cameras.
+fn Arcade.cover(mut a: Arcade, tick: u32, due: SequenceDue) {
+    if (a.runtime.sequences.rests() && a.runtime.sequences.active_shot_lights.is_empty()) || a.runtime.frozen("camera") { return }
+    a.show_sequence(tick, due.cut)
+}
+
+/// `cut` brings the game's cameras back without a blend.
+priv fn Arcade.show_sequence(mut a: Arcade, tick: u32, cut: bool) {
+    let covered = a.runtime.sequences.uncovered
+    a.runtime.sequences.uncovered = false
+    if a.runtime.sequences.leaving is .Some(l) && std.u32.saturating_sub(tick, l.view().since) >= l.view().ticks { a.runtime.sequences.leaving = .None }
+    a.runtime.sequences.active_shot_lights.clear()
+    let shown: Option<SequenceLens> = .None
+    if a.runtime.sequences.playing_id is .Some(_) || a.runtime.sequences.leaving is .Some(_) { shown = a.sequence_picture(tick, a.sequence_live()) }
+    let .Some(picture) = move shown else {
+        a.runtime.sequences.glow = .None
+        if covered { a.reveal(cut) }
+        return
+    }
+    // The way between two cameras that are fine may lead through one that isn't.
+    let lens = picture.lens
+    if lens.fault() is .Some(_) {
+        lens = a.previous_camera
+        lens.cut = false
+    }
+    let views = std.mem.replace(mut a.runtime.cameras.now, Vec.new<SeatView>())
+    a.runtime.sequences.own = .Some(std.Cow.new(SequenceOwn { camera: a.camera, views: move views }))
+    a.runtime.cameras.before.clear()
+    a.camera = lens
+    a.runtime.sequences.glow = .None
+    if picture.gains is .Some(_) || !picture.lights.is_empty() {
+        for light in picture.lights.view_of() {
+            if light is .Add { id, lamp } { a.runtime.sequences.active_shot_lights.push(lamp.cue(id, lens)) }
+        }
+        a.runtime.sequences.glow = .Some(std.Cow.new(SequenceGlow { gains: picture.gains, lights: picture.lights.clone() }))
+    }
+}
+
+priv fn Arcade.reveal(mut a: Arcade, cut: bool) {
+    if cut || a.camera.leaped(a.previous_camera) { a.camera.cut = true }
+    for i in 0u64..a.runtime.cameras.now.len() { a.runtime.cameras.now[i].lens.cut = true }
+}
+
+/// What the picture follows or keeps in focus has moved since `cover`, so look again.
+fn Arcade.aim(mut a: Arcade, tick: u32, due: SequenceDue) {
+    if a.runtime.sequences.playing_id is .None || a.runtime.frozen("camera") { return }
+    let specs = a.runtime.sequences.sequences.clone()
+    let trail: Option<SequenceTrail> = .None
+    {
+        let rt = a.runtime.sequences
+        let .Some(id) = rt.playing_id else { return }
+        let .Some(spec) = specs.get_view(id) else { return }
+        let at = spec.frame(std.u32.saturating_sub(tick, rt.began_tick), rt.rate)
+        let shot = spec.shots[spec.shot_at(at) ?? 0u64]
+        if !shot.bound() && !shot.trails() && rt.trail is .None { return }
+        let none = SequenceScene {}
+        let scene: view SequenceScene = match rt.scenes.get_view(id) { .Some(s) => s, .None => none }
+        let sight = SequenceSight { spots: spec.spots(scene, shot, a.sequence_live()), grade: rt.plain_grade(a.runtime.post_grade), trail: rt.kept_trail() }
+        trail = spec.trail(scene, at, rt.rate, a.own_camera(), move sight, a.terrain)
+    }
+    a.runtime.sequences.trail = match trail { .Some(t) => .Some(std.Cow.new(t)), .None => .None }
+    a.take_cover_off()
+    a.show_sequence(tick, due.cut)
+}
+
+/// Note where the pictures of now and of soon stand, for a streamed world to load.
+fn Arcade.place_sequence(mut a: Arcade, tick: u32) {
+    if !a.runtime.sequences.places.is_empty() { a.runtime.sequences.places.clear() }
+    if a.runtime.sequences.rests() { return }
+    if !(a.runtime.levels is .Some(lv) && lv.stream is .Some(_)) { return }
+    let places = Vec.new<[f32; 3]>()
+    {
+        let rt = a.runtime.sequences
+        let own = a.own_camera()
+        let world = a.sequence_live()
+        let grade = rt.plain_grade(a.runtime.post_grade)
+        if rt.playing_id is .Some(_) || rt.leaving is .Some(_) { places.push(a.camera.eye) }
+        if rt.playing_id is .Some(id) && rt.sequences.get_view(id) is .Some(spec) {
+            let now = std.u32.saturating_sub(tick, rt.began_tick)
+            if spec.next_cut(spec.frame(now, rt.rate)) is .Some(cut) && spec.frame(now + SEQUENCE_AHEAD, rt.rate) >= cut
+                && rt.look(id, cut, own, .None, world, a.terrain, grade) is .Some(soon) { places.push(soon.lens.eye) }
+        }
+        if rt.pending_play is .Some(next) && rt.look(next.id, 0.0f64, own, .None, world, a.terrain, grade) is .Some(first) { places.push(first.lens.eye) }
+    }
+    a.runtime.sequences.places = move places
+}
+
+/// Lay the weather of the sequence over that of the game.
+fn Arcade.light_sequence(mut a: Arcade, due: SequenceDue) -> Result<(), str> {
+    if !due.shines() || a.runtime.frozen("weather") { return .Ok(()) }
+    due.shine(mut a.weather)
+    a.weather.current().validate()?
+    a.runtime.weather_set = true
+    // A change that the game started goes on for all the rest.
+    if a.runtime.weather_tx is .Some(tx) {
+        let change = tx
+        due.shine(mut change.from)
+        due.shine(mut change.to)
+        a.runtime.weather_tx = .Some(change)
+    }
+    .Ok(())
+}
+
+/// Its place in the world, for a renderer that knows lamps by their colour and their place.
+priv fn SequenceLamp.cue(lamp: SequenceLamp, id: str, lens: Lens) -> SequenceLightCue {
+    let at = pe_math.Vec3.from_array(lamp.position)
+    if lamp.camera_relative {
+        let eye = pe_math.Vec3.from_array(lens.eye)
+        let ahead = pe_math.Vec3.from_array(lens.target).sub(eye).normalize()
+        let right = ahead.cross(pe_math.Vec3.from_array(lens.up ?? [0.0f32, 1.0f32, 0.0f32])).normalize()
+        at = eye.add(right.scale(at.x)).add(right.cross(ahead).scale(at.y)).add(ahead.scale(at.z))
+    }
+    // `parse_hex_color_linear` the other way round.
+    let digits = "0123456789abcdef"
+    let color = "#"
+    for c in lamp.linear_rgb {
+        let b = std.f32.round(std.f32.sqrt(pe_math.f32_clamp(c, 0.0f32, 1.0f32)) * 255.0f32).to_u64()
+        color = "${color}${digits[b / 16u64..b / 16u64 + 1u64]}${digits[b % 16u64..b % 16u64 + 1u64]}"
+    }
+    SequenceLightCue { id: id.clone(), color: move color, lumens: lamp.lumens, radius: lamp.radius, position: at.to_array() }
+}
+
+priv fn SequenceDue.shines(due: SequenceDue) -> bool {
+    for v in due.light { if v is .Some(_) { return true } }
+    false
+}
+
+@deterministic
+priv fn SequenceDue.shine(due: SequenceDue, mut w: TickWeather) {
+    let held = |v: [f64; 4], least: f64, most: f64| -> f32 { pe_math.f64_clamp(v[0], least, most).to_f32() }
+    if due.light[0] is .Some(v) && seq_unit(pe_math.DVec3.new(v[0], v[1], v[2])) is .Some(sun) { w.sun = sun.as_vec3().to_array() }
+    if due.light[1] is .Some(v) { w.sun_strength = held(v, 0.0, 10.0) }
+    if due.light[2] is .Some(v) { w.fog = held(v, 0.0, 4.0) }
+    if due.light[3] is .Some(v) { w.rain = held(v, 0.0, 1.0) }
+    if due.light[4] is .Some(v) { w.wind = held(v, -10.0, 10.0) }
+    if due.light[5] is .Some(v) { w.exposure = held(v, 0.1, 4.0) }
+}
+
+/// Lay the tracks of the actors over what the scripts changed.
+fn Arcade.move_sequence(mut a: Arcade, mut due: SequenceDue) {
+    if due.actors.is_empty() { return }
+    let rows = std.mem.replace(mut due.actors, Vec.new<(str, ActorChange)>())
+    for i in 0u64..rows.len() {
+        let id = rows[i].0.clone()
+        // Another level, or a slot of a pool that is free.
+        let .Some(n) = a.actor_index(id) else { continue }
+        if !a.sdk.actor(n).active || a.poses.find(id) is .None { continue }
+        if due.snap { due.cut_actors.push(move id) }
+        let moves = rows[i].1.translation is .Some(_) || rows[i].1.rotation is .Some(_)
+        if moves && due.snap { rows[i].1.snap = true }
+        a.wishes.lay(n, std.mem.replace(mut rows[i].1, ActorChange.none()), moves)
+    }
+}
+
+/// Lay the poses of the shot over the actors, and take off those of the shot before.
+fn Arcade.pose_sequence(mut a: Arcade, mut due: SequenceDue) {
+    let .Some(poses) = std.mem.replace(mut due.poses, Option<Vec<(str, StagedPose)>>.None) else { return }
+    if a.runtime.sequences.posed.is_empty() && poses.is_empty() { return }
+    // Who stands still keeps the pose until time goes on.
+    let all_still = a.runtime.frozen("animation")
+    let posed = Vec.new<str>()
+    let worn = std.mem.replace(mut a.runtime.sequences.posed, Vec.new<str>())
+    for id in worn.view_of() {
+        let .Some(who) = a.poses.ref_of(id) else { continue }
+        if all_still || a.runtime.frozen_actor(id) {
+            posed.push(id.clone())
+            continue
+        }
+        let stays = for row in poses.view_of() { if row.0 == id { break true } } else { false }
+        if !stays { let _ = a.poses.edit(who, |mut look: ActorLook| -> () { look.staged = .None }) }
+    }
+    for i in 0u64..poses.len() {
+        let id = poses[i].0.clone()
+        if all_still || a.runtime.frozen_actor(id) { continue }
+        if a.actor_index(id) is .Some(n) && !a.sdk.actor(n).active { continue }
+        let .Some(who) = a.poses.ref_of(id) else { continue }
+        let pose = poses[i].1.clone()
+        if a.poses.edit(who, |mut look: ActorLook| -> () { look.set_staged(.Some(pose.clone())) }) { posed.push(move id) }
+    }
+    pe_codec.sort_by_indexed(mut posed, |x: str, y: str| -> Ordering { pe_codec.cmp_str_bytes(x, y) })
+    a.runtime.sequences.posed = move posed
+}
+
+/// What a new shot shows of an actor doesn't blend with what the last one showed.
+fn Arcade.cut_sequence_actors(mut a: Arcade, due: SequenceDue) {
+    for id in due.cut_actors.view_of() { if a.poses.find(id) is .Some(place) { a.poses.cut_look(place) } }
+}
+
+/// The lights that the shot on screen brings, and the lamps that it dims, `t` of the way from the
+/// last tick to this one. A cut doesn't blend.
+pub fn Arcade.sequence_lights(a: Arcade, t: f32) -> Vec<SequenceLight> {
+    let rt = a.runtime.sequences
+    if rt.glow is .None && rt.glow_before is .None { return [] }
+    let now: [SequenceLight] = match rt.glow { .Some(g) => g.view().lights.view_of(), .None => [] }
+    if t >= 1.0f32 || a.camera.cut { return now.to_vec() }
+    let old: [SequenceLight] = match rt.glow_before { .Some(g) => g.view().lights.view_of(), .None => [] }
+    blend_sequence_lights(now, old, pe_math.f32_clamp(t, 0.0f32, 1.0f32))
+}
+
+/// How loud the shot on screen makes music, ambient, effects, dialogue, ui and the whole. Without a
+/// say in it the mix stays as the game and the player set it.
+pub fn Arcade.sequence_gains(a: Arcade, t: f32) -> Option<[f32; 6]> {
+    let rt = a.runtime.sequences
+    if rt.glow is .None && rt.glow_before is .None { return .None }
+    let now: Option<[f32; 6]> = match rt.glow { .Some(g) => g.view().gains, .None => .None }
+    if t >= 1.0f32 || a.camera.cut { return now }
+    let old: Option<[f32; 6]> = match rt.glow_before { .Some(g) => g.view().gains, .None => .None }
+    blend_sequence_gains(now, old, pe_math.f32_clamp(t, 0.0f32, 1.0f32))
+}

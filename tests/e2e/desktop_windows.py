@@ -345,7 +345,7 @@ def busy(p, target):
 def session(p):
     """The default target and windows-x64 give the same program. A game of its own icon."""
     rev = author(p)
-    p.export(p.mcp("scene.patch", base=rev, ops=[dict(op="ui.set", source=INTERFACE)], requestKey="interface")["revision"])
+    p.export(p.call("scene.patch", base=rev, ops=[dict(op="ui.set", source=INTERFACE)], requestKey="interface")["revision"])
     (p.root/"assets/icon.png").write_bytes(icon_png(96, 64))
     export = lambda path, **a: p.call("export.native", build=p.build, path="dist/"+path, requestKey=path, **a)
     default, named = export("default"), export("named", target="windows-x64")

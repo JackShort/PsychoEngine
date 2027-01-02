@@ -1,0 +1,279 @@
+/// The lights that a shot brings along, and the lamps of the scene that it dims. They belong to the
+/// picture alone: nothing in the game sees them.
+namespace world
+
+/// Of one shot.
+const SEQUENCE_LIGHTS: u64 = 16u64
+/// Of a picture on the way from one shot to another.
+pub const SEQUENCE_PICTURE_LIGHTS: u64 = 32u64
+
+/// A light as a shot describes it. With `source` it dims a lamp of the scene instead.
+pub struct SequenceFixture {
+    pub source: Option<str>
+    pub follow: Option<str>
+    pub look_at: Option<str>
+    pub camera_relative: bool
+    pub local: bool
+    /// Its color where no track sets one.
+    pub rgb: [f32; 3]
+    pub tracks: pe_codec.SortedMap<SequenceCurve>
+}
+
+@derive(Copy, Eq, Show)
+pub struct SequenceLamp {
+    pub position: [f32; 3]
+    /// `position` is right, up and forward of the camera. The renderer knows best where it ends up.
+    pub camera_relative: bool
+    pub linear_rgb: [f32; 3]
+    pub lumens: f32
+    pub radius: f32
+    pub scattering: f32
+    pub spot: Option<SpotSpec>
+    /// The spot points here, whatever its direction says.
+    pub target: Option<[f32; 3]>
+}
+
+/// What a light does to one picture.
+@derive(Eq, Show)
+pub enum SequenceLight {
+    /// Multiply what a lamp of the scene gives.
+    Dim { id: str, source: str, dimmer: f32 }
+    Add { id: str, lamp: SequenceLamp }
+}
+
+/// The least, the most and the usual value of a track with one number.
+@deterministic
+priv fn light_range(key: str) -> [f64; 3] {
+    match key {
+        "lumens" => [0.0, 1e6, 0.0]
+        "radius" => [0.001, 1e6, 8.0]
+        "scattering" => [0.0, 4.0, 0.0]
+        "inner" => [0.0, 88.9, 15.0]
+        "outer" => [0.1, 89.0, 30.0]
+        _ => [0.0, 1.0, 1.0]
+    }
+}
+
+priv fn read_fixture(raw: std.json.Value, start: f64, end: f64) -> Result<SequenceFixture, str> {
+    if !raw.is_object() { return .Err("it needs an object") }
+    if seq_stray(raw, ["source", "color", "follow", "lookAt", "cameraRelative", "local", "tracks"]) is .Some(k) {
+        return .Err("unknown field ${k}")
+    }
+    let color = seq_text(raw, "color")?
+    let f = SequenceFixture {
+        source: seq_text(raw, "source")?
+        follow: seq_text(raw, "follow")?
+        look_at: seq_text(raw, "lookAt")?
+        camera_relative: seq_flag(raw, "cameraRelative", false)?
+        local: seq_flag(raw, "local", false)?
+        rgb: [1.0f32; 3], tracks: pe_codec.SortedMap.new<SequenceCurve>()
+    }
+    for name in [f.follow.clone(), f.look_at.clone()] {
+        if name is .Some(id) && !valid_id(id) { return .Err("follow and lookAt take the name of an entity or a binding") }
+    }
+    let .Some(.Object { keys, values }) = seq_members(raw, "tracks")? else { return .Err("it needs tracks") }
+    let has = |key: str| -> bool { raw.get_view("tracks") is .Some(t) && t.get_view(key) is .Some(_) }
+    if f.source is .Some(source) {
+        if !valid_id(source) { return .Err("source takes the id of an entity with a Light") }
+        let bare = color is .None && f.follow is .None && f.look_at is .None && !f.camera_relative && !f.local
+        if !bare || keys.len() != 1u64 || !has("dimmer") { return .Err("with source it takes a track for dimmer and nothing else") }
+    } else if f.camera_relative && f.follow is .Some(_) {
+        return .Err("cameraRelative and follow would both place it")
+    } else if f.local && f.follow is .None {
+        return .Err("local needs follow")
+    } else if !has("lumens") {
+        return .Err("it needs a track for lumens")
+    } else if !has("position") && f.follow is .None {
+        return .Err("it needs a track for position, or follow")
+    } else if color is .Some(c) && !valid_color(c) {
+        return .Err("color is #rrggbb")
+    } else if color is .Some(_) && has("linearRgb") {
+        return .Err("color and linearRgb would both color it")
+    } else if f.look_at is .None && !has("target") && (has("inner") || has("outer")) {
+        return .Err("inner and outer need lookAt or a track for target")
+    }
+    if color is .Some(c) { f.rgb = parse_hex_color_linear(c)? }
+    for i in 0u64..keys.len() {
+        let size = match keys[i] {
+            "position" | "target" | "linearRgb" => 3u8
+            "lumens" | "radius" | "scattering" | "inner" | "outer" => 1u8
+            "dimmer" if f.source is .Some(_) => 1u8
+            other => return .Err("unknown track ${other}")
+        }
+        match SequenceCurve.read(values[i], start, end, size) {
+            .Ok(curve) => { let _ = f.tracks.insert(keys[i].clone(), move curve) }
+            .Err(why) => return .Err("track ${keys[i]}: ${why}")
+        }
+    }
+    .Ok(move f)
+}
+
+fn read_fixtures(shot: std.json.Value, start: f64, end: f64) -> Result<pe_codec.SortedMap<SequenceFixture>, str> {
+    let out = pe_codec.SortedMap.new<SequenceFixture>()
+    let .Some(.Object { keys, values }) = seq_members(shot, "lights")? else { return .Ok(move out) }
+    if keys.len() > SEQUENCE_LIGHTS { return .Err("${keys.len()} lights, at most ${SEQUENCE_LIGHTS} are allowed in a shot") }
+    for i in 0u64..keys.len() {
+        if !valid_id(keys[i]) { return .Err("invalid name of a light ${keys[i]}") }
+        let light = match read_fixture(values[i], start, end) {
+            .Ok(f) => move f
+            .Err(why) => return .Err("light ${keys[i]}: ${why}")
+        }
+        if light.source is .Some(source) {
+            for other in out.vals_view() {
+                if other.source is .Some(s) && s == source { return .Err("light ${keys[i]}: another one dims the same source") }
+            }
+        }
+        let _ = out.insert(keys[i].clone(), move light)
+    }
+    .Ok(move out)
+}
+
+@deterministic
+priv fn SequenceFixture.number(f: SequenceFixture, key: str, at: f64) -> f64 {
+    match f.tracks.get_view(key) { .Some(curve) => curve.value(at)[0], .None => light_range(key)[2] }
+}
+
+@deterministic
+priv fn SequenceFixture.within(f: SequenceFixture, key: str, at: f64) -> f32 {
+    let range = light_range(key)
+    pe_math.f64_clamp(f.number(key, at), range[0], range[1]).to_f32()
+}
+
+/// What is out of range at a frame. The game itself takes the nearest value that is allowed.
+fn SequenceFixture.check(f: SequenceFixture, at: f64) -> Result<(), str> {
+    for key in ["lumens", "radius", "scattering", "inner", "outer", "dimmer"] {
+        if !f.tracks.contains(key) { continue }
+        let (v, range) = (f.number(key, at), light_range(key))
+        if !(v >= range[0] && v <= range[1]) { return .Err("${key} is ${v} and has to be ${range[0]} to ${range[1]}") }
+    }
+    if f.tracks.get_view("linearRgb") is .Some(curve) {
+        let rgb = curve.value(at)
+        for i in 0u64..3u64 { if !(rgb[i] >= 0.0 && rgb[i] <= 1.0) { return .Err("linearRgb takes three values from 0 to 1") } }
+    }
+    let spot = f.look_at is .Some(_) || f.tracks.contains("target")
+    if spot && f.number("outer", at) - f.number("inner", at) < 0.09999 {
+        return .Err("outer has to be at least 0.1 degrees more than inner")
+    }
+    .Ok(())
+}
+
+@deterministic
+fn curve_point(curve: SequenceCurve, at: f64) -> pe_math.DVec3 {
+    let v = curve.value(at)
+    pe_math.DVec3.new(v[0], v[1], v[2])
+}
+
+/// The light at a frame. `None` if a thing that it follows or looks at isn't there.
+priv fn SequenceFixture.lit(f: SequenceFixture, id: str, at: f64, spots: [Option<SequenceSpot>; 2], shift: pe_math.DVec3) -> Option<SequenceLight> {
+    if f.source is .Some(source) { return .Some(.Dim { id: id.clone(), source: source.clone(), dimmer: f.within("dimmer", at) }) }
+    let place = match f.tracks.get_view("position") { .Some(curve) => curve_point(curve, at), .None => pe_math.DVec3.zero() }
+    if f.follow is .Some(_) {
+        let .Some(spot) = spots[0] else { return .None }
+        place = spot.at.add(if f.local { spot.turn.mul_vec3(place) } else { place })
+    } else if !f.camera_relative { place = place.add(shift) }
+    let aim: Option<pe_math.DVec3> = match f.tracks.get_view("target") { .Some(curve) => .Some(curve_point(curve, at)), .None => .None }
+    if f.look_at is .Some(_) {
+        let .Some(spot) = spots[1] else { return .None }
+        aim = .Some(spot.at.add(aim ?? pe_math.DVec3.zero()))
+    } else if aim is .Some(there) { aim = .Some(there.add(shift)) }
+    let rgb = f.rgb
+    if f.tracks.get_view("linearRgb") is .Some(curve) {
+        let v = curve.value(at)
+        for i in 0u64..3u64 { rgb[i] = pe_math.f64_clamp(v[i], 0.0, 1.0).to_f32() }
+    }
+    let far = pe_math.f64_max(place.abs().length(), match aim { .Some(there) => there.length(), .None => 0.0 })
+    if !(far <= 1e7) { return .None }
+    let inner = pe_math.f64_clamp(f.number("inner", at), 0.0, 88.9)
+    let outer = pe_math.f64_clamp(f.number("outer", at), inner + 0.1, 89.0)
+    .Some(.Add { id: id.clone(), lamp: SequenceLamp {
+        position: place.as_vec3().to_array()
+        camera_relative: f.camera_relative
+        linear_rgb: rgb
+        lumens: f.within("lumens", at)
+        radius: f.within("radius", at)
+        scattering: f.within("scattering", at)
+        spot: if aim is .Some(_) { .Some(SpotSpec { direction: [0.0f32, 0.0f32, -1.0f32], inner: inner.to_f32(), outer: outer.to_f32() }) } else { .None }
+        target: match aim { .Some(there) => .Some(there.as_vec3().to_array()), .None => .None }
+    } })
+}
+
+/// The lights of a frame.
+fn SequenceShotSpec.lit(shot: SequenceShotSpec, at: f64, spots: SequenceSpots) -> Vec<SequenceLight> {
+    let out = Vec.new<SequenceLight>()
+    for i in 0u64..shot.lights.len() {
+        let near: [Option<SequenceSpot>; 2] = if i < spots.lights.len() { spots.lights[i] } else { [.None, .None] }
+        if shot.lights.val(i).lit(shot.lights.keys_view()[i], at, near, spots.shift) is .Some(light) { out.push(move light) }
+    }
+    out
+}
+
+/// Whether both are the same light at two times.
+priv fn SequenceLight.matches(a: SequenceLight, b: SequenceLight) -> bool {
+    if a is .Dim { source, .. } && b is .Dim { source: other, .. } { return source == other }
+    if a is .Add { id, lamp } && b is .Add { id: name, lamp: old } {
+        return id == name && lamp.camera_relative == old.camera_relative && (lamp.spot is .None) == (old.spot is .None)
+            && (lamp.target is .None) == (old.target is .None)
+    }
+    false
+}
+
+/// With this share of its effect.
+priv fn SequenceLight.faded(a: SequenceLight, share: f32) -> SequenceLight {
+    match a {
+        .Dim { id, source, dimmer } => .Dim { id: id.clone(), source: source.clone(), dimmer: 1.0f32 + (dimmer - 1.0f32) * share }
+        .Add { id, lamp } => .Add { id: id.clone(), lamp: SequenceLamp { lumens: lamp.lumens * share, ..lamp } }
+    }
+}
+
+@deterministic
+priv fn glide(old: [f32; 3], now: [f32; 3], t: f32) -> [f32; 3] {
+    [old[0] + (now[0] - old[0]) * t, old[1] + (now[1] - old[1]) * t, old[2] + (now[2] - old[2]) * t]
+}
+
+/// On the way here from `old`, which has to match.
+priv fn SequenceLight.after(a: SequenceLight, old: SequenceLight, t: f32) -> SequenceLight {
+    let mix = |from: f32, to: f32| -> f32 { from + (to - from) * t }
+    if a is .Dim { id, source, dimmer } && old is .Dim { dimmer: was, .. } {
+        return .Dim { id: id.clone(), source: source.clone(), dimmer: mix(was, dimmer) }
+    }
+    if a is .Add { id, lamp: now } && old is .Add { lamp: was, .. } {
+        let lamp = now
+        lamp.position = glide(was.position, now.position, t)
+        lamp.linear_rgb = glide(was.linear_rgb, now.linear_rgb, t)
+        lamp.lumens = mix(was.lumens, now.lumens)
+        lamp.radius = mix(was.radius, now.radius)
+        lamp.scattering = mix(was.scattering, now.scattering)
+        if now.spot is .Some(cone) && was.spot is .Some(before) {
+            lamp.spot = .Some(SpotSpec { direction: cone.direction, inner: mix(before.inner, cone.inner), outer: mix(before.outer, cone.outer) })
+        }
+        if now.target is .Some(there) && was.target is .Some(before) { lamp.target = .Some(glide(before, there, t)) }
+        return .Add { id: id.clone(), lamp }
+    }
+    a.clone()
+}
+
+/// The lights on the way from one picture to another. One that only one of them has comes or goes.
+pub fn blend_sequence_lights(now: [SequenceLight], old: [SequenceLight], t: f32) -> Vec<SequenceLight> {
+    let out = Vec.new<SequenceLight>()
+    for light in now {
+        if out.len() == SEQUENCE_PICTURE_LIGHTS { return move out }
+        let twin: Option<u64> = for i in 0u64..old.len() { if light.matches(old[i]) { break .Some(i) } } else { .None }
+        out.push(match twin { .Some(i) => light.after(old[i], t), .None => light.faded(t) })
+    }
+    for light in old {
+        if out.len() == SEQUENCE_PICTURE_LIGHTS { return move out }
+        let stays = false
+        for other in now { if light.matches(other) { stays = true; break } }
+        if !stays { out.push(light.faded(1.0f32 - t)) }
+    }
+    move out
+}
+
+/// Move its places along, if the origin of the world moves.
+fn SequenceLight.shift(mut light: SequenceLight, by: [f32; 3]) {
+    let .Add { lamp, .. } = light else { return }
+    let moved = lamp
+    for i in 0u64..3u64 { if !moved.camera_relative { moved.position[i] -= by[i] } }
+    if moved.target is .Some(there) { moved.target = .Some([there[0] - by[0], there[1] - by[1], there[2] - by[2]]) }
+    if light is .Add { id, .. } { light = .Add { id: id.clone(), lamp: moved } }
+}

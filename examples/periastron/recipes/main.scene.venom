@@ -1,0 +1,91 @@
+// Periastron: a ship in orbit, five interceptors ahead of it, and a field of debris around the way there.
+// `scene.build` makes the scene of this. Move things in Studio as you like: a later build keeps that.
+
+/// Where the ship begins. It looks towards -Z.
+const START: [f64; 3] = [0.0, 0.0, 0.0]
+
+/// The interceptors by the places where they wait, each one further ahead of the ship. The script counts on five of
+/// them, `foe0` to `foe4`, and lets each one drift around its `point`.
+fn interceptors() needs { Scene } {
+    let posts: Vec<[f64; 3]> = [[0.0, 3.0, -42.0], [-24.0, -6.0, -59.0], [28.0, 11.0, -63.0], [-48.0, 21.0, -77.0], [35.0, -22.0, -82.0]]
+    for i in 0u64..posts.len() {
+        let (x, y, z) = (posts[i][0], posts[i][1], posts[i][2])
+        place("foe$i", model("sentinel"), [x, y, z], with: [driver().with("{\"data\":{\"point\":[$x,$y,$z]}}")])
+    }
+}
+
+/// Pieces on a spiral around the line of flight, from behind the ship to beyond the last interceptor. Each piece is a
+/// golden angle further round than the one before it, so no two of them line up.
+fn debris(count: u64) needs { Scene } {
+    let golden_angle = 2.39996
+    for i in 0u64..count {
+        let n = i.to_f64()
+        let angle = n * golden_angle
+        // Eleven rings around the line, 28 to 108 m away, and less high than wide.
+        let away = 28.0 + 8.0 * (i % 11u64).to_f64()
+        let at: [f64; 3] = [std.f64.cos(angle) * away, std.f64.sin(angle) * away * 0.73, 31.0 - 1.6 * n]
+        // Every ninth piece is a big one, every fifth a whole rock.
+        let size = 0.13 + if i % 9u64 == 2u64 { 1.9 } else { (i % 6u64).to_f64() * 0.122 }
+        let piece = if i % 5u64 == 0u64 { model("rock") } else { model("rubble").with("{\"material\":\"stone\"}") }
+        place("debris-$i", piece, at, turn: degrees(angle), stretch: [size, size * 0.82, size * 1.13])
+    }
+}
+
+/// A beam of light, 1 m long and hidden. For a shot the script shows it and stretches it from the ship to the target.
+fn ray(id: str, color: str) needs { Scene } {
+    let beam = shape(box([0.052, 0.052, 1.0]), material: "stone", color: color.clone(), emission: 20.0)
+    place(id, beam.with("{\"castsShadow\":false,\"gi\":false}"), START, with: [driver(hidden: true).with("{\"receive\":false}")])
+}
+
+/// One ray for the ship, and one for each interceptor.
+fn rays() needs { Scene } {
+    ray("ray0", "#84e8ff")
+    for i in 1u64..6u64 { ray("ray$i", "#ff6941") }
+}
+
+/// Open space: a sky and a sun, no ground, no water and nothing that falls.
+fn space() needs { Scene } {
+    environment(weather(sun: [-0.8, 0.68, -0.5], sun_strength: 4.1, clouds: 0.0, fog: 0.0, exposure: 1.06, vegetation: 0.0,
+        sky: sky("outer", brightness: 0.65, ambient: 0.79, yaw: 0.46)))
+    terrain(land("void", water: "dry"))
+    physics(gravity: [0.0, 0.0, 0.0], substeps: 2.0, iterations: 8.0)
+}
+
+/// Mouse buttons are 0 for left and 2 for right. On a game pad 0 is A, 4 and 5 are the bumpers, 6 and 7 the triggers.
+fn cockpit() needs { Scene } {
+    controls([
+        action("fire", "Pulse", "Space", button: 7.0, mouse: 0.0)
+        action("track", "Track", "KeyF", button: 6.0, mouse: 2.0)
+        action("boost", "Boost", "ShiftLeft", button: 0.0)
+    ], cursor: "captured", look: true, walk: true, axes: [axis("lift", "KeyQ", "KeyE", buttons: [4.0, 5.0], labels: ["Dive", "Climb"])])
+}
+
+fn sounds() needs { Scene } {
+    cue("thrust", "thrust", 0.45)
+    cue("pulse", "pulse", 0.58)
+    cue("impact", "impact", 0.62)
+    cue("chime", "chime", 0.56)
+    cue("alarm", "alarm", 0.4)
+}
+
+pub fn scene() needs { Scene } {
+    game("Periastron", about: "Five interceptors are closing on the relay. Clear the debris field before your shield fails.", ticks: 36000.0,
+        state: r#"{"hull": 100, "score": 0, "speed": 0, "yaw": 0, "pitch": 0, "bank": 0, "cool": 0, "hurt": 0, "life": [4, 4, 4, 4, 4], "last": 0}"#)
+    title("Periastron", above: "Tethys  /  Outer orbit", start: "Launch", won: "Orbit secured", lost: "Signal lost", accent: "#96e5ff", second: "#ff8963",
+        style: "precision", tips: "WASD to fly. Aim with the mouse or arrows. Hold F to track and Space to fire.")
+    // Its script needs no toolkit
+    setting("play.sdk", "null")
+    // From behind and above the left wing, before the script takes the camera along.
+    camera([-10.8, 6.1, 8.4], [-3.5, 0.8, -1.4], fov: 43.0)
+    space()
+    cockpit()
+    sounds()
+
+    // The player's ship.
+    place("flight", model("hero"), START, with: [driver()])
+    interceptors()
+    debris(86u64)
+    rays()
+    // A blue lamp to the right of the ship draws its edge against the dark. It stays there when the ship leaves.
+    place("rim", light("#527fff", 480.0, 10.0), [5.0, 1.4, 3.0])
+}

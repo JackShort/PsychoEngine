@@ -1,0 +1,109 @@
+/// What is to be seen without a model file: boxes, balls and rods, and groups of them.
+///
+/// ```
+/// place("gate", group([
+///     piece(shape(box([0.2, 2.0, 0.2]), color: "#806248"), [-1.0, 1.0, 0.0])
+///     piece(shape(box([0.2, 2.0, 0.2]), color: "#806248"), [1.0, 1.0, 0.0])
+///     rod([-1.0, 2.0, 0.0], [1.0, 2.0, 0.0], 0.05, color: "#3b3b3b", metallic: 0.9)
+/// ]), [0.0, 0.0, 4.0], turn: 20.0)
+/// pool("spark", shape(ball(0.05), color: "#ffcc66", emission: 8.0), 12)
+/// ```
+namespace scene_recipe
+
+pub struct LookMore {
+    /// A material of the project by its ID.
+    material: str = ""
+    color: str = ""
+    roughness: f64 = UNSET
+    metallic: f64 = UNSET
+    /// How much it shines by itself.
+    emission: f64 = UNSET
+    /// How many metres one picture of the material covers, across and up.
+    meters: [f64; 2] = UNSET2
+    /// The sides of something round.
+    segments: f64 = UNSET
+}
+
+/// A form that one sees: `shape(box([9.0, 0.2, 16.0]), color: "#8b8578")`. With `solid` of the same form
+/// others run into it.
+pub fn shape(form: Form, o: LookMore = LookMore {}) -> Part {
+    let row = Row.new()
+    row.text("kind", form.kind); row.numbers("size", form.size)
+    row.text("material", o.material); row.text("color", o.color); row.number("roughness", o.roughness); row.number("metallic", o.metallic)
+    row.number("emission", o.emission); row.numbers("uvMeters", o.meters); row.count("segments", o.segments)
+    if form.row.has(MADE) { row.put(MADE, form.row.value_of(MADE)) }
+    Part { name: "Visual", row }
+}
+
+/// One of the shapes or models in a [[group]].
+pub struct Piece { row: Row }
+
+@derive(Copy)
+pub struct PieceMore {
+    /// Degrees about the upright axis.
+    turn: f64 = UNSET
+    /// Any other turn, as a quaternion `[x, y, z, w]`.
+    rotation: [f64; 4] = [std.f64.NAN, 0.0, 0.0, 0.0]
+}
+
+/// What `shape` or `model` made, at its place in a [[group]].
+pub fn piece(look: Part, at: [f64; 3], o: PieceMore = PieceMore {}) -> Piece {
+    let row = look.row.clone()
+    row.numbers("translation", at); row.numbers("rotation", o.rotation)
+    if !std.f64.is_nan(o.turn) { row.numbers("rotation", upright(o.turn)) }
+    Piece { row }
+}
+
+/// The same piece with more fields, as JSON: `rod(…).with("{\"castsShadow\":false}")`.
+pub fn Piece.with(p: Piece, json: str, @caller site: std.Site) -> Piece needs { Scene } {
+    let out = p.clone()
+    out.row.fill(json, "this piece", line_of("$site"))
+    out
+}
+
+/// A round rod from one place to another, for a [[group]].
+pub fn rod(from: [f64; 3], to: [f64; 3], radius: f64, o: LookMore = LookMore {}) -> Piece {
+    let (x, y, z) = (to[0] - from[0], to[1] - from[1], to[2] - from[2])
+    let long = std.f64.sqrt(x * x + y * y + z * z)
+    let look = shape(cylinder(radius, long), o)
+    let middle: [f64; 3] = [(from[0] + to[0]) * 0.5, (from[1] + to[1]) * 0.5, (from[2] + to[2]) * 0.5]
+    // The shortest turn from upright to this way. Straight down is half a turn about x.
+    let norm = std.f64.sqrt(x * x + z * z + (y + long) * (y + long))
+    let rotation: [f64; 4] = if norm > long * 0.000001 { [z / norm, 0.0, -x / norm, (y + long) / norm] } else { [1.0, 0.0, 0.0, 0.0] }
+    if rotation[3] == 1.0 { piece(look, middle) } else { piece(look, middle, rotation: rotation) }
+}
+
+/// Several shapes that are one thing to look at. Their places count from the thing.
+pub fn group(pieces: Vec<Piece>) -> Part {
+    let row = Row.new()
+    row.text("kind", "group"); row.put("parts", list_of([p.row.value() for p in pieces]))
+    Part { name: "Visual", row }
+}
+
+pub struct PoolMore {
+    /// More components of each copy.
+    with: Vec<Part> = []
+    at: [f64; 3] = [0.0, 0.0, 0.0]
+    scale: f64 = UNSET
+    tags: Vec<str> = []
+}
+
+/// Copies that wait out of sight until the script asks for one with `spawn("spark")`. The answer are their
+/// IDs, `spark--000` and so on, to hang more on each of them.
+pub fn pool(name: str, part: Part, count: u64, o: PoolMore = PoolMore {}, @caller site: std.Site) -> Vec<str> needs { Scene } {
+    let ids: Vec<str> = []
+    let line = line_of("$site")
+    if !label(name, "A pool", line) { return ids }
+    let parts: Vec<Part> = []
+    let run = driver()
+    for p in o.with { if p.name == "Driver" { run = p.clone() } else { parts.push(p.clone()) } }
+    run.row.text("pool", name)
+    parts.push(run)
+    for i in 0u64..count {
+        let digits = "$i"
+        let id = "$name--${if i < 10u64 { "00" } else if i < 100u64 { "0" } else { "" }}$digits"
+        place_at(id, part, o.at, PlaceMore { with: parts.clone(), scale: o.scale, tags: o.tags.clone() }, line)
+        ids.push(id)
+    }
+    ids
+}

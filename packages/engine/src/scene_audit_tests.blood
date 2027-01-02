@@ -1,0 +1,225 @@
+namespace engine
+
+/// The first game without its crate and floor, on a void, with these entities: `id place turn body`.
+priv fn yard_with(entities: [str]) -> Project needs { std.sys.Fs, std.test.Asserts } {
+    let p = game_with("", [])
+    let game = object_value(p.record("game.json") ?? "")
+    set_member(mut game, "terrain", object_value("{\"form\":\"void\"}"))
+    assert p.put_record("game.json", .Some(std.json.encode<std.json.Value>(game))) is .Ok(_)
+    let more = ""
+    for i in 0u64..entities.len() { more.push(entities[i]) }
+    let scene = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Camera\",\"components\":{\"Transform\":{\"translation\":[0,3,9]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}}${more}]}"
+    match p.put_record("scenes/main.scene.json", .Some(scene)) { .Ok(_) => {}, .Err(f) => std.test.assert_eq("scene", f.message, "") }
+    move p
+}
+
+priv fn solid(id: str, place: str, turn: str, kind: str, shape: str) -> str {
+    ",{\"id\":\"${id}\",\"name\":\"${id}\",\"components\":{\"Transform\":{\"translation\":${place},\"rotation\":${turn}},\"Body\":{\"kind\":\"${kind}\",\"shape\":${shape}}}}"
+}
+
+priv fn block(half: str) -> str { "{\"type\":\"box\",\"halfExtents\":${half}}" }
+
+priv const LEVEL_TURN: str = "[0,0,0,1]"
+/// A quarter turn around z, which lays a pillar down, and an eighth turn around y
+priv const LAID_DOWN: str = "[0,0,0.70710678,0.70710678]"
+priv const ASKEW: str = "[0,0.38268343,0,0.92387953]"
+
+priv fn has_all(answer: str, wanted: [str]) needs { std.test.Asserts } {
+    for i in 0u64..wanted.len() { std.test.assert_eq("${wanted[i]} in ${answer}", answer.contains(wanted[i]), true) }
+}
+
+test "an audit of a scene sees what hangs, also what never moves, and measures the turned solid" {
+    provide { std.sys.SystemFs } {
+        let all = [
+            solid("floor", "[0,-0.5,0]", LEVEL_TURN, "static", block("[10,0.5,10]")),
+            solid("lamp", "[0,1.6,0]", LEVEL_TURN, "static", block("[0.5,1,0.5]")),
+            // Two metres long and laid down: 0.25 high above its middle, so it lies on the floor
+            solid("beam", "[4,0.25,0]", LAID_DOWN, "static", block("[0.25,1,0.25]")),
+            solid("bird", "[-4,9,0]", LEVEL_TURN, "dynamic", block("[0.1,0.1,0.1]")),
+        ]
+        let (svc, sid) = service_playing(yard_with(all))
+        let told = ask_service(mut svc, "scene.audit", sid, "")
+        has_all(told, [
+            "\"source\":\"authored\"", "\"ok\":false", "\"tick\":0", "\"level\":\"main\"", "\"bodies\":4",
+            "floating: 'lamp' sits 0.600m above 'floor'", "floating: 'bird' has no supporting surface within 4.00m below",
+            "\"id\":\"lamp\",\"kind\":\"static\"", "\"support\":\"floor\"", "\"unsupported\":true", "\"floating\":2,\"overlaps\":0", "\"issueCount\":2",
+        ])
+        assert !told.contains("beam")
+        // Nothing falls where nothing pulls
+        let calm = yard_with(all)
+        let game = object_value(calm.record("game.json") ?? "")
+        let .Some(play) = take_member(mut game, "play") else { assert false; return }
+        set_member(mut play, "physics", object_value("{\"gravity\":[0,0,0]}"))
+        set_member(mut game, "play", move play)
+        assert calm.put_record("game.json", .Some(std.json.encode<std.json.Value>(game))) is .Ok(_)
+        let (space, pilot) = service_playing(calm)
+        assert !ask_service(mut space, "scene.audit", pilot, "").contains("bird")
+        // Further down there is a floor
+        assert ask_service(mut svc, "scene.audit", sid, ",\"maxDrop\":20,\"ids\":[\"bird\"]").contains("\"issues\":[\"floating: 'bird' sits 8.900m above 'floor'\"]")
+    }
+}
+
+test "an audit finds two solids in each other and not two boxes around them" {
+    provide { std.sys.SystemFs } {
+        let all = [
+            solid("a", "[0,0,0]", LEVEL_TURN, "static", block("[0.5,0.5,0.5]")),
+            solid("b", "[0.6,0,0]", LEVEL_TURN, "static", block("[0.5,0.5,0.5]")),
+            // The box around a turned wall covers this ball. The wall itself does not.
+            solid("wall", "[10,0,0]", ASKEW, "static", block("[2,1,0.1]")),
+            solid("ball", "[11,0,1]", LEVEL_TURN, "static", "{\"type\":\"sphere\",\"radius\":0.3}"),
+        ]
+        let (svc, sid) = service_playing(yard_with(all))
+        let told = ask_service(mut svc, "scene.audit", sid, ",\"checks\":[\"overlaps\"]")
+        has_all(told, ["\"issues\":[\"overlap: 'a' and 'b' penetrate by 0.400m\"]", "\"overlaps\":[{\"a\":\"a\",\"b\":\"b\",\"penetration\":0.39999998"])
+        assert !told.contains("ball")
+        assert ask_service(mut svc, "scene.audit", sid, ",\"checks\":[\"overlaps\"],\"ids\":[\"ball\"]").contains("\"ok\":true")
+        assert ask_service(mut svc, "scene.audit", sid, ",\"checks\":[\"overlaps\"],\"overlapTolerance\":0.5").contains("\"ok\":true")
+    }
+}
+
+test "an audit says what stands in a way and in a line of sight" {
+    provide { std.sys.SystemFs } {
+        let all = [
+            solid("floor", "[0,-0.5,0]", LEVEL_TURN, "static", block("[10,0.5,10]")),
+            solid("crate", "[-4,0.5,0]", LEVEL_TURN, "dynamic", block("[0.5,0.5,0.5]")),
+            solid("wall", "[0,1,0]", LEVEL_TURN, "static", block("[0.1,1,2]")),
+        ]
+        let (svc, sid) = service_playing(yard_with(all))
+        let told = ask_service(mut svc, "scene.audit", sid, ",\"clearance\":[{\"name\":\"push\",\"id\":\"crate\",\"displacement\":[6,0,0]},{\"id\":\"crate\",\"to\":[-2,0.5,0]}],\"sightlines\":[{\"name\":\"low\",\"from\":\"crate\",\"to\":[4,0.5,0]},{\"from\":\"crate\",\"to\":[4,0.5,0],\"eyeHeight\":5}]")
+        has_all(told, [
+            "clearance: 'push' blocked by 'wall' at 3.400m", "sightline: 'low' occluded by 'wall' at 3.900m",
+            "\"clearanceBlocked\":1,\"sightlinesBlocked\":1", "\"issueCount\":2",
+            "\"name\":\"low\",\"distance\":8.0,\"clear\":false", "\"name\":\"sightline_1\"",
+        ])
+    }
+}
+
+test "an audit refuses what it cannot do instead of leaving it out" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid) = service_playing(yard_with([solid("floor", "[0,-0.5,0]", LEVEL_TURN, "static", block("[10,0.5,10]"))]))
+        for (more, wanted) in [
+            (",\"checks\":[\"terrain\"]", "terrain.inspect"),
+            (",\"checks\":[\"smell\"]", "no check 'smell'"),
+            (",\"checks\":[\"clearance\"]", "give `clearance` as well"),
+            (",\"ids\":[\"nobody\"]", "unknown entity 'nobody'"),
+            (",\"ids\":[\"camera\"]", "'camera' has no body"),
+            (",\"clearance\":[{\"id\":\"floor\",\"to\":[0,1,0],\"towards\":1}]", "no member 'towards'"),
+            (",\"sightlines\":[{\"from\":\"nobody\",\"to\":[0,1,0]}]", "unknown entity 'nobody'"),
+            (",\"maxDrop\":1000", "maxDrop must be"),
+            (",\"reachability\":{\"from\":[0,0,0],\"targets\":[[1,0,0]]}", "missing_plugin"),
+            (",\"run\":\"r_none\"", "unknown_run"),
+        ] {
+            let said = ask_service(mut svc, "scene.audit", sid, more)
+            std.test.assert_eq("${more}: ${said}", said.contains(wanted) && !said.contains("\"ok\""), true)
+        }
+    }
+}
+
+test "an audit of a run looks at the run and not at the scene" {
+    provide { std.sys.SystemFs } {
+        let all = [
+            solid("floor", "[0,-0.5,0]", LEVEL_TURN, "static", block("[10,0.5,10]")),
+            solid("crate", "[0,2.5,0]", LEVEL_TURN, "dynamic", block("[0.5,0.5,0.5]")),
+        ]
+        let (svc, sid) = service_playing(yard_with(all))
+        let id = part_of(ask_service(mut svc, "run.start", sid, ",\"requestKey\":\"a\""), "run")
+        assert ask_run(mut svc, "scene.audit", sid, id, "", "").contains("floating: 'crate' sits 2.000m above 'floor'")
+        let _ = ask_run(mut svc, "run.step", sid, id, "b", ",\"ticks\":120")
+        let told = ask_run(mut svc, "scene.audit", sid, id, "", "")
+        has_all(told, ["\"source\":\"live\"", "\"tick\":120", "\"run\":\"${id}\"", "\"ok\":true"])
+        // The scene is as it was
+        assert ask_service(mut svc, "scene.audit", sid, "").contains("floating: 'crate' sits 2.000m above 'floor'")
+        assert ask_run(mut svc, "scene.audit", sid, id, "", ",\"level\":\"main\"").contains("Leave out `level`")
+        assert ask_run(mut svc, "scene.audit", sid, id, "", ",\"revision\":\"other\"").contains("does not match run")
+    }
+}
+
+priv fn walking_only(_bits: u64, _p: world.Project) -> Vec<str> { ["navigation"] }
+
+/// Ground that ends at x = 5, for the question and the world that it is asked about.
+priv fn short_ground(_bits: u64, _p: world.Project, _states: str, plugin: str, method: str, args: str, _tick: u32, _seed: u32, play: world.Arcade) -> Result<str, str> {
+    if plugin != "navigation" || method != "live_query" { return .Err("no ${plugin} ${method}") }
+    let query = object_value(args)
+    let .Some(route) = query.get_view("query") else { return .Err("no query") }
+    if j_opt_str(route, "type") is .Some("inspect") { return .Ok("{\"follower\":{\"status\":\"blocked\",\"blocked\":\"gate\",\"stuck\":true}}") }
+    let .Some(to) = route.get_view("to") else { return .Err("no to") }
+    let end = wr_vec3(to) ?? [0.0f32, 0.0f32, 0.0f32]
+    let out_of_way = match play.physics.find_body_present("walker") { .Some(i) => !play.physics.entries[i].view().pose.enabled, .None => true }
+    if !out_of_way { return .Err("the walker is in the way") }
+    if end[0u64] > 5.0f32 { return .Ok("{\"status\":\"unreachable\",\"reachable\":false,\"reason\":\"disconnected\",\"profile\":\"person\"}") }
+    .Ok("{\"status\":\"complete\",\"reachable\":true,\"cost\":3.5,\"profile\":\"person\"}")
+}
+
+priv fn walking_hooks() -> WorldPluginHooks {
+    let hooks = WorldPluginHooks.noop()
+    hooks.active_plugins = walking_only
+    hooks.ask_query = short_ground
+    hooks
+}
+
+test "an audit asks the navigation plugin who can be reached" {
+    provide { std.sys.SystemFs } {
+        let all = [
+            solid("floor", "[0,-0.5,0]", LEVEL_TURN, "static", block("[10,0.5,10]")),
+            solid("walker", "[0,1,0]", LEVEL_TURN, "kinematic", block("[0.3,1,0.3]")),
+        ]
+        let (svc, sid) = service_playing(yard_with(all))
+        let asked = ",\"checks\":[\"reachability\"],\"reachability\":{\"from\":\"walker\",\"targets\":[[3,0,0],[8,0,0]]}"
+        svc.plugins.set_world_hooks(WorldPluginHooks.noop())
+        svc.sync_world_hooks()
+        has_all(ask_service(mut svc, "scene.audit", sid, asked), ["\"configured\":false", "reachability: navigation is not configured on this level", "\"ok\":false"])
+
+        svc.plugins.set_world_hooks(walking_hooks())
+        svc.sync_world_hooks()
+        let wanted = ["\"reachableCount\":1,\"unreachableCount\":1", "\"fromPoint\":[0.0,0.0,0.0]", "\"profile\":\"person\"", "reachability: cannot reach [8,0,0] (disconnected)", "\"unreachable\":1"]
+        has_all(ask_service(mut svc, "scene.audit", sid, asked), wanted)
+        let id = part_of(ask_service(mut svc, "run.start", sid, ",\"requestKey\":\"a\""), "run")
+        has_all(ask_run(mut svc, "scene.audit", sid, id, "", asked), wanted)
+    }
+}
+
+/// A question to the plugins as they come with the engine, started for this one question.
+priv fn linked_answer(_bits: u64, p: world.Project, _states: str, plugin: str, method: str, args: str, tick: u32, seed: u32, play: world.Arcade) -> Result<str, str> {
+    let set = match world.PluginSet.start(pe_stock.DesktopPluginSet.new(), p, seed, play.terrain) {
+        .Ok(own) => move own
+        .Err(issues) => return .Err(if issues.is_empty() { "no start" } else { issues[0u64].message.clone() })
+    }
+    world.PluginSet.refresh(mut set, play.terrain, play.physics, play.poses)?
+    world.PluginSet.query(set, plugin, method, args, world.PluginTick.at(tick, seed, play.water_y), play.terrain, play.physics, play.poses)
+}
+
+test "an audit of a run sees that a gate opened the way" {
+    provide { std.sys.SystemFs } {
+        let all = [
+            solid("floor", "[0,-0.25,0]", LEVEL_TURN, "static", block("[6,0.25,6]")),
+            solid("north", "[0,1,-3.5]", LEVEL_TURN, "static", block("[0.25,1,2.5]")),
+            solid("south", "[0,1,3.5]", LEVEL_TURN, "static", block("[0.25,1,2.5]")),
+            solid("gate", "[0,1,0]", LEVEL_TURN, "static", block("[0.25,1,1]")),
+            solid("walker", "[-3.5,0.9,0]", LEVEL_TURN, "kinematic", "{\"type\":\"capsule\",\"radius\":0.38,\"halfHeight\":0.52}"),
+        ]
+        let p = yard_with(all)
+        let game = object_value(p.record("game.json") ?? "")
+        let .Some(play) = take_member(mut game, "play") else { assert false; return }
+        set_member(mut play, "navigation", object_value("{\"bounds\":[-6,-6,6,6],\"cell\":0.5,\"profiles\":{\"walk\":{\"radius\":0.38,\"height\":1.8}},\"blockers\":[\"gate\"]}"))
+        set_member(mut game, "play", move play)
+        match p.put_record("game.json", .Some(std.json.encode<std.json.Value>(game))) { .Ok(_) => {}, .Err(f) => std.test.assert_eq("game", f.message, "") }
+        let (svc, sid) = service_playing(p)
+        let hooks = WorldPluginHooks.noop()
+        hooks.active_plugins = walking_only
+        hooks.ask_query = linked_answer
+        svc.plugins.set_world_hooks(hooks)
+        svc.sync_world_hooks()
+        let asked = ",\"checks\":[\"reachability\"],\"reachability\":{\"from\":\"walker\",\"targets\":[[3.5,0,0]]}"
+        let authored = ask_service(mut svc, "scene.audit", sid, asked)
+        has_all(authored, ["\"reachable\":false", "\"unreachable\":1", "\"profile\":\"walk\""])
+        let id = part_of(ask_service(mut svc, "run.start", sid, ",\"requestKey\":\"a\""), "run")
+        has_all(ask_run(mut svc, "scene.audit", sid, id, "", asked), ["\"source\":\"live\"", "\"reachable\":false"])
+
+        let .Some(mr) = svc.runner.runs.remove(id) else { assert false; return }
+        assert mr.run.state.play.physics.apply("gate", .Enabled { enabled: false }) is .Ok(_)
+        let _ = svc.runner.runs.insert(id.clone(), move mr)
+        has_all(ask_run(mut svc, "scene.audit", sid, id, "", asked), ["\"reachable\":true", "\"ok\":true", "\"status\":\"ready\""])
+        // In the scene it is still closed
+        assert ask_service(mut svc, "scene.audit", sid, asked).contains("\"reachable\":false")
+    }
+}

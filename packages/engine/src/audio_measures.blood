@@ -1,68 +1,31 @@
 /// Checks and measures the sound of a run.
 namespace engine
 
-/// Validates `audio.set` / `audio.remove` edits with `sound.GraphBank.compile` when authored
-/// DSP graphs (`nodes`) are present or when a cue/bed still references a removed graph ID.
-/// Keeps minimal placeholder unit-test graphs (e.g. `{"duration": 1}` without `nodes`) accepted.
-priv fn svc_validate_audio_edit(
-    _old: Project,
-    next: Project,
-    op: str,
-    args: std.json.Value,
-    dsp_library: Option<pe_plugin.DspLibraryProvider>,
-) -> Result<(), EngineFault> {
-    let audio = svc_effective_audio(next)?
-    if !audio.is_object() { return .Ok(()) }
-    if op == "audio.set" {
-        let has_nodes = match args.get_view("value") {
-            .Some(v) => v.get_view("nodes") is .Some(_)
-            .None => false
-        }
-        if !has_nodes { return .Ok(()) }
-        let audio_json = std.json.encode<std.json.Value>(audio)
-        if sound.GraphBank.compile_with_provider(audio_json, dsp_library) is .Err(why) {
-            return .Err(EngineFault.new("validation_failed", why))
-        }
-        return .Ok(())
+/// What is wrong with the sounds that a game makes itself, if they have changed since `before`. A graph without nodes
+/// is a placeholder and no mistake. One that was wrong before in the same way does not count.
+fn sound_mistake(before: Project, next: Project, dsp_library: Option<pe_plugin.DspLibraryProvider>) -> Result<Option<str>, EngineFault> {
+    let (was, now) = (svc_effective_audio(before)?, svc_effective_audio(next)?)
+    if !now.is_object() { return .Ok(.None) }
+    let (old, new) = (std.json.encode<std.json.Value>(was), std.json.encode<std.json.Value>(now))
+    if old == new { return .Ok(.None) }
+    if value_below(now, ["graphs"]) is .Object { keys, values } {
+        for i in 0u64..keys.len() { if values[i].get_view("nodes") is .Some(_) { return .Ok(sound_fault_in(old, new, dsp_library)) } }
     }
-    if op == "audio.remove" {
-        let removed_id = j_opt_str(args, "id") ?? ""
-        if !removed_id.is_empty() {
-            if value_below(audio, ["cues"]) is .Object { keys, values } {
-                for i in 0u64..keys.len() {
-                    if j_opt_str(values[i], "graph") == .Some(removed_id.clone()) {
-                        return .Err(EngineFault.new("validation_failed", "cues.${keys[i]}: no graph named ${removed_id}"))
-                    }
-                }
-            }
-            if j_opt_str(value_below(audio, ["music"]), "graph") == .Some(removed_id.clone()) {
-                return .Err(EngineFault.new("validation_failed", "music: no graph named ${removed_id}"))
-            }
-            let amb = value_below(audio, ["ambient"])
-            if amb.is_object() && j_opt_str(amb, "graph") == .Some(removed_id.clone()) {
-                return .Err(EngineFault.new("validation_failed", "ambient: no graph named ${removed_id}"))
-            } else if amb is .List { items } {
-                for i in 0u64..items.len() {
-                    if j_opt_str(items[i], "graph") == .Some(removed_id.clone()) {
-                        return .Err(EngineFault.new("validation_failed", "ambient[${i}]: no graph named ${removed_id}"))
-                    }
-                }
-            }
-        }
-        let any_real_graph = false
-        if value_below(audio, ["graphs"]) is .Object { keys: _, values } {
-            for i in 0u64..values.len() {
-                if values[i].get_view("nodes") is .Some(_) { any_real_graph = true; break }
-            }
-        }
-        if any_real_graph {
-            let audio_json = std.json.encode<std.json.Value>(audio)
-            if sound.GraphBank.compile_with_provider(audio_json, dsp_library) is .Err(why) {
-                return .Err(EngineFault.new("validation_failed", why))
-            }
-        }
-    }
-    .Ok(())
+    // Without graphs a cue can still name one
+    if old.contains("\"nodes\"") { .Ok(sound_fault_in(old, new, dsp_library)) } else { .Ok(.None) }
+}
+
+priv fn sound_fault_in(old: str, new: str, dsp_library: Option<pe_plugin.DspLibraryProvider>) -> Option<str> {
+    let .Err(why) = sound.GraphBank.compile_with_provider(new, dsp_library) else { return .None }
+    if sound.GraphBank.compile_with_provider(old, dsp_library) is .Err(w) && w == why { return .None }
+    .Some(why.clone())
+}
+
+/// `graph bell: …` names the sound that is wrong.
+fn sound_fault(why: str) -> EngineFault {
+    let rest = if why.starts_with("graph ") { why[6u64..].clone() } else { "" }
+    let .Some((id, _)) = split_once_byte(rest, 58u8) else { return EngineFault.new("validation_failed", why) }
+    EngineFault.with_detail("validation_failed", why, "{\"path\":${std.json.encode("play.audio.graphs.$id")}}")
 }
 
 fn EngineService.dispatch_audio_inspect(svc: EngineService, rev: str, args: std.json.Value) -> Result<str, EngineFault> {

@@ -47,6 +47,7 @@ from common import (  # noqa: E402
     discover_browser_env,
     discover_node,
     execute_subsystem,
+    ground_code,
     make_default_engines,
     program_file,
     safe_tempdir,
@@ -744,12 +745,14 @@ def _run_terrain_volumetric_stack(ctx: BenchContext, cfg: EngineConfig, sample_i
         opened = client("session.open", project=str(project), requestKey="open")
         client.session = opened["session"]
 
-        rev = client(
-            "scene.patch",
-            base=opened["revision"],
-            requestKey="void",
-            ops=[{"op": "terrain.configure", "value": {"form": "void", "water": "dry"}}],
-        )["revision"]
+        rev = opened["revision"]
+        if cfg.is_rust:
+            rev = client(
+                "scene.patch",
+                base=rev,
+                requestKey="void",
+                ops=[{"op": "terrain.configure", "value": {"form": "void", "water": "dry"}}],
+            )["revision"]
 
         surf_zip = project / "assets/in/grass.zip"
         surf_zip.parent.mkdir(parents=True, exist_ok=True)
@@ -768,7 +771,12 @@ def _run_terrain_volumetric_stack(ctx: BenchContext, cfg: EngineConfig, sample_i
         rev = surf["revision"]
 
         plan, m_plan = client.call_timed("terrain.plan", spec=spec)
-        built, m_build = client.call_timed("terrain.build", base=rev, spec=spec, requestKey="tb")
+        wanted = {"spec": spec}
+        if not cfg.is_rust:
+            # The code of the scene has the ground. This cooks it a first time, and also compiles the code
+            rev = client("scene.build", base=rev, source=ground_code(spec), requestKey="code")["revision"]
+            wanted = {"id": spec["id"]}
+        built, m_build = client.call_timed("terrain.build", base=rev, requestKey="tb", **wanted)
         rev = built["revision"]
 
         pts = [[-40, -40], [-16, 16], [0, -10], [15, 15], [30, 30], [0, 0], [28, -20], [-28, -35]]
@@ -1078,8 +1086,11 @@ def run_api_parity_probes(ctx: BenchContext) -> List[Dict[str, Any]]:
             c("project.create", path=str(proj), id="tprobe", template="blank", requestKey="new")
             op = c("session.open", project=str(proj), requestKey="open")
             c.session = op["session"]
-            rev = c("scene.patch", base=op["revision"], requestKey="v", ops=[{"op": "terrain.configure", "value": {"form": "void", "water": "dry"}}])["revision"]
-            rev = c("terrain.build", base=rev, spec=tiny_spec, requestKey="tb")["revision"]
+            if cfg.is_rust:
+                rev = c("scene.patch", base=op["revision"], requestKey="v", ops=[{"op": "terrain.configure", "value": {"form": "void", "water": "dry"}}])["revision"]
+                rev = c("terrain.build", base=rev, spec=tiny_spec, requestKey="tb")["revision"]
+            else:
+                rev = c("scene.build", base=op["revision"], source=ground_code(tiny_spec), requestKey="tb")["revision"]
             t_clients[label] = c
             t_revs[label] = rev
 

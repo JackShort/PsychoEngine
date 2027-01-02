@@ -1,0 +1,505 @@
+/// The things of a scene: what they are made of, and where they stand.
+///
+/// ```
+/// place("floor", shape(box([9.0, 0.2, 16.0]), color: "#806248"), [0.0, -0.1, 0.0], with: [solid(box([9.0, 0.2, 16.0]), friction: 0.8)])
+/// place("lantern", model("lantern"), [2.0, 0.0, 1.0], turn: 30.0, tags: ["lit"])
+/// place("lantern-glow", light("#ffd493", 340.0, 6.0), [0.0, 1.6, 0.0], on: "lantern")
+/// place("hero", steered(capsule(0.35, 1.8), fast: true), [0.0, 0.9, 5.0], with: [driver()])
+/// ```
+namespace scene_recipe
+
+/// One component of a thing: how it looks, what it runs into, how it shines.
+pub struct Part { name: str, row: Row }
+
+/// Any component by its name, with its fields as JSON. `schema.get` tells what each one takes.
+pub fn component(name: str, json: str, @caller site: std.Site) -> Part needs { Scene } {
+    let it = Part { name: name.clone(), row: Row.new() }
+    it.fill(json, line_of("$site"))
+    it
+}
+
+/// The same part with more fields, as JSON: `model("lamp").with("{\"clip\":\"swing\"}")`.
+pub fn Part.with(p: Part, json: str, @caller site: std.Site) -> Part needs { Scene } {
+    let out = p.clone()
+    out.fill(json, line_of("$site"))
+    out
+}
+
+fn Part.fill(mut p: Part, json: str, line: Option<u32>) needs { Scene } { p.row.fill(json, "`${p.name}`", line) }
+
+fn Row.fill(mut r: Row, json: str, what: str, line: Option<u32>) needs { Scene } {
+    match json_of(json, what, line) {
+        .Object { keys, values } => for i in 0u64..keys.len() { r.merge(keys[i], values[i]) }
+        .Null => {}
+        _ => refuse("bad_json", "The JSON of $what needs an object, such as {\"radius\":2}.", "", line)
+    }
+}
+
+/// Fields of an object that is already there join it. Anything else is replaced.
+fn Row.merge(mut r: Row, name: str, value: std.json.Value) {
+    if value is .Object { keys, values } {
+        for i in 0u64..r.keys.len() {
+            if r.keys[i] != name { continue }
+            let .Object { keys: had, values: old } = r.values[i] else { break }
+            let inner = Row.new()
+            for k in 0u64..had.len() { inner.put(had[k], old[k]) }
+            for k in 0u64..keys.len() { inner.merge(keys[k], values[k]) }
+            r.values[i] = inner.value()
+            return
+        }
+    }
+    r.put(name, value)
+}
+
+// How things look.
+
+pub struct ModelMore {
+    /// The movement that it plays.
+    clip: str = ""
+}
+
+/// A model of the project by the ID of its asset.
+pub fn model(asset: str, o: ModelMore = ModelMore {}) -> Part {
+    let row = Row.new()
+    row.text("kind", "model"); row.text("asset", asset); row.text("clip", o.clip)
+    Part { name: "Visual", row }
+}
+
+pub struct BuiltMore {
+    /// Falls and is pushed around. Else it stands still, and only what has a joint moves.
+    loose: bool = false
+    /// Stands still also if it has bones, without the capsule with which a script walks it.
+    fixed: bool = false
+    /// Kilograms of its main body. Else the model tells it.
+    mass: f64 = UNSET
+    friction: f64 = UNSET
+    restitution: f64 = UNSET
+    /// The movement that it plays. Else the first one that it has.
+    clip: str = ""
+    /// Plays none.
+    still: bool = false
+    /// Somebody can drive it. It needs wheels with a `spin`.
+    drive: bool = false
+    /// Drives, but does not listen to the keys. Else the first one does.
+    parked: bool = false
+    /// 1 as made, 2 at most.
+    power: f64 = UNSET
+    brakes: f64 = UNSET
+    /// 1 at most.
+    steering: f64 = UNSET
+    /// The highest speed in metres per second.
+    top: f64 = UNSET
+    /// How stiff the springs are, 0.8 to 6. 1.6 as made.
+    bounce: f64 = UNSET
+}
+
+/// A model that `model.build` made, with its bodies, its joints and the scripts that move them. What has a joint is a
+/// thing of its own: `door_1.leaf` for the part `leaf` of `door_1`. `model(…)` only shows a model.
+pub fn built(asset: str, o: BuiltMore = BuiltMore {}, @caller site: std.Site) -> Part needs { Scene } {
+    let line = line_of("$site")
+    let row = Row.new()
+    row.text("kind", "model"); row.text("asset", asset)
+    let (how, body, drive) = (Row.new(), Row.new(), Row.new())
+    if o.loose && o.fixed { refuse("extra_argument", "`built(\"$asset\")` is loose and fixed.", "Keep one of the two.", line) }
+    if o.loose || o.fixed { how.flag("fixed", o.fixed) }
+    if o.still { how.flag("clip", false) } else { how.text("clip", o.clip) }
+    body.number("mass", o.mass); body.number("friction", o.friction); body.number("restitution", o.restitution)
+    if body.keys.len() != 0u64 { how.put("body", body.value()) }
+    drive.number("power", o.power); drive.number("brakes", o.brakes); drive.number("steering", o.steering)
+    drive.number("top", o.top); drive.number("bounce", o.bounce)
+    if o.parked { drive.flag("player", false) }
+    if o.drive { if drive.keys.len() == 0u64 { how.flag("drive", true) } else { how.put("drive", drive.value()) } }
+    else if drive.keys.len() != 0u64 { refuse("missing_argument", "`built(\"$asset\")` says how it drives, but not that it does.", "built(\"$asset\", drive: true, …)", line) }
+    row.put(BUILT, how.value())
+    Part { name: "Visual", row }
+}
+
+/// Where a `Visual` keeps what `built` says, until the engine has worked out the bodies.
+pub const BUILT: str = "built"
+
+@derive(Copy)
+pub struct LightMore {
+    shadow: bool = false
+    /// How much of it the mist shows.
+    scattering: f64 = UNSET
+    /// A beam along -Z: the half angles in degrees where it begins to fade and where it ends.
+    beam: [f64; 2] = UNSET2
+}
+
+/// A lamp by its colour, its lumens and how far it reaches in metres: `light("#ffd493", 340.0, 6.0)`.
+pub fn light(color: str, lumens: f64, radius: f64, o: LightMore = LightMore {}) -> Part {
+    let row = Row.new()
+    row.text("color", color); row.number("lumens", lumens); row.number("radius", radius); row.number("scattering", o.scattering)
+    if o.shadow { row.text("shadow", "map") }
+    if !std.f64.is_nan(o.beam[0]) {
+        let spot = Row.new()
+        spot.number("inner", o.beam[0]); spot.number("outer", o.beam[1])
+        row.put("spot", spot.value())
+    }
+    Part { name: "Light", row }
+}
+
+pub struct EmitterMore {
+    seed: f64 = UNSET
+    /// The most particles at once.
+    capacity: f64 = UNSET
+    /// Seconds that one lives.
+    lifetime: f64 = UNSET
+    /// Half the size of the space they start in.
+    volume: [f64; 3] = UNSET3
+    velocity: [f64; 3] = UNSET3
+    spread: [f64; 3] = UNSET3
+    acceleration: [f64; 3] = UNSET3
+    drag: f64 = UNSET
+    wind: f64 = UNSET
+    /// How big one is at the start and at the end.
+    radius: [f64; 2] = UNSET2
+    opacity: f64 = UNSET
+}
+
+/// Particles, such as `embers` or `motes`, and how many start each second.
+pub fn emitter(kind: str, color: str, rate: f64, o: EmitterMore = EmitterMore {}) -> Part {
+    let sim = Row.new()
+    sim.count("seed", o.seed); sim.count("capacity", o.capacity); sim.number("lifetime", o.lifetime)
+    sim.numbers("volume", o.volume); sim.numbers("velocity", o.velocity); sim.numbers("spread", o.spread)
+    sim.numbers("acceleration", o.acceleration); sim.number("drag", o.drag); sim.number("wind", o.wind)
+    sim.numbers("radius", o.radius); sim.number("opacity", o.opacity)
+    let row = Row.new()
+    row.text("kind", kind); row.text("color", color); row.number("rate", rate)
+    // Mist without this moves by itself.
+    if sim.keys.len() != 0u64 { row.put("simulation", sim.value()) }
+    Part { name: "Emitter", row }
+}
+
+// What things run into.
+
+/// A shape by its whole size, for what things run into and for [[shape]].
+pub struct Form {
+    /// As physics takes it.
+    row: Row
+    kind: str
+    size: [f64; 3]
+}
+
+/// A box by its whole size.
+pub fn box(size: [f64; 3]) -> Form {
+    let row = Row.new()
+    row.text("type", "box"); row.numbers("halfExtents", [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5])
+    Form { row, kind: "box", size }
+}
+
+pub fn ball(radius: f64) -> Form {
+    let row = Row.new()
+    row.text("type", "sphere"); row.number("radius", radius)
+    Form { row, kind: "sphere", size: [radius * 2.0, radius * 2.0, radius * 2.0] }
+}
+
+/// An upright capsule by its radius and its whole height.
+pub fn capsule(radius: f64, height: f64) -> Form {
+    let row = Row.new()
+    row.text("type", "capsule"); row.number("radius", radius); row.number("halfHeight", height * 0.5 - radius)
+    Form { row, kind: "capsule", size: [radius * 2.0, height, radius * 2.0] }
+}
+
+/// An upright cylinder by its radius and its height.
+pub fn cylinder(radius: f64, height: f64) -> Form { upright_round("cylinder", radius, height) }
+
+/// A cone with its tip up.
+pub fn cone(radius: f64, height: f64) -> Form { upright_round("cone", radius, height) }
+
+priv fn upright_round(kind: str, radius: f64, height: f64) -> Form {
+    let row = Row.new()
+    row.text("type", kind); row.number("radius", radius); row.number("halfHeight", height * 0.5)
+    Form { row, kind: kind.clone(), size: [radius * 2.0, height, radius * 2.0] }
+}
+
+priv fn body(kind: str, form: Form) -> Row {
+    let row = Row.new()
+    row.text("kind", kind); row.put("shape", form.row.value())
+    row
+}
+
+@derive(Copy)
+pub struct BodyMore {
+    /// How much of its speed something keeps that bounces off, 0 to 1.
+    restitution: f64 = UNSET
+    friction: f64 = UNSET
+    /// Lets everything through, and tells the script what is in it (`f.contacts()`).
+    sensor: bool = false
+}
+
+/// Stands still, and others run into it.
+pub fn solid(form: Form, o: BodyMore = BodyMore {}) -> Part {
+    let row = body("static", form)
+    row.flag("terrain", false); row.number("restitution", o.restitution); row.number("friction", o.friction)
+    if o.sensor { row.flag("sensor", true) }
+    Part { name: "Body", row }
+}
+
+@derive(Copy)
+pub struct LooseMore {
+    /// How much of its speed it keeps when it bounces, 0 to 1.
+    restitution: f64 = UNSET
+    friction: f64 = UNSET
+    /// How many times the usual pull draws it down. 0 floats in the air.
+    gravity: f64 = UNSET
+    /// How many times its weight the water holds when it is under. 2 floats half out of the water, 0 sinks.
+    buoyancy: f64 = UNSET
+}
+
+/// Falls and is pushed around.
+pub fn loose(form: Form, mass: f64, o: LooseMore = LooseMore {}) -> Part {
+    let row = body("dynamic", form)
+    row.number("mass", mass); row.number("restitution", o.restitution); row.number("friction", o.friction)
+    row.number("gravityScale", o.gravity); row.number("buoyancy", o.buoyancy)
+    Part { name: "Body", row }
+}
+
+@derive(Copy)
+pub struct SteeredMore {
+    /// Do not pass through thin walls when fast.
+    fast: bool = false
+    /// Lets everything through, and tells the script what is in it (`f.contacts()`).
+    sensor: bool = false
+}
+
+/// Is moved by the game script.
+pub fn steered(form: Form, o: SteeredMore = SteeredMore {}) -> Part {
+    let row = body("kinematic", form)
+    if o.fast { row.flag("ccd", true) }
+    if o.sensor { row.flag("sensor", true) }
+    Part { name: "Body", row }
+}
+
+@derive(Copy)
+pub struct DriverMore {
+    /// Not to be seen until the script shows it.
+    hidden: bool = false
+}
+
+/// Lets the game script move and change the thing.
+pub fn driver(o: DriverMore = DriverMore {}) -> Part {
+    let row = Row.new()
+    if o.hidden { row.flag("hidden", true) }
+    Part { name: "Driver", row }
+}
+
+// Where things stand.
+
+pub struct PlaceMore {
+    /// More components of the same thing.
+    with: Vec<Part> = []
+    /// Degrees about the upright axis.
+    turn: f64 = UNSET
+    /// Any other turn, as a quaternion `[x, y, z, w]`.
+    rotation: [f64; 4] = [std.f64.NAN, 0.0, 0.0, 0.0]
+    scale: f64 = UNSET
+    /// A scale for each axis.
+    stretch: [f64; 3] = UNSET3
+    tags: Vec<str> = []
+    /// The thing that this one hangs on. `at` counts from there.
+    on: str = ""
+    /// The name that Studio shows. Else it is the ID.
+    title: str = ""
+}
+
+/// Put a thing into the scene. Keep its ID from build to build: with it an edit finds the thing again.
+pub fn place(id: str, part: Part, at: [f64; 3], o: PlaceMore = PlaceMore {}, @caller site: std.Site) needs { Scene } {
+    place_at(id, part, at, o, line_of("$site"))
+}
+
+/// A turn about the upright axis, in degrees.
+priv fn upright(turn: f64) -> [f64; 4] {
+    let half = turn * std.f64.PI / 360.0
+    [0.0, std.f64.sin(half), 0.0, std.f64.cos(half)]
+}
+
+fn place_at(id: str, part: Part, at: [f64; 3], o: PlaceMore, line: Option<u32>) needs { Scene } {
+    if !label(id, "A thing", line) { return }
+    if id == "camera" {
+        refuse("name_taken", "`camera` is the camera of the scene.", "camera([0.0, 2.0, 6.0], [0.0, 1.0, 0.0])", line)
+        return
+    }
+    let rotation: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+    if !std.f64.is_nan(o.rotation[0]) { rotation = o.rotation }
+    if !std.f64.is_nan(o.turn) {
+        if !std.f64.is_nan(o.rotation[0]) { refuse("extra_argument", "`$id` has both turn and rotation.", "Keep one of the two.", line) }
+        rotation = upright(fine_number(o.turn, "`$id` turn", line))
+    }
+    for tag in o.tags {
+        if tag.starts_with("made.") { refuse("bad_name", "`$id` has the tag `$tag`. Tags that begin with `made.` are for what the engine makes, such as the pieces of `sculpted` ground.", "Give it another tag.", line) }
+    }
+    let scale: [f64; 3] = [1.0, 1.0, 1.0]
+    if !std.f64.is_nan(o.stretch[0]) { scale = o.stretch }
+    if !std.f64.is_nan(o.scale) {
+        if !std.f64.is_nan(o.stretch[0]) { refuse("extra_argument", "`$id` has both scale and stretch.", "Keep one of the two.", line) }
+        scale = [o.scale, o.scale, o.scale]
+    }
+    let components: Vec<Component> = []
+    components.push(Component { name: part.name.clone(), value: part.row.value() })
+    for p in o.with {
+        // The parts of plugins are one component with a field for each, and so are the scripts on a thing
+        if p.name == "PluginData" && joined_plugins(mut components, p) { continue }
+        if p.name == "Driver" && joined_scripts(mut components, p) { continue }
+        for c in components {
+            if c.name == p.name { refuse("extra_argument", "`$id` has two parts of the kind `${p.name}`.", "Place a second thing with on: \"$id\".", line) }
+        }
+        components.push(Component { name: p.name.clone(), value: p.row.value() })
+    }
+    if Row.of(components[0u64].value).has(BUILT) {
+        if !o.on.is_empty() { refuse("extra_argument", "`$id` is a built model with bodies, so it cannot hang on `${o.on}`.", "Show it with model(…), or place it without on.", line) }
+        for c in components { if c.name == "Body" { refuse("extra_argument", "`$id` has a body of its own, which `built` makes.", "Leave the other one out, or use model(…) with it.", line) } }
+    }
+    let thing = Thing {
+        id: id.clone(), name: if o.title.is_empty() { id.clone() } else { o.title.clone() }, tags: o.tags.clone()
+        parent: if o.on.is_empty() { .None } else { .Some(o.on.clone()) }
+        at: [fine_number(at[0], "`$id` x", line), fine_number(at[1], "`$id` y", line), fine_number(at[2], "`$id` z", line)]
+        rotation, scale: [fine_number(scale[0], "`$id` scale", line), fine_number(scale[1], "`$id` scale", line), fine_number(scale[2], "`$id` scale", line)]
+        components, line
+    }
+    Scene.open { (mut b: Book) -> () => b.place(thing) }
+}
+
+/// Puts the part of a plugin to the others. Not if this plugin part is already there.
+priv fn joined_plugins(mut all: Vec<Component>, p: Part) -> bool {
+    for i in 0u64..all.len() {
+        if all[i].name != "PluginData" { continue }
+        let row = Row.of(all[i].value)
+        for k in p.row.keys { if row.has(k) { return false } }
+        for k in 0u64..p.row.keys.len() { row.put(p.row.keys[k], p.row.values[k]) }
+        all[i].value = row.value()
+        return true
+    }
+    false
+}
+
+/// Puts the scripts of [[runs]] and the fields of [[driver]] together. Not if the thing runs one twice under one name.
+priv fn joined_scripts(mut all: Vec<Component>, p: Part) -> bool {
+    for i in 0u64..all.len() {
+        if all[i].name != "Driver" { continue }
+        let (row, had) = (Row.of(all[i].value), Row.of(Row.of(all[i].value).value_of("bindings")))
+        for k in Row.of(p.row.value_of("bindings")).keys { if had.has(k) { return false } }
+        for k in 0u64..p.row.keys.len() { row.merge(p.row.keys[k], p.row.values[k]) }
+        all[i].value = row.value()
+        return true
+    }
+    false
+}
+
+fn Book.place(mut b: Book, thing: Thing) {
+    if b.named.lookup(thing.id) is .Some(i) {
+        let first = match b.things[i].line { .Some(l) => " on line $l", .None => "" }
+        b.refuse(Mistake { code: "name_taken", message: "`${thing.id}` was already placed$first.", fix: "Give each thing an ID of its own, such as \"${thing.id}-2\".", line: thing.line })
+        return
+    }
+    for s in b.spreads {
+        if s.id != thing.id { continue }
+        b.refuse(Mistake { code: "name_taken", message: "`${thing.id}` is already the name of several things.", fix: "Give it an ID of its own.", line: thing.line })
+        return
+    }
+    if b.things.len() >= MOST_THINGS {
+        b.refuse(Mistake { code: "too_many_things", message: "The recipe places more than $MOST_THINGS things.", line: thing.line })
+        return
+    }
+    let _ = b.named.insert(thing.id.clone(), b.things.len())
+    b.things.push(thing.clone())
+}
+
+pub struct CameraMore {
+    /// Degrees from the bottom of the picture to its top.
+    fov: f64 = UNSET
+    /// The name that Studio shows.
+    title: str = ""
+    /// Its own colours, a [[grade]], and what is sharp, a [[focus]].
+    grade: Data = NO_DATA
+    focus: Data = NO_DATA
+    /// More components. `component("Camera", "{…}")` adds other fields of the camera.
+    with: Vec<Part> = []
+}
+
+@derive(Copy)
+pub struct FocusMore {
+    sensor_mm: f64 = UNSET
+    /// The most blur, in pixels.
+    most: f64 = UNSET
+}
+
+/// A camera that is sharp at so many metres. The smaller the f-number `aperture`, the more blurred is what lies before and
+/// behind: `focus(4.0, 2.8)`.
+pub fn focus(meters: f64, aperture: f64, o: FocusMore = FocusMore {}) -> Data {
+    let row = Row.new()
+    row.number("focusMeters", meters); row.number("aperture", aperture); row.number("sensorHeightMm", o.sensor_mm); row.number("maxRadiusPx", o.most)
+    Data { row }
+}
+
+/// The parts of a camera together with its colours and its focus.
+priv fn camera_parts(o: CameraMore) -> Vec<Part> {
+    let picture = Row.new()
+    picture.data("grade", o.grade); picture.data("optics", o.focus)
+    let (out, added) = (o.with.clone(), picture.keys.len() == 0u64)
+    for i in 0u64..out.len() {
+        if added || out[i].name != "Camera" { continue }
+        out[i].row.also(Data { row: picture.clone() }); added = true
+    }
+    if !added { out.push(Part { name: "Camera", row: picture }) }
+    out
+}
+
+/// Where the camera stands at the start, and what it looks at.
+pub fn camera(at: [f64; 3], target: [f64; 3], o: CameraMore = CameraMore {}, @caller site: std.Site) needs { Scene } {
+    let line = line_of("$site")
+    let view = View {
+        at: [fine_number(at[0], "camera x", line), fine_number(at[1], "camera y", line), fine_number(at[2], "camera z", line)]
+        target: [fine_number(target[0], "camera target x", line), fine_number(target[1], "camera target y", line), fine_number(target[2], "camera target z", line)]
+        fov: if std.f64.is_nan(o.fov) { .None } else { .Some(o.fov) }, title: o.title.clone()
+        components: [Component { name: p.name.clone(), value: p.row.value() } for p in camera_parts(o)], line
+    }
+    Scene.open { (mut b: Book) -> () => {
+        if b.camera is .Some(_) { b.refuse(Mistake { code: "set_twice", message: "The scene has one camera.", fix: "Keep one of the two.", line }) }
+        b.camera = .Some(view.clone())
+    } }
+}
+
+/// The place on the spline through the points, for `u` from 0 at the first to `through.len() - 1` at the last.
+priv fn on_spline(through: Vec<[f64; 3]>, u: f64) -> [f64; 3] {
+    let last = through.len() - 1u64
+    let whole = std.f64.floor(u).to_u64()
+    let i = if whole >= last { last - 1u64 } else { whole }
+    let t = u - i.to_f64()
+    let (from, to) = (through[i], through[i + 1u64])
+    let p: [f64; 3] = [0.0, 0.0, 0.0]
+    for k in 0u64..3u64 {
+        // Before the first point and after the last one it goes straight on.
+        let before = if i == 0u64 { 2.0 * from[k] - to[k] } else { through[i - 1u64][k] }
+        let after = if i + 2u64 > last { 2.0 * to[k] - from[k] } else { through[i + 2u64][k] }
+        p[k] = 0.5 * (2.0 * from[k] + (to[k] - before) * t
+            + (2.0 * before - 5.0 * from[k] + 4.0 * to[k] - after) * t * t
+            + (-before + 3.0 * from[k] - 3.0 * to[k] + after) * t * t * t)
+    }
+    p
+}
+
+/// Places along a smooth line through the given points, as `steps` equal steps: `steps + 1` places, the ends included.
+pub fn curve(through: Vec<[f64; 3]>, steps: u64) -> Vec<[f64; 3]> {
+    if through.len() < 2u64 || steps == 0u64 { return through.clone() }
+    let pieces = (through.len() - 1u64) * 64u64
+    let gone: Vec<f64> = [0.0]
+    let here = through[0u64]
+    for i in 1u64..pieces + 1u64 {
+        let next = on_spline(through, i.to_f64() / 64.0)
+        let (x, y, z) = (next[0] - here[0], next[1] - here[1], next[2] - here[2])
+        gone.push(gone[i - 1u64] + std.f64.sqrt(x * x + y * y + z * z))
+        here = next
+    }
+    let out: Vec<[f64; 3]> = [through[0u64]]
+    let i = 1u64
+    for s in 1u64..steps {
+        let want = gone[pieces] * s.to_f64() / steps.to_f64()
+        while i < pieces && gone[i] < want { i += 1u64 }
+        let piece = gone[i] - gone[i - 1u64]
+        let part = if piece > 0.0 { (want - gone[i - 1u64]) / piece } else { 0.0 }
+        out.push(on_spline(through, ((i - 1u64).to_f64() + part) / 64.0))
+    }
+    out.push(through[through.len() - 1u64])
+    out
+}

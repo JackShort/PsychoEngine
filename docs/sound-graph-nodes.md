@@ -4,22 +4,18 @@ These nodes turn a [sound graph](audio.md) into an instrument that plays itself:
 
 ## An arpeggio
 
-Set this as the continuous graph `arp` with `audio.set`. It needs `"parameters":{"cutoff":{"min":200,"max":6000,"default":900,"smoothMs":40}}` in `play.audio`.
+This is a part of the [code of the scene](scene-recipes.md). `node` writes any node of this page by its type and fields.
 
-```json
-{
-  "continuous": true, "bus": "music", "gain": 0.3, "output": "echo",
-  "nodes": [
-    {"id":"clock","type":"clock","bpm":110,"swing":0.2,"triggerOnSubdivisions":true},
-    {"id":"step","type":"counter","trigger":"clock","start":48,"step":3,"count":4},
-    {"id":"note","type":"math","op":"midiToHz","a":"step"},
-    {"id":"osc","type":"oscillator","wave":"sawtooth","hz":"note"},
-    {"id":"amp","type":"adsr","input":"osc","trigger":"clock","attack":0.005,"decay":0.06,"sustain":0.4,"release":0.08,"hold":0.05},
-    {"id":"sweep","type":"math","op":"add","a":{"parameter":"cutoff"},"b":{"node":"amp.value","scale":1800}},
-    {"id":"tone","type":"multiFilter","input":"amp","hz":"sweep","q":2},
-    {"id":"echo","type":"stereoDelay","input":"tone","left":0.27,"right":0.41,"feedback":0.4,"mix":0.3,"pingPong":true}
-  ]
-}
+```venom
+dial("cutoff", 200.0, 6000.0, 900.0, smooth_ms: 40.0)
+let clock = node("clock", fields().number("bpm", 110.0).number("swing", 0.2).flag("triggerOnSubdivisions", true))
+let step = node("counter", fields().number("start", 48.0).number("step", 3.0).count("count", 4.0)).feed("trigger", clock)
+let note = node("math", fields().text("op", "midiToHz")).feed("a", step)
+let amp = oscillator(440.0, wave: "sawtooth").feed("hz", note)
+    .node("adsr", fields().number("attack", 0.005).number("decay", 0.06).number("sustain", 0.4).number("release", 0.08).number("hold", 0.05)).feed("trigger", clock)
+let sweep = node("math", fields().text("op", "add")).follow("a", "cutoff").steer("b", amp, port: "value", scale: 1800.0)
+sound("arp", FOREVER, 0.3, amp.node("multiFilter", fields().number("q", 2.0)).feed("hz", sweep)
+    .node("stereoDelay", fields().number("left", 0.27).number("right", 0.41).number("feedback", 0.4).number("mix", 0.3).flag("pingPong", true)), bus: "music")
 ```
 
 ## Let one node steer another
@@ -57,20 +53,15 @@ A trigger is a signal that goes above zero. It counts once, when it rises. Every
 
 ## Grains on a beat
 
-This finite clip scatters a recording over two bars. Use the ID of an imported WAV as `file`.
+This finite clip scatters a recording over two bars. `leaves` is the ID of an imported WAV.
 
-```json
-{
-  "duration": 4, "gain": 0.6,
-  "nodes": [
-    {"id":"clock","type":"clock","bpm":120,"triggerOnSubdivisions":true},
-    {"id":"some","type":"chance","trigger":"clock","probability":0.6,"seed":4},
-    {"id":"late","type":"triggerDelay","trigger":"some.missed","seconds":0.04},
-    {"id":"dust","type":"granular","file":"leaves","trigger":"some","grainDuration":0.09,"posJitter":0.4,"pitchJitter":3,"panSpread":0.8},
-    {"id":"tick","type":"granular","hz":1400,"trigger":"late","grainDuration":0.01},
-    {"id":"out","type":"mixer","inputs":["dust",{"input":"tick","gain":0.2}]}
-  ]
-}
+```venom
+let clock = node("clock", fields().number("bpm", 120.0).flag("triggerOnSubdivisions", true))
+let some = node("chance", fields().number("probability", 0.6).count("seed", 4.0)).feed("trigger", clock)
+let late = node("triggerDelay", fields().number("seconds", 0.04)).feed("trigger", some, port: "missed")
+let dust = node("granular", fields().text("file", "leaves").number("grainDuration", 0.09).number("posJitter", 0.4).number("pitchJitter", 3.0).number("panSpread", 0.8)).feed("trigger", some)
+let tick = node("granular", fields().number("hz", 1400.0).number("grainDuration", 0.01)).feed("trigger", late)
+sound("grains", 4.0, 0.6, mix([dust, tick.gain(0.2)]))
 ```
 
 ## What to know

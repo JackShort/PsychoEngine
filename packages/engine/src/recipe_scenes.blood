@@ -1,0 +1,271 @@
+/// Projects whose start scene a recipe makes. The recipe and the list of hand edits are the source there,
+/// and the scene file follows from both (`packages/scene-edits`). `scene.build` of `plugins/modeler` makes
+/// it. What is here keeps the files together, and costs a project without a recipe one look for it.
+namespace engine
+
+fn text_of_file(files: pe_project.ProjectFiles, path: str) -> Option<str> {
+    match files.files.get_view(path) { .Some(f) => .Some(f.text.clone()), .None => .None }
+}
+
+priv fn recipe_texts(p: Project) -> Option<scene_edits.RecipeTexts> {
+    let at = scene_edits.recipe_files(p.game.scene)
+    let .Some(program) = program_of(p.files, at.source) else { return .None }
+    let built = text_of_file(p.files, at.built)
+    .Some(scene_edits.RecipeTexts {
+        source: .Some(program.whole()), files: made_materials(p.files, built), built, edits: text_of_file(p.files, at.edits)
+        scene: text_of_file(p.files, at.scene) ?? "", game: text_of_file(p.files, "game.json") ?? ""
+    })
+}
+
+/// Whether the scene is not the one that its recipe and the list of hand edits make.
+pub fn Project.scene_waits(p: Project) -> bool {
+    match recipe_texts(p) { .Some(t) => scene_edits.has_to_build(t), .None => false }
+}
+
+/// The project with the list of hand edits that fits its scene, or None if it has that already. Each
+/// commit asks for it, so the list is complete at any time.
+fn Project.with_hand_edits(p: Project) -> Result<Option<Project>, EngineFault> {
+    let .Some(t) = recipe_texts(p) else { return .Ok(.None) }
+    let text: Option<str> = match scene_edits.list_now(t) {
+        .Stays => return .Ok(.None)
+        .Goes => .None
+        .Becomes(list) => .Some(list)
+    }
+    let out = p.clone_project()
+    out.put_record(scene_edits.recipe_files(p.game.scene).edits, text)?
+    .Ok(.Some(move out))
+}
+
+/// Files that the engine can make again at any time, in a project that has the recipe for them. The list
+/// of hand edits is one as long as the scene is there.
+fn is_made_again(p: Project, path: str) -> bool {
+    let at = scene_edits.recipe_files(p.game.scene)
+    (path == at.scene || path == at.built || path == at.edits) && p.files.files.contains(at.source)
+}
+
+/// The project in the folder `root`, also if its recipe has yet to make the scene. Then the scene has only a
+/// camera, and [[Project.scene_waits]]. Only for who builds it next.
+fn read_sources(root: str) -> Result<Project, EngineFault> needs { std.sys.Fs } {
+    match move pe_project.ProjectFiles.read(root) {
+        .Err(faults) => .Err(files_fault(faults))
+        .Ok(found) => {
+            let files = move found
+            let game: Option<std.json.Value> = match text_of_file(files, "game.json") { .Some(text) => scene_edits.json_object(text), .None => .None }
+            let scene: Option<str> = match game { .Some(g) => j_opt_str(g, "scene"), .None => .None }
+            if scene is .Some(id) && check_id(id) is .Ok(_) {
+                let at = scene_edits.recipe_files(id)
+                if files.files.contains(at.source) && !files.files.contains(at.scene) {
+                    if files.set_text(at.scene, scene_edits.blank_scene(id)) is .Err(f) { return .Err(file_fault(f)) }
+                    if files.files.contains(at.built) && files.remove(at.built) is .Err(f) { return .Err(file_fault(f)) }
+                }
+            }
+            Project.of_files(move files)
+        }
+    }
+}
+
+/// What to make of files that somebody changed in the folder since `before`. A scene or a material of the code that
+/// was deleted comes back from there. A list of hand edits that somebody wrote counts, so the scene waits to be built from it.
+fn Project.settle_recipe(mut p: Project, before: Option<Project>, changed: Option<Vec<str>>, on_disk: pe_codec.SortedMap<str>) -> Result<(), EngineFault> {
+    let at = scene_edits.recipe_files(p.game.scene)
+    if !p.files.files.contains(at.source) { return .Ok(()) }
+    if before is .Some(was) && was.game.scene == p.game.scene {
+        let (had_scene, had_built) = (text_of_file(was.files, at.scene), text_of_file(was.files, at.built))
+        if had_scene is .Some(scene) && had_built is .Some(built) && was.files.files.contains(at.source) {
+            let materials = scene_edits.made_paths(built)
+            if !on_disk.contains(at.scene) { p.put_record(at.scene, .Some(scene))?; p.put_record(at.built, .Some(built))? }
+            else if !on_disk.contains(at.built) { p.put_record(at.built, .Some(built))? }
+            for path in materials { if !on_disk.contains(path) { p.put_record(path, text_of_file(was.files, path))? } }
+        }
+    }
+    let by_hand = p.files.files.contains(at.edits) && (match changed { .Some(paths) => paths.contains(at.edits), .None => true })
+    if !by_hand { return .Ok(()) }
+    let .Some(t) = recipe_texts(p) else { return .Ok(()) }
+    let _ = list_written(t.edits ?? "", at.edits)?
+    if !scene_edits.differs_from_scene(t) { return .Ok(()) }
+    if scene_edits.built_before(t.built ?? "") is .Some(text) { p.put_record(at.built, .Some(text))? }
+    .Ok(())
+}
+
+/// A list of hand edits that somebody wrote. One with a mistake is refused, as the engine would drop what it does
+/// not know.
+priv fn list_written(text: str, path: str) -> Result<std.json.Value, EngineFault> {
+    let list = parse_json_obj(text)?
+    match scene_edits.list_mistake(list) {
+        .Some(why) => .Err(EngineFault.with_detail("bad_edits", "$path: $why", "{\"paths\":[${std.json.encode(path)}]}"))
+        .None => .Ok(list)
+    }
+}
+
+/// Whether a file that both sides of a merge have changed follows from others, so the next commit or
+/// build writes it. It does not if somebody wrote the list by hand.
+fn follows_from_others(path: str, theirs: Project) -> bool {
+    let at = scene_edits.recipe_files(theirs.game.scene)
+    if path != at.edits && path != at.built { return false }
+    match text_of_file(theirs.files, at.built) {
+        .Some(text) => match scene_edits.Built.of_text(text) { .Some(b) => !b.source.is_empty(), .None => true }
+        .None => true
+    }
+}
+
+/// What a host does for a project that it has opened, before anything else reads it.
+@derive(Eq, Show)
+pub enum SceneWork { Nothing, Build, Save }
+
+/// Whether the scene has to be built, or only to be written into the folder. A service that may not
+/// change the project leaves that to the one that may.
+pub fn EngineService.scene_work(svc: EngineService) -> Result<SceneWork, EngineFault> {
+    if !svc.jobs.hold.ours { return .Ok(.Nothing) }
+    let .Some(_) = svc.folder else { return .Ok(.Nothing) }
+    let p = svc.store.read_revision(svc.store.branch_head("main")?)?
+    let at = scene_edits.recipe_files(p.game.scene)
+    if !p.files.files.contains(at.source) { return .Ok(.Nothing) }
+    if p.scene_waits() { return .Ok(.Build) }
+    let there = svc.store.checkout_files.contains(at.scene) && svc.store.checkout_files.contains(at.built)
+    .Ok(if there && svc.store.branch_head("main")? == svc.store.checkout_revision { .Nothing } else { .Save })
+}
+
+/// Whether the folder has a scene that a recipe made, so a game can start from it even if the recipe now has a
+/// mistake. A scene from before its recipe is no answer to that.
+pub fn EngineService.has_made_scene(svc: EngineService) -> Result<bool, EngineFault> {
+    let p = svc.store.read_revision(svc.store.branch_head("main")?)?
+    let at = scene_edits.recipe_files(p.game.scene)
+    .Ok(svc.store.checkout_files.contains(at.scene) && svc.store.checkout_files.contains(at.built))
+}
+
+/// Tells with `workspace.status` why the scene is not the one that its recipe describes. The next build that
+/// works takes it back.
+pub fn EngineService.note_unbuilt(mut svc: EngineService, why: str) {
+    let scene = match svc.store.branch_head("main") {
+        .Ok(head) => match svc.store.read_revision(head) { .Ok(p) => p.game.scene.clone(), .Err(_) => "main" }
+        .Err(_) => "main"
+    }
+    svc.drop_unbuilt()
+    svc.add_notice(StoreNotice { code: UNBUILT, message: why.clone(), paths: [scene_edits.recipe_files(scene).source] })
+}
+
+priv const UNBUILT: str = "scene_not_built"
+
+pub fn EngineService.drop_unbuilt(mut svc: EngineService) { svc.drop_notices(UNBUILT) }
+
+/// The program of a project folder and what was changed by hand, as digests, and whether the scene is there. Empty
+/// without a program, which takes one look for the folder of recipes.
+pub fn recipe_state(root: str) -> str needs { std.sys.Fs } {
+    let .Some(at) = recipe_in(root) else { return "" }
+    let program = match program_in_folder(root, at.source) { .Some(p) => pe_codec.digest_str(p.whole()), .None => "none" }
+    "$program ${digest_or_none("$root/${at.edits}")} ${is_in_folder("$root/${at.scene}")} ${is_in_folder("$root/${at.built}")}"
+}
+
+priv fn recipe_in(root: str) -> Option<scene_edits.RecipeFiles> needs { std.sys.Fs } {
+    if !is_in_folder("$root/recipes") { return .None }
+    let .Some(text) = text_at("$root/game.json") else { return .None }
+    let .Some(game) = scene_edits.json_object(text) else { return .None }
+    let .Some(id) = j_opt_str(game, "scene") else { return .None }
+    let at = scene_edits.recipe_files(id)
+    if check_id(id) is .Err(_) || !is_in_folder("$root/${at.source}") { return .None }
+    .Some(at)
+}
+
+fn text_at(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    text
+}
+
+priv fn digest_or_none(path: str) -> str needs { std.sys.Fs } {
+    match text_at(path) { .Some(text) => pe_codec.digest_str(text), .None => "none" }
+}
+
+/// Whether the scene in a folder is not the one that its recipe and the list of hand edits make.
+pub fn scene_waits_in(root: str) -> bool needs { std.sys.Fs } {
+    let .Some(at) = recipe_in(root) else { return false }
+    let .Some(scene) = text_at("$root/${at.scene}") else { return true }
+    let built = text_at("$root/${at.built}")
+    let source: Option<str> = match program_in_folder(root, at.source) { .Some(p) => .Some(p.whole()), .None => .None }
+    let t = scene_edits.RecipeTexts {
+        source, files: made_materials_in_folder(root, built), built, edits: text_at("$root/${at.edits}")
+        scene, game: text_at("$root/game.json") ?? ""
+    }
+    scene_edits.has_to_build(t) || scene_edits.differs_from_scene(t)
+}
+
+/// What somebody has saved in the folder of an open project.
+pub struct SavedRecipe {
+    /// Arguments for `scene.build`
+    pub args: str
+    /// The digests of the files that were read for it, or None for one that somebody has deleted
+    pub read: Vec<(str, Option<str>)>
+}
+
+/// The recipe and the list of hand edits as they are in the folder, or None if the project has them already.
+pub fn EngineService.recipe_saved_in(svc: EngineService, root: str) -> Result<Option<SavedRecipe>, EngineFault> needs { std.sys.Fs } {
+    let p = svc.store.read_revision(svc.store.branch_head("main")?)?
+    let at = scene_edits.recipe_files(p.game.scene)
+    let .Some(program) = program_in_folder(root, at.source) else { return .Ok(.None) }
+    // An editor may be writing it just now
+    if program.main.trim().is_empty() { return .Ok(.None) }
+    let out = empty_object()
+    let read = Vec.new<(str, Option<str>)>()
+    if svc.is_saved_by_hand(p, at.source, program.main) {
+        read.push((at.source.clone(), .Some(pe_codec.digest_str(program.main))))
+        set_member(mut out, "source", text_value(program.main))
+    }
+    let more = empty_object()
+    let there = Set.new<str>()
+    for (path, text) in program.others {
+        there.insert(path.clone())
+        if !svc.is_saved_by_hand(p, path, text) { continue }
+        read.push((path.clone(), .Some(pe_codec.digest_str(text))))
+        set_member(mut more, path, text_value(text))
+    }
+    if program_of(p.files, at.source) is .Some(ours) {
+        for (path, _) in ours.others {
+            // Without a note of it the folder has never had this file
+            if there.contains(path) || !svc.store.checkout_files.contains(path) { continue }
+            read.push((path.clone(), .None))
+            set_member(mut more, path, .Null)
+        }
+    }
+    if more is .Object { keys, .. } && keys.len() != 0u64 { set_member(mut out, "files", more) }
+    if text_at("$root/${at.edits}") is .Some(list) && svc.is_saved_by_hand(p, at.edits, list) {
+        set_member(mut out, "edits", list_written(list, at.edits)?)
+        read.push((at.edits.clone(), .Some(pe_codec.digest_str(list))))
+    }
+    if read.is_empty() && !p.scene_waits() { return .Ok(.None) }
+    .Ok(.Some(SavedRecipe { args: std.json.encode<std.json.Value>(out), read }))
+}
+
+/// Whether a file in the folder is neither the one of the project nor the one that the engine wrote last. That one
+/// is only older, as when a mistake in another file has stopped the save.
+priv fn EngineService.is_saved_by_hand(svc: EngineService, p: Project, path: str, text: str) -> bool {
+    text_of_file(p.files, path) != .Some(text.clone()) && svc.store.checkout_files.get_cloned(path) != .Some(pe_codec.digest_str(text))
+}
+
+/// The project has what was read, so the next save may write over it. Not before, as a recipe with a mistake is
+/// only in the folder.
+pub fn EngineService.has_taken(mut svc: EngineService, saved: SavedRecipe) {
+    for (path, digest) in saved.read {
+        match digest {
+            .Some(d) => { let _ = svc.store.checkout_files.insert(path.clone(), d.clone()) }
+            .None => { let _ = svc.store.checkout_files.remove(path) }
+        }
+    }
+}
+
+/// Whether the folder lacks the scene, or what the recipe alone makes, because somebody has deleted it.
+pub fn scene_is_gone_in(root: str) -> bool needs { std.sys.Fs } {
+    let .Some(at) = recipe_in(root) else { return false }
+    !is_in_folder("$root/${at.scene}") || !is_in_folder("$root/${at.built}")
+}
+
+fn is_in_folder(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)) == .Ok(true) }
+
+/// Gives what `main` has now to the games that still play `before`, as `runtime.apply` does. Nobody waits for
+/// their answers. A game that refuses the change stays as it is.
+pub fn EngineService.show_in_games(mut svc: EngineService, before: str) -> Result<(), EngineFault> {
+    let now = svc.store.branch_head("main")?
+    for at in 0u64..svc.live.games.games.len() {
+        if !(svc.live.games.games[at].state is .Running) || svc.live.games.games[at].revision != before { continue }
+        svc.send_revision(at, before, now)?
+    }
+    .Ok(())
+}

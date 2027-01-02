@@ -18,7 +18,7 @@ let calls=0
 const key=()=>'hand-'+(++calls)
 async function pe(op,args={},session=null){
   try{
-    const {stdout}=await run(engineFile(ROOT),[...(session?['--session',session]:[]),op,JSON.stringify(args)],
+    const {stdout}=await run(engineFile(ROOT),[...(session?['--session',session]:[]),op,JSON.stringify({byHand:true,...args})],
       {cwd:ROOT,env:{...process.env,ENGINE_HOME:ROOT,HEADLESS:'1'},maxBuffer:32*1024*1024})
     return JSON.parse(stdout)
   }catch(e){throw Error(`${op}: ${e.stdout||e.message}`)}

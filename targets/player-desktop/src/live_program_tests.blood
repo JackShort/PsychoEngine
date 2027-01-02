@@ -418,6 +418,28 @@ pub fn step(mut s: State, mut _f: pe.Frame) {
         assert !session.dev_reload_pending()
         // Preserved score 85 + 100 = 185!
         std.test.assert_eq("combat edit tick 5", typed_live_step(mut session), "{\"score\":185}")
+
+        // 4. Somebody writes ONLY the scene, as a build of its recipe does: it shows, and the score stays.
+        let seen = std.json.encode<std.json.Value>(session.cameras)
+        let (before, scene) = (session.live_current.world_sha.clone(), phase2_minimal_scene())
+        assert dev_desktop_write("${proj_dir}/scenes/main.scene.json", scene.replace("[0,3,9]", "[0,3.5,19]"))
+        assert session.dev_reload_pending()
+        match session.poll_dev_reload() {
+            .Ok(did) => assert did
+            .Err(why) => { std.test.assert_eq("poll_dev_reload scene failed: ${why}", "", "ok"); return }
+        }
+        assert !session.dev_reload_pending()
+        assert session.live_current.world_sha != before && std.json.encode<std.json.Value>(session.cameras) != seen
+        std.test.assert_eq("scene edit tick 6", typed_live_step(mut session), "{\"score\":285}")
+
+        // Half a file is told once and changes nothing. The whole one shows.
+        assert dev_desktop_write("${proj_dir}/scenes/main.scene.json", scene[..200u64])
+        assert session.dev_reload_pending() && session.poll_dev_reload().is_err()
+        assert !session.dev_reload_pending()
+        std.test.assert_eq("the game goes on", typed_live_step(mut session), "{\"score\":385}")
+        assert dev_desktop_write("${proj_dir}/scenes/main.scene.json", scene)
+        assert session.dev_reload_pending() && session.poll_dev_reload().is_ok()
+        assert !session.dev_reload_pending()
     }
 }
 

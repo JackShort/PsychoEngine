@@ -1,0 +1,385 @@
+/// The text of `packages/scene-recipe/src/machines.blood`.
+/// `scripts/recipe_texts.py` writes this file. Change the file it names, then run it.
+namespace pe
+
+const SCENE_RECIPE_MACHINES: str = r##"/// Machines that drive, swim and fly by themselves: cars, boats, planes and hovercraft out of axles, motors, propellers
+/// and wings. The script steers them with `f.plugin("vehicles")` and the command `drive`.
+///
+/// ```
+/// let engine = gearbox([3.42, 2.19, 1.54, 1.16, 0.92], 3.55, torque: [[900.0, 190.0], [4200.0, 410.0], [6800.0, 340.0]])
+/// place("car", shape(box([1.76, 0.6, 3.8]), color: "#c8482f"), [0.0, 0.63, 0.0], with: [
+///     loose(box([1.76, 0.6, 3.8]), 1450.0)
+///     vehicle([axle([0.865, 0.12, -1.29], steer: 1.0, drive: 0.0), axle([0.865, 0.12, 1.29])], engine: engine, downforce: 0.4)
+/// ])
+/// ```
+/// Its right is +X, up +Y and ahead -Z. All places are counted from the middle of the thing.
+namespace scene_recipe
+
+/// Something that is mounted on a [[vehicle]].
+pub struct Fitting { wheels: Vec<Row>, parts: Vec<Row> }
+
+pub struct AxleMore {
+    /// The wheels, in metres.
+    radius: f64 = 0.365
+    width: f64 = 0.22
+    /// How much they turn with the steering, 0 to 1. Below 0 they turn the other way.
+    steer: f64 = 0.0
+    /// Their shares of the motor, the brake and the parking brake. The last one else holds the wheels that do not steer.
+    drive: f64 = 1.0
+    brake: f64 = 1.0
+    park: f64 = UNSET
+    /// The spring: its length at rest and how far it gives in metres, newtons for a metre, and newton seconds for a metre.
+    rest: f64 = 0.48
+    travel: f64 = 0.27
+    spring: f64 = 36500.0
+    damping: f64 = 3200.0
+    /// How much the two wheels hold each other level, in newtons for a metre.
+    level: f64 = 6500.0
+    /// The tire: its grip, how stiff it is ahead and to the side, and how heavy the wheel is to turn in kg·m².
+    grip: f64 = 1.13
+    ahead: f64 = 14.0
+    side: f64 = 17.0
+    inertia: f64 = 1.45
+    /// The slip with the most grip, the slip where it slides, and how much grip is left then.
+    slip: [f64; 3] = UNSET3
+    /// Driven by the script as a group of its own, 1 to 3.
+    group: f64 = UNSET
+}
+
+/// Two wheels: one where you say, and one on the other side. With an X of 0 it is one wheel in the middle.
+pub fn axle(at: [f64; 3], o: AxleMore = AxleMore {}) -> Fitting {
+    let (wheels, x) = (Vec.new<Row>(), at[0u64].abs())
+    let held: f64 = if !std.f64.is_nan(o.park) { o.park } else if o.steer == 0.0 { 1.0 } else { 0.0 }
+    let sides: Vec<f64> = if x == 0.0 { [x] } else { [0.0 - x, x] }
+    for side in sides {
+        let row = Row.new()
+        row.numbers("mounts", [side, at[1u64], at[2u64], o.radius]); row.numbers("struts", [o.rest, o.travel, o.spring, o.damping])
+        row.numbers("rubber", [o.inertia, o.grip, o.ahead, o.side]); row.numbers("roles", [o.steer, o.drive, o.brake, held])
+        row.number("widths", o.width); row.count("groups", o.group); row.number("level", o.level)
+        if !std.f64.is_nan(o.slip[0u64]) { row.numbers("curve", [o.slip[0u64], o.slip[1u64], o.slip[2u64], 0.1]) }
+        wheels.push(row)
+    }
+    Fitting { wheels, parts: [] }
+}
+
+priv fn own_one_part(kind: f64, at: [f64; 3], axis: [f64; 3], up: [f64; 3], tuning: [f64; 4], extra: [f64; 4], lift: [f64; 4], drag: [f64; 4], start: f64) -> Fitting {
+    let row = Row.new()
+    row.count("kind", kind); row.numbers("mounts", at); row.numbers("axes", axis); row.numbers("up", up); row.numbers("tuning", tuning); row.numbers("extra", extra)
+    row.numbers("lift", lift); row.numbers("drag", drag); row.numbers("controls", [if std.f64.is_nan(start) { 0.0 } else { start }, 0.0])
+    Fitting { wheels: [], parts: [row] }
+}
+
+priv const own_NOTHING: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+priv const own_USUAL_SLIP: [f64; 4] = [0.11, 0.75, 0.88, 0.1]
+
+pub struct ThrustMore {
+    /// Which way it pushes the vehicle, and its upper side.
+    ahead: [f64; 3] = [0.0, 0.0, -1.0]
+    up: [f64; 3] = [0.0, 1.0, 0.0]
+    /// The share of its force that it has backwards, 0 to 1.
+    reverse: f64 = 0.0
+    /// How far it swings to the sides, in degrees up to 80.
+    swing: f64 = 0.0
+    /// How much of its input it follows in a second. 0 is at once.
+    follows: f64 = 0.0
+    /// Its input from the start, -1 to 1, before the script gives one.
+    start: f64 = UNSET
+}
+
+/// A rocket or a jet with so many newtons. It needs no air.
+pub fn thruster(at: [f64; 3], newtons: f64, o: ThrustMore = ThrustMore {}) -> Fitting {
+    own_one_part(1.0, at, o.ahead, o.up, [newtons, o.follows, o.reverse, own_in_radians(o.swing)], own_NOTHING, own_NOTHING, own_NOTHING, o.start)
+}
+
+pub struct PropellerMore {
+    /// Turns in the water and not in the air.
+    in_water: bool = false
+    ahead: [f64; 3] = [0.0, 0.0, -1.0]
+    up: [f64; 3] = [0.0, 1.0, 0.0]
+    /// At this speed in metres in a second it pushes no more. 0 is never.
+    top_speed: f64 = 0.0
+    radius: f64 = 0.27
+    rpm: f64 = 2250.0
+    /// How fast its stream blows on a [[wing]] or [[rudder]] that is `behind` it.
+    stream: f64 = 0.0
+    reverse: f64 = 0.0
+    swing: f64 = 0.0
+    follows: f64 = 0.0
+    start: f64 = UNSET
+}
+
+/// A propeller with so many newtons at a standstill.
+pub fn propeller(at: [f64; 3], newtons: f64, o: PropellerMore = PropellerMore {}) -> Fitting {
+    own_one_part(if o.in_water { 4.0 } else { 3.0 }, at, o.ahead, o.up, [newtons, o.follows, o.reverse, own_in_radians(o.swing)], [o.top_speed, o.rpm, o.radius, o.stream], own_NOTHING, own_NOTHING, o.start)
+}
+
+pub struct WingMore {
+    /// Its front and its upper side. A fin has the upper side `[1.0, 0.0, 0.0]`.
+    ahead: [f64; 3] = [0.0, 0.0, -1.0]
+    up: [f64; 3] = [0.0, 1.0, 0.0]
+    /// How far its flap turns with the input, how it is tilted for good, and where the flow breaks off. All in degrees.
+    flap: f64 = 0.0
+    tilt: f64 = 0.0
+    stall: f64 = 15.0
+    /// The number of the part whose stream it stands in, from 1 in the order of the vehicle. Wheels do not count.
+    behind: f64 = 0.0
+    /// The lift and the drag straight on, at the stall, at twice the stall and across the flow.
+    lift: [f64; 4] = [0.0, 1.1, 0.62, 0.0]
+    drag: [f64; 4] = [0.018, 0.11, 0.5, 1.4]
+    /// The drag that comes with the lift. Long wings have less.
+    induced: f64 = 0.055
+    follows: f64 = 0.0
+    start: f64 = UNSET
+}
+
+/// A wing, a flap or a fin in the air, with its area in square metres.
+pub fn wing(at: [f64; 3], area: f64, o: WingMore = WingMore {}) -> Fitting { own_foil(2.0, at, area, o.up, 0.25, o) }
+
+pub struct RudderMore {
+    /// How far it turns with the input, and where the flow breaks off, in degrees.
+    flap: f64 = 24.0
+    stall: f64 = 28.0
+    /// Its upper side. `[0.0, 1.0, 0.0]` makes it a foil that lifts a boat.
+    up: [f64; 3] = [1.0, 0.0, 0.0]
+    tilt: f64 = 0.0
+    behind: f64 = 0.0
+    /// How high it stands in the water, for how much of it is wet.
+    radius: f64 = 0.25
+    follows: f64 = 2.4
+    start: f64 = UNSET
+}
+
+/// A rudder in the water, with its area in square metres.
+pub fn rudder(at: [f64; 3], area: f64, o: RudderMore = RudderMore {}) -> Fitting {
+    own_foil(5.0, at, area, o.up, o.radius, WingMore { flap: o.flap, tilt: o.tilt, stall: o.stall, behind: o.behind, follows: o.follows, start: o.start })
+}
+
+priv fn own_foil(kind: f64, at: [f64; 3], area: f64, up: [f64; 3], radius: f64, o: WingMore) -> Fitting {
+    own_one_part(kind, at, o.ahead, up, [area, own_in_radians(o.stall), own_in_radians(o.flap), own_in_radians(o.tilt)], [radius, o.behind, o.induced, o.follows], o.lift, o.drag, o.start)
+}
+
+@derive(Copy)
+pub struct HoverMore {
+    /// How far down it still feels the ground. Else twice its height.
+    reach: f64 = UNSET
+    /// Newtons for a metre, newton seconds for a metre, and the most newtons.
+    spring: f64 = 15000.0
+    damping: f64 = 3800.0
+    most: f64 = 8500.0
+    radius: f64 = 0.1
+    /// Its strength from the start, 0 to 1. At 0 it stays on the ground until the script gives it an input.
+    start: f64 = 1.0
+}
+
+/// A cushion of air that holds the vehicle so many metres over the ground.
+pub fn hover(at: [f64; 3], height: f64, o: HoverMore = HoverMore {}) -> Fitting {
+    let reach = if std.f64.is_nan(o.reach) { height * 2.0 } else { o.reach }
+    own_one_part(6.0, at, [0.0, 1.0, 0.0], [0.0, 0.0, -1.0], [height, o.spring, o.damping, o.most], [reach, o.radius, 0.0, 0.0], own_NOTHING, own_NOTHING, o.start)
+}
+
+// The motor.
+
+pub struct GearboxMore {
+    /// What a combustion engine gives: `[rpm, newton metres]` from slow to fast. Without it the motor is electric.
+    torque: Vec<[f64; 2]> = []
+    reverse: f64 = UNSET
+    /// Shifts only when the script says so, and else up and down at these rpm.
+    manual: bool = false
+    up: f64 = UNSET
+    down: f64 = UNSET
+    /// How many ticks a shift takes, and how many it waits until the next.
+    shift: f64 = UNSET
+    wait: f64 = UNSET
+    /// Combustion only: its slowest and fastest rpm, how heavy it is to turn in kg·m², how much it brakes without gas, and
+    /// how many newton metres the clutch holds.
+    idle: f64 = UNSET
+    redline: f64 = UNSET
+    inertia: f64 = UNSET
+    engine_brake: f64 = UNSET
+    clutch: f64 = UNSET
+    /// Between left and right: `open`, `locked` or `limited`, with how much more the slower wheel may get.
+    differential: str = ""
+    bias: f64 = UNSET
+}
+
+/// An engine with gears, for a [[vehicle]]: the ratio of each gear, and that of the axle.
+pub fn gearbox(ratios: [f64], axle: f64, o: GearboxMore = GearboxMore {}, @caller site: std.Site) -> Data needs { Scene } {
+    let (row, n) = (Row.new(), ratios.len().to_f64())
+    row.count("model", if o.torque.is_empty() { 2.0 } else { 1.0 })
+    if o.torque.len() != 0u64 { row.put("curve", own_list_of([own_list_of([std.json.Value.from_f64(p[0u64] + 0.0), std.json.Value.from_f64(p[1u64] + 0.0)]) for p in o.torque])) }
+    row.count("gearCount", n); row.count("gear", 1.0); row.count("pendingGear", 1.0); row.numbers("ratios", ratios); row.number("finalDrive", axle); row.number("reverse", o.reverse)
+    if o.manual { row.flag("automatic", false) }
+    row.number("upRPM", o.up); row.number("downRPM", o.down); row.count("shiftTicks", o.shift); row.count("lockout", o.wait)
+    row.number("idleRPM", o.idle); row.number("redline", o.redline); row.number("inertia", o.inertia); row.number("engineBrake", o.engine_brake); row.number("capacity", o.clutch)
+    row.count("differential", own_number_of(["open", "locked", "limited"], o.differential, "The differential", own_line_of("$site")) - 1.0); row.number("bias", o.bias)
+    Data { row }
+}
+
+@derive(Copy)
+pub struct ArcadeMore {
+    /// How much it takes back sliding and turning by itself, 0 to 1.
+    side_aid: f64 = UNSET
+    turn_aid: f64 = UNSET
+}
+
+/// A motor for a game that is easy to drive: always the same push, up to a top speed in metres in a second.
+pub fn arcade_motor(top_speed: f64, o: ArcadeMore = ArcadeMore {}) -> Data {
+    let row = Row.new()
+    row.count("model", 3.0); row.flag("automatic", false); row.count("gearCount", 1.0); row.numbers("ratios", [1.0]); row.number("finalDrive", 1.0); row.number("reverse", 1.0)
+    row.number("topSpeed", top_speed); row.number("lateralAid", o.side_aid); row.number("yawAid", o.turn_aid)
+    Data { row }
+}
+
+// The vehicle.
+
+pub struct VehicleMore {
+    /// The motor: newton metres, kilowatts, how many turns it makes for one of the wheel, and its fastest rpm. With a curve
+    /// of a [[gearbox]] only the curve counts.
+    motor: f64 = UNSET
+    power: f64 = UNSET
+    ratio: f64 = UNSET
+    rpm: f64 = UNSET
+    /// A [[gearbox]] or an [[arcade_motor]]. Without it an electric motor with one gear.
+    engine: Data = own_NO_DATA
+    /// How far the wheels turn in degrees, how many degrees in a second, and the speed in metres in a second from which
+    /// they turn less.
+    steer: f64 = UNSET
+    steer_speed: f64 = UNSET
+    steer_fade: f64 = UNSET
+    /// Newton metres of the brakes and the parking brake.
+    brakes: f64 = UNSET
+    parking: f64 = UNSET
+    /// How much it helps against spinning wheels, locked wheels and sliding, 0 to 1.
+    traction: f64 = UNSET
+    abs: f64 = UNSET
+    stability: f64 = UNSET
+    /// Square metres against the wind, and how much the wind presses it down.
+    drag: f64 = UNSET
+    downforce: f64 = UNSET
+    /// How much grip the wet takes, 0 to 1.
+    wet: f64 = UNSET
+    /// Left and right wheels run in tracks. `tracks` has more of their fields, such as `trackWidth`.
+    tracked: bool = false
+    tracks: Data = own_NO_DATA
+    /// The fields of a Pacejka tire, for a simulation.
+    tires: Data = own_NO_DATA
+    /// Lets go of the controls when the script has not steered for so many ticks.
+    hold: f64 = UNSET
+}
+
+/// Makes a thing with a [[loose]] body a vehicle. Wheels have numbers from 1, left before right, and the other fittings too.
+pub fn vehicle(fittings: [Fitting], o: VehicleMore = VehicleMore {}) -> Part {
+    let (whole, row, ground, wheels, parts) = (Row.new(), Row.new(), Row.new(), Vec.new<Row>(), Vec.new<Row>())
+    let (axles, levels) = (Vec.new<std.json.Value>(), Vec.new<std.json.Value>())
+    for f in fittings {
+        if f.wheels.len() != 0u64 { levels.push(f.wheels[0u64].value_of("level")) }
+        for w in f.wheels { wheels.push(w.clone()); axles.push(std.json.Value.from_i64(levels.len().to_i64())) }
+        for p in f.parts { parts.push(p.clone()) }
+    }
+    row.count("count", wheels.len().to_f64())
+    for name in ["mounts", "struts", "rubber", "roles"] { row.column(name, wheels, .Null) }
+    if levels.len() != 0u64 { row.put("antiRoll", own_list_of(levels)); ground.put("axle", own_list_of(axles)) }
+    ground.column("widths", wheels, .Null); ground.column("groups", wheels, std.json.Value.from_i64(0i64))
+    ground.column("curve", wheels, own_list_of([std.json.Value.from_f64(n) for n in own_USUAL_SLIP]))
+    row.number("motorTorque", o.motor); row.number("powerKW", o.power); row.number("reduction", o.ratio); row.number("rpmLimit", o.rpm)
+    row.number("steerLimit", own_in_radians(o.steer)); row.number("steerRate", own_in_radians(o.steer_speed)); row.number("speedFade", o.steer_fade)
+    row.number("brakeTorque", o.brakes); row.number("parkTorque", o.parking); row.number("traction", o.traction); row.number("abs", o.abs); row.number("stability", o.stability)
+    if !std.f64.is_nan(o.drag) || !std.f64.is_nan(o.downforce) { row.numbers("aero", [if std.f64.is_nan(o.drag) { 0.78 } else { o.drag }, if std.f64.is_nan(o.downforce) { 0.24 } else { o.downforce }]) }
+    row.number("wetLoss", o.wet); row.count("hold", o.hold)
+    if o.tracked || o.tracks.row.keys.len() != 0u64 { row.text("driveTrain", "tracked"); row.data("track", o.tracks) }
+    if o.tires.row.keys.len() != 0u64 { row.text("tireModel", "pacejka"); row.data("pacejka", o.tires) }
+    whole.put("vehicles.Vehicle", row.value())
+    if ground.keys.len() != 0u64 { whole.put("vehicles.Ground", ground.value()) }
+    whole.data("vehicles.Drive", o.engine)
+    if parts.len() != 0u64 {
+        let more = Row.new()
+        more.count("count", parts.len().to_f64()); more.count("hold", o.hold)
+        for name in parts[0u64].keys { more.column(name, parts, .Null) }
+        whole.put("vehicles.Parts", more.value())
+    }
+    Part { name: "PluginData", row: whole }
+}
+
+/// A list with this field of each row. Rows without it get what is usual, and without any of them there is no list.
+priv fn Row.column(mut r: Row, name: str, rows: [Row], usual: std.json.Value) {
+    let any = false
+    for it in rows { if it.has(name) { any = true } }
+    if any { r.put(name, own_list_of([if it.has(name) { it.value_of(name) } else { usual.clone() } for it in rows])) }
+}
+
+priv fn own_in_radians(degrees: f64) -> f64 { degrees * std.f64.PI / 180.0 }
+
+// The ground.
+
+@derive(Copy)
+pub struct RoadGripMore {
+    /// How much it holds back a wheel that rolls. Else 0.015.
+    rolling: f64 = UNSET
+    /// It moves like a conveyor belt, in metres in a second in the world.
+    belt: [f64; 3] = UNSET3
+    /// The wheels push it back. For a loose thing, such as a raft.
+    pushed: bool = false
+    /// A number that the script reads at the wheel.
+    material: f64 = UNSET
+}
+
+/// What a thing is for wheels: its grip, from 0 for none over 1 for asphalt up to 4.
+pub fn road_grip(grip: f64, o: RoadGripMore = RoadGripMore {}) -> Part {
+    let row = Row.new()
+    row.number("grip", grip); row.number("rolling", o.rolling); row.numbers("belt", o.belt); row.count("material", o.material)
+    if o.pushed { row.flag("reaction", true) }
+    own_plugin_part("vehicles.Road", row)
+}
+
+@derive(Copy)
+pub struct SurfaceGripMore {
+    rolling: f64 = UNSET
+    /// How much grip the wet takes, 0 to 1.
+    wet: f64 = UNSET
+    material: f64 = UNSET
+}
+
+/// The same for every body with this surface: `solid(…).with("{\"surface\":\"ice\"}")`.
+pub fn surface_grip(name: str, grip: f64, o: SurfaceGripMore = SurfaceGripMore {}, @caller site: std.Site) needs { Scene } {
+    let row = Row.new()
+    row.number("grip", grip); row.number("rolling", o.rolling); row.number("wetLoss", o.wet); row.count("material", o.material)
+    Scene.open { (mut b: Book) -> () => b.gather("pluginConfigs.vehicles", ["surfaces", name.clone()], row.value(), own_line_of("$site")) }
+}
+
+/// What the engine would leave still without a word: a vehicle that nothing can push, and a wing behind no propeller.
+fn Book.close_vehicles(mut b: Book) {
+    for t in b.things.clone() {
+        let (it, loose_body) = (Row.new(), false)
+        for c in t.components {
+            if c.name == "PluginData" { it = Row.of(c.value) }
+            if c.name == "Body" && Row.of(c.value).value_of("kind").as_str() == .Some("dynamic") { loose_body = true }
+        }
+        if !it.has("vehicles.Vehicle") { continue }
+        if !loose_body {
+            b.refuse(Mistake { code: "vehicle_needs_body", message: "The vehicle `${t.id}` has no loose body, so nothing moves it.", fix: "with: [loose(box([1.8, 0.6, 4.0]), 1400.0), vehicle(…)]", line: t.line })
+        }
+        let parts = Row.of(it.value_of("vehicles.Parts"))
+        let (kinds, extra) = (own_values_in(parts.value_of("kind")), own_values_in(parts.value_of("extra")))
+        if parts.has("ids") { continue }
+        for i in 0u64..std.num.min(kinds.len(), extra.len()) {
+            let (kind, behind) = (kinds[i].as_f64() ?? 0.0, own_number_at(own_values_in(extra[i]), 2.0))
+            if (kind != 2.0 && kind != 5.0) || behind == 0.0 { continue }
+            let (found, place) = (own_number_at(kinds, behind), if kind == 2.0 { "air" } else { "water" })
+            if found != (if kind == 2.0 { 3.0 } else { 4.0 }) {
+                b.refuse(Mistake { code: "unknown_propeller", message: "Part ${i + 1u64} of `${t.id}` is behind part ${behind.to_u64()}, which is no propeller in the $place.", fix: "Count the parts from 1 in their order, without the axles.", line: t.line })
+            }
+        }
+    }
+}
+
+priv fn own_values_in(list: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if list is .List { items } { for i in 0u64..items.len() { out.push(items[i].clone()) } }
+    out
+}
+
+/// The number at a place from 1, or 0.
+priv fn own_number_at(all: [std.json.Value], place: f64) -> f64 {
+    if place >= 1.0 && place <= all.len().to_f64() { all[place.to_u64() - 1u64].as_f64() ?? 0.0 } else { 0.0 }
+}
+"##

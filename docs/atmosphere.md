@@ -4,16 +4,13 @@ An empty project renders a physical sky without downloaded assets or extensions.
 
 ## Inspect a sky before a build
 
-Use `sky.inspect` through CLI, MCP or a Venom script. This example previews a low sun in a blank project. `game.set` replaces the whole `environment`, so read the present one with `project.inspect` first and keep the weather and volume controls that you need. Remove `environment.sky` to switch a project from [panorama or constant lighting](environment.md) to the integrated background.
+Use `sky.inspect` through CLI, MCP or a Venom script. This example gives a project a low sun in the [code of the scene](scene-recipes.md) and then looks at its sky. A weather without `sky:` has the integrated background instead of a [panorama or constant lighting](environment.md).
+
+```venom
+environment(weather(sun: [0.26, 0.115, -1.0], fog: 0.6).optics(haze: 0.082, moon: 0.25))
+```
 
 ```sh
-pe --session "$SID" project.inspect
-pe --session "$SID" scene.patch --base "$REV" --key low-sun-1 --ops '[
-  {"op":"game.set","field":"environment","value":{
-    "sun":[0.26,0.115,-1],"fog":0.6,
-    "atmosphere":{"optics":{"aerosolDepth":0.082,"moonLux":0.25}}
-  }}
-]'
 pe --session "$SID" sky.inspect --profile compact --eye '[0,2.7,8]' --seconds 0 \
   --directions '[[0,1,0],[0.26,0.115,-1],[0.26,0,-1],[-0.26,0,1]]'
 ```
@@ -24,7 +21,7 @@ The answer is worked out by the code that lights the scene in a player. Each dir
 
 ### Units and controls
 
-Set these fields in `environment.atmosphere.optics`. Distances are world metres. Vectors are XYZ or linear RGB. The table gives the default values.
+`optics(...)` after a `weather(...)` sets `haze` (`aerosolDepth`), `haze_height` (`aerosolHeightM`), `fog_height` (`fogHeightM`), `sun_color`, `moon` (`moonLux`), `moon_way`, `moon_color`, `night_gain`, `dusk_stops` (`darkExposureStops`), `day_seconds` (`orbitPeriodS`) and `day_axis`. Write the other fields with `.with("{\"atmosphere\":{\"optics\":{\"ozone\":1.2}}}")`. They all are in `environment.atmosphere.optics`. Distances are world metres. Vectors are XYZ or linear RGB. The table gives the default values.
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
@@ -41,7 +38,7 @@ Set these fields in `environment.atmosphere.optics`. Distances are world metres.
 
 One scene irradiance unit represents 25,000 lux. `environment.sunStrength` multiplies a 1.28-unit source before path attenuation. Lunar phase is half of one minus the sun–moon dot product. `nightGain` ramps up from solar elevation sine −0.045 to −0.24. `darkExposureStops` compensates a procedural sky as the sun moves between elevation sines 0.035 and −0.046. The gain at full dusk is `2^darkExposureStops`. This last factor applies at display transfer. Explicit camera exposure, an authored display grade, a panorama, a constant sky and offline rendering retain the specified exposure. Keep `nightGain` and the display factor separate when comparing HDR values.
 
-The existing `environment.dayCycle` rotates both sources around Y in milliradians per second. An optional orbit rotates those directions again around `orbitAxis`. This is a geometric orbit with a phase estimate. It does not require astronomical ephemerides or date and location inputs.
+`.number("dayCycle", 2.0)` after a `weather(...)` rotates both sources around Y in milliradians per second. An optional orbit rotates those directions again around `orbitAxis`. This is a geometric orbit with a phase estimate. It does not require astronomical ephemerides or date and location inputs.
 
 ### Integration and limits
 
@@ -61,32 +58,15 @@ The `fog` scalar is a separate layer near the ground. It multiplies 0.0015 m⁻�
 
 ## Planet-scale volumetric clouds
 
-Set `environment.clouds` to a scalar `0–1` coverage (backward-compatible shorthand) or author a declarative cloud object on `environment.clouds` (normalized into `environment.atmosphere.clouds`) or `environment.atmosphere.clouds` directly. Clear-sky scenes (`coverage = 0`, `cirrus = 0`) and authored panorama/constant skies (unless `enabled: true` is set explicitly) stay on a zero-cost dormant fast path with no LUT allocation, no shadow bake and no raymarch dispatches.
+`weather(clouds: 0.5)` says how much of the sky has clouds, from 0 to 1. `sky_clouds` after it describes them. Clear-sky scenes (`coverage = 0`, `cirrus = 0`) and authored panorama or constant skies (unless `enabled: true` is set explicitly) stay on a zero-cost dormant fast path with no LUT allocation, no shadow bake and no raymarch dispatches.
 
-```json
-{
-  "clouds": {
-    "baseAltitude": 1200,
-    "thickness": 2200,
-    "planetRadius": 6371000,
-    "coverage": 0.68,
-    "cloudType": 0.62,
-    "density": 1.1,
-    "detail": 0.72,
-    "erosion": 0.48,
-    "curl": 0.42,
-    "anvil": 0.35,
-    "cirrus": 0.35,
-    "cirrusAltitude": 9200,
-    "multiScatter": 0.72,
-    "silverLining": 0.58,
-    "wind": [18, 6],
-    "evolution": 0.25,
-    "seed": 42,
-    "shadows": { "strength": 0.85, "reach": 2400 }
-  }
-}
+```venom
+environment(weather(fog: 0.3).sky_clouds(0.68, kind: 0.62, density: 1.1, base: 1200.0, thickness: 2200.0,
+    anvil: 0.35, cirrus: 0.35, cirrus_height: 9200.0, wind: [18.0, 6.0], rim: 0.58, shadows: 0.85, seed: 42.0)
+    .with(r#"{"clouds":{"detail":0.72,"erosion":0.48,"curl":0.42,"multiScatter":0.72,"evolution":0.25,"shadows":{"reach":2400}}}"#))
 ```
+
+These are the fields of `environment.clouds`. In the words `kind` is `cloudType`, `base` is `baseAltitude`, `rim` is `silverLining` and `shadows` is `shadows.strength`.
 
 | Field | Default | Range | Meaning |
 | --- | --- | --- | --- |

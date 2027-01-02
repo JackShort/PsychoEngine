@@ -44,6 +44,39 @@ priv fn hydrate_pe_set(
     .Ok(move set)
 }
 
+priv fn hook_mistakes(filter_bits: u64, proj: world.Project) -> Vec<world.Issue> {
+    let issues = Vec.new<world.Issue>()
+    let _ = compute_filtered_order(PluginFilter { bits: filter_bits }, proj, mut issues)
+    let named = false
+    for i in 0u64..proj.scene.entities.len() {
+        if !proj.scene.entities[i].plugin_data.is_empty() { named = true; break }
+    }
+    if named { note_unknown_parts(hook_catalog_methods(filter_bits), proj, mut issues) }
+    issues
+}
+
+/// A part of a thing that its plugin does not have, such as `cloth.Fabrik`. Nothing would ever read it.
+priv fn note_unknown_parts(catalog: Vec<world.PluginMethods>, proj: world.Project, mut issues: Vec<world.Issue>) {
+    for i in 0u64..proj.scene.entities.len() {
+        let e = proj.scene.entities[i]
+        for at in 0u64..e.plugin_data.len() {
+            let .Some(key) = e.plugin_data.key_at(at) else { continue }
+            let part = key.to_owned()
+            let owner = part.split(".")[0u64].clone()
+            for row in catalog {
+                if row.plugin != owner || row.components.is_empty() { continue }
+                let names = [c.name.clone() for c in row.components]
+                if !names.contains(part) {
+                    issues.push(world.Issue {
+                        path: "scene.entities.${e.id}.components.PluginData.$part"
+                        message: "the plugin `$owner` has no such part. It has ${std.text.join(names, ", ")}"
+                    })
+                }
+            }
+        }
+    }
+}
+
 priv fn hook_active_plugins(filter_bits: u64, proj: world.Project) -> Vec<str> {
     let issues = Vec.new<world.Issue>()
     let order = compute_filtered_order(PluginFilter { bits: filter_bits }, proj, mut issues)

@@ -1,0 +1,196 @@
+// Low Signal: a flooded service corridor with two breakers, a wraith that listens, and a flood door to the stairs.
+// `scene.build` makes the scene of this. Move things in Studio as you like: a later build keeps that.
+//
+// The corridor runs along z, from the start at 13 down to the flood door at -17. Its floor is at y = 0.
+// The side is -1 for west and 1 for east. Both breakers and the flood door have their places in the script `game`
+// too (`goal`, and `gate` when it opens), so change them there as well.
+
+const MIDDLE: f64 = -2.0
+const LENGTH: f64 = 30.0
+const SIDES: [f64; 2] = [-1.0, 1.0]
+
+/// One of the boxes in a group.
+fn slab(at: [f64; 3], size: [f64; 3], material: str) -> Piece { piece(shape(box(size), material: material.clone()), at) }
+
+/// A round pipe along the corridor by its middle.
+fn pipe(at: [f64; 3], thick: f64, long: f64) -> Piece {
+    rod([at[0], at[1], at[2] - long * 0.5], [at[0], at[1], at[2] + long * 0.5], thick * 0.5, material: "rust", segments: 10.0)
+}
+
+/// Almost no sun: the light comes from the lamps, and each third of the corridor has its own reflections.
+fn corridor_air() needs { Scene } {
+    let mists: Vec<Data> = [
+        mist("steam", [0.5, 1.0, -2.0], [3.8, 2.4, 17.0], density: 0.015, scale: 2.0, seed: 319.0, velocity: [0.12, 0.05, -0.035], color: [0.42, 0.57, 0.68])
+        mist("spill", [0.0, 1.8, -19.0], [5.0, 3.9, 6.0], density: 0.143, scale: 2.4, seed: 144.0, velocity: [0.19, 0.02, 0.0])
+    ]
+    let air = weather(sun: [0.2, 1.0, 0.18], sun_strength: 0.02, clouds: 1.0, fog: 0.38, wind: 0.0, exposure: 1.07,
+        sky: sky("", brightness: 0.016, ambient: 0.045, tint: "#84a6c7"), mists: mists.clone())
+    let thirds: [(str, f64); 3] = [("arrival", 8.1), ("plant", -1.0), ("exit", -11.0)]
+    for (id, z) in thirds { air = air.reflection(id, [0.0, 1.45, z], [3.0, 2.1, 6.55], fade: 0.63, strength: 0.86) }
+    environment(air)
+}
+
+/// The player with the headlamp, which the script carries along, and the wraith with the mist around it.
+fn figures() needs { Scene } {
+    place("player", steered(capsule(0.3, 1.72), fast: true).with(r#"{"terrain":false}"#), [0.0, 0.86, 10.8])
+    let beam = light("#ddeaff", 170.0, 13.0, shadow: true, scattering: 0.36, beam: [14.0, 34.0])
+    place("lamp", beam, [0.22, 1.42, 10.6], with: [driver()])
+    place("wraith", model("spirit", clip: "idle_up_down").with(r#"{"gi":false,"scale":[1.08,1.08,1.08]}"#), [0.13, 0.015, -4.8], with: [driver()])
+    place("veil", emitter("mist", "#678baa", 4.0), [0.0, 0.75, 0.0], on: "wraith")
+}
+
+/// Floor and ceiling in ten pieces. One body below them all carries the player.
+fn floor_and_ceiling() needs { Scene } {
+    place("floor", solid(box([5.4, 0.15, LENGTH])), [0.0, -0.075, MIDDLE])
+    for i in 0u64..10u64 {
+        let course = group([slab([0.0, -0.11, 0.0], [4.68, 0.22, 3.0], "dust"), slab([0.0, 3.14, 0.0], [4.68, 0.28, 3.0], "ceiling")])
+        place("course$i", course, [0.0, 0.0, 11.5 - i.to_f64() * 3.0])
+    }
+}
+
+/// A long wall: panels every 2 m, and at every second one cables and a steel rib that reaches over to the middle.
+fn wall(name: str, side: f64) needs { Scene } {
+    place("$name-wall", solid(box([0.4, 3.06, LENGTH])), [side * 2.45, 1.53, MIDDLE])
+    for i in 0u64..15u64 {
+        let z = 12.0 - i.to_f64() * 2.0
+        place("$name$i", model("panel"), [side * 2.42, 0.0, z], turn: -90.0 * side)
+        if i % 2u64 == 1u64 {
+            place("$name-cable$i", model("cables"), [side * 1.83, 2.95, z], turn: -90.0 * side, stretch: [1.34, 1.0, 0.82])
+            let rib = group([slab([0.0, 1.5, 0.0], [0.14, 3.0, 0.16], "rust"), slab([side * -1.09, 2.88, 0.0], [2.2, 0.17, 0.18], "rust")])
+            place("$name-band$i", rib, [side * 2.19, 0.0, z + 1.0])
+        }
+    }
+    // Three pipes below the ceiling, the middle one thicker, with a collar every 3 m.
+    let pipes: Vec<Piece> = []
+    for i in 0u64..3u64 {
+        let (x, y) = (side * (1.19 + i.to_f64() * 0.24), 2.77 - i.to_f64() * 0.07)
+        let thick = if i == 1u64 { 0.21 } else { 0.109 }
+        let collar = if i == 1u64 { 0.24 } else { 0.144 }
+        pipes.push(pipe([x, y, MIDDLE], thick, LENGTH))
+        for k in 0u64..9u64 { pipes.push(pipe([x, y, k.to_f64() * 3.0 - 13.9715], collar, 0.057)) }
+    }
+    place("$name-risers", group(pipes), [0.0, 0.0, 0.0])
+}
+
+/// Lamps every 5 m, cold ones in the west and warm ones in the east. The script lets their bulbs flicker.
+fn lamps() needs { Scene } {
+    for i in 0u64..6u64 {
+        let z = 10.55 - i.to_f64() * 5.0
+        let east = i % 2u64 == 1u64
+        let side = if east { 1.0 } else { -1.0 }
+        let color = if east { "#ffae6d" } else { "#7ccfff" }
+        place("lamp$i", model("bulkhead"), [side * 2.04, 2.09, z], turn: degrees(side * -1.5708))
+        place("bulb$i", light(color, 175.0, 5.75, shadow: true, scattering: 0.84), [side * 1.79, 2.08, z], with: [driver()])
+    }
+}
+
+/// What stands in the way: the model, and a box to run into that is a thing of its own with `-stop` in its ID.
+fn obstacle(id: str, asset: str, x: f64, z: f64, radians: f64, scale: f64, size: [f64; 3]) needs { Scene } {
+    place(id, model(asset), [x, 0.0, z], turn: degrees(radians), scale: scale)
+    place("$id-stop", solid(box(size)), [x, size[1] * 0.5, z])
+}
+
+fn clutter() needs { Scene } {
+    obstacle("junction", "door", -1.72, 6.74, 1.57, 0.92, [0.88, 1.8, 1.46])
+    obstacle("stores", "shelf", 1.72, 8.28, -1.57, 0.95, [0.8, 2.11, 2.04])
+    obstacle("bay", "shelf", -1.73, -1.76, 1.57, 0.93, [0.8, 1.99, 2.06])
+    obstacle("cabinet", "door", 1.63, -9.4, -1.57, 1.0, [1.0, 1.87, 1.47])
+    obstacle("bins", "crate", 1.65, -3.08, 0.09, 0.63, [1.0, 0.58, 0.61])
+    obstacle("boxes", "crate", -1.48, -11.6, 0.24, 0.91, [1.31, 0.82, 0.88])
+    // Barrels are round, so any turn will do: it is the z of the barrel.
+    let barrels: [(str, f64, f64); 4] = [("oil", 1.6, 0.63), ("resin", 1.32, 1.47), ("waste", -1.7, -9.0), ("bin", -1.56, 8.54)]
+    for (id, x, z) in barrels {
+        obstacle(id, "barrel", x, z, z, 1.0, [0.64, 0.91, 0.64])
+    }
+    place("service", model("vent"), [2.16, 0.0, -0.87], turn: degrees(-1.57))
+    place("service2", model("vent"), [-2.16, 0.0, -12.73], turn: degrees(1.57))
+}
+
+/// A breaker that is off: the box, its red light, and the sparks that fall to the floor. Number 0 comes first in the
+/// game, and the script turns its `fuse` green and its `fault` off.
+fn breaker(i: u64, side: f64, z: f64) needs { Scene } {
+    place("switch$i", model("generator"), [side * 1.97, 1.32, z], turn: degrees(side * -1.57), scale: 1.23)
+    place("fuse$i", light("#ff4527", 118.0, 3.75, shadow: true, scattering: 0.51), [side * 1.48, 1.53, z], with: [driver()])
+    let sparks = emitter("embers", "#ffc75d", 24.0, seed: (46u64 + i).to_f64(), capacity: 32.0, lifetime: 1.15, volume: [0.008, 0.12, 0.12],
+        velocity: [side * -0.66, 0.46, 0.21], spread: [0.47, 1.2, 0.66], acceleration: [0.0, -3.8, 0.0], drag: 0.7, wind: 0.0,
+        radius: [0.019, 0.003]).with(r#"{"simulation":{"collision":{"floor":0.04,"restitution":0.34}}}"#)
+    place("fault$i", sparks, [side * 1.7, 1.18, z], with: [driver()])
+}
+
+/// The panels and the body that close the corridor at both ends. At the flood door the middle panel is missing.
+fn ends() needs { Scene } {
+    let both: [(str, f64, f64); 2] = [("end", -16.82, 0.0), ("start", 12.82, 180.0)]
+    for (id, z, turn) in both {
+        place(id, solid(box([5.4, 3.0, 0.25])), [0.0, 1.5, z])
+        for i in 0u64..3u64 {
+            if id == "end" && i == 1u64 { continue }
+            place("${id}cap$i", model("panel"), [i.to_f64() * 2.0 - 2.0, 0.0, z], turn: turn)
+        }
+    }
+}
+
+/// The flood door in its frame, and the stairs up to daylight behind it.
+fn way_out() needs { Scene } {
+    place("gate", model("seal"), [0.0, 0.0, -16.54], stretch: [1.37, 1.0, 1.0], with: [driver()])
+    let frame: Vec<Piece> = [slab([0.0, 2.91, 0.0], [2.2, 0.26, 0.21], "rust")]
+    for side in SIDES { frame.push(slab([side * 0.99, 1.4, 0.05], [0.16, 2.8, 0.24], "rust")) }
+    place("flood", group(frame), [0.0, 0.0, -16.61])
+
+    for i in 0u64..6u64 {
+        place("riser$i", group([slab([0.0, -0.11, 0.0], [2.44, 0.22, 0.56], "dust")]), [0.0, 0.161 * i.to_f64(), -17.26 - i.to_f64() * 0.52])
+    }
+    for side in SIDES {
+        let name = if side < 0.0 { "stairL" } else { "stairR" }
+        for i in 0u64..4u64 {
+            place("$name$i", model("panel"), [side * 1.25, 0.0, -17.78 - i.to_f64() * 2.0], turn: degrees(side * -1.571), stretch: [1.0, 1.5, 1.0])
+        }
+    }
+    // What one sees at the top of the stairs.
+    place("outer", model("vent"), [0.0, 0.63, -20.3], scale: 1.6)
+    place("outerwall", model("panel"), [0.0, 0.0, -20.67], stretch: [1.4, 2.0, 1.0])
+    place("daylight", light("#dcefff", 2120.0, 6.9, scattering: 1.57), [0.0, 3.62, -18.9])
+    // The red lamp over the flood door. The script turns it green when both breakers are on.
+    place("exit", light("#ff380f", 142.0, 4.8, shadow: true, scattering: 0.33), [0.0, 2.55, -15.64], with: [driver()])
+}
+
+pub fn scene() needs { Scene } {
+    game("Low Signal", about: "Reset both breakers. Get out through the flood door. If it hears you, hold your light on it.", ticks: 36000.0,
+        state: r#"{"motion": {}, "links": 0, "energy": 1, "banish": 0, "stage": "listen", "contact": 0, "shock": 0, "door": 0, "z": 10.8, "soundAt": -120, "notice": 0, "seen": 0, "heard": 0, "repelled": 0}"#)
+    title("Low Signal")
+    physics(substeps: 2.0, iterations: 8.0)
+    // The wraith hears a step from far off, also through walls, but must be close to see anyone. It remembers for about three seconds.
+    senses("listener", range: 10.2, fov: 137.0, eye: [0.0, 1.25, 0.0], forward: [0.0, 0.0, 1.0], proximity: 1.12, hearing: 19.0
+        threshold: 0.023, obstruction: 0.52, through_ground: true, sense_every: 3.0, decide_every: 6.0)
+    npc("wraith", "listener", targets: ["player"])
+    fact("prey", "position", ticks: 175.0)
+    npcs(trace: 15.0)
+    camera([-1.32, 1.33, 8.73], [-0.64, 1.46, 2.0], fov: 49.0)
+    corridor_air()
+    // The corridor brings its own floor.
+    terrain(land("void", water: "dry"))
+
+    controls([
+        action("use", "Switch", "KeyE", button: 2.0)
+        action("boost", "Beam", "Space", button: 0.0, mouse: 0.0)
+        action("quiet", "Sneak", "ShiftLeft", button: 1.0)
+    ], cursor: "captured", look: true, walk: true)
+    ambient("creaks", 0.64)
+    music("pressure", 0.24)
+    cue("power", "voltage", 0.49, range: 10.0)
+    cue("fear", "growl", 0.91, range: 14.0)
+    cue("ring", "chord", 0.36)
+
+    figures()
+    floor_and_ceiling()
+    wall("w", -1.0)
+    wall("e", 1.0)
+    lamps()
+    clutter()
+    breaker(0u64, 1.0, 4.0)
+    breaker(1u64, -1.0, -6.0)
+    ends()
+    way_out()
+    let dust = emitter("motes", "#8399a3", 90.0, seed: 25.0, capacity: 565.0, lifetime: 6.0, volume: [2.0, 1.23, 14.0],
+        velocity: [0.0, 0.069, 0.044], spread: [0.09, 0.09, 0.09], drag: 0.6, radius: [0.005, 0.003], opacity: 0.32)
+    place("dust", dust, [0.0, 1.1, MIDDLE])
+}

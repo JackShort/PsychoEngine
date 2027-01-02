@@ -6,19 +6,12 @@ The graph runtime renders persistent voices at 48,000 source samples per second.
 
 ## Author a voice
 
-Supply the following `play.audio` object to `game.set`. The continuous source has no duration. The finite [graph format](audio.md) and its clip baking path remain available.
+Write this in the [code of the scene](scene-recipes.md). A sound that lasts `FOREVER` is continuous and has no duration. The finite [graph format](audio.md) and its clip baking path remain available.
 
-```json
-{
-  "parameters": {"rpm":{"min":0,"max":1,"default":0.2,"smoothMs":10}},
-  "graphs": {"motor":{
-    "continuous":true, "bus":"effects", "fade":0.004,
-    "nodes":[
-      {"id":"tone","type":"oscillator","wave":"sawtooth","hz":{"parameter":"rpm","scale":320,"bias":110}},
-      {"id":"filtered","type":"filter","input":"tone","hz":{"parameter":"rpm","scale":950,"bias":190}}
-    ]
-  }}
-}
+```venom
+dial("rpm", 0.0, 1.0, 0.2, smooth_ms: 10.0)
+sound("motor", FOREVER, 0.35, oscillator(110.0, wave: "sawtooth").follow("hz", "rpm", scale: 320.0, bias: 110.0)
+    .filter("lowpass", 190.0).follow("hz", "rpm", scale: 950.0, bias: 190.0), bus: "effects", fade: 0.004)
 ```
 
 With `play.sdk` version 1, a game script can drive it directly.
@@ -72,8 +65,9 @@ In JSON these are `{"parameter":"rpm","value":0.8,"instance":"tractor"}` and `"p
 
 Declare a parameter as a trigger to start an envelope or step a counter in a sound that is already playing:
 
-```json
-{"parameters":{"hit":{"trigger":true}}}
+```venom
+trigger("hit")
+sound("drum", FOREVER, 0.5, oscillator(70.0).node("adsr", fields().number("attack", 0.002).number("decay", 0.2).number("sustain", 0.0)).follow("trigger", "hit"))
 ```
 
 Setting it gives a pulse of one sample, for all sounds with `f.sound_parameter("hit", 1.0, 0u32)` or for one with `f.tune_sound("car-7", "hit", 1.0, 0u32)`. Use it where a node takes a trigger, such as `"trigger":{"parameter":"hit"}` in an [`adsr` or `counter`](sound-graph-nodes.md). The value is the strength of the pulse, 0 to 1 unless you declare `min` and `max`. A trigger has no `smoothMs`, and it does not fire again after a seek.

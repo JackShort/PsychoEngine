@@ -1,0 +1,226 @@
+/// Where NPCs and crowds can go: the ground that they find their way on, who walks, flies or swims there, and the
+/// doors, lifts, jumps and ladders between. The script sends somebody there with `f.set_field("guard", "navigate", goal)`.
+///
+/// ```
+/// navigation([-12.0, -8.0], [12.0, 8.0], cell: 0.35)
+/// walker("walk", 0.3, 1.8, drops: 2.5)
+/// doorway("entry", "gate", [-0.75, 0.0, 0.25], [0.75, 0.0, 0.25], width: 2.0)
+/// climb_up("rungs", [-3.25, 0.0, 2.25], [-3.25, 3.0, 2.75], ladder: true)
+/// ```
+/// All points are at the feet. What is not solid and still, such as a gate, counts where it is at the moment.
+namespace scene_recipe
+
+priv fn ways_of(level: str) -> str { if level.is_empty() { "play.navigation" } else { "play.levels.scenes.$level.navigation" } }
+
+pub struct NavigationMore {
+    /// Metres between two places where somebody can stand. Else 0.5. Narrow turns and stairs need less.
+    cell: f64 = UNSET
+    /// Only for this [[level]], in place of those of the game.
+    level: str = ""
+    /// Steps of the search for ways in a tick, for all together. Else 768.
+    searches: f64 = UNSET
+    /// Columns of the ground made anew in a tick after something solid has moved. Else 32, and 0 never.
+    rebakes: f64 = UNSET
+    /// Those on their way walk through each other.
+    no_avoidance: bool = false
+    /// How many seconds and metres they look ahead for others, and how many of them they look at.
+    ahead: f64 = UNSET
+    reach: f64 = UNSET
+    neighbors: f64 = UNSET
+}
+
+/// NPCs find their way between two corners of the land, `[x, z]` each.
+pub fn navigation(from: [f64; 2], to: [f64; 2], o: NavigationMore = NavigationMore {}, @caller site: std.Site) needs { Scene } {
+    let (line, field, row, avoid) = (line_of("$site"), ways_of(o.level), Row.new(), Row.new())
+    row.numbers("bounds", [std.f64.min(from[0u64], to[0u64]), std.f64.min(from[1u64], to[1u64]), std.f64.max(from[0u64], to[0u64]), std.f64.max(from[1u64], to[1u64])])
+    row.number("cell", o.cell); row.count("expansionsPerTick", o.searches); row.count("rebakePerTick", o.rebakes)
+    if o.no_avoidance { avoid.flag("enabled", false) }
+    avoid.number("horizon", o.ahead); avoid.number("range", o.reach); avoid.count("neighbors", o.neighbors)
+    if avoid.keys.len() != 0u64 { row.put("avoidance", avoid.value()) }
+    Scene.open { (mut b: Book) -> () => for i in 0u64..row.keys.len() { b.gather(field, [row.keys[i].clone()], row.values[i], line) } }
+}
+
+/// A thing that often moves or comes and goes, such as a barrel. Ways are found around it where it is at the moment.
+pub fn blocker(id: str, level: str = "", @caller site: std.Site) needs { Scene } {
+    Scene.open { (mut b: Book) -> () => b.gather_item(ways_of(level), "blockers", std.json.Value.Str { value: id.clone() }, line_of("$site")) }
+}
+
+// Who goes there.
+
+pub struct WalkerMore {
+    /// The highest step and the steepest slope in degrees. Else 0.3 and 45.
+    step: f64 = UNSET
+    slope: f64 = UNSET
+    /// How deep it wades.
+    wade: f64 = UNSET
+    /// Metres of air to walls, and how far around its middle the floor has to reach. 0 lets it walk on a rail.
+    padding: f64 = UNSET
+    footing: f64 = UNSET
+    /// Finds jumps, drops and climbs by itself, up to so many metres. Without them it only walks.
+    jumps: f64 = UNSET
+    jump_height: f64 = UNSET
+    drops: f64 = UNSET
+    climbs: f64 = UNSET
+    /// Metres in a second in a jump and on a climb, and how fast it falls.
+    jump_speed: f64 = UNSET
+    climb_speed: f64 = UNSET
+    gravity: f64 = UNSET
+    /// How many metres of detour it takes instead.
+    jump_cost: f64 = UNSET
+    drop_cost: f64 = UNSET
+    climb_cost: f64 = UNSET
+    /// Walks only on things and not on the land.
+    no_ground: bool = false
+    layer: f64 = UNSET
+    mask: f64 = UNSET
+    level: str = ""
+}
+
+/// Somebody who walks, with the radius and the whole height of the body. The name is the `profile` in the script, `walk`
+/// if it gives none. Without any [[walker]], [[flier]] or [[swimmer]] there is a `walk` of 0.3 and 1.8 metres.
+pub fn walker(name: str, radius: f64, height: f64, o: WalkerMore = WalkerMore {}, @caller site: std.Site) needs { Scene } {
+    let (row, hops) = (Row.new(), Row.new())
+    row.number("stepHeight", o.step); row.number("maxSlopeDegrees", o.slope); row.number("wadeDepth", o.wade); row.number("supportRadius", o.footing)
+    hops.number("jumpDistance", o.jumps); hops.number("jumpHeight", o.jump_height); hops.number("dropHeight", o.drops); hops.number("climbHeight", o.climbs)
+    hops.number("airSpeed", o.jump_speed); hops.number("climbSpeed", o.climb_speed); hops.number("gravity", o.gravity)
+    hops.number("jumpCost", o.jump_cost); hops.number("dropCost", o.drop_cost); hops.number("climbCost", o.climb_cost)
+    if hops.keys.len() != 0u64 { row.put("traversal", hops.value()) }
+    if o.no_ground { row.flag("terrain", false) }
+    who_goes(name, radius, height, row, o.padding, o.layer, o.mask, o.level, line_of("$site"))
+}
+
+pub struct FlierMore {
+    /// The lowest and the highest place of its middle. Else 0 and 8.
+    low: f64 = UNSET
+    high: f64 = UNSET
+    /// Metres between two places in the air or the water, 0.25 to 8. Else 1.
+    cell: f64 = UNSET
+    /// Metres of air to walls, and to the land.
+    padding: f64 = UNSET
+    clearance: f64 = UNSET
+    layer: f64 = UNSET
+    mask: f64 = UNSET
+    level: str = ""
+}
+
+/// Somebody who flies over the land and the water.
+pub fn flier(name: str, radius: f64, height: f64, o: FlierMore = FlierMore {}, @caller site: std.Site) needs { Scene } {
+    who_floats(name, radius, height, "fly", o, line_of("$site"))
+}
+
+/// Somebody who swims between the bed and the surface.
+pub fn swimmer(name: str, radius: f64, height: f64, o: FlierMore = FlierMore {}, @caller site: std.Site) needs { Scene } {
+    who_floats(name, radius, height, "swim", o, line_of("$site"))
+}
+
+priv fn who_floats(name: str, radius: f64, height: f64, medium: str, o: FlierMore, line: Option<u32>) needs { Scene } {
+    let (row, room) = (Row.new(), Row.new())
+    row.text("medium", medium)
+    room.number("cell", o.cell); room.number("floor", o.low); room.number("ceiling", o.high); room.number("clearance", o.clearance)
+    if room.keys.len() != 0u64 { row.put("volume", room.value()) }
+    who_goes(name, radius, height, row, o.padding, o.layer, o.mask, o.level, line)
+}
+
+priv fn who_goes(name: str, radius: f64, height: f64, more: Row, padding: f64, layer: f64, mask: f64, level: str, line: Option<u32>) needs { Scene } {
+    let row = Row.new()
+    row.number("radius", radius); row.number("height", height); row.number("padding", padding); row.count("layer", layer); row.count("mask", mask)
+    for i in 0u64..more.keys.len() { row.put(more.keys[i], more.values[i]) }
+    Scene.open { (mut b: Book) -> () => b.gather(ways_of(level), ["profiles", name.clone()], row.value(), line) }
+}
+
+// Ways that no walk finds.
+
+pub struct WayMore {
+    /// Metres across. Else 1.5. It has to hold the opening and the whole body.
+    width: f64 = UNSET
+    one_way: bool = false
+    /// How many metres of detour somebody takes instead.
+    cost: f64 = UNSET
+    level: str = ""
+}
+
+/// A way through an opening that is too narrow for the ground to join.
+pub fn passage(id: str, from: [f64; 3], to: [f64; 3], o: WayMore = WayMore {}, @caller site: std.Site) needs { Scene } {
+    join_ground("passage", id, from, to, "", o, NO_DATA, line_of("$site"))
+}
+
+/// A way through a door. It is open while the thing `gate` is out of the way or switched off.
+pub fn doorway(id: str, gate: str, from: [f64; 3], to: [f64; 3], o: WayMore = WayMore {}, @caller site: std.Site) needs { Scene } {
+    join_ground("door", id, from, to, gate, o, NO_DATA, line_of("$site"))
+}
+
+/// A way over a thing that lies there as a bridge at the moment, such as a drawbridge.
+pub fn bridge(id: str, deck: str, from: [f64; 3], to: [f64; 3], o: WayMore = WayMore {}, @caller site: std.Site) needs { Scene } {
+    join_ground("platform", id, from, to, deck, o, NO_DATA, line_of("$site"))
+}
+
+pub struct RideMore {
+    /// How exactly it has to stop there, in metres. Else 0.1.
+    tolerance: f64 = UNSET
+    width: f64 = UNSET
+    one_way: bool = false
+    cost: f64 = UNSET
+    level: str = ""
+}
+
+/// A lift or a ferry. Somebody waits at `from` until one point of its deck is at `board`, rides, and leaves for `to`
+/// when this point is at `exit`. The script moves the deck.
+pub fn ride(id: str, deck: str, from: [f64; 3], to: [f64; 3], board: [f64; 3], exit: [f64; 3], o: RideMore = RideMore {}, @caller site: std.Site) needs { Scene } {
+    let trip = Row.new()
+    trip.numbers("board", board); trip.numbers("exit", exit); trip.number("tolerance", o.tolerance)
+    join_ground("platform", id, from, to, deck, WayMore { width: o.width, one_way: o.one_way, cost: o.cost, level: o.level.clone() }, Data { row: trip }, line_of("$site"))
+}
+
+pub struct HopMore {
+    one_way: bool = false
+    /// How many metres of detour somebody takes instead.
+    cost: f64 = UNSET
+    level: str = ""
+}
+
+/// A jump over a gap, both ways unless it is `one_way`.
+pub fn jump_over(id: str, from: [f64; 3], to: [f64; 3], o: HopMore = HopMore {}, @caller site: std.Site) needs { Scene } {
+    join_ground("jump", id, from, to, "", WayMore { one_way: o.one_way, cost: o.cost, level: o.level.clone() }, NO_DATA, line_of("$site"))
+}
+
+/// A drop from a ledge. Nobody comes back up that way.
+pub fn drop_down(id: str, from: [f64; 3], to: [f64; 3], o: HopMore = HopMore {}, @caller site: std.Site) needs { Scene } {
+    join_ground("drop", id, from, to, "", WayMore { one_way: true, cost: o.cost, level: o.level.clone() }, NO_DATA, line_of("$site"))
+}
+
+pub struct ClimbMore {
+    /// On a ladder that stands there. Shown as the kind of the way.
+    ladder: bool = false
+    one_way: bool = false
+    cost: f64 = UNSET
+    level: str = ""
+}
+
+/// A climb up a wall or a ladder, and down again unless it is `one_way`.
+pub fn climb_up(id: str, from: [f64; 3], to: [f64; 3], o: ClimbMore = ClimbMore {}, @caller site: std.Site) needs { Scene } {
+    join_ground(if o.ladder { "ladder" } else { "climb" }, id, from, to, "", WayMore { one_way: o.one_way, cost: o.cost, level: o.level.clone() }, NO_DATA, line_of("$site"))
+}
+
+priv fn join_ground(kind: str, id: str, from: [f64; 3], to: [f64; 3], thing: str, o: WayMore, trip: Data, line: Option<u32>) needs { Scene } {
+    let row = Row.new()
+    row.text("id", id); row.text("kind", kind); row.text("body", thing); row.numbers("from", from); row.numbers("to", to); row.number("width", o.width)
+    if o.one_way { row.flag("bidirectional", false) }
+    row.number("extraCost", o.cost); row.data("ride", trip)
+    Scene.open { (mut b: Book) -> () => b.gather_item(ways_of(o.level), "links", row.value(), line) }
+}
+
+/// What only the whole recipe shows: ways in a level that is not there, and ways without the land they are on.
+fn Book.close_ways(mut b: Book) {
+    for g in b.gathered.clone() {
+        let inner = g.field.starts_with("play.levels.scenes.") && g.field.ends_with(".navigation")
+        if g.field != "play.navigation" && !inner { continue }
+        if inner && b.levels.keys.len() != 0u64 {
+            let name = g.field[19u64..g.field.len() - 11u64]
+            if !b.levels.has(name) { b.refuse(Mistake { code: "unknown_level", message: "There is no level `$name`.", fix: "Write `level(\"$name\", …)`, or leave `level:` out.", line: g.line }); continue }
+        }
+        if !g.row.has("bounds") {
+            let at = if inner { ", level: \"…\"" } else { "" }
+            b.refuse(Mistake { code: "missing_navigation", message: "There are ways, but no land that they are on.", fix: "navigation([-20.0, -20.0], [20.0, 20.0]$at)", line: g.line })
+        }
+    }
+}

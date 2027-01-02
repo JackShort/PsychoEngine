@@ -1,87 +1,37 @@
 # Composable Scene Graph
 
-PsychoEngine's Scene Graph evolves flat entity lists into reusable, nested multi-entity prefabs with per-node overrides, 3-way live propagation, deterministic tree traversal, hierarchy-scoped messaging, and uniform subtree simulation.
+PsychoEngine's Scene Graph evolves flat entity lists into reusable, nested groups of things with per-node overrides, 3-way live propagation, deterministic tree traversal, hierarchy-scoped messaging, and uniform subtree simulation.
 
 All runtime Scene Graph capabilities are opt-in via `game.play.sdk.sceneGraph: true` (or `game.play.sdk.version >= 2`), keeping every existing v1 game, recording, simulation ID and digest bit-identical.
 
-## Nested multi-entity prefabs
+## Things made of several things
 
-`prefab.define` accepts either legacy flat `components` or a hierarchical `tree`:
+In the [code of the scene](scene-recipes.md), something that stands in several places is a function. What belongs to it hangs `on` its root, and its parameters are what differs from copy to copy.
 
-```json
-{
-  "op": "prefab.define",
-  "prefab": "slidingDoor",
-  "tree": {
-    "tags": ["door"],
-    "components": {
-      "Driver": { "bindings": { "ctrl": { "module": "doorController" } } }
-    },
-    "children": {
-      "leftPanel": {
-        "at": [-0.5, 1.0, 0.0],
-        "tags": ["panel", "left"],
-        "components": {
-          "Visual": { "kind": "box", "size": [1.0, 2.0, 0.15], "color": "#556677" },
-          "Body": { "kind": "kinematic", "shape": { "type": "box", "halfExtents": [0.5, 1.0, 0.075] } },
-          "Driver": { "bindings": { "slide": { "module": "doorPanel" } } }
-        }
-      },
-      "rightPanel": {
-        "at": [0.5, 1.0, 0.0],
-        "tags": ["panel", "right"],
-        "components": {
-          "Visual": { "kind": "box", "size": [1.0, 2.0, 0.15], "color": "#556677" },
-          "Body": { "kind": "kinematic", "shape": { "type": "box", "halfExtents": [0.5, 1.0, 0.075] } },
-          "Driver": { "bindings": { "slide": { "module": "doorPanel" } } }
-        }
-      },
-      "lamp": {
-        "prefab": "wallLamp",
-        "at": [0.0, 2.3, 0.25],
-        "overrides": { "": { "Light": { "color": "#00ff88" } } }
-      }
+```venom
+fn sliding_door(id: str, at: [f64; 3], turn: f64, lamp: str) needs { Scene } {
+    place(id, runs("doorController"), at, turn: turn, tags: ["door"])
+    let sides: Vec<(str, f64)> = [("left", -0.5), ("right", 0.5)]
+    for (side, x) in sides {
+        place("$id-$side", shape(box([1.0, 2.0, 0.15]), color: "#556677"), [x, 1.0, 0.0], on: "$id", tags: ["panel", "$side"], with: [steered(box([1.0, 2.0, 0.15])), runs("doorPanel")])
     }
-  }
+    place("$id-lamp", light(lamp, 300.0, 5.0), [0.0, 2.3, 0.25], on: "$id")
+}
+
+pub fn scene() needs { Scene } {
+    setting("play.sdk.sceneGraph", "true")
+    module("doorController")
+    module("doorPanel")
+    camera([0.0, 2.0, 9.0], [0.0, 1.0, 0.0])
+    sliding_door("vault-door", [4.0, 0.0, -2.0], 90.0, "#ffaa00")
+    sliding_door("side-door", [-4.0, 0.0, -2.0], 0.0, "#00ff88")
 }
 ```
 
-Constraints enforced at definition and project validation time:
-- Up to **8 levels** of hierarchy and nested `prefab` composition depth, strictly **cycle-checked** (`prefab.cycle`, `prefab.depth`).
-- Up to **256 expanded nodes** per prefab (`prefab.tree`).
-- Non-leaf parent nodes must keep unit scale `[1, 1, 1]` (`transform.parent_scale`).
-- `prefab.define` with `entity` and `recursive: true` captures an existing scene subtree into a reusable tree prefab.
-- Legacy flat prefabs continue to serialize identically in `scene.prefabs`.
-
-## Per-node instance overrides and 3-way live propagation
-
-Instantiate a tree prefab with optional compact per-node overrides:
-
-```json
-{
-  "op": "prefab.instantiate",
-  "prefab": "slidingDoor",
-  "id": "vaultDoor",
-  "at": [4, 0, -2],
-  "rotation": [0, 0.70710678, 0, 0.70710678],
-  "overrides": {
-    "lamp": { "Light": { "color": "#ffaa00" } }
-  }
-}
-```
-
-The instance record in `scene.instances.vaultDoor` tracks:
-- `nodes`: stable mapping from relative node path (`""`, `"leftPanel"`, `"lamp"`, `"lamp/bulb"`) to concrete entity IDs (`"vaultDoor"`, `"vaultDoor--leftPanel"`, …).
-- `originals`: per-node baseline snapshots for three-way refresh.
-- `overrides`: compact per-node override map kept synchronized across `prefab.instantiate`, `set`, `component.set`, and `component.remove`.
-- `removed`: explicit user deletion tombstones so deleted children are not resurrected on refresh.
-
-Re-defining a source prefab (or any nested sub-prefab it embeds) live-propagates unchanged fields across all instances:
-- Unedited fields update in place.
-- Explicit per-instance overrides survive refresh.
-- Newly added child nodes are created with parent links wired.
-- Removed child nodes are deleted cleanly when unmodified, or detached as preserved orphans when hand-edited.
-- `revision.diff` and three-way `branch.merge` diff and merge disjoint prefab children, instance overrides, and child deletion tombstones cleanly.
+- A hierarchy has up to **8 levels**.
+- A thing with others on it keeps the scale `[1, 1, 1]` (`transform.parent_scale`).
+- Change the function, and all copies change with the next build. What somebody moved by hand in Studio stays as it is there.
+- A function that several scenes need goes into a file of its own in `recipes`.
 
 ## Runtime tree traversal and hierarchy-scoped events
 
@@ -114,18 +64,20 @@ When `sceneGraph` is enabled, root-only restrictions are lifted so child entitie
 
 ## Atomic runtime subtree spawning
 
-Reserve multi-entity prefab pools with `prefab.pool`:
+`pool` makes copies that wait until a script asks for one. It answers with their IDs, to hang more things on each:
 
-```json
-{ "op": "prefab.pool", "prefab": "slidingDoor", "count": 4, "prefix": "doorPool" }
+```venom
+setting("play.sdk.sceneGraph", "true")
+for id in pool("slidingDoor", shape(box([2.2, 0.1, 0.3]), color: "#3b3b3b"), 4) {
+    place("$id-panel", shape(box([2.0, 2.0, 0.15]), color: "#556677"), [0.0, 1.0, 0.0], on: "$id", with: [steered(box([2.0, 2.0, 0.15]))])
+}
 ```
 
 All pooled roots and their descendant subtrees start inactive (hidden, physics disabled, generation 0). At runtime:
 - `const h = c.spawn("slidingDoor", { translation: [6, 0, 2], rotation: [0, 0.7071, 0, 0.7071] }, { lamp: { Light: { color: "#00ff88" } } })` atomically activates the entire subtree, resets local transforms, teleports child colliders to the rotated world pose, applies per-node overrides, and returns the root handle.
 - `c.destroy(h)` fires `onDisable` and `onDestroy` finalizers across the entire subtree and atomically retires root and descendants, invalidating all old handles.
 
-## Integration with world streaming, PCG and interiors
+## Streamed worlds, copies and buildings
 
 - **Multi-cell streaming (`levels/stream/`):** `cells.stream.stamps` can stamp nested Scene Graph prefabs directly into streamed cells, and per-cell navigation tiles compose static child collider transforms automatically. See [cells.md](cells.md).
-- **Composable PCG (`geometry.pcg`):** Declarative `sample -> filter -> transform -> spawnPrefab` graphs scatter nested Scene Graph prefabs with per-node overrides and 3-way tombstones. See [geometry.md](geometry.md).
-- **Walkable 3D interiors (`geometry.interior`):** Compiles multi-storey 2D floorplans (rooms, walls, doorway/window cutouts, connected walkable staircases, fixtures) directly into reusable nested Scene Graph prefabs. See [geometry.md](geometry.md) and [district.md](district.md).
+- **Copies and buildings:** `scattered`, `in_a_row` and `building` in the code of the scene make ordinary things, each with an ID of its own. See [geometry.md](geometry.md).

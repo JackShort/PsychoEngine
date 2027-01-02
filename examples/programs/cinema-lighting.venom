@@ -1,7 +1,8 @@
 // Adds a warm portrait light to one shot of a film. The light follows a subject and grows from the first frame of
 // the shot to the last. The program checks the timeline, samples both ends and pins a plan, without a render.
 // Run cinema-arch.venom first, or name your own film: {"sequence":"arch","take":"stroll","shot":"rail","subject":"face"}.
-// With "keep":true the light is saved in the sequence. Otherwise the project stays as it is.
+// The project stays as it is. `code` in the answer is what to write behind the `shot(…)` in the code of the scene to
+// keep the light.
 
 // The value at a path such as "rows.0.views", or null.
 priv fn at(value: std.json.Value, path: str) -> std.json.Value {
@@ -40,6 +41,9 @@ priv fn with(object: std.json.Value, key: str, value: std.json.Value) -> std.jso
     std.json.Value.Object { keys: names.items, values: out.items }
 }
 
+// A number as scene code wants it, with a point.
+priv fn decimal(n: u64) -> str { "${n}.0" }
+
 // The timeline with another version of one shot.
 priv fn with_shot(timeline: std.json.Value, id: str, shot: std.json.Value) -> std.json.Value {
     let shots: Vec<std.json.Value> = []
@@ -67,7 +71,7 @@ pub fn run(_state: str, input: str) -> Result<str, str> {
     }
     if step == 2u64 {
         let sample = at(req, "lastResults.1.result.rows")
-        return .Ok("{\"valid\":${at(req, "lastResults.0.result.valid").encode()},\"light\":[${at(sample, "0.views.0.camera.lighting.filmLights").encode()},${at(sample, "1.views.0.camera.lighting.filmLights").encode()}],\"plan\":${at(req, "lastResults.2.result.id").encode()},\"revision\":\"$$revision\"}")
+        return .Ok("{\"valid\":${at(req, "lastResults.0.result.valid").encode()},\"light\":[${at(sample, "0.views.0.camera.lighting.filmLights").encode()},${at(sample, "1.views.0.camera.lighting.filmLights").encode()}],\"plan\":${at(req, "lastResults.2.result.id").encode()},\"code\":${at(req, "code").encode()},\"revision\":\"$$revision\"}")
     }
     let timeline = at(req, "lastResults.0.result.timeline")
     let id = at(std.json.Value.parse("[${pick(req, "shot", "\"rail\"")}]") catch { _ => return .Err("shot is a name") }, "0").as_str() ?? ""
@@ -83,12 +87,13 @@ pub fn run(_state: str, input: str) -> Result<str, str> {
     let lit = with(lights, "portrait", std.json.Value.parse(portrait) catch { _ => return .Err("subject is a name") })
     let film = with_shot(timeline, id, with(shot, "lights", lit)).encode()
     let used = "\"sequence\":${film},${source(req)}"
-    let save = if at(req, "keep").as_bool() ?? false {
-        ",{\"op\":\"sequence.patch\",\"args\":{\"base\":\"$$revision\",\"sequence\":${name},\"timeline\":${film},\"requestKey\":\"$$task/light\"}}"
-    } else { "" }
-    .Ok("{\"continue\":true,\"calls\":[
+    let code = ".light(\"portrait\", [
+    holds(\"position\", [-1.25, 0.54, -1.55]), holds(\"target\", [0.03, -0.2, 0.04]), holds(\"radius\", [3.8]), holds(\"inner\", [17.0]), holds(\"outer\", [32.0])
+    moves(\"lumens\", [key(${decimal(first)}, [42.0]), key(${decimal(last)}, [86.0])])
+], follow: ${subject}, look_at: ${subject}, color: \"#ffe3cc\")"
+    .Ok("{\"nextInput\":{\"code\":${std.json.encode(code)}},\"calls\":[
         {\"op\":\"sequence.validate\",\"args\":{${used}}},
         {\"op\":\"sequence.sample\",\"args\":{${used},\"frames\":[${first},${last}],\"width\":640,\"height\":360}},
-        {\"op\":\"film.plan\",\"args\":{${used},\"preset\":\"preview\",\"shot\":${std.json.encode(id)},\"requestKey\":\"$$task/plan\"}}${save}
+        {\"op\":\"film.plan\",\"args\":{${used},\"preset\":\"preview\",\"shot\":${std.json.encode(id)},\"requestKey\":\"$$task/plan\"}}
     ]}")
 }

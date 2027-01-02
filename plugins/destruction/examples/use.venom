@@ -50,17 +50,39 @@ pub fn step(mut s: State, mut f: pe.Frame) {
     source.replace("@REVISION", revision).replace("@GROUP", group)
 }
 
-priv fn push_records(mut out: std.bytes.Bytes, records: std.json.Value) -> Result<(), str> {
+// The records of one thing as a part of it, for the code of the scene.
+priv fn records_part(records: std.json.Value) -> Result<str, str> {
     let .Object { keys, values } = records else { return .Err("Missing destruction component records") }
-    out.push_byte(123u8)
+    let all = ["${std.json.encode("destruction.${keys[i]}")}:${values[i].encode()}" for i in 0u64..keys.len()]
+    .Ok("component(\"PluginData\", r##\"{${std.text.join(all, ",")}}\"##)")
+}
+
+// The code of the scene: the lintel, and a body for each owner of its pieces. Those of later owners are hidden.
+priv fn scene_for(binding: std.json.Value) -> Result<str, str> {
+    let .Some(records) = binding.get_view("records") else { return .Err("Missing records") }
+    let .Some(root) = records.get_view("lintel") else { return .Err("Missing lintel") }
+    let .Some(.Object { keys, values }) = binding.get_view("actors") else { return .Err("Missing actors") }
+    let code = "pub fn scene() needs { Scene } {
+    terrain(land(\"flat\", water: \"dry\"))
+    camera([1.0, 3.0, 7.0], [0.0, 1.4, 0.0])
+    place(\"lintel\", ${records_part(root)?}, [0.0, 0.0, 0.0])
+"
     for i in 0u64..keys.len() {
-        if i != 0u64 { out.push_byte(44u8) }
-        out.push_str(std.json.encode<str>("destruction.${keys[i]}"))
-        out.push_byte(58u8)
-        out.push_str(values[i].encode())
+        let actor = values[i]
+        let .Some(data) = records.get_view(keys[i]) else { return .Err("Missing body record") }
+        let .Some(.List { items: at }) = actor.get_view("at") else { return .Err("Missing position") }
+        let .Some(visible) = actor.get_view("visible") else { return .Err("Missing visibility") }
+        let .Some(body) = actor.get_view("body") else { return .Err("Missing body") }
+        let .Some(visual) = actor.get_view("visual") else { return .Err("Missing visual") }
+        let place = [std.json.encode(at[k].as_f64() ?? 0.0f64) for k in 0u64..at.len()]
+        let driver = if visible.as_bool() == .Some(true) { "driver()" } else { "driver(hidden: true)" }
+        code = "${code}    place(${std.json.encode(keys[i])}, component(\"Visual\", r##\"${visual.encode()}\"##), [${std.text.join(place, ", ")}], with: [
+        ${driver}, component(\"Body\", r##\"${body.encode()}\"##), ${records_part(data)?}
+    ])
+"
     }
-    out.push_byte(125u8)
-    .Ok(())
+    .Ok("${code}}
+")
 }
 
 priv fn build_scene(binding: std.json.Value) -> Result<str, str> {
@@ -68,51 +90,15 @@ priv fn build_scene(binding: std.json.Value) -> Result<str, str> {
     let .Some(rev) = controller.get_view("revision") else { return .Err("Missing revision") }
     let .Some(groups) = controller.get_view("groups") else { return .Err("Missing groups") }
     let .Some(group) = groups.get_view("east") else { return .Err("Missing east group") }
-    let .Some(records) = binding.get_view("records") else { return .Err("Missing records") }
-    let .Some(root) = records.get_view("lintel") else { return .Err("Missing lintel") }
-    let .Some(.Object { keys, values }) = binding.get_view("actors") else { return .Err("Missing actors") }
-    let game = game_for(rev.encode(), group.encode())
-    let out = std.bytes.Bytes.with_capacity(32768u64)
-    out.push_str(r##"{"continue":true,"calls":[
-        {"op":"destruction.configure","args":{"base":"$revision","value":{},"requestKey":"$task/plugin"}},
-        {"op":"scene.patch","args":{"base":"$revision","requestKey":"$task/scene","ops":[
-            {"op":"terrain.configure","value":{"form":"flat","water":"dry"}},
-            {"op":"set","entity":"camera","component":"Transform","field":"translation","value":[1,3,7]},
-            {"op":"set","entity":"camera","component":"Camera","field":"target","value":[0,1.4,0]},
-            {"op":"create","id":"lintel","components":{"PluginData":"##)
-    push_records(mut out, root)?
-    out.push_str(r##"}},
-            {"op":"game.set","field":"rules","value":"game"},
-            {"op":"script.set","id":"game","source":"##)
-    out.push_str(std.json.encode<str>(game))
-    out.push_byte(125u8)
-    for i in 0u64..keys.len() {
-        let actor = values[i]
-        let .Some(data) = records.get_view(keys[i]) else { return .Err("Missing body record") }
-        let .Some(at) = actor.get_view("at") else { return .Err("Missing position") }
-        let .Some(visible) = actor.get_view("visible") else { return .Err("Missing visibility") }
-        let .Some(body) = actor.get_view("body") else { return .Err("Missing body") }
-        let .Some(visual) = actor.get_view("visual") else { return .Err("Missing visual") }
-        out.push_str(r##",{"op":"create","id":"##)
-        out.push_str(std.json.encode<str>(keys[i]))
-        out.push_str(r##","at":"##)
-        out.push_str(at.encode())
-        out.push_str(r##","components":{"Visual":"##)
-        out.push_str(visual.encode())
-        out.push_str(r##","Driver":{"hidden":"##)
-        out.push_str(if visible.as_bool() == .Some(true) { "false" } else { "true" })
-        out.push_str(r##"},"Body":"##)
-        out.push_str(body.encode())
-        out.push_str(r##","PluginData":"##)
-        push_records(mut out, data)?
-        out.push_str("}}")
-    }
-    out.push_str(r##"]}},
+    let calls = r##"{"continue":true,"calls":[
+        {"op":"scene.patch","args":{"base":"$revision","requestKey":"$task/script","ops":[{"op":"script.set","id":"game","source":"GAME"}]}},
+        {"op":"scene.build","args":{"base":"$revision","requestKey":"$task/scene","source":"SCENE"}},
         {"op":"run.start","args":{"revision":"$revision","requestKey":"$task/run"}},
         {"op":"run.step","args":{"run":"$run","expectedTick":0,"ticks":60,"requestKey":"$task/step"}},
         {"op":"play.inspect","args":{"run":"$run"}}
-    ]}"##)
-    .Ok(out.into_str_lossy())
+    ]}"##
+    let game = game_for(rev.encode(), group.encode())
+    .Ok(calls.replace("\"GAME\"", std.json.encode(game)).replace("\"SCENE\"", std.json.encode(scene_for(binding)?)))
 }
 
 @deterministic

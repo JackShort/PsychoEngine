@@ -1,0 +1,227 @@
+/// Looks at the sequences of a game before it starts: whether the scene has what they name, and
+/// whether their cameras, lights, poses and parameters stay in range between the keys as well. While
+/// the game runs a tick takes the nearest value instead, so nobody would hear of it then.
+namespace world
+
+/// Where things are while the game runs isn't known yet. So each stands far from the others, and
+/// only what is wrong wherever they are counts.
+struct SequenceApart {
+    names: std.Map<str, u64>
+}
+
+impl SequenceWorld for SequenceApart {
+    fn body(w: SequenceApart, id: str) -> Option<pe_math.Mat4> {
+        let place = w.names.lookup(id) ?? w.names.len()
+        .Some(pe_math.Mat4.from_translation(pe_math.Vec3.new(200.0f32 * place.to_f32(), 0.0f32, 0.0f32)))
+    }
+    fn bone(w: SequenceApart, id: str, _label: str) -> Option<pe_math.Mat4> { w.body(id) }
+    fn moved(_w: SequenceApart) -> pe_math.DVec3 { pe_math.DVec3.zero() }
+}
+
+priv fn SequenceApart.of(spec: SequenceSpec) -> SequenceApart {
+    let found = pe_codec.SortedMap.new<bool>()
+    for b in spec.bindings.vals_view() { let _ = found.insert(b.entity.clone(), true) }
+    for shot in spec.shots.view_of() { for name in shot.binds() { let _ = found.insert(name.clone(), true) } }
+    let names = std.Map.with_capacity<str, u64>(found.len())
+    for i in 0u64..found.len() { let _ = names.insert(found.keys_view()[i].clone(), i) }
+    SequenceApart { names: move names }
+}
+
+/// What the sequences are checked against.
+struct SequenceBench {
+    stage: SequenceStage
+    params: ParamStore
+    catalog: AnimatedCatalog
+    /// The cells of a streamed world bring entities that the project doesn't name.
+    whole: bool
+    ground: Terrain
+    grade: Grade
+}
+
+/// Frames that show whether the values between the keys are in range as well.
+priv fn SequenceShotSpec.samples(shot: SequenceShotSpec) -> Vec<f64> {
+    let at = Vec.new<f64>()
+    for i in 0u64..33u64 { at.push(shot.from_frame + (shot.to_frame - shot.from_frame) * i.to_f64() / 32.0) }
+    for curve in shot.tracks.vals_view() { curve.key_frames(mut at) }
+    for curve in shot.param_tracks.vals_view() { curve.key_frames(mut at) }
+    for light in shot.lights.vals_view() { for curve in light.tracks.vals_view() { curve.key_frames(mut at) } }
+    for actor in shot.actors.vals_view() { if actor.pose is .Some(pose) { pose.key_frames(mut at) } }
+    pe_codec.sort_by_indexed(mut at, |a: f64, b: f64| -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    let out = Vec.with_capacity<f64>(at.len())
+    for t in at.view_of() { if out.is_empty() || out[out.len() - 1u64] != t { out.push(t) } }
+    move out
+}
+
+priv fn SequenceShotSpec.check_lens(shot: SequenceShotSpec, scene: SequenceScene, bench: SequenceBench) -> Result<(), str> {
+    let lens: Option<view Lens> = .None
+    if shot.camera is .Some(id) {
+        if id != "game" {
+            lens = scene.cameras.get_view(id)
+            if lens is .None && (bench.whole || bench.stage.places.lookup(id) is .Some(_)) { return .Err("shot ${shot.id}: the scene has no camera ${id}") }
+        }
+    } else if !(shot.has("eye") && (shot.has("target") || shot.has("rotation") || shot.look_at is .Some(_))) {
+        return .Err("shot ${shot.id} needs a camera of the scene, camera \"game\", or a track for eye with one for target or rotation or with lookAt")
+    }
+    let blurs = shot.has("aperture") || (lens is .Some(l) && l.optics is .Some(_)) || (shot.camera is .Some(id) && id == "game")
+    let aims = shot.focus_on is .Some(_)
+    if (shot.has("focusMeters") || aims) && !blurs {
+        return .Err("shot ${shot.id}: ${if aims { "focusOn" } else { "focusMeters" }} needs a track for aperture, or a camera with optics")
+    }
+    if shot.has("aperture") && shot.has("rotation") && !shot.has("focusMeters") && !aims {
+        return .Err("shot ${shot.id}: aperture with rotation needs focusOn or a track for focusMeters")
+    }
+    .Ok(())
+}
+
+priv fn SequenceShotSpec.check_things(shot: SequenceShotSpec, spec: SequenceSpec, scene: SequenceScene, bench: SequenceBench) -> Result<(), str> {
+    for name in shot.binds() {
+        let id = spec.entity_of(name)
+        if !scene.mounts.contains(id) {
+            if bench.whole { return .Err("shot ${shot.id}: the scene has no ${id}") }
+            continue
+        }
+        if scene.bones.get_view(name) is .Some(bone) {
+            if !bench.catalog.actors.contains(id) { return .Err("binding ${name}: ${no_bones(id)}") }
+            if !bench.catalog.has_bone(id, bone) { return .Err("binding ${name}: the model of ${id} has no bone ${bone}") }
+        }
+    }
+    let .Some(framing) = shot.framing else { return .Ok(()) }
+    for name in framing.subjects.view_of() {
+        if scene.mounts.contains(spec.entity_of(name)) && !(scene.boxes.get_view(name) is .Some(area) && area.measured()) {
+            return .Err("shot ${shot.id}: framing doesn't know how large ${name} is. Give it a Visual, or a binding with a size")
+        }
+    }
+    .Ok(())
+}
+
+priv fn SequenceShotSpec.check_actors(shot: SequenceShotSpec, p: Project, at: [f64], bench: SequenceBench) -> Result<(), str> {
+    for i in 0u64..shot.actors.len() {
+        let id = shot.actors.keys_view()[i]
+        let place = bench.stage.places.lookup(id)
+        let posed = match place { .Some(e) => bench.stage.roster.poses(p.scene.entities[e]), .None => !bench.whole }
+        if !posed { return .Err("shot ${shot.id}: ${id} has no pose in the game. Give it a Driver, which can be empty") }
+        let actor = shot.actors.val(i)
+        if actor.clip is .Some(clip) && (clip.is_empty() || clip.len() > 160u64) { return .Err("shot ${shot.id}, actor ${id}: invalid clip name") }
+        if place is .None { continue }
+        let .Some(named) = actor.pose else { continue }
+        let pose = named.clone()
+        if pose.settle(id, bench.catalog) is .Err(why) { return .Err("shot ${shot.id}, actor ${id}.pose: ${why}") }
+        for t in at { if pose.check(t) is .Err(why) { return .Err("shot ${shot.id}, actor ${id}.pose, frame ${t}: ${why}") } }
+    }
+    .Ok(())
+}
+
+priv fn SequenceShotSpec.check_lamps(shot: SequenceShotSpec, p: Project, bench: SequenceBench) -> Result<(), str> {
+    for i in 0u64..shot.lights.len() {
+        let .Some(source) = shot.lights.val(i).source else { continue }
+        let lit = match bench.stage.places.lookup(source) { .Some(e) => p.scene.entities[e].light is .Some(_), .None => !bench.whole }
+        if !lit { return .Err("shot ${shot.id}, light ${shot.lights.keys_view()[i]}: the scene has no ${source} with a Light") }
+    }
+    .Ok(())
+}
+
+priv fn SequenceShotSpec.check_frame(shot: SequenceShotSpec, t: f64, seen: Option<Lens>) -> Result<(), str> {
+    for i in 0u64..shot.lights.len() {
+        if shot.lights.val(i).check(t) is .Err(why) { return .Err("shot ${shot.id}, light ${shot.lights.keys_view()[i]}, frame ${t}: ${why}") }
+    }
+    if seen is .Some(lens) {
+        if lens.fault() is .Some(why) { return .Err("shot ${shot.id}, frame ${t}: ${why}") }
+        // Where a camera looks that goes by something isn't known here.
+        let free = shot.follow is .None && shot.look_at is .None && !(shot.camera is .Some(id) && id == "game")
+        if free && shot.steady is .Some(control) && seq_unit(vec3_d(lens.target).sub(vec3_d(lens.eye))) is .Some(ahead) {
+            if control.seed(ahead) is .Err(why) { return .Err("shot ${shot.id}, frame ${t}: ${why}") }
+        }
+    }
+    for key in SEQUENCE_BUSES {
+        if !shot.has(key) { continue }
+        let gain = shot.number(key, t, 1.0)
+        if !(gain >= 0.0 && gain <= SEQUENCE_MAX_GAIN) {
+            return .Err("shot ${shot.id}, frame ${t}: ${key} is ${gain}, but goes from 0 to ${SEQUENCE_MAX_GAIN}")
+        }
+    }
+    .Ok(())
+}
+
+priv fn SequenceSpec.check(spec: SequenceSpec, p: Project, bench: SequenceBench) -> Result<(), str> {
+    bench.params.check_sequence_triggers(spec.triggers.view_of())?
+    let scene = spec.scene(p, bench.stage, bench.ground, .None, .None, bench.catalog)?
+    let world = SequenceApart.of(spec)
+    for i in 0u64..spec.shots.len() {
+        let shot = spec.shots[i]
+        shot.check_lens(scene, bench)?
+        shot.check_things(spec, scene, bench)?
+        let at = shot.samples()
+        shot.check_actors(p, at.view_of(), bench)?
+        shot.check_lamps(p, bench)?
+        let spots = spec.spots(scene, shot, world)
+        for t in at.view_of() {
+            let seen: Option<Lens> = .None
+            if (spec.shot_at(t) ?? 0u64) == i {
+                let sight = SequenceSight { spots: spots.clone(), grade: bench.grade, trail: .None }
+                seen = .Some(spec.lens(scene, t, Lens.blank(), move sight, bench.ground).lens)
+            }
+            shot.check_frame(t, seen)?
+        }
+        shot.check_parameters(bench.params)?
+    }
+    .Ok(())
+}
+
+/// Whether a sequence needs the models of the game.
+priv fn SequenceSpec.bends(spec: SequenceSpec) -> bool {
+    for b in spec.bindings.vals_view() { if b.node is .Some(_) || b.role is .Some(_) || b.grip is .Some(_) { return true } }
+    for shot in spec.shots.view_of() { for actor in shot.actors.vals_view() { if actor.pose is .Some(_) { return true } } }
+    false
+}
+
+/// What is wrong with the sequences of a game, each with its place. A game without any is done at once.
+fn Project.check_sequences(p: Project, mut issues: Vec<Issue>) {
+    let .Some(play) = p.game.play else { return }
+    if play.sequences_json.is_empty() || play.sequences_json == "{}" { return }
+    let path = "game.play.sequences"
+    let specs = Vec.new<SequenceSpec>()
+    let bends = false
+    match json_parse(play.sequences_json) {
+        .Ok(.Object { keys, values }) => {
+            if keys.len() > CUTSCENE_MAX_SEQUENCES {
+                issues.push(Issue { path: path.clone(), message: "${keys.len()} sequences, at most ${CUTSCENE_MAX_SEQUENCES} are allowed" })
+                return
+            }
+            for i in 0u64..keys.len() {
+                if !valid_id(keys[i]) {
+                    issues.push(Issue { path: path.clone(), message: "invalid sequence name ${std.json.encode(keys[i])}" })
+                    continue
+                }
+                match SequenceSpec.read(keys[i], values[i]) {
+                    .Ok(spec) => { bends = bends || spec.bends(); specs.push(move spec) }
+                    .Err(why) => issues.push(Issue { path: "${path}.${keys[i]}", message: why })
+                }
+            }
+        }
+        // The reader of the game has told of it.
+        _ => return
+    }
+    if specs.is_empty() { return }
+    let params = match ParamStore.read(play.params_json, play.triggers_json) {
+        .Ok(store) => move store
+        .Err(_) => {
+            // The reader of the game has told of it. The triggers can be right still.
+            if ParamStore.read("{}", play.triggers_json) is .Ok(store) {
+                for spec in specs.view_of() {
+                    if store.check_sequence_triggers(spec.triggers.view_of()) is .Err(why) { issues.push(Issue { path: "${path}.${spec.id}", message: why }) }
+                }
+            }
+            return
+        }
+    }
+    let all = Vec.with_capacity<u64>(p.scene.entities.len())
+    for i in 0u64..p.scene.entities.len() { all.push(i) }
+    let bench = SequenceBench {
+        stage: SequenceStage.of(p, all.view_of(), SharedPlacement {}, pe_math.DVec3.zero()), params: move params
+        catalog: if bends { AnimatedCatalog.from_project(p) } else { AnimatedCatalog.empty() }
+        whole: !(play.levels is .Some(plan) && plan.streamed), ground: no_ground(), grade: p.game.environment.grade ?? Grade.default()
+    }
+    for spec in specs.view_of() {
+        if spec.check(p, bench) is .Err(why) { issues.push(Issue { path: "${path}.${spec.id}", message: why }) }
+    }
+}

@@ -1,0 +1,115 @@
+/// Lamps that plugins bring: the flash of an effect, the glow of a fire, a stroke of lightning.
+///
+/// A host hands them over before each picture, as the plugins have them at that moment. None is kept from
+/// one picture to the next, so they are right after a rollback, a loaded save and in a game that is paused.
+///
+/// They take the rows behind the scene's own lamps and light surfaces, particles and haze. They cast no
+/// shadow. Bounced light leaves them out: a flash is over before its light has gone round, and a probe that
+/// comes to rest meanwhile would keep it.
+namespace pe_render
+
+/// The most of them in one picture
+pub const GUEST_LAMPS: u64 = 128u64
+
+/// What `cone[3]` of their rows holds. Every other lamp has the size of its source there, which is never
+/// below nothing. The probes leave out the rows with it, see `lasting_lamps` in probes.wgsl.
+const GUEST_MARK: f32 = -1.0f32
+
+/// What decides which of them stay
+@derive(Copy)
+priv struct GuestRank {
+    priority: u32
+    /// How small it looks: its distance from the eye in parts of its own reach
+    far: f32
+    /// Its place among the rows
+    turn: u32
+}
+
+/// The lamps of plugins for the next picture.
+pub struct GuestLamps {
+    /// What the plugins answered last. It only lends its room.
+    asked: Vec<pe_plugin.PluginLight> = []
+    rows: Vec<art.RadianceLight> = []
+    ranks: Vec<GuestRank> = []
+    /// How many of them have a row in this picture
+    shown: u64 = 0u64
+}
+
+/// The row of a lamp the part `t` of the way from the tick before to the last one. None while it is dark.
+priv fn guest_row(l: pe_plugin.PluginLight, t: f32) -> Option<art.RadianceLight> {
+    let at = l.previous_position.lerp(l.position, t)
+    let lumens = l.previous_lumens + (l.lumens - l.previous_lumens) * t
+    if !at.is_finite() || !l.color.is_finite() || !std.f32.is_finite(l.scattering) { return .None }
+    if !(lumens > 0.0f32 && lumens < std.f32.INFINITY && l.radius > 0.0f32 && l.radius < std.f32.INFINITY) { return .None }
+    let color = pe_math.vec3(pe_math.f32_max(l.color.x, 0.0f32), pe_math.f32_max(l.color.y, 0.0f32), pe_math.f32_max(l.color.z, 0.0f32))
+    if color == pe_math.Vec3.zero() { return .None }
+    let row = art.RadianceLight.point(at, l.radius, color, lumens, pe_math.f32_max(l.scattering, 0.0f32))
+    row.cone[3u64] = GUEST_MARK
+    .Some(row)
+}
+
+/// Keeps `room` of them, in the order they came in: those of the highest priority, among these the ones
+/// that look largest, and of two alike the first.
+priv fn keep_guests(mut ranks: Vec<GuestRank>, room: u64) {
+    ranks.sort_unstable_by({ a: GuestRank, b: GuestRank =>
+        if a.priority != b.priority { b.priority.cmp(a.priority) }
+        else if a.far != b.far { a.far.cmp(b.far) }
+        else { a.turn.cmp(b.turn) }
+    })
+    ranks.truncate(room)
+    ranks.sort_unstable_by({ a: GuestRank, b: GuestRank => a.turn.cmp(b.turn) })
+}
+
+fn GuestLamps.invite(mut g: GuestLamps, lights: [pe_plugin.PluginLight], alpha: f32, eye: pe_math.Vec3) {
+    g.rows.clear()
+    g.ranks.clear()
+    if lights.is_empty() { return }
+    let t = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+    for l in lights {
+        let .Some(row) = guest_row(l, t) else { continue }
+        g.ranks.push(GuestRank { priority: l.priority, far: lamp_place(row).distance(eye) / l.radius, turn: g.rows.len().to_u32() })
+        g.rows.push(row)
+    }
+    if g.rows.len() <= GUEST_LAMPS { return }
+    keep_guests(mut g.ranks, GUEST_LAMPS)
+    for i in 0u64..g.ranks.len() {
+        g.rows[i] = g.rows[g.ranks[i].turn.to_u64()]
+        g.ranks[i].turn = i.to_u32()
+    }
+    g.rows.truncate(g.ranks.len())
+}
+
+/// Puts them behind the scene's own lamps, as far as the list has room.
+fn GuestLamps.join(mut g: GuestLamps, mut rows: Vec<art.RadianceLight>) { g.shown = g.seat(mut rows) }
+
+/// The same for somebody who only reads. Answers with how many found a row.
+fn GuestLamps.seat(g: GuestLamps, mut rows: Vec<art.RadianceLight>) -> u64 {
+    if g.rows.is_empty() { return 0u64 }
+    let room = CLUSTER_MAX_LAMPS.saturating_sub(rows.len())
+    if g.rows.len() <= room {
+        rows.append_copy(g.rows)
+        return g.rows.len()
+    }
+    let best = g.ranks.clone()
+    keep_guests(mut best, room)
+    for one in best { rows.push(g.rows[one.turn.to_u64()]) }
+    room
+}
+
+/// Takes the lamps that the plugins of the game bring, the part `alpha` of the way from the tick before to
+/// the last one. `eye` is where the next picture is seen from. A host calls it before each picture.
+pub fn Painter.sample_plugin_lamps<P: world.PluginServices>(mut t: Painter, plugins: P, alpha: f32, eye: pe_math.Vec3) {
+    let asked = std.mem.replace(mut t.extras.lamps.guests.asked, [])
+    asked.clear()
+    world.PluginServices.collect_lights(plugins, mut asked)
+    t.extras.lamps.guests.invite(asked.view_of(), alpha, eye)
+    t.extras.lamps.guests.asked = move asked
+}
+
+/// The same with lamps that the host has collected itself. None at all puts the last ones out.
+pub fn Painter.set_plugin_lamps(mut t: Painter, lights: [pe_plugin.PluginLight], alpha: f32, eye: pe_math.Vec3) {
+    t.extras.lamps.guests.invite(lights, alpha, eye)
+}
+
+/// How many lamps of plugins the last picture showed.
+pub fn Painter.plugin_lamps_shown(t: Painter) -> u64 { t.extras.lamps.guests.shown }

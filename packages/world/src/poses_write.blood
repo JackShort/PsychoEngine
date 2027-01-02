@@ -76,6 +76,24 @@ fn Poses.jump_at(mut p: Poses, place: u64) {
     // #endif pe-mesh-patches
 }
 
+/// What it shows is new, so no picture blends it with what it showed before. Its way goes on.
+fn Poses.cut_look(mut p: Poses, place: u64) {
+    let at = p.ats_before.view()[place]
+    let ats: view Vec<Presentation> = p.ats.view()
+    at.scale = ats[place].scale
+    let look = p.looks_before.at(place).to_owned()
+    if !std.Cow.shares(p.looks.at(place), look) {
+        let now = p.looks.at(place).view().clone()
+        let old = look.edit()
+        old[0u64].tint = now.tint
+        old[0u64].emission = now.emission
+        old[0u64].opacity = now.opacity
+        old[0u64].clip = now.clip.clone()
+        old[0u64].staged = now.staged.clone()
+    }
+    p.set_before(place, at, move look, p.seconds_at(place))
+}
+
 /// Equal to the last bit. `==` takes -0 for 0, and the text of the state tells them apart.
 fn same_bits(a: [f32], b: [f32]) -> bool {
     if a.len() != b.len() { return false }
@@ -129,6 +147,34 @@ fn Poses.shift_all(mut p: Poses, by: [f32; 3]) {
         for k in 0u64..3u64 { at.translation[k] += by[k] }
         p.put_at(place, at)
     }
+}
+
+/// What a shot wants of its pose, such as where it looks, lies `by` further.
+fn Poses.carry_staged(mut p: Poses, place: u64, by: [f32; 3]) {
+    let now: view ActorLook = p.look_at(place)
+    if now.staged is .Some(_) {
+        let look = now.to_owned()
+        look.carry_staged(by)
+        p.replace_look_at(place, move look, p.seconds_at(place))
+    }
+    let before: view ActorLook = p.looks_before.at(place).view()
+    if before.staged is .Some(_) {
+        let look = before.to_owned()
+        look.carry_staged(by)
+        p.mark(place, SURE)
+        p.looks_before.set(place, std.Cow.new(move look))
+    }
+}
+
+priv fn ActorLook.carry_staged(mut l: ActorLook, by: [f32; 3]) {
+    let .Some(shot) = l.staged.take() else { return }
+    let own = shot.edit()
+    for i in 0u64..own[0u64].look.len() { own[0u64].look[i].target = arr_f32(vec3_d(own[0u64].look[i].target).add(vec3_d(by))) }
+    for i in 0u64..own[0u64].ik.len() {
+        own[0u64].ik[i].target = arr_f32(vec3_d(own[0u64].ik[i].target).add(vec3_d(by)))
+        if own[0u64].ik[i].pole is .Some(pole) { own[0u64].ik[i].pole = .Some(arr_f32(vec3_d(pole).add(vec3_d(by)))) }
+    }
+    l.staged = .Some(move shot)
 }
 
 /// The same with its size

@@ -4,7 +4,7 @@ A bridge deck, road cut or wall often straddles a level boundary. Enable `cells.
 
 ## Build the crossing
 
-Add this to the `cells` block in `level.configure`. Tag the bridge's static root in each cell with `bridge`. Keep the actor in `shared`.
+Add this to the `cells` of the word `levels`, for example with `.with(r#"{"collision":{…}}"#)`. Tag the bridge's static root in each cell with `bridge`. Keep the actor in `shared`.
 
 ```json
 {

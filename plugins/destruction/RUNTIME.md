@@ -81,7 +81,7 @@ Mind the limits around the plugin:
 
 - The controller of 320 parts is about 120 KB of JSON, and every save copies the state. Write the target, the revision and the sets that the game needs into the script or a [library](../../docs/libraries.md). Keep only the number of the next request in the state.
 - A project has its own budget for bodies. A held assembly needs a kinematic body and a dynamic one for each part, and one for each cluster.
-- One API request holds 64 MiB. Create the bodies of a very large assembly with several `scene.patch` calls.
+- Make the bodies of a large assembly with a loop in the [code of the scene](../../docs/scene-recipes.md).
 - `destruction.compile` gives the held bodies of a wide assembly one collision `group`, so that they do not report contacts with each other. Do the same if you make the bodies yourself.
 
 ## Loose groups without a body

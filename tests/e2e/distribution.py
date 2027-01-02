@@ -114,6 +114,7 @@ class Trial:
         data = run([self.exe,*args],cwd or self.out,dict(self.sysenv if system else self.env,**env),denied)
         return data if denied else json.loads(data)
     def call(self, op, **fields):
+        fields.setdefault("byHand", True)
         if self.sid:
             fields["session"] = self.sid
         return self.pe(op,json.dumps(fields,separators=(",",":")))

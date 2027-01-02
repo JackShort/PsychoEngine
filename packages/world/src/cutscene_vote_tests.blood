@@ -84,14 +84,14 @@ test "cutscene_vote: v1 range/tracks, holdInput, skipBy all, multi-seat fireP2, 
         .Err(_) => { assert false; return }
     }
 
-    // Verify v1 sequence parsed `duration_ticks == 3600` and shot tracks `[3,2,0] -> [0,1,-4]` fov 40.
+    // The shot has the tracks `[3,2,0] -> [0,1,-4]` with fov 40.
     let .Some(sp) = run.state.play.runtime.sequences.sequences.get_view("post") else { assert false; return }
-    std.test.assert_eq("v1 duration_ticks", sp.duration_ticks, 3600u32)
+    std.test.assert_eq("v1 end", sp.end_frame, 3600.0f64)
     std.test.assert_eq("v1 shot count", sp.shots.len(), 1u64)
-    std.test.assert_eq("v1 shot to_tick", sp.shots[0u64].to_tick, 3600u32)
-    std.test.assert_eq("v1 shot eye x", sp.shots[0u64].eye[0u64], 3.0f32)
-    std.test.assert_eq("v1 shot target z", sp.shots[0u64].target[2u64], -4.0f32)
-    std.test.assert_eq("v1 shot fov", sp.shots[0u64].fov, 40.0f32)
+    std.test.assert_eq("v1 shot end", sp.shots[0u64].to_frame, 3600.0f64)
+    std.test.assert_eq("v1 shot eye x", sp.shots[0u64].vector("eye", 9.0, pe_math.DVec3.zero()).x, 3.0f64)
+    std.test.assert_eq("v1 shot target z", sp.shots[0u64].vector("target", 9.0, pe_math.DVec3.zero()).z, -4.0f64)
+    std.test.assert_eq("v1 shot fov", sp.shots[0u64].number("fov", 9.0, 0.0), 40.0f64)
 
     // Tick 1: P2 fire #1 -> thumps=[0,1]
     assert run.input(Command.input("i1", 1u32, 0u32, "{\"fireP2\":1,\"voters\":[0,1]}")) is .Ok(_)
@@ -292,10 +292,9 @@ test "cutscene markers cross their frames once with Rust skip and dissolve timin
         let events = Vec.new<SimEvent>()
         let start = if skipped { 1u32 } else { 2u32 }
         assert rt.command(r#"{"play":"intro","skip":true}"#, start) is .Ok(_)
-        let catalog = AnimatedCatalog.empty()
         let params = ParamStore.new()
         for tick in (start+1u32)..66u32 {
-            assert rt.advance_noted(tick,c,poses,catalog,mut events,mut params) is .Ok(_)
+            assert rt.advance_alone(tick,c,poses,mut events,mut params) is .Ok(_)
             if skipped && tick == 20u32 { assert rt.command(r#"{"skip":true}"#, tick) is .Ok(_) }
             if skipped && tick == 21u32 {
                 assert rt.tick_events.len() == 4u64
@@ -420,25 +419,25 @@ test "sequence order waits through a scripts freeze and hears seat changes witho
     let none = Vec.new<Command>()
     assert a.runtime.sequences.command(r#"{"play":"intro","prepare":1,"holdInput":true,"skip":"jump","skipBy":"all"}"#,0u32) is .Ok(_)
     a.runtime.locks = .Some(ExperimentLocks { systems: ["scripts"] })
-    assert a.step_pre_scripts_compiled(1u32,0u32,none.view_of(),mut events,mut receipts) is .Ok(.None)
+    assert a.step_pre_scripts_compiled(1u32,0u32,none.view_of(),mut events,mut receipts) is .Ok(_)
     assert a.runtime.sequences.pending_play is .Some(n) && n.at_tick == 3u32
     a.runtime.locks = .None
-    assert a.step_pre_scripts_compiled(2u32,0u32,none.view_of(),mut events,mut receipts) is .Ok(.None)
+    assert a.step_pre_scripts_compiled(2u32,0u32,none.view_of(),mut events,mut receipts) is .Ok(_)
     let start = [Command.input("in",3u32,0u32,r#"{"voters":[0,1,2],"jump":1}"#)]
-    assert a.step_pre_scripts_compiled(3u32,0u32,start,mut events,mut receipts) is .Ok(.Some(_))
+    assert a.step_pre_scripts_compiled(3u32,0u32,start,mut events,mut receipts) is .Ok(_)
     assert a.runtime.sequences.state_json().contains(r#""seats":[0],"of":3"#)
-    assert a.step_pre_scripts_compiled(4u32,0u32,none.view_of(),mut events,mut receipts) is .Ok(.Some(_))
+    assert a.step_pre_scripts_compiled(4u32,0u32,none.view_of(),mut events,mut receipts) is .Ok(_)
     let frame = a.runtime.sequences.elapsed_ticks
     let n = events.len()
     a.runtime.locks = .Some(ExperimentLocks { systems: ["scripts"] })
     let leave = [Command.input("out",5u32,0u32,r#"{"voters":[1,2]}"#)]
-    assert a.step_pre_scripts_compiled(5u32,0u32,leave,mut events,mut receipts) is .Ok(.None)
+    assert a.step_pre_scripts_compiled(5u32,0u32,leave,mut events,mut receipts) is .Ok(_)
     assert a.runtime.sequences.skip_isolation.held_input
     assert a.runtime.sequences.state_json().contains(r#""seats":[],"of":2"#)
     assert a.runtime.sequences.elapsed_ticks == frame && events.len() == n
     assert a.runtime.sequences.tick_events.is_empty()
     a.runtime.locks = .None
-    assert a.step_pre_scripts_compiled(6u32,0u32,none.view_of(),mut events,mut receipts) is .Ok(.Some(_))
+    assert a.step_pre_scripts_compiled(6u32,0u32,none.view_of(),mut events,mut receipts) is .Ok(_)
     assert a.runtime.sequences.elapsed_ticks == frame+1u32
 }
 
@@ -488,12 +487,11 @@ test "cutscene triggers use sequence slots and keep skipped events in order befo
     let c = ControlsState.default()
     let poses = Poses.new()
     let events = Vec.new<SimEvent>()
-    let catalog = AnimatedCatalog.empty()
     assert rt.command(r#"{"play":"intro","skip":true}"#,1u32) is .Ok(_)
     for tick in 2u32..23u32 {
         params.fired.clear()
         params.issued = if tick == 21u32 { MAX_TRIGGERS_PER_TICK } else { 0u64 }
-        assert rt.advance_noted(tick,c,poses,catalog,mut events,mut params) is .Ok(_)
+        assert rt.advance_alone(tick,c,poses,mut events,mut params) is .Ok(_)
         if tick == 2u32 {
             assert params.frame_triggers() == r#"[{"name":"door","source":"sequence","tick":2,"count":1}]"#
         } else if tick == 21u32 {
@@ -520,10 +518,9 @@ test "cutscene trigger bindings are checked at load and tied triggers fire exact
     let c = ControlsState.default()
     let poses = Poses.new()
     let events = Vec.new<SimEvent>()
-    let catalog = AnimatedCatalog.empty()
     assert rt.command(r#"{"play":"intro","speed":0.37}"#,1u32) is .Ok(_)
     for tick in 2u32..10u32 {
-        assert rt.advance_noted(tick,c,poses,catalog,mut events,mut params) is .Ok(_)
+        assert rt.advance_alone(tick,c,poses,mut events,mut params) is .Ok(_)
     }
     assert params.fired.len() == 2u64 && params.fired[0u64].tick == 5u32
     assert params.fired[0u64].name == "z" && params.fired[1u64].name == "a"

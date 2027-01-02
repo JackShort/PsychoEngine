@@ -1,0 +1,57 @@
+/// Commands of other plugins on a copy of the project, for a command that needs what they make: `scene.build` has the
+/// copies, the swept forms and the buildings of a scene made this way.
+namespace pe
+
+/// How many things one of them may ask for.
+priv const MOST_ASKS: u64 = 256u64
+
+/// [[engine.EngineService.trial_steps]], with the commands in between. A refusal says with `index` which one it was.
+fn trial_with_commands(svc: engine.EngineService, bundle: StockPluginBundle, root: str, p: engine.Project, input: str) -> pe_plugin.Answer
+needs { engine.Errands } {
+    match trial_told(svc, bundle, root, p, input) { .Ok(text) => .Text { text }, .Err(f) => engine.refusal(f) }
+}
+
+priv fn trial_told(svc: engine.EngineService, bundle: StockPluginBundle, root: str, p: engine.Project, input: str) -> Result<str, engine.EngineFault>
+needs { engine.Errands } {
+    let args = engine.parse_json_obj(input)?
+    let .Some(.List { items }) = args.get_view("commands") else { return svc.trial_steps(p, input) }
+    let trial = engine.trial_project(p, args)?
+    for i in 0u64..items.len() {
+        let op = engine.j_req_str(items[i], "op")?
+        let given = match items[i].get_view("args") { .Some(v) => std.json.encode<std.json.Value>(v.to_owned()), .None => "{}" }
+        match run_on_copy(svc, bundle, root, mut trial, op, given) {
+            .Ok(_) => ()
+            .Err(f) => {
+                let detail = match engine.parse_json_obj(f.detail_json) { .Ok(d) => d.clone(), .Err(_) => engine.parse_json_obj("{}")? }
+                cli_set_member(mut detail, "index", std.json.Value.from_u64(i))
+                return .Err(engine.EngineFault.with_detail(f.code, f.message, std.json.encode<std.json.Value>(detail)))
+            }
+        }
+    }
+    svc.trial_told(p, trial, args)
+}
+
+priv fn run_on_copy(svc: engine.EngineService, bundle: StockPluginBundle, root: str, mut trial: engine.Project, op: str, given: str) -> Result<(), engine.EngineFault>
+needs { engine.Errands } {
+    if !svc.plugins.commands.contains(op) {
+        return .Err(engine.EngineFault.new("missing_plugin", "`$op` belongs to a plugin that this engine was built without."))
+    }
+    let ctx = svc.trial_ctx(trial, "copy")
+    for _ in 0u64..MOST_ASKS {
+        match try pe_plugin.dispatch_author_command<StockPluginBundle>(bundle, svc.plugins.commands, mut ctx, op, given) {
+            .Ok(_) => {
+                for c in ctx.changed { trial.put_record(c.path, c.text)? }
+                return .Ok(())
+            }
+            .Err(.Waiting) => {
+                let .Some(ask) = ctx.take_open() else { return .Err(engine.EngineFault.new("plugin_error", "`$op` waits for nothing.")) }
+                let answer = if ask is .Record { path } {
+                    match trial.record(path) { .Some(text) => pe_plugin.Answer.Text { text }, .None => pe_plugin.Answer.Nothing }
+                } else { engine.Errands.run(root, ask) }
+                ctx.answer(move ask, move answer)
+            }
+            .Err(e) => return .Err(engine.plugin_error_to_fault(e))
+        }
+    }
+    .Err(engine.EngineFault.new("plugin_error", "`$op` asked for more than $MOST_ASKS things."))
+}

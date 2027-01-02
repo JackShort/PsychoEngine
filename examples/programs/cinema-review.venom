@@ -1,6 +1,7 @@
 // Reviews the cameras of a film before anything is drawn. It asks for two people inside a safe frame during one shot,
 // once with a camera that may move and once with one that may not, and sends a camera through the arch to see that
-// the engine reports the collision. The sequence stays as it is, unless "keep":true saves the framing that fits.
+// the engine reports the collision. The film stays as it is. `code` in the answer is what to write behind the
+// `shot(…)` in the code of the scene to keep the framing that fits.
 // It works on the film of cinema-arch.venom, so run that first. {"shot":"rail"} is another shot to frame, and
 // "render":true draws it, which needs the authoring player.
 
@@ -79,7 +80,7 @@ pub fn run(_state: str, input: str) -> Result<str, str> {
         if (at(fits, "violationFrames").as_u64() ?? 1u64) > 0u64 { return .Err("The two do not fit: ${fits.encode()}") }
         if (at(fixed, "violationFrames").as_u64() ?? 0u64) == 0u64 { return .Err("The camera did not have to move, so this shot tests nothing") }
         if (at(hit, "blocker").as_str() ?? "") != "arch" { return .Err("The camera went through the arch unseen: ${hit.encode()}") }
-        return .Ok("{\"free\":${fits.encode()},\"locked\":${fixed.encode()},\"wall\":${hit.encode()},\"revision\":\"$$revision\"}")
+        return .Ok("{\"free\":${fits.encode()},\"locked\":${fixed.encode()},\"wall\":${hit.encode()},\"code\":${at(req, "code").encode()},\"revision\":\"$$revision\"}")
     }
     let timeline = at(req, "lastResults.0.result.timeline")
     let id = match req.get_view("shot") { .Some(v) => v.as_str() ?? "", .None => "rail" }
@@ -93,13 +94,12 @@ pub fn run(_state: str, input: str) -> Result<str, str> {
     let through = "{\"version\":1,\"fps\":[24,1],\"shots\":[{\"id\":\"through\",\"range\":[0,2],\"tracks\":{\"focalMm\":35,\"target\":[0,3.5,-20],
         \"eye\":{\"keys\":[{\"frame\":0,\"value\":[0,3.5,3]},{\"frame\":1,\"value\":[0,3.5,-3]}]}}}]}"
     let more = ""
-    if at(req, "keep").as_bool() ?? false {
-        more = "${more},{\"op\":\"sequence.patch\",\"args\":{\"base\":\"$$revision\",\"sequence\":${name},\"timeline\":${free},\"requestKey\":\"$$task/framing\"}}"
-    }
     if at(req, "render").as_bool() ?? false {
-        more = "${more},{\"op\":\"film.preview\",\"args\":{\"sequence\":${free},${whole},\"contactSheet\":{\"columns\":4,\"width\":320,\"labels\":[\"shot\",\"frame\"],\"overlays\":[\"safe\",\"bounds\"]},\"requestKey\":\"$$task/preview\"}}"
+        more = ",{\"op\":\"film.preview\",\"args\":{\"sequence\":${free},${whole},\"contactSheet\":{\"columns\":4,\"width\":320,\"labels\":[\"shot\",\"frame\"],\"overlays\":[\"safe\",\"bounds\"]},\"requestKey\":\"$$task/preview\"}}"
     }
-    .Ok("{\"continue\":true,\"calls\":[
+    let pair = std.json.Value.parse(subjects) catch { _ => return .Err("subjects are two names") }
+    let code = ".framed(${at(pair, "0").encode()}, ${at(pair, "1").encode()}, safe: [0.3, 0.3, 0.7, 0.7], offsets: [4.0, 3.0, 13.0], lens: [36.0, 80.0], locks: [\"lens\"], smooth: 5.0)"
+    .Ok("{\"nextInput\":{\"code\":${std.json.encode(code)}},\"calls\":[
         {\"op\":\"sequence.sample\",\"args\":{\"sequence\":${free},${whole}}},
         {\"op\":\"sequence.sample\",\"args\":{\"sequence\":${locked},${whole}}},
         {\"op\":\"sequence.sample\",\"args\":{\"sequence\":${through},${look},\"frame\":1,\"measures\":[\"clearance\"]}}${more}

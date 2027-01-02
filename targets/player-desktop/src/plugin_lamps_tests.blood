@@ -1,0 +1,115 @@
+/// Lamps that plugins bring, in the desktop player on the real card: from the effect to the picture.
+namespace pe_player_desktop
+
+// #if pe-vfx
+/// One particle that flies to the right for a second, drawn by `renderer`.
+priv fn write_torch(root: str, renderer: str) -> bool needs { std.sys.Fs } {
+    if !write_live_fixture(root, "torch", "1", "dark") { return false }
+    let game = r#"{"schema":1,"id":"torch","name":"Torch","scene":"main","seed":7,"tickLimit":600,"rules":"game","environment":{"waterY":-10,"sunStrength":0.05},"terrain":{"form":"flat","water":"dry"},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"vfx":{"enabled":true,"instances":[{}],"effect":{"schema":1,"id":"torch","seed":7,"emitters":[{"id":"flame","capacity":4,"spawn":{"rate":0,"bursts":[{"time":0.1,"count":1}]},"init":{"life":0.5,"width":0.1,"velocity":[2,0,0]},"render":[RENDERER]}]}}}}"#
+    (try std.sys.Fs.write("${root}/game.json", std.bytes.of_str(game.replace("RENDERER", renderer)))).is_ok()
+}
+
+@derive(Copy)
+priv struct TorchPicture {
+    /// How many lamps of plugins were in it, and where the first stood
+    lamps: u64
+    x: f32
+    /// The mean of all its bytes, a quarter of which are full because they say how much a pixel covers
+    light: f64
+}
+
+/// Plays the game at `root` until `last` and looks at the picture of each tick. Also whether the programs of
+/// the opening have the code for lamps. `None` without a card.
+priv fn play_torch(root: str, last: u32) -> Option<(Vec<TorchPicture>, bool)>
+needs { std.test.Asserts, std.sys.Fs, std.sys.Clock, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+    let backend = NativeGpuBackend.open_headless(256u32, 144u32, .None)
+    if !backend.has_wgpu_native || backend.wgpu_ctx == 0u64 { return .None }
+    defer { backend.close() }
+    let ctx = backend.wgpu_ctx
+    let .Ok(run) = pe_project.start_game_venom_with(read_folder(root), pe_stock.DesktopPluginSet.new(), .None) else { assert false; return .None }
+    let .Ok((pack, files, _)) = cooked_scene(root, read_folder(root), backend.texture_format()) else { assert false; return .None }
+    defer { art.PackFiles.close(files) }
+    let (choice, limits) = backend.level(pack.project)
+    pe.ffi.wgpu.WgpuRaw.clear_resources(ctx)
+    let keeper = pe_render.Keeper.within(256u32, 144u32, limits)
+    let opts = pe_stage.SceneOptions {
+        drawn: [256u32, 144u32], shown: [256u32, 144u32], tier: choice.tier, binding: backend.largest_binding(),
+        notes: backend.material_notes(),
+    }
+    let .Ok(scene) = ShownScene.open_stage(mut keeper, move pack, run.state.play, move opts, .Some(run.plugins)) else { assert false; return .None }
+    let keeps_code = scene.stage[0u64].painter.surfaces.absent & pe_render.FWD_ABSENT_LAMPS == 0u32
+    let shown: Vec<TorchPicture> = []
+    let frames = 0u32
+    // The game stands still until the programs of the opening are made.
+    for _ in 0u32..60000u32 {
+        let ready = frames > 0u32 && !scene.more_programs && scene.compiling == 0u32
+        if ready { assert run.step_n(1u32).is_ok() } else { std.sys.Clock.sleep(std.time.millis(1i64)) }
+        scene.tick(run.state.play)
+        assert scene.stream_stage(mut keeper, mut files) is .Ok(())
+        if scene.prepares_later() { assert scene.prepare_later(mut keeper, LaterWishes.of(run)).is_ok() }
+        let (before, _) = asked_pipelines(keeper.dev)
+        assert scene.draw(mut keeper, run.state.play, 1.0f32, DesktopLook {}, false, .Some(run.plugins)) is .Ok(())
+        // The first lamp does not make the programs anew.
+        let (asked, _) = asked_pipelines(keeper.dev)
+        if ready { std.test.assert_eq("programs made in the picture of tick ${run.state.tick}", asked, before) }
+        if ready { assert scene.request_readback(mut keeper) is .Ok(()) }
+        let .Ok(report) = send_and_wait(ctx, mut keeper) else { assert false; return .None }
+        assert report.validation_errors == 0u32
+        scene.compiling = report.pipelines_open
+        frames += 1u32
+        if ready {
+            let .Ok(pixels) = picture_rows(ctx, [256u32, 144u32]) else { assert false; return .None }
+            let sum = 0u64
+            for one in pixels { sum += one.to_u64() }
+            let rows: Vec<art.RadianceLight> = []
+            let n = scene.stage[0u64].painter.extras.lamps.guests.seat(mut rows)
+            assert n == scene.stage[0u64].painter.plugin_lamps_shown()
+            shown.push(TorchPicture {
+                lamps: n, x: if n == 0u64 { 0.0f32 } else { rows[0u64].pos_radius[0u64] }, light: sum.to_f64() / pixels.len().to_f64()
+            })
+        }
+        if run.state.tick >= last { break }
+    }
+    pe.ffi.wgpu.WgpuRaw.clear_resources(ctx)
+    .Some((move shown, keeps_code))
+}
+
+test "a lamp of an effect is in the pictures of the desktop player, flies, goes out and needs no new program" {
+    provide {
+        std.sys.Env.Snapshot,
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+        pe.ffi.sdl3.Sdl3Raw,
+        card_turn.Shared,
+    } {
+        let dir = test_folder.fresh("plugin-lamps")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert write_torch(dir, r#"{"type":"light","transport":"native","lumens":20000,"radius":8}"#)
+        let .Some((lit, keeps_code)) = play_torch(dir, 60u32) else { return }
+        assert keeps_code && lit.len() == 60u64
+        let (first, last, at) = (0u64, 0u64, -1.0f32)
+        for i in 0u64..lit.len() {
+            let TorchPicture { lamps, x, .. } = lit[i]
+            if lamps == 0u64 { continue }
+            assert lamps == 1u64 && x > at
+            if first == 0u64 { first = i }
+            last = i
+            at = x
+        }
+        std.test.assert_eq("lit from $first to $last", first >= 5u64 && first <= 9u64 && last - first >= 27u64 && last < 42u64, true)
+
+        let (before, during, after) = (lit[first - 2u64].light, lit[first + 15u64].light, lit[59u64].light)
+        std.test.assert_eq("light $before, with the lamp $during, then $after", during > before + 3.0 && std.f64.abs(after - before) < 0.25, true)
+
+        // The same effect without a lamp: no code for lamps, and none in any picture.
+        assert write_torch(dir, r#"{"type":"sprite"}"#)
+        let .Some((dark, has_code)) = play_torch(dir, 12u32) else { return }
+        assert !has_code
+        for one in dark { assert one.lamps == 0u64 && std.f64.abs(one.light - before) < 0.25 }
+    }
+}
+// #endif pe-vfx

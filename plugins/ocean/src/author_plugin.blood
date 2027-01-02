@@ -253,7 +253,7 @@ priv fn analyse_cook_document(v: std.json.Value, args: std.json.Value) -> CookAn
     let entities_cnt: u64 = 0u64
     let actors_json: str = "["
     let actors_cnt: u64 = 0u64
-    let extra_patch_ops: str = ""
+    let places = Vec.new<str>()
     let hulls_json: str = "["
     let hulls_cnt: u64 = 0u64
     let level = cook_val_f64(obj_get(sea, "level") ?? std.json.Value.Null)
@@ -301,7 +301,7 @@ priv fn analyse_cook_document(v: std.json.Value, args: std.json.Value) -> CookAn
         if actors_cnt > 0u64 { actors_json.push(",") }
         actors_json.push("{\"Body\":${body_s},\"PluginData\":{\"ocean.Hull\":${hull_s}},\"center\":${xyz_s},\"id\":\"${name}\"}")
         actors_cnt += 1u64
-        extra_patch_ops.push(",{\"at\":${xyz_s},\"components\":{\"Body\":${body_s},\"PluginData\":{\"ocean.Hull\":${hull_s}}},\"id\":\"${name}\",\"op\":\"create\"}")
+        places.push("place(\"$name\", component(\"PluginData\", r#\"{\"ocean.Hull\":$hull_s}\"#), $xyz_s, with: [component(\"Body\", r#\"$body_s\"#)])")
     }
     hulls_json.push("]")
 
@@ -328,7 +328,7 @@ priv fn analyse_cook_document(v: std.json.Value, args: std.json.Value) -> CookAn
         if actors_cnt > 0u64 { actors_json.push(",") }
         actors_json.push("{\"PluginData\":{\"ocean.Rock\":${rock_s}},\"center\":${xyz_s},\"id\":\"${name}\"}")
         actors_cnt += 1u64
-        extra_patch_ops.push(",{\"at\":${xyz_s},\"components\":{\"PluginData\":{\"ocean.Rock\":${rock_s}}},\"id\":\"${name}\",\"op\":\"create\"}")
+        places.push("place(\"$name\", component(\"PluginData\", r#\"{\"ocean.Rock\":$rock_s}\"#), $xyz_s)")
     }
     entities_json.push("]")
     actors_json.push("]")
@@ -381,10 +381,13 @@ priv fn analyse_cook_document(v: std.json.Value, args: std.json.Value) -> CookAn
     }
     plugin_cfg.validate()?
     let plugin_cfg_json = plugin_cfg.to_canonical_json()
-    let patch_ops_json = "[{\"op\":\"water.configure\",\"value\":${plugin_cfg_json}}${extra_patch_ops}]"
+    // What the code of a scene says for this plan
+    let code_json = "[${json_str_literal("setting(\"pluginConfigs.ocean\", r#\"$plugin_cfg_json\"#)")}"
+    for line in places { code_json.push(",${json_str_literal(line)}") }
+    code_json.push("]")
     let seed_s = canonical_doc_json(obj_get(sea, "seed") ?? std.json.Value.Null)
     let probe_json = "{\"case\":{\"calls\":${sample_calls_json},\"entities\":${entities_json},\"seed\":${seed_s},\"terrain\":{\"elevation\":${fmt_cook_f64(bottom)},\"form\":\"flat\",\"water\":\"dry\"},\"ticks\":5},\"id\":\"ocean\"}"
-    let plan_json = "{\"actors\":${actors_json},\"calls\":${calls_json},\"patchOps\":${patch_ops_json},\"pluginConfig\":${plugin_cfg_json},\"probe\":${probe_json},\"version\":1}"
+    let plan_json = "{\"actors\":${actors_json},\"calls\":${calls_json},\"code\":${code_json},\"pluginConfig\":${plugin_cfg_json},\"probe\":${probe_json},\"version\":1}"
 
     let warnings_json: str = "["
     for i in 0u64..alerts.len() {
@@ -420,7 +423,7 @@ pub fn cook_handle(method: str, args_json: str) -> str fails { OceanError } {
         sw_s.push("]")
         let units = "\"SI metres, kilograms and seconds. Directions travel in XZ. Hull centers are world XYZ. Upright trim assumes no waves or acceleration. Distances in trim use local +X toward the bow. Per-column forces are reported for active columns in authored order.\""
         let wind_doc = "\"Optional weatherWind is the signed scene control in [-10, 10]. volumeVelocity is the local horizontal air sample. The effective wind includes the configured blend.\""
-        let exec_doc = "\"Apply compiled pluginConfig via water.configure or plan.patchOps via scene.patch, and call the methods of f.plugin(\\\"ocean\\\") in the game script.\""
+        let exec_doc = "\"Write the lines of plan.code into the code of the scene, and call the methods of f.plugin(\\\"ocean\\\") in the game script.\""
         let limits = "{\"hulls\":${MAX_SAFE_COUNT},\"patchMetres\":128,\"pieces\":${MAX_SAFE_COUNT},\"ripplesPer20Ticks\":${MAX_SAFE_COUNT},\"ripplesPerPlan\":${MAX_SAFE_COUNT},\"rocks\":${MAX_SAFE_COUNT},\"spacingM\":0.5}"
         return "{\"documents\":${cook_notes_json()},\"example\":${example_s},\"execution\":${exec_doc},\"fields\":${fields_contract_json()},\"id\":\"ocean\",\"limits\":${limits},\"methods\":${methods_metadata_json()},\"presets\":${presets_all_json()},\"switchesByBitIndex\":${sw_s},\"units\":${units},\"wind\":${wind_doc}}"
     }
@@ -552,7 +555,7 @@ impl pe_plugin.AuthorPlugin for OceanAuthorPlugin {
         reg.register(mk_cmd("ocean.trim", "ocean", .None, .Read, "preset? source?", "ok hulls documentSha256",
             "Compute sealed displacement, equilibrium height, draft and reserve mass per hull."))?
         reg.register(mk_cmd("ocean.compile", "ocean", .None, .Read, "preset? source?", "ok plan pluginConfig documentSha256",
-            "Compile an authored Ocean document into game.pluginConfigs.ocean and scene patchOps."))?
+            "Compile an authored Ocean document into game.pluginConfigs.ocean and the lines for the code of the scene (plan.code)."))?
 
         // 5 water.* authoring & query commands
         reg.register(mk_cmd("water.configure", "water", .Some(.Stage), .Edit, "base level? value:object", "revision details",

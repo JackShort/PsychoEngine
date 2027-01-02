@@ -22,7 +22,7 @@ pe --session "$SID" film.direct --action preview --build "$BUILD" --fps 24 --res
   }]'
 ```
 
-Set `--action estimate` for the cost alone. A `film.direct` with one `camera` can set `stabilization` beside it. With `shots`, put it inside each participating shot. The same field works in version 1 timelines for `sequence.create`, `sequence.patch`, `sequence.sample`, `film.plan`, `film.preview` and `film.direct`. Use `pe describe film.direct` or the equivalent MCP schema to discover the choices.
+Set `--action estimate` for the cost alone. A `film.direct` with one `camera` can set `stabilization` beside it. With `shots`, put it inside each participating shot. In the code of a film it is `.upright("transport", up: [0.0, 0.0, -1.0])` behind the shot. The same field works in the timelines that `sequence.sample`, `film.plan`, `film.preview` and `film.direct` take. Use `pe describe film.direct` or the equivalent MCP schema to discover the choices.
 
 ## Which mode to use
 

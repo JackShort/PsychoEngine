@@ -6,23 +6,19 @@ In [side-view or top-down play](physics-planar.md), distances, sight lines, ligh
 
 ## Try a four-tick observation
 
-Start with a blank project. Include the following `scene.patch` operations together with a `script.set` operation for the `game` module below.
+This is the `scene()` of `recipes/main.scene.venom` in a blank project, [written in code](scene-recipes.md). The module `game` is below.
 
-```json
-[
-  {"op":"game.set","field":"play","value":{"npc":{
-    "profiles":{"observer":{"range":12,"fov":120,"hearing":16,"obstruction":0.4}},
-    "agents":{"watcher":{"profile":"observer","targets":["player"]}},
-    "facts":{"lastSeen":{"type":"position","ttl":3}},
-    "traceDepth":6
-  }}},
-  {"op":"create","id":"watcher","at":[0,1,0],"components":{
-    "Driver":{},"Body":{"kind":"kinematic","shape":{"type":"sphere","radius":0.25}}}},
-  {"op":"create","id":"player","at":[0,1,-4],"components":{
-    "Driver":{},"Body":{"kind":"kinematic","shape":{"type":"sphere","radius":0.25}}}},
-  {"op":"create","id":"stone","at":[2,1,-2],"components":{
-    "Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.25,1,0.25]}}}}
-]
+```venom
+pub fn scene() needs { Scene } {
+    game("Watcher", script: "game")
+    senses("observer", range: 12.0, fov: 120.0, hearing: 16.0, obstruction: 0.4)
+    npc("watcher", "observer", targets: ["player"])
+    fact("lastSeen", "position", ticks: 3.0)
+    npcs(trace: 6.0)
+    place("watcher", steered(ball(0.25)), [0.0, 1.0, 0.0], with: [driver()])
+    place("player", steered(ball(0.25)), [0.0, 1.0, -4.0], with: [driver()])
+    place("stone", solid(box([0.5, 2.0, 0.5])), [2.0, 1.0, -2.0])
+}
 ```
 
 ```venom
@@ -119,28 +115,45 @@ A snapshot at tick 2 includes the pending sound and the fact's original expirati
 
 ## Configure shared senses
 
-In `game.play.npc`, define `profiles` by name and `agents` by actor ID. An agent has a `profile` and optional `targets`, `team` and `phase`. A profile can supply a shared target list. Without either list, agents use the keys in the optional global `targets` map. With no targets declared, agents can still hear.
+`senses` says what a kind of NPC sees and hears, under a name. `npc` gives them to a thing of the scene, with optional `targets`, `team` and `phase`. All of it goes into `game.play.npc`.
+
+```venom
+senses("guard", range: 24.0, fov: 110.0, eye: [0.0, 0.7, 0.0], hearing: 14.0, sounds: ["step", "shot"], sense_every: 3.0, decide_every: 6.0, stagger: true)
+npc("watchman", "guard", targets: ["player"], team: "red")
+```
+
+The targets can also stand in the senses, for everyone who has them. Without either list, an NPC looks for the things that `npc_target` names. With no targets at all, it can still hear. Senses with the name `default` are used where none are named.
+
+The table has the names as they are stored. A word in brackets is the option of `senses`, where it differs.
 
 | Profile field | Default | Meaning |
 | --- | --- | --- |
 | `range`, `fov` | 20, 120 | Maximum visual distance in metres and full cone angle in degrees. Zero disables that visual channel. |
 | `eye`, `forward` | `[0,0,0]`, `[0,0,-1]` | Actor-local sample offset and sight direction. Actor rotation changes facing. |
 | `proximity` | 0 | Independent radius in metres around the actor origin. Includes active hidden targets. |
-| `occlusion`, `terrain` | true, true | Check Body shapes and optionally terrain along sight and hearing paths. Sensor volumes and the two endpoints are excluded. |
+| `occlusion`, `terrain` (`through_walls: true` and `through_ground: true` turn them off) | true, true | Check Body shapes and optionally terrain along sight and hearing paths. Sensor volumes and the two endpoints are excluded. |
 | `layer`, `mask` | All bits | Physics collision filtering for sight and hearing. |
-| `minExposure` | 0 | Lowest accepted light exposure. |
+| `minExposure` (`min_light`) | 0 | Lowest accepted light exposure. |
 | `hearing`, `threshold` | 20, 0.001 | Hearing radius in metres and minimum received intensity. |
 | `obstruction` | 0.35 | Remaining fraction of sound intensity behind a blocker. |
-| `categories` | `[]` | Accepted gameplay sound names. An empty list accepts every category. |
-| `senseEvery`, `decideEvery` | 1, 1 | Independent positive tick intervals. |
+| `categories` (`sounds`) | `[]` | Accepted gameplay sound names. An empty list accepts every category. |
+| `senseEvery`, `decideEvery` (`sense_every`, `decide_every`) | 1, 1 | Independent positive tick intervals. |
 | `stagger` | false | Spread due ticks by a deterministic hash of actor ID. Explicit agent `phase` takes precedence. |
-| `maxSignals` | 12 | Retained results per channel, from 1 to 32. |
+| `maxSignals` (`most`) | 12 | Retained results per channel, from 1 to 32. |
 
 ### Light and visibility
 
-`targets:{player:{offset:[0,1.5,0],exposure:0.8}}` aims at a local point and scales the actor's exposure. The returned `position` is the actor origin. `sample` is the point tested. Use `eye` and `offset` to query around shoulder height. Hidden, transparent, disabled and retired actors cannot produce a positive visual observation. Proximity and gameplay sounds remain separate cues.
+`npc_target("player", at: [0.0, 1.5, 0.0], exposure: 0.8)` aims at a local point and scales the actor's exposure. The returned `position` is the actor origin. `sample` is the point tested. Use `eye` and `at` to query around shoulder height. Hidden, transparent, disabled and retired actors cannot produce a positive visual observation. Proximity and gameplay sounds remain separate cues.
 
-Gameplay light is a deterministic approximation that works without a graphics device. Set `ambient` on the NPC configuration, default 1. Add a directional `sun:{direction:[0,1,0],intensity:0.4,distance:256}` or named local `lights:{lamp:{origin:[2,3,-6],radius:8,intensity:2}}`. A moving lamp takes `source` instead of `origin`, optional local `offset` and the source actor's visibility, opacity and emission. Local lights cast shadows by default. Use `shadows:false` to disable them. Both light types accept a physics `mask`.
+Gameplay light is a deterministic approximation that works without a graphics device. `npcs` sets the light that is everywhere, 1 if not given, and a sun. `npc_light` adds a lamp, at a place or on a thing:
+
+```venom
+npcs(ambient: 0.3, sun: [0.0, 1.0, 0.0], sun_strength: 0.4, sun_distance: 256.0)
+npc_light("lamp", 8.0, at: [2.0, 3.0, -6.0], strength: 2.0)
+npc_light("lantern", 6.0, on: "player", at: [0.3, 0.5, 0.0])
+```
+
+A lamp on a thing moves with it and takes its visibility, opacity and emission. `at` is then a point of the thing. Lamps cast shadows unless they have `through_walls: true`. Both the sun and the lamps accept a physics `mask`; for the sun write it with `setting("play.npc.sun.mask", "1")`.
 
 Light contributions use squared linear falloff inside the radius. The engine sums ambient and unobstructed contributions, scales by target exposure and opacity and clamps to 0–64. It reuses a target's lighting across observing actors in the same tick. This model is independent of renderer GI, display exposure and GPU quality settings. Author matching game lights when those visuals should influence decisions.
 
@@ -153,7 +166,15 @@ A heard event retains origin, source, generation, category, emission tick, seque
 
 ## Facts and sharing
 
-Declare `facts` by key. Each declaration requires `type` chosen from `boolean`, `integer`, `number`, `string`, `position` and `entity`. An optional `ttl` bounds lifetime in ticks. An omitted TTL persists until overwritten, forgotten or invalidated by retirement of a referenced actor.
+`fact` declares what an NPC can remember: a name and one of the kinds `boolean`, `integer`, `number`, `string`, `position` and `entity`. `ticks` is its lifetime, the TTL. Without it a fact persists until overwritten, forgotten or invalidated by retirement of a referenced actor.
+
+```venom
+fact("lastSeen", "position", ticks: 600.0, share: "team")
+fact("health", "number")
+fact("alarm", "boolean", share: "all")
+```
+
+A script writes the facts:
 
 ```venom
 @derive(std.Json)
@@ -182,13 +203,13 @@ pub fn step(mut s: State, mut f: pe.Frame) {
 
 A write accepts a shorter `ttl`, `confidence` from zero to one and an optional `subject`. Entity values and subjects accept an actor ID or a live handle. The fact stores the resolved generation. An old handle cannot bind to a reused slot. Read `value`, `type`, `author`, `tick`, `received`, `expires`, `confidence` and optional `reference`, `subject` or `sharedBy`. A fact written at tick T with TTL N is removed before sampling at T + N.
 
-The declaration's `share` field defaults to `private`. Use `team` for transfers between actors on the same named team, or `all` for explicit cross-team transfers. Sharing copies the original timestamp, author and expiry. Local writes and forget operations take precedence. The engine resolves simultaneous incoming transfers by freshness, confidence and stable author and sender IDs. Recipients can relay on a later tick. Conflicting writes by the same owner fail the entire staged tick.
+`share` is `private` if not given. Use `team` for transfers between actors on the same named team, or `all` for explicit cross-team transfers. Sharing copies the original timestamp, author and expiry. Local writes and forget operations take precedence. The engine resolves simultaneous incoming transfers by freshness, confidence and stable author and sender IDs. Recipients can relay on a later tick. Conflicting writes by the same owner fail the entire staged tick.
 
 ## Scheduling, decisions and inspection
 
 `f.npc` reads what the NPCs see into a type of your own. Its `sense` and `decide` list due actor IDs in stable order. Each entry of `agents` contains `sense` and `decide` booleans, `senseTick`, `visible`, `proximity`, `heard`, `facts` and the profile and team. Vision and proximity snapshots stay available between sense passes. Check `senseTick` for freshness. The default first pass is tick 1. For interval I, an actor is due when `(tick − 1) % I` equals `phase % I`.
 
-Submit one optional `decisions` entry per due actor. Include `selected`, optional `reason`, named `conditions` with `passed` and optional `value` and `expected`, `rejected` alternatives and any additional `inputs` used by the policy. The engine adds the tick and exact pre-write `observed` snapshot. It retains `traceDepth` entries per actor, default 4 and maximum 16. Set zero to disable retention.
+Submit one optional `decisions` entry per due actor. Include `selected`, optional `reason`, named `conditions` with `passed` and optional `value` and `expected`, `rejected` alternatives and any additional `inputs` used by the policy. The engine adds the tick and exact pre-write `observed` snapshot. It retains 4 entries per actor. `npcs(trace: 8.0)` keeps another number, up to 16, and zero disables retention.
 
 Inspection adds `traces`, `probes`, `pendingSounds` and `droppedSounds`. Up to 64 probes explain visibility outcomes including range, cone, darkness and obstruction. Rejection probes are available to inspection separately from the accepted observations sent to behavior code.
 
@@ -237,61 +258,96 @@ Declare the `alert` fact as `boolean` for this module. Decision callbacks follow
 
 ## Declarative NPC policies
 
-A declarative policy is a flat, strictly validated state and utility machine modeled on [animation graphs](animation-graph.md). Store shared policies under `game.play.npc.policies` with `npc.policy.set` (or `scene.patch`), or attach a `Policy` component directly to any root actor entity for self-contained NPC prefabs without global ID wiring.
+A policy, or behavior, is a small state machine: the modes of an NPC and when it changes from one to another. It is flat and strictly validated, modeled on [animation graphs](animation-graph.md), and can also choose by scores. Write it with `behavior`:
 
-```json
-[
-  {"op":"npc.policy.set","id":"sentry","value":{
-    "entry":"patrol",
-    "modes":{
-      "patrol":{"data":{"speed":1.5}},
-      "chase":{"minTicks":30,"cooldown":60,"data":{"speed":4.0}},
-      "search":{"timeout":180,"data":{"speed":2.0}},
-      "flee":{"interrupt":true,"priority":10,"score":[
-        {"fact":"health","range":[0,100],"curve":"inverse","weight":1.4}
-      ]}
-    },
-    "transitions":[
-      {"from":"patrol","to":"chase","when":[{"sensor":"hasVisible"}],"reason":"spotted"},
-      {"from":"chase","to":"search","when":[{"sensor":"hasVisible","value":false}]},
-      {"from":"search","to":"patrol","onTimeout":true}
-    ]
-  }}
-]
+```venom
+fact("health", "number")
+behavior("sentry", [
+    mode("patrol", data: fields().number("speed", 1.5)).to("chase", [sees()], why: "spotted")
+    mode("chase", data: fields().number("speed", 4.0), at_least: 30.0, cooldown: 60.0).to("search", [sees().not()])
+    mode("search", data: fields().number("speed", 2.0))
+        .to("chase", [hears(what: "step", within: 8.0)])
+        .after(180.0, "patrol")
+    mode("flee", data: fields().number("speed", 5.0), at_least: 120.0).to("patrol", [sees().not(), known("health").at_least(40.0)])
+    any_mode().to("flee", [known("health").below(20.0)], interrupts: true, priority: 10.0)
+])
 ```
 
-Attach a policy either through `game.play.npc.agents.<id>.policy` or directly on an entity:
+They begin in the first mode, or in the one that `first:` names. The engine picks the mode. What a mode does is up to the script, which reads its name and `data`.
 
-```json
-{"op":"create","id":"guard","at":[0,1,0],"components":{
-  "Driver":{},
-  "Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}},
-  "Policy":{"policy":"sentry","profile":"observer","targets":["player"],"team":"north"}
-}}
+Give the behavior to a thing in the scene:
+
+```venom
+place("guard", steered(capsule(0.3, 1.8)), [0.0, 1.0, 0.0], with: [driver(), thinks("sentry", senses: "observer", targets: ["player"], team: "north")])
 ```
 
-Entities can also carry an `"inline"` policy object instead of `"policy"` (and omit `"profile"` to use the default perception profile), keeping prefabs self-contained.
+`npc("guard", "observer", targets: ["player"], behavior: "sentry")` does the same for a thing that stands in the scene already. `thinks` is a part of the thing (the component `Policy`), so it also works for things that the game makes later. Without `senses:` it has those with the name `default`. A thing can carry a whole policy of its own under `inline` in place of a name: `component("Policy", r#"{"inline":{…}}"#)`.
 
-| Policy field | Meaning |
+| Mode | Meaning |
 | --- | --- |
-| `entry` | Initial mode name. Can be overridden per entity via `Policy.entry`. |
-| `modes` | 1 to 1,024 named modes. Optional `minTicks` (hysteresis lock), `timeout` (60 Hz ticks before `onTimeout`), `cooldown` (ticks before re-entry after leaving), `priority` (±1,000,000), `interrupt` (may break `minTicks`), `interruptible` (default true), `baseScore`, `stayBonus`, `data` (up to 64 KiB exposed to scripts) and up to 64 utility `score` terms. |
-| `transitions` | Up to 4,096 ordered edges (`from` mode or `"*"`, destination `to`, `when` with up to 64 conditions, optional `onTimeout`, `interrupt`, `priority`, `reason`). Evaluated by `(priority desc, declaration order)`; at most one transition fires per decision tick. |
+| `data:` | Anything for the script, up to 64 KiB. |
+| `at_least:` | Ticks that it stays before it may change. |
+| `cooldown:` | Ticks before it can be entered again. |
+| `priority:` | A whole number, ±1,000,000. Of two equal scores the higher goes first. |
+| `interrupts:` | This mode may end another one of a lower priority before its `at_least` is over. |
+| `uninterrupted:` | Nothing may end it before its `at_least` is over. |
+| `score:`, `stay:` | What it is worth by itself, and what is added while it is the mode. |
 
-Conditions and utility `score` terms read frozen perception sensors (`hasVisible`, `visibleCount`, `nearestVisibleDistance`, `maxVisibleExposure`, `hasProximity`, `proximityCount`, `nearestProximityDistance`, `hasHeard`, `heardCount`, `maxHeardIntensity`, `nearestHeardDistance`, `hasClaim`, `claimCount`, `ticksInMode`, with optional `category`, `target` or `tag` filters) or typed `facts` (`value`, `exists`, `confidence`, `age`). Utility curves (`linear`, `inverse`, `smooth`, `quadratic`, `step`) use portable IEEE arithmetic (`+`, `-`, `*`, `/`) for bit-identical native and WebAssembly evaluation.
+| Way out | Meaning |
+| --- | --- |
+| `.to("chase", [sees()])` | Changes when all of the conditions are true, up to 64. Options are `why:`, `priority:` and `interrupts:`. |
+| `.after(180.0, "patrol")` | Changes after so many ticks. Options are `when:`, for conditions that must be true too, `why:` and `priority:`. |
+| `any_mode().to(…)` | A way out of every mode. |
 
-On each `decideEvery` tick, the engine evaluates the policy against frozen `Observation` + `facts`, updates the compact saved cursor exposed as `policy` of the agent in `f.npc` (`mode`, `since`, `ticksInMode`, `serial`, `previousMode`, `reason`, `score`, `cooldowns`, `scores`, `data`), and **automatically records a trace** (`selected`, `reason`, `conditions`, `rejected`, `inputs`). The script owns action execution (navigation, animation, claims) and can still submit an explicit `decisions` entry or `f.decide` override on any tick. Author and verify policies with `npc.policy.set`, `npc.policy.inspect` (checking declared facts and bound agents), and `npc.policy.remove`.
+Ways are tried by priority, then in the order in which they are written. At most one is taken in a decision. A behavior has up to 1,024 modes and 4,096 ways.
+
+| Condition | True when |
+| --- | --- |
+| `sees()`, `is_near()` | It sees a target, or one is within its `proximity`. `who: "player"` asks for one of them, `within: 5.0` for metres. |
+| `hears()` | It hears something. `what: "step"` asks for a kind of sound, `within: 9.0` for metres. |
+| `has_spot("cover")` | It has claimed a [spot](#entity-owned-claimable-spots-and-3d-squad-slots) with this tag. |
+| `waited(120.0)` | It has been in the mode for so many ticks. |
+| `knows("lastSeen")` | It remembers this fact. |
+| `known("health").below(20.0)` | The value of a fact compares so: `above`, `at_least`, `below`, `at_most`, `equals`, `says` for text, `is_on` and `is_off`. |
+| `known("lastSeen", "age").at_most(60.0)` | The same for its `age` in ticks or its `confidence`. |
+| `sensed("visibleCount").at_least(2.0)` | The same for any sensor. |
+
+`.not()` turns a condition around and `.named("close")` names it in the trace. The sensors are `hasVisible`, `visibleCount`, `nearestVisibleDistance`, `maxVisibleExposure`, `hasProximity`, `proximityCount`, `nearestProximityDistance`, `hasHeard`, `heardCount`, `maxHeardIntensity`, `nearestHeardDistance`, `hasClaim`, `claimCount` and `ticksInMode`. Narrow them with `who:`, `what:` or `tag:`.
+
+### Choosing by scores
+
+Where no way out is due, the mode with the highest score is taken. `.scored` adds to it: a reading from the first number to the second adds 0 to `weight`.
+
+```venom
+behavior("medic", [
+    mode("wait", score: 0.2)
+    mode("heal", at_least: 60.0).scored(known("health"), 0.0, 100.0, curve: "inverse", weight: 1.4)
+    mode("flee", priority: 10.0, interrupts: true).scored(sensed("hasProximity", who: "player"), 0.0, 1.0, weight: 2.0)
+])
+```
+
+The curves `linear`, `inverse`, `smooth`, `quadratic` and `step` use portable IEEE arithmetic (`+`, `-`, `*`, `/`), so native and WebAssembly builds decide the same. `missing:` is what counts while nobody knows the value. A mode can have up to 64 of them. A mode without any score cannot win against one that has one, so give all of them a score, or none.
+
+### What the script gets
+
+On each `decideEvery` tick, the engine evaluates the policy against frozen `Observation` + `facts`, updates the compact saved cursor exposed as `policy` of the agent in `f.npc` (`mode`, `since`, `ticksInMode`, `serial`, `previousMode`, `reason`, `score`, `cooldowns`, `scores`, `data`), and **automatically records a trace** (`selected`, `reason`, `conditions`, `rejected`, `inputs`). The script owns action execution (navigation, animation, claims) and can still submit an explicit `decisions` entry or `f.decide` override on any tick. `npc.policy.inspect` shows a policy with the facts that it asks for and who has it.
 
 ## Entity-owned claimable spots and 3D squad slots
 
-Attach a `Spot` component to any entity in local space (`offset`, `facing`, `tags`, `capacity`, `leaseTicks`, `snapToNav`, `navProfile`, `snapRadius`, `enabled`), or declare spots in `game.play.npc.spots`. Entity-owned spots inherit their owning entity's live or static world transform hierarchy, so moving squad leaders, vehicles and nested cover-bunker prefabs carry their slots automatically. When `snapToNav: true` and `play.navigation` is configured, each spot's world position snaps onto the 3D navigation mesh (`snapped` and `navValid` flags).
+A spot is a place for an NPC, such as cover behind a wall. Give it to any thing, in its local space:
+
+```venom
+place("wall", solid(box([3.0, 1.2, 0.4])), [6.0, 0.6, 0.0], with: [spot(["cover", "low"], at: [0.0, -0.6, 0.9], facing: [0.0, 0.0, -1.0], room: 2.0, ticks: 300.0, on_ground: true, walker: "walk")])
+```
+
+`room` is for how many it has place, and `ticks` how long a claim lasts. `on_ground` puts it on the navigation mesh of `walker`, at most `within` metres away. `name` names it, and `closed: true` keeps it shut until the script opens it. A spot that belongs to no thing has a `position` in the world: `setting("play.npc.spots", r#"{"corner":{"position":[1,0,1],"tags":["cover"]}}"#)`. Entity-owned spots inherit their owning entity's live or static world transform hierarchy, so moving squad leaders, vehicles and nested cover-bunker prefabs carry their slots automatically. With `on_ground: true` and a [navigation mesh](navigation.md), each spot's world position snaps onto the 3D navigation mesh (`snapped` and `navValid` flags).
 
 Reserve and release spots deterministically through `claims` and `releases` in what `f.set_npc` gets in the world's `step`, or with `f.claim_spot(spot, options)` (`priority`, `leaseTicks`, `preempt`) and `f.release_spot(spot)` in behaviors:
 
 - Ownership is generation-safe (`Handle {world, id, generation}`): retiring or recycling a pooled actor automatically releases its claims.
 - Leases expire deterministically at `claimedAt + leaseTicks` before observation on that tick. Re-claiming an already held spot renews its lease without consuming extra capacity.
 - Simultaneous contention resolves deterministically by highest `priority`, then ascending stable actor ID.
-- Active claims are exposed in `f.npc` as `claims` of the agent (with updated world `position` and `facing`), and as `spots` in the world script. Declarative policies can directly test `{"sensor":"hasClaim","tag":"cover"}`.
+- Active claims are exposed in `f.npc` as `claims` of the agent (with updated world `position` and `facing`), and as `spots` in the world script. A behavior asks for one with `has_spot("cover")`.
 
 ## Scored spatial queries (`type: "spots"`)
 
@@ -303,7 +359,7 @@ Evaluate composable EQS-style candidate generation and scoring through `f.reques
 
 ## Bounds and verification
 
-Profiles, agents and targets have no fixed limit. A policy holds up to 1,024 modes and 4,096 transitions, and a spot has a capacity of 1 to 1,024. Use selective targets, lower `maxSignals` and staggered intervals for crowds.
+Profiles, agents and targets have no fixed limit. A policy holds up to 1,024 modes and 4,096 transitions, and a spot has a capacity of 1 to 1,024. Use selective targets, a lower `most` and staggered intervals for crowds.
 
 Run `./scripts/with-env venom test --release plugins/npc/src/npc_tests.blood` for generation safety, visibility, controlled sharing, declarative policies, interrupts, utility scoring, automatic traces, claimable spots, world-transform inheritance and rollback. Run `./scripts/with-env venom test --release plugins/npc/src/world_plugin_tests.blood` for 3D navmesh squad slots, scored `spots` queries, replay, `npc.policy.*` and offline and live `npc.spots`. Run `python3 tests/e2e/npc_ai.py` for the executable example, actor inspection through the CLI, MCP and a script, snapshot restoration and verified recording replay.
 

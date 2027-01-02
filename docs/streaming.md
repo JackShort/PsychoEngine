@@ -234,7 +234,7 @@ python3 -B tests/e2e/levels_stream.py --engine target/release/engine --client ta
 CHROMIUM=/usr/bin/chromium python3 -B tests/e2e/levels_stream.py --engine target/release/engine --client target/client --browser
 ```
 
-The agent test needs the release engine and the Wasm client (`./scripts/build.sh`). It authors the world through `scene.patch`, inspects it, walks the route headless, exports it, replays the recording natively and under WebAssembly, and films two frames at its end. With `--browser` it plays the export in Chromium, with no scripted transitions, and checks that far ground and stand-ins appear. `STREAM_REPORT` names a folder for the report and screenshots.
+The agent test needs the release engine and the Wasm client (`./scripts/build.sh`). It makes the world, inspects it, walks the route headless, exports it, replays the recording natively and under WebAssembly, and films two frames at its end. With `--browser` it plays the export in Chromium, with no scripted transitions, and checks that far ground and stand-ins appear. `STREAM_REPORT` names a folder for the report and screenshots.
 
 `tests/e2e/desktop_stream.py` plays the same world in the desktop player. It needs the player from `scripts/native.sh`. See [checking parity](native-player.md#checking-parity).
 

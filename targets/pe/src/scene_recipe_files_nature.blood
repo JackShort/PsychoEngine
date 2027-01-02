@@ -1,0 +1,395 @@
+/// The text of `packages/scene-recipe/src/nature.blood`.
+/// `scripts/recipe_texts.py` writes this file. Change the file it names, then run it.
+namespace pe
+
+const SCENE_RECIPE_NATURE: str = r##"/// The sky and the water: weather at one place, clouds, lightning, lakes, rivers, the sea and ships on it.
+///
+/// ```
+/// atmosphere(everywhere: air(wind: [4.0, 0.0, 1.0], rain: 0.2))
+/// weather_area([0.0, 10.0, 0.0], [40.0, 20.0, 40.0], air(rain: 0.9), fade: 12.0)
+/// cloud_bank([0.0, 90.0, 0.0], [300.0, 50.0, 200.0], kind: "deck")
+/// lightning([40.0, 0.0, -60.0], 12.0, lumens: 90000.0)
+/// water([lake("bay", [0.0, 0.0], [9.0, 6.0]), river("inlet", 2.0, [[12.0, 3.0, -8.0], [12.0, 2.0, 0.0]])])
+/// ```
+namespace scene_recipe
+
+priv const own_AIR: str = "pluginConfigs.atmosphere"
+
+pub struct AirMore {
+    /// Metres in a second along each axis, how much it swells in gusts, and the seconds from one gust to the next.
+    wind: [f64; 3] = UNSET3
+    gust: [f64; 3] = UNSET3
+    period: f64 = UNSET
+    /// Irregular wind in metres in a second, and the size of its whirls in metres.
+    turbulence: f64 = UNSET
+    scale: f64 = UNSET
+    /// How much of the sky has clouds, and how hard it rains, snows and hails, 0 to 1.
+    clouds: f64 = UNSET
+    rain: f64 = UNSET
+    snow: f64 = UNSET
+    hail: f64 = UNSET
+    /// Times the haze that is there, and how much more light each metre takes, 0 to 1.
+    haze: f64 = UNSET
+    extinction: f64 = UNSET
+    /// Times the light of the sun and of the sky, 0 to 4.
+    sunlight: f64 = UNSET
+    skylight: f64 = UNSET
+}
+
+/// A weather, for [[weather_area]] and for `everywhere` in [[atmosphere]]. How what falls looks is a field of its own,
+/// each for rain, snow and hail: `.with("{\"precip\":{\"speed\":[14,1,20],\"splash\":0.5}}")`.
+pub fn air(o: AirMore = AirMore {}) -> Data {
+    let row = Row.new()
+    row.numbers("wind", o.wind); row.numbers("gust", o.gust); row.number("period", o.period); row.number("turbulence", o.turbulence)
+    row.number("scale", o.scale); row.number("coverage", o.clouds); row.number("rain", o.rain); row.number("snow", o.snow)
+    row.number("hail", o.hail); row.number("density", o.haze); row.number("extinction", o.extinction)
+    row.number("direct", o.sunlight); row.number("ambient", o.skylight)
+    Data { row }
+}
+
+pub struct AtmosphereMore {
+    /// A ready weather, `harbour` or `mountain`. What you name changes it.
+    preset: str = ""
+    everywhere: Data = own_NO_DATA
+    /// The box in which the weather is worked out: its middle, its size in metres, and its cells along each axis.
+    center: [f64; 3] = UNSET3
+    size: [f64; 3] = UNSET3
+    cells: [f64; 3] = UNSET3
+    fade: f64 = UNSET
+    seed: f64 = UNSET
+    /// The way of the wind of a weather that has only its strength.
+    wind_axis: [f64; 3] = UNSET3
+    /// Layers of clouds that are drawn, 1 or 2, and how bright a flash is, 0 to 1.
+    layers: f64 = UNSET
+    flash: f64 = UNSET
+    /// What is not drawn: `clouds`, `rain`, `wet`, `lightning`, `streaks` or `splashes`.
+    without: Vec<str> = []
+}
+
+/// Turns the weather with places on, and says what holds for all of it.
+pub fn atmosphere(o: AtmosphereMore = AtmosphereMore {}, @caller site: std.Site) needs { Scene } {
+    let (row, line) = (Row.new(), own_line_of("$site"))
+    row.text("preset", o.preset); row.data("global", o.everywhere); row.numbers("center", o.center); row.numbers("span", o.size)
+    row.counts("resolution", o.cells); row.number("fade", o.fade); row.count("seed", o.seed); row.numbers("windAxis", o.wind_axis)
+    // The field takes its wind along that axis only with this lane, which is off by default
+    if !std.f64.is_nan(o.wind_axis[0]) { row.count("lanes", 255.0) }
+    row.count("layers", o.layers); row.number("flashGain", o.flash)
+    if o.without.len() != 0u64 {
+        row.count("effects", 63.0 - own_bits_of(["clouds", "rain", "wet", "lightning", "streaks", "splashes"], o.without, "`without`", line))
+    }
+    own_gather_row(own_AIR, row, line)
+}
+
+pub struct WeatherAreaMore {
+    /// `box`, `sphere` or `ellipsoid`. Without it a box.
+    shape: str = ""
+    /// Degrees about the upright axis.
+    turn: f64 = UNSET
+    /// Over how many metres inwards it begins. The area with the highest priority wins.
+    fade: f64 = UNSET
+    priority: f64 = UNSET
+    /// Wind around an axis, made with [[whirl]].
+    whirl: Data = own_NO_DATA
+    /// The thing that it moves with, where from its middle, and whether it turns with it.
+    on: str = ""
+    offset: [f64; 3] = UNSET3
+    turns: bool = true
+    /// The number by which the script speaks of it. Without one they are counted from 1.
+    id: f64 = UNSET
+}
+
+/// Another weather in a place, by its centre and its reach along each axis.
+pub fn weather_area(center: [f64; 3], reach: [f64; 3], a: Data, o: WeatherAreaMore = WeatherAreaMore {}, @caller site: std.Site) needs { Scene } {
+    let (row, line) = (a.row.clone(), own_line_of("$site"))
+    row.numbers("center", center); row.numbers("radii", reach); row.turned("rotation", o.turn)
+    row.number("shape", own_number_of(["box", "sphere", "ellipsoid"], o.shape, "The shape of an area", line))
+    row.number("fade", o.fade); row.number("priority", o.priority); row.data("flow", o.whirl)
+    row.attached(o.on, o.offset, o.turns)
+    own_put_numbered(own_AIR, "regions", row, o.id, line)
+}
+
+@derive(Copy)
+pub struct WhirlMore {
+    axis: [f64; 3] = UNSET3
+    /// Metres in a second away from the axis, and towards it with a number below 0.
+    outwards: f64 = UNSET
+    /// How fast it gets weaker away from the axis.
+    falloff: f64 = UNSET
+}
+
+/// Wind that goes round at `speed` metres in a second within `radius`, such as a dust devil.
+pub fn whirl(speed: f64, radius: f64, o: WhirlMore = WhirlMore {}) -> Data {
+    let row = Row.new()
+    row.numbers("axis", o.axis); row.number("radius", radius); row.number("swirl", speed); row.number("radial", o.outwards); row.number("falloff", o.falloff)
+    Data { row }
+}
+
+pub struct CloudMore {
+    /// `deck`, `bank`, `cumulus` or `tower`. Without it a cumulus.
+    kind: str = ""
+    /// How much of it is cloud, 0 to 1, and how thick.
+    cover: f64 = UNSET
+    density: f64 = UNSET
+    /// How far the top spreads, how ragged and how soft the edge is, and how bent it all is, 0 to 1.
+    anvil: f64 = UNSET
+    erosion: f64 = UNSET
+    softness: f64 = UNSET
+    deformation: f64 = UNSET
+    /// Metres in a second, and how dark the ground below gets, 0 to 1.
+    drift: [f64; 3] = UNSET3
+    shadow: f64 = UNSET
+    seed: f64 = UNSET
+    /// Many small clouds in the box instead of one, and its layer, 1 or 2.
+    scattered: bool = false
+    layer: f64 = UNSET
+    on: str = ""
+    offset: [f64; 3] = UNSET3
+    id: f64 = UNSET
+}
+
+/// One cloud, by the middle of its base and its width, thickness and depth in metres.
+pub fn cloud_bank(base: [f64; 3], size: [f64; 3], o: CloudMore = CloudMore {}, @caller site: std.Site) needs { Scene } {
+    let (row, line) = (Row.new(), own_line_of("$site"))
+    row.numbers("center", base); row.numbers("extent", [size[0] / 2.0, size[1], size[2] / 2.0])
+    row.number("shape", own_number_of(["deck", "bank", "cumulus", "tower"], o.kind, "The kind of a cloud", line))
+    row.number("coverage", o.cover); row.number("density", o.density); row.number("anvil", o.anvil); row.number("erosion", o.erosion)
+    row.number("softness", o.softness); row.number("deformation", o.deformation); row.numbers("drift", o.drift); row.number("shadow", o.shadow)
+    row.count("seed", o.seed); row.count("layer", o.layer)
+    if o.scattered { row.flag("procedural", true) }
+    row.attached(o.on, o.offset, true)
+    own_put_numbered(own_AIR, "clouds", row, o.id, line)
+}
+
+pub struct WetMore {
+    /// How wet things are, how much water stands on them, and how much snow lies there, 0 to 1.
+    wet: f64 = UNSET
+    puddles: f64 = UNSET
+    snow: f64 = UNSET
+    turn: f64 = UNSET
+    on: str = ""
+    offset: [f64; 3] = UNSET3
+    turns: bool = true
+    id: f64 = UNSET
+}
+
+/// A box whose surfaces are wet or have snow, by its centre and its reach along each axis.
+pub fn wet_area(center: [f64; 3], reach: [f64; 3], o: WetMore, @caller site: std.Site) needs { Scene } { own_receiver(center, reach, false, o, own_line_of("$site")) }
+
+/// A box that no rain, snow or hail falls into, such as the room under a roof.
+pub fn shelter(center: [f64; 3], reach: [f64; 3], o: WetMore = WetMore {}, @caller site: std.Site) needs { Scene } { own_receiver(center, reach, true, o, own_line_of("$site")) }
+
+priv fn own_receiver(center: [f64; 3], reach: [f64; 3], roof: bool, o: WetMore, line: Option<u32>) needs { Scene } {
+    let row = Row.new()
+    row.numbers("center", center); row.numbers("radii", reach); row.turned("rotation", o.turn)
+    row.number("wetness", o.wet); row.number("standing", o.puddles); row.number("snowCover", o.snow)
+    if roof { row.flag("shelter", true) }
+    row.attached(o.on, o.offset, o.turns)
+    own_put_numbered(own_AIR, "surfaces", row, o.id, line)
+}
+
+pub struct LightningMore {
+    /// Light on the things around where it strikes, and how many metres it reaches.
+    lumens: f64 = UNSET
+    radius: f64 = UNSET
+    height: f64 = UNSET
+    intensity: f64 = UNSET
+    /// Ticks until it is brightest, and until it is gone.
+    attack_ticks: f64 = UNSET
+    decay_ticks: f64 = UNSET
+    /// Who hears the thunder, and the speed of sound in metres in a second.
+    ear: [f64; 3] = UNSET3
+    sound_speed: f64 = UNSET
+    /// A number that the script gets with the thunder.
+    cue: f64 = UNSET
+    seed: f64 = UNSET
+    id: f64 = UNSET
+}
+
+/// Lightning strikes `at` a place, `seconds` after the start of the game.
+pub fn lightning(at: [f64; 3], seconds: f64, o: LightningMore = LightningMore {}, @caller site: std.Site) needs { Scene } {
+    let row = Row.new()
+    row.count("startTick", own_in_ticks(seconds)); row.numbers("point", at); row.number("height", o.height); row.number("intensity", o.intensity)
+    row.count("attack", o.attack_ticks); row.count("decay", o.decay_ticks); row.count("seed", o.seed); row.numbers("listener", o.ear)
+    row.number("speed", o.sound_speed); row.count("cue", o.cue); row.number("lightLumens", o.lumens); row.number("lightRadius", o.radius)
+    own_put_numbered(own_AIR, "strikes", row, o.id, own_line_of("$site"))
+}
+
+// The sky of a weather.
+
+pub struct SkyCloudsMore {
+    /// From a flat grey sheet at 0 to towers at 1.
+    kind: f64 = UNSET
+    density: f64 = UNSET
+    /// Metres from the sea to the clouds, and how thick they are.
+    base: f64 = UNSET
+    thickness: f64 = UNSET
+    anvil: f64 = UNSET
+    /// How much of the sky has thin clouds high up, and how high.
+    cirrus: f64 = UNSET
+    cirrus_height: f64 = UNSET
+    /// Metres in a second along x and z.
+    wind: [f64; 2] = UNSET2
+    /// How bright their rim is against the sun, and how dark their shadows are, 0 to 1.
+    rim: f64 = UNSET
+    shadows: f64 = UNSET
+    seed: f64 = UNSET
+}
+
+/// Clouds over the whole sky that `cover` 0 to 1 of it: `weather(fog: 0.2).sky_clouds(0.6, kind: 0.8)`. Their fine form is
+/// in the fields `detail`, `erosion`, `curl` and `evolution`: `.with("{\"clouds\":{\"erosion\":0.6}}")`.
+pub fn Data.sky_clouds(w: Data, cover: f64, o: SkyCloudsMore = SkyCloudsMore {}) -> Data {
+    let (out, row, shadows) = (w.clone(), Row.new(), Row.new())
+    row.number("coverage", cover); row.number("cloudType", o.kind); row.number("density", o.density); row.number("baseAltitude", o.base)
+    row.number("thickness", o.thickness); row.number("anvil", o.anvil); row.number("cirrus", o.cirrus)
+    row.number("cirrusAltitude", o.cirrus_height); row.numbers("wind", o.wind); row.number("silverLining", o.rim); row.count("seed", o.seed)
+    shadows.number("strength", o.shadows)
+    if shadows.keys.len() != 0u64 { row.put("shadows", shadows.value()) }
+    out.row.put("clouds", row.value())
+    out
+}
+
+pub struct OpticsMore {
+    /// How much dust is in the air, 0.08 on a clear day, and how many metres up it reaches.
+    haze: f64 = UNSET
+    haze_height: f64 = UNSET
+    /// How many metres up the `fog` of the weather reaches.
+    fog_height: f64 = UNSET
+    sun_color: [f64; 3] = UNSET3
+    /// The light of a full moon in lux, the way to it, and how much brighter than that a night may be.
+    moon: f64 = UNSET
+    moon_way: [f64; 3] = UNSET3
+    moon_color: [f64; 3] = UNSET3
+    night_gain: f64 = UNSET
+    /// How many stops the picture opens at dusk.
+    dusk_stops: f64 = UNSET
+    /// Seconds in which sun and moon go round once, and the axis that they go around.
+    day_seconds: f64 = UNSET
+    day_axis: [f64; 3] = UNSET3
+}
+
+/// The air and the lights of the sky: `weather(sun: [0.3, 0.1, -1.0]).optics(haze: 0.2)`.
+pub fn Data.optics(w: Data, o: OpticsMore) -> Data {
+    let (out, row, inner) = (w.clone(), Row.new(), Row.new())
+    row.number("aerosolDepth", o.haze); row.number("aerosolHeightM", o.haze_height); row.number("fogHeightM", o.fog_height)
+    row.numbers("solarRgb", o.sun_color); row.number("moonLux", o.moon); row.numbers("moonDirection", o.moon_way); row.numbers("moonRgb", o.moon_color)
+    row.number("nightGain", o.night_gain); row.number("darkExposureStops", o.dusk_stops)
+    row.number("orbitPeriodS", o.day_seconds); row.numbers("orbitAxis", o.day_axis)
+    inner.put("optics", row.value())
+    out.row.merge("atmosphere", inner.value())
+    out
+}
+
+@derive(Copy)
+pub struct ReflectionMore {
+    /// From where the room is seen. Without it from the middle.
+    from: [f64; 3] = UNSET3
+    fade: f64 = UNSET
+    strength: f64 = UNSET
+}
+
+/// A room that shiny things in it mirror, by its centre and half its size along each axis.
+pub fn Data.reflection(w: Data, id: str, center: [f64; 3], half: [f64; 3], o: ReflectionMore = ReflectionMore {}) -> Data {
+    let (out, row) = (w.clone(), Row.new())
+    row.text("id", id); row.numbers("center", center); row.numbers("halfExtents", half); row.numbers("capture", o.from)
+    row.number("fade", o.fade); row.number("strength", o.strength)
+    let all: Vec<std.json.Value> = []
+    if w.row.value_of("reflectionProbes") is .List { items } { for k in 0u64..items.len() { all.push(items[k].clone()) } }
+    all.push(row.value())
+    out.row.put("reflectionProbes", own_list_of(all))
+    out
+}
+
+// Water. Each word is one more body for [[water]].
+
+pub struct LakeMore {
+    /// Metres. Without it the `water_y` of the weather.
+    height: f64 = UNSET
+    /// Degrees about the upright axis.
+    turn: f64 = UNSET
+    /// Metres in a second, along the water of a river and along x and z.
+    speed: f64 = UNSET
+    flow: [f64; 2] = UNSET2
+    /// How much it carries and how much it brakes, and the foam on its shore, 0 to 1.
+    density: f64 = UNSET
+    drag: f64 = UNSET
+    foam: f64 = UNSET
+    waves: Vec<Data> = []
+}
+
+priv fn own_body_of_water(id: str, kind: str, o: LakeMore) -> Row {
+    let row = Row.new()
+    row.text("id", id); row.text("kind", kind); row.number("height", o.height)
+    if !std.f64.is_nan(o.turn) { row.number("yaw", o.turn * std.f64.PI / 180.0) }
+    row.number("speed", o.speed); row.numbers("flow", o.flow); row.number("density", o.density); row.number("drag", o.drag)
+    row.number("shoreFoam", o.foam); row.list("waves", o.waves)
+    row
+}
+
+/// An ellipse of still water, by its middle and its reach along x and z: a lake, a pond or a pool.
+pub fn lake(id: str, center: [f64; 2], radius: [f64; 2], o: LakeMore = LakeMore {}) -> Data {
+    let row = own_body_of_water(id, "lake", o)
+    row.numbers("center", center); row.numbers("radius", radius)
+    Data { row }
+}
+
+/// Water `width` metres wide that runs along points of x, y and z, downstream.
+pub fn river(id: str, width: f64, points: Vec<[f64; 3]>, o: LakeMore = LakeMore {}) -> Data {
+    let row = own_body_of_water(id, "river", o)
+    row.number("width", width); row.put("points", own_list_of([own_list_of([std.json.Value.from_f64(n + 0.0) for n in p]) for p in points]))
+    Data { row }
+}
+
+/// Water that falls from `top` to `bottom`, over an edge between two points of x and z. `.number("thickness", 0.4)` is
+/// how thick it is.
+pub fn waterfall(id: str, from: [f64; 2], to: [f64; 2], top: f64, bottom: f64, o: LakeMore = LakeMore {}) -> Data {
+    let row = own_body_of_water(id, "waterfall", o)
+    row.put("edge", own_list_of([own_list_of([std.json.Value.from_f64(n + 0.0) for n in p]) for p in [from, to]]))
+    row.number("top", top); row.number("bottom", bottom)
+    Data { row }
+}
+
+pub struct OpenSeaMore {
+    level: f64 = UNSET
+    /// Metres in a second along x and z, and over how many metres the wind blows.
+    wind: [f64; 2] = UNSET2
+    fetch: f64 = UNSET
+    current: [f64; 2] = UNSET2
+    /// Two long waves from afar, each as its way along x and z, its height and its length in metres.
+    swell: [f64; 4] = [UNSET, 0.0, 0.0, 0.0]
+    second_swell: [f64; 4] = [UNSET, 0.0, 0.0, 0.0]
+    /// How much the wind of the weather counts, 0 to 1.
+    weather: f64 = UNSET
+    /// Times how long foam lasts, and the light patterns on the ground below, 0 to 4.
+    foam: f64 = UNSET
+    caustics: f64 = UNSET
+    /// What is not there: `whitecaps`, `surf`, `wakes`, `ripples`, `crest_spray`, `rock_spray`, `bow_spray`,
+    /// `stern_spray` or `seabed`.
+    without: Vec<str> = []
+    seed: f64 = UNSET
+    /// Any other field, such as `sprayCapacity`.
+    more: Data = own_NO_DATA
+}
+
+/// A sea with waves that the wind makes, surf on its beaches, foam and spray.
+pub fn open_sea(o: OpenSeaMore = OpenSeaMore {}, @caller site: std.Site) needs { Scene } {
+    let (row, line) = (o.more.row.clone(), own_line_of("$site"))
+    row.number("level", o.level); row.numbers("wind", o.wind); row.number("fetch", o.fetch); row.numbers("current", o.current)
+    row.numbers("swellA", o.swell); row.numbers("swellB", o.second_swell); row.number("weather", o.weather); row.number("foamLife", o.foam)
+    row.number("causticStrength", o.caustics); row.count("seed", o.seed)
+    if o.without.len() != 0u64 {
+        let all = ["whitecaps", "surf", "wakes", "ripples", "crest_spray", "rock_spray", "bow_spray", "stern_spray", "seabed"]
+        row.count("sources", 511.0 - own_bits_of(all, o.without, "`without`", line))
+    }
+    Scene.open { (mut b: Book) -> () => b.gather("water", ["spectral"], row.value(), line) }
+}
+
+/// A box without water, by its centre and size, such as the inside of a boat. `on` is the thing that it moves with.
+pub fn dry_box(center: [f64; 3], size: [f64; 3], o: DryMore = DryMore {}, @caller site: std.Site) needs { Scene } {
+    let (row, line) = (Row.new(), own_line_of("$site"))
+    row.numbers("center", center); row.numbers("size", size); row.text("follow", o.on)
+    if !std.f64.is_nan(o.turn) { row.number("yaw", o.turn * std.f64.PI / 180.0) }
+    Scene.open { (mut b: Book) -> () => b.gather_item("water", "dry", row.value(), line) }
+}
+
+pub struct DryMore { on: str = "", turn: f64 = UNSET }
+"##

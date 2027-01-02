@@ -4,17 +4,25 @@ The renderer shares a material table across browser play and offline frames. Slo
 
 ## Custom programmable materials & baking
 
-For authored procedural shaders, reusable PBR presets, and texture baking, PsychoEngine provides first-class **`Material`** (Master Material), zero-compile **`MaterialInstance`** (data-only child variant), and reusable WGSL **`MaterialFunction`** assets managed through `material.set`, `material.instance`, `material.function`, `material.presets`, `material.validate`, `material.inspect`, and `material.remove`.
+For authored procedural shaders, reusable PBR presets, and texture baking, PsychoEngine provides first-class **`Material`** (Master Material), zero-compile **`MaterialInstance`** (data-only child variant), and reusable WGSL **`MaterialFunction`** assets. The [code of the scene](scene-recipes.md) makes them with `material`, `material_instance` and `material_function`. `material.presets` has plain looks to start from, `material.validate` checks one, and `material.inspect` shows what a project has.
 
-- Bind any `"surface"`, `Material`, or `MaterialInstance` ID via `Visual.material`, per-slot `Visual.materials` (`"*"`, piece index, or authored `material_name`), procedural geometry (`geometry.generate`, `geometry.interior`, `geometry.instance`, `geometry.pcg`), terrain (`Terrain.surfaces`), or at model import time via `settings.materials.<slot>.material` (authored slot names stay stable across rebuilds).
+```venom
+material("patina", color: "#3d7a68", roughness: 0.8, metallic: 0.1)
+material_instance("patina-wet", "patina", roughness: 0.3, wetness: 1.0)
+place("plinth", shape(box([1.5, 1.0, 1.5]), material: "patina-wet"), [0.0, 0.5, 0.0])
+place("gate", model("gate").painted("patina", slot: "Trim"), [4.0, 0.0, 0.0])
+```
+
+
+- Bind any `"surface"`, `Material`, or `MaterialInstance` ID via `Visual.material`, per-slot `Visual.materials` (`"*"`, piece index, or authored `material_name`), [shapes, copies and buildings](geometry.md) in the code of a scene, terrain (`Terrain.surfaces`), or at model import time via `settings.materials.<slot>.material` (authored slot names stay stable across rebuilds).
 - Store a material or instance as a `"surface"` texture asset (512–8192, optional `virtual: true` tile streaming and cutout flags) with `material.bake`. The native player paints those with `surface` or `mask` code on the graphics card.
 - Animate named custom material parameters at 60 Hz globally via `materialParams` or per actor/slot via `actors.<id>.materials.<slot>.params`.
 
-See [Custom programmable materials](custom-materials.md) (or run `pe guide materials`) for the complete WGSL contract, built-in `oe_*` stdlib, starter presets, and budgets.
+See [Custom programmable materials](custom-materials.md) (or run `pe guide materials`) for the complete WGSL contract, built-in `oe_*` stdlib, starting points, and budgets.
 
 ## Setting a layer
 
-Attach `shading` to a non-group `Visual`. Set `settings.shading` on an import for all materials or `settings.materials.<name>.shading` for one region. The instance takes precedence. An explicit `{"family":"standard"}` resets a previously layered surface.
+Attach `shading` to a non-group `Visual`, or give it to a `material` with `shading:`. Set `settings.shading` on an import for all materials or `settings.materials.<name>.shading` for one region. The instance takes precedence. An explicit `{"family":"standard"}` resets a previously layered surface.
 
 To control how much a surface reacts to global rain wetness (`weather.wetness`), set `wetness` in `[0, 1]` (default `1`) on a `Visual`, at top level in `settings.wetness`, per imported material in `settings.materials.<name>.wetness`, or carried in `extras.psychoengine.wetness`. `0` keeps porous materials such as bark matte in heavy rain; intermediate values moderate darkening, roughness reduction, Fresnel reflectance and organic sheen independently across bark, needles, cloth, skin and metal. Pass `null` in import settings to reset a carried value to `1`.
 
@@ -70,10 +78,8 @@ Slot keys resolve in priority order: `"*"` (wildcard) < piece index (`"0"`..`"31
 
 All numeric override fields interpolate smoothly between simulation ticks and round-trip deterministically through snapshots, recordings, seek and replay.
 
-```json
-{"op":"component.set","entity":"stage","component":"Visual","value":{
-  "kind":"model","asset":"facade",
-  "shading":{"family":"clearcoat","weight":0.64,"roughness":0.19,"ior":1.49}}}
+```venom
+place("stage", model("facade").shaded(shading("clearcoat", weight: 0.64, roughness: 0.19, ior: 1.49)), [0.0, 0.0, 0.0])
 ```
 
 | Family | Response |
@@ -96,19 +102,17 @@ glTF scalar `KHR_materials_clearcoat`, `KHR_materials_transmission` and `KHR_mat
 
 Beyond choosing one base `family`, `shading` accepts optional vertically stacked slabs that compose with energy conservation (`base -> sheen -> coat`), packed into the existing dynamic model delta table with zero extra texture or storage buffer bindings:
 
-```json
-{"op":"component.set","entity":"velvet-car","component":"Visual","value":{
-  "kind":"model","asset":"seat",
-  "shading":{
-    "family":"fabric","weight":0.7,"roughness":0.55,
-    "sheen":{"weight":0.65,"roughness":0.4,"color":[0.9,0.85,0.7]},
-    "coat":{"weight":0.85,"roughness":0.08,"ior":1.55,"tint":[1.0,0.25,0.2],"normalScale":0.15},
-    "blendMask":{"mode":"heightSlope","contrast":0.8,"slopeBias":0.5,"slopeSharpness":0.8,"heightBias":-0.1},
-    "displacementScale":0.04,"displacementFrequency":6.0}}}
+```venom
+let velvet = shading("fabric", weight: 0.7, roughness: 0.55)
+    .sheen(0.65, 0.4, [0.9, 0.85, 0.7])
+    .coat(0.85, 0.08, ior: 1.55, tint: [1.0, 0.25, 0.2], bumps: 0.15)
+    .with(r#"{"blendMask":{"mode":"heightSlope","contrast":0.8,"slopeBias":0.5,"slopeSharpness":0.8,"heightBias":-0.1},
+        "displacementScale":0.04,"displacementFrequency":6.0}"#)
+place("velvet-car", model("seat").shaded(velvet), [0.0, 0.0, 0.0])
 ```
 
-- **Top coat (`coat`)**: `{ weight, roughness, ior, tint?, normalScale? }` sits over any base family (`standard`, `fabric`, `skin`, `foliage`, `hair`). Underlying direct, indirect GI, diffuse tint, and specular lobes are attenuated by energy-conserving Fresnel transmittance `(1 - weight * F_coat) * mix(1, tint, weight)` before adding coat specular, reflections, and indirect G-buffer weights for separated SSR & SSGI. `normalScale` blends the coat normal from the smooth geometric normal (`0`) to the mapped base normal (`1`, default).
-- **Fuzz / sheen (`sheen`)**: `{ weight, roughness, color }` evaluates an Estevez & Kulla Charlie micro-fibre lobe over the base slab and beneath any top coat, attenuating underlying lobes by `1 - weight * max(color) * E_sheen(nv, roughness)` so total reflectance stays `<= 1.0`.
+- **Top coat (`coat`)**: `{ weight, roughness, ior, tint?, normalScale? }`, in code `.coat(weight, roughness, ior:, tint:, bumps:)`, sits over any base family (`standard`, `fabric`, `skin`, `foliage`, `hair`). Underlying direct, indirect GI, diffuse tint, and specular lobes are attenuated by energy-conserving Fresnel transmittance `(1 - weight * F_coat) * mix(1, tint, weight)` before adding coat specular, reflections, and indirect G-buffer weights for separated SSR & SSGI. `normalScale` blends the coat normal from the smooth geometric normal (`0`) to the mapped base normal (`1`, default).
+- **Fuzz / sheen (`sheen`)**: `{ weight, roughness, color }`, in code `.sheen(weight, roughness, color)`, evaluates an Estevez & Kulla Charlie micro-fibre lobe over the base slab and beneath any top coat, attenuating underlying lobes by `1 - weight * max(color) * E_sheen(nv, roughness)` so total reflectance stays `<= 1.0`.
 - **Procedural & height-aware blend masks (`blendMask`)**: `{ mode, contrast, slopeBias, slopeSharpness, heightBias }` controls how a secondary material layer (`layerMap`) blends over the primary layer and composes cleanly with runtime `layerBlend` / `layerBlendOffset` overrides. Modes: `"scalar"`, `"height"` (hollows fill before ridges), `"slope"` (world-up normal `n.y` accumulation for snow/moss/dust), `"heightSlope"`, `"vertexR"` (vertex colour red channel without tinting primary albedo), and `"noise"` (world-space macro variation). Secondary layers with 4K virtual tiles stream and sample from the shared virtual tile cache alongside the primary layer with zero extra bindings.
 - **Self-shadowed steep POM & micro-displacement**: Standard-profile relief parallax refines the steep linear march with 4 binary bisection steps, fades height smoothly at grazing angles (`nv` horizon fade) and near the sub-pixel reach cutoff to prevent silhouette swimming, and evaluates soft horizon occlusion along the sun tangent vector. Opt-in normal-aligned vertex micro-displacement (`displacementScale` in `[0, 0.25]` m, optional `displacementFrequency` in `[0.5, 32]` cycles/m) offsets vertices identically across forward shading, `Equal` depth prepass, and shadow cascades without UV-seam cracks.
 
@@ -162,7 +166,7 @@ Parallax only moves what is painted on a surface. With `displacement` the height
 - The material needs a height map. A normal map should hold the same shape, since light goes by it. Without one, light goes by the slopes of the heights.
 - The importer turns such a model into [clusters](clustered-geometry.md), whatever its size, and cuts triangles longer than a metre. The import report lists `relief.materials.<name>.displacement`.
 - Corners lie 4 pixels apart at the Standard tier, 3 at High and 2 at Ultra, and never closer than the texels of the heights. A picture that asks for more triangles than there is room for gets coarser everywhere and loses nothing.
-- `shading: {displacement: false}` switches it off for one draw, the setting `surfaceDetail` below `high` for a player, and `"pluginConfigs":{"displacement":{"enabled":false}}` in `game.json` for a game. The material then draws with parallax.
+- `shading: {displacement: false}` switches it off for one draw, the setting `surfaceDetail` below `high` for a player, and `setting("pluginConfigs.displacement", r#"{"enabled":false}"#)` in the code of a game. The material then draws with parallax.
 
 The graphics card holds about 64 MB for it, half of that in a browser, and only in a level that has such a material. A picture without a displaced piece in view does no work for it. On a laptop RTX 4090 that ran at 780 MHz, a picture of 1600×900 that displaced stone fills took 10.5 ms at Standard, 12.8 ms at High and 13.6 ms at Ultra, where parallax took 5.8 ms. Most of that is the shading of small triangles, so use it where outlines and depth show, and leave parallax on what lies far away or is nearly flat.
 
@@ -548,13 +552,11 @@ Time such a stage again before and after a change to these shaders to see whethe
 
 ## Local cut surfaces
 
-Enable the [`pe-sdf` plugin](../plugins/sdf/) for a game that edits an object's surface. Select `sdf` when [building a custom player](../PLUGINS.md#choosing-plugins-for-a-custom-player-pe-build---custom). It can run independently of rigid fracture. The following entries in `game.json` give the renderer 16 MiB each for patch vertices and indices. The default is zero. Budget for the largest simultaneous set of visible edits.
+Enable the [`pe-sdf` plugin](../plugins/sdf/) for a game that edits an object's surface. Select `sdf` when [building a custom player](../PLUGINS.md#choosing-plugins-for-a-custom-player-pe-build---custom). It can run independently of rigid fracture. These lines in the code of the game turn it on and give the renderer 16 MiB each for patch vertices and indices. The default is zero. Budget for the largest simultaneous set of visible edits.
 
-```json
-{
-  "pluginConfigs": { "sdf": {} },
-  "budgets": { "geometry": { "patchMiB": 16 } }
-}
+```venom
+setting("pluginConfigs.sdf", "{}")
+setting("budgets.geometry", r#"{"patchMiB":16}"#)
 ```
 
 `Frame.set_model_patch(actor, recipe)` supplies an interior surface to a model piece. Keep the outside on its original skin, with a [bind-space mask](custom-materials.md) at the mouth of each cut. Use a dedicated skinned carrier for the interior, with one authored piece for each material or atlas. Specify the carrier's piece indices in `pe_sdf.SculptRecipe.pieces`. A registered piece with zero cuts hides its authored marker. Use `Frame.clear_model_patch(actor)` to release all retained edits and restore the model. A hot-reloaded script can use its own serializable types matching the [recipe schema](../plugins/sdf/src/sculpt_wire.blood). Publish the complete object only when it changes.
@@ -674,20 +676,20 @@ A material can carry its own settings, so a character keeps its skin and hair wh
 
 The ground of a scene grows its own grass and flowers. A `Clearing` keeps them out of rectangles that stand and turn with an entity, such as the floor of a house:
 
-```json
-{"op":"component.set","entity":"house","component":"Clearing","value":{"areas":[{"size":[6.4,6]},{"center":[0,4],"size":[2,2]}]}}
+```venom
+place("house", model("house"), [0.0, 0.0, 0.0], with: [component("Clearing", r#"{"areas":[{"size":[6.4,6]},{"center":[0,4],"size":[2,2]}]}"#)])
 ```
 
-`center` and `size` are metres along the entity's own X and Z, and the transform's scale is not applied. The ground keeps its colour there, unlike under `terrain.paths`. Plants placed with `geometry.scatter` or `geometry.pcg` are entities of their own and stay.
+`center` and `size` are metres along the entity's own X and Z, and the transform's scale is not applied. The ground keeps its colour there, unlike under `terrain.paths`. Plants placed with `scattered` are things of their own and stay.
 
 ## Bend volumes
 
 A bend volume presses foliage down under an object, such as a pack set on the ground, and lets it rise again when the object goes. It moves only model vertices that carry a [wind bend weight](#character-exports), whether that came from `_WIND_WEIGHT`, height or a vertex colour. Trunks, roots and models without `wind` stay where they are. It works in still air as well.
 
-Put a `BendVolume` on the object's entity:
+Put a `BendVolume` on the object:
 
-```json
-{"op":"component.set","entity":"pack","component":"BendVolume","value":{"size":[1.1,0.9,0.7]}}
+```venom
+place("pack", model("pack"), [0.0, 0.0, 0.0], with: [component("BendVolume", r#"{"size":[1.1,0.9,0.7]}"#)])
 ```
 
 The volume is a box. Its position is the centre of its underside and it reaches `size[1]` metres up from there. Leaves inside end up just below the underside, along the box's own -Y axis, so a tilted object presses along its tilt.

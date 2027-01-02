@@ -1,4 +1,4 @@
-/// Variants of one model, and the prefabs that show them.
+/// Variants of one model.
 namespace pe_modeler
 
 priv fn varied_rows(answer: std.json.Value) -> Vec<std.json.Value> {
@@ -17,7 +17,7 @@ priv fn refused_code(mut lab: ModelerLab, args: str) -> str {
     }
 }
 
-test "one recipe makes variants that are models of their own, with a prefab for each" {
+test "one recipe makes variants that are models of their own, and leave the scene alone" {
     let lab = ModelerLab.new()
     let made = lab.call_json("model.build", r#"{"id":"post","source":"VARIED_POST","variants":{"count":4,"seed":7},"views":["front"]}"#)
     let rows = varied_rows(made)
@@ -41,13 +41,7 @@ test "one recipe makes variants that are models of their own, with a prefab for 
     let .Some(.List { items: pictures }) = made.get_view("previews") else { assert false; return }
     assert pictures.len() == 2
 
-    let prefabs = place_child(scene_now(lab), "prefabs")
-    for id in ["post", "post_v1", "post_v2", "post_v3", "post_v4"] {
-        let one = place_child(prefabs, id)
-        assert text_arg(place_child(one, "Visual"), "asset") == .Some(id.clone())
-        assert text_arg(place_child(one, "Body"), "kind") == .Some("static")
-        assert place_child(one, "Body").get_view("shape") is .Some(_)
-    }
+    assert made.get_view("prefabs") is .None && scene_now(lab).get_view("prefabs") is .None
     // The same call once more finds everything as it is.
     let head = lab.head.clone()
     let again = lab.call_json("model.build", r#"{"id":"post","variants":true,"views":[]}"#)
@@ -58,25 +52,6 @@ test "one recipe makes variants that are models of their own, with a prefab for 
     assert look.get_view("rows") is .Some(_)
     let taller = lab.call_json("model.build", r#"{"id":"post","params":{"tall":1.1},"views":[]}"#)
     assert std.json.encode(taller).contains("variants: true")
-}
-
-test "a prefab keeps what somebody set, and another one with the same name is left alone" {
-    let lab = ModelerLab.new()
-    lab.write_record("scenes/main.scene.json", r#"{"entities":[],"prefabs":{"post_v1":{"Visual":{"kind":"box","size":[1,1,1]}}}}"#)
-    let first = lab.call_json("model.build", r#"{"id":"post","source":"VARIED_POST","variants":2,"views":[]}"#)
-    assert std.json.encode(place_child(first, "prefabs")) == r#"["post","post_v2"]"#
-    assert text_arg(place_child(place_child(place_child(scene_now(lab), "prefabs"), "post_v1"), "Visual"), "kind") == .Some("box")
-
-    // Someone takes the body away and writes something of their own.
-    let scene = scene_now(lab)
-    let all = place_fields(place_child(scene, "prefabs"))
-    all.raw("post_v2", r#"{"Visual":{"asset":"post_v2","kind":"model","layer":"yard"}}"#)
-    let next = place_fields(scene)
-    next.raw("prefabs", all.text())
-    lab.write_record("scenes/main.scene.json", next.text())
-    let _ = lab.call_json("model.build", r#"{"id":"post","params":{"tall":0.8},"variants":true,"views":[]}"#)
-    let kept = place_child(place_child(scene_now(lab), "prefabs"), "post_v2")
-    assert kept.get_view("Body") is .None && text_arg(place_child(kept, "Visual"), "layer") == .Some("yard")
 }
 
 test "what cannot be varied is refused, and a dry run saves nothing" {
@@ -91,7 +66,7 @@ test "what cannot be varied is refused, and a dry run saves nothing" {
     assert refused_code(mut lab, r#"{"id":"box","source":"VARIED_POST","variants":2}"#) == "name_taken"
     let head = lab.head.clone()
     let dry = lab.call_json("model.build", r#"{"id":"post","source":"VARIED_POST","variants":2,"dryRun":true,"views":[]}"#)
-    assert varied_rows(dry).len() == 2 && dry.get_view("prefabs") is .None && lab.head == head
+    assert varied_rows(dry).len() == 2 && lab.head == head
 }
 
 test "values of variants spread over their ranges and stay when more are asked for" {

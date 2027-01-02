@@ -1,0 +1,368 @@
+/// What the plugin `character-animation` does for one character: a look, a ragdoll, a line of speech, hands that reach.
+/// Each of these is a part of a thing and turns the plugin on.
+///
+/// ```
+/// place("guide", model("guide").playing("stand"), [0.0, 0.0, 0.0], with: [
+///     gaze([1.0, 0.0, 12.0, 13.0], target: "visitor", point: [0.0, 1.6, 0.0], limits: [0.9, 0.4])
+/// ])
+/// place("visitor", steered(capsule(0.3, 1.7)), [0.0, 0.85, 4.0], with: [driver()])
+/// ```
+/// `speaks("greeting", aim: [0.0, 1.6, 2.0])` joins them once `animation.compile` has made the line from a recording.
+namespace scene_recipe
+
+priv const CHARACTER_PARTS: [str; 27] = [
+    "MotionBank", "Performer", "Rig", "Posture", "ContactIndex", "MotionPage", "Library", "Mover", "MotionDetails", "Warp", "AttentionPlan", "Attention", "AttentionStyle", "AttentionMember",
+    "Follower", "Ensemble", "Role", "Puppet", "Drive", "SpeechPage", "Utterance", "Dialogue", "PoseInput", "Attachments", "Adaptation", "RigLogic", "MlDeformer"
+]
+
+/// Any part of a character by its name, such as `Mover`, `Posture`, `Ensemble`, `Role`, or what `animation.compile`
+/// gives: `character_part("MotionBank", fields().with(r#"{"count":1}"#))`.
+pub fn character_part(name: str, d: Data, @caller site: std.Site) -> Part needs { Scene } {
+    let line = line_of("$site")
+    let known = false
+    for p in CHARACTER_PARTS { if p == name { known = true } }
+    if !known { refuse("unknown_part", "Characters have no part `$name`.", "One of ${std.text.join([p.clone() for p in CHARACTER_PARTS], ", ")}.", line) }
+    Scene.open { (mut b: Book) -> () => b.wake_characters(line) }
+    plugin_part("character-animation.$name", d.row)
+}
+
+/// A part that names another thing, and the part that this thing needs.
+priv const CHARACTER_LINKS: [(str, str, str); 11] = [
+    ("Performer", "bank", "MotionBank"), ("Follower", "leader", "Mover"), ("AttentionMember", "style", "AttentionStyle"), ("Dialogue", "line", "Utterance"),
+    ("Mover", "library", "Library"), ("Posture", "rig", "Rig"), ("Drive", "puppet", "Puppet"), ("Puppet", "bodies", "Drive"), ("Role", "group", "Ensemble"),
+    ("Library", "pages", "MotionPage"), ("Utterance", "pages", "SpeechPage")
+]
+
+/// A thing with parts of this plugin.
+priv struct Actor { id: str, line: Option<u32>, parts: Row }
+
+priv fn Book.actors(b: Book) -> Vec<Actor> {
+    let out: Vec<Actor> = []
+    for t in b.things {
+        for c in t.components {
+            if c.name != "PluginData" { continue }
+            let parts = Row.new()
+            if c.value is .Object { keys, values } {
+                for i in 0u64..keys.len() { if keys[i].starts_with("character-animation.") { parts.put(keys[i].replace("character-animation.", ""), values[i]) } }
+            }
+            if parts.keys.len() != 0u64 { out.push(Actor { id: t.id.clone(), line: t.line, parts }) }
+        }
+    }
+    out
+}
+
+/// Tells of parts that do not go together. The engine finds these only in the first tick, and stops.
+fn Book.check_characters(mut b: Book) {
+    let actors = b.actors()
+    let (alone, led, plans) = (false, false, 0u64)
+    for a in actors {
+        if a.parts.has("Attention") { alone = true }
+        if a.parts.has("AttentionPlan") { plans += 1u64; if a.parts.has("AttentionMember") { led = true } }
+    }
+    for a in actors {
+        if a.parts.has("AttentionMember") && alone {
+            b.refuse(Mistake { code: "two_kinds", message: "`${a.id}` is a `gaze_member`, and others have a `gaze` of their own. A game has one of the two.", line: a.line })
+        } else if a.parts.has("AttentionMember") && !led {
+            b.refuse(Mistake { code: "no_plan", message: "`${a.id}` is a `gaze_member`, and no member has a `gaze_plan`.", line: a.line })
+        }
+        if plans > 1u64 && a.parts.has("AttentionPlan") { b.refuse(Mistake { code: "set_twice", message: "`${a.id}` has one of $plans `gaze_plan`. A game has one.", line: a.line }) }
+        for (part, field, needed) in CHARACTER_LINKS {
+            if !a.parts.has(part) { continue }
+            let named: Vec<str> = []
+            match Row.of(a.parts.value_of(part)).value_of(field) {
+                .Str { value } => named.push(value.clone())
+                .List { items } => for i in 0u64..items.len() { if items[i].as_str() is .Some(one) { named.push(one.clone()) } }
+                _ => {}
+            }
+            for name in named {
+                let there = false
+                for other in actors { if other.id == name && other.parts.has(needed) { there = true } }
+                if !there { b.refuse(Mistake { code: "unknown_part", message: "The `$part` of `${a.id}` names `$name`, and no thing of that name has a `$needed`.", line: a.line }) }
+            }
+        }
+    }
+}
+
+priv fn Row.part_of(r: Row, name: str, line: Option<u32>) -> Part needs { Scene } {
+    Scene.open { (mut b: Book) -> () => b.wake_characters(line) }
+    plugin_part("character-animation.$name", r)
+}
+
+// Looks.
+
+pub struct GazeMore {
+    /// The thing that it looks at. Without one `point` is a place in the world.
+    target: str = ""
+    /// Metres from the target.
+    point: [f64; 3] = UNSET3
+    /// How far it turns at most, to the side and up, in radians.
+    limits: [f64; 2] = UNSET2
+    /// How quickly it answers, 0.05 to 35, and how far it turns in a second at most, in radians.
+    response: [f64; 2] = UNSET2
+    /// How much it wanders, 0 to 0.25.
+    noise: f64 = UNSET
+    /// How much of it there is, 0 to 1.
+    weight: f64 = UNSET
+    /// Chooses anew every so many ticks, 1 to 12. Not for a [[gaze_style]].
+    cadence: f64 = UNSET
+    /// Notes where the head was. Not for a [[gaze_style]].
+    capture: bool = false
+    /// The turn of the joint when it looks straight ahead, as a quaternion.
+    basis: [f64; 4] = UNSET4
+    /// The eight numbers of the mesh that the joint belongs to.
+    mesh: Vec<f64> = []
+}
+
+/// A joint that turns to what it looks at. `joint` has four numbers: the part, the asset, the joint, and a joint
+/// below it that shows where it points.
+pub fn gaze(joint: [f64; 4], o: GazeMore = GazeMore {}, @caller site: std.Site) -> Part needs { Scene } { gaze_row(joint, o).part_of("Attention", line_of("$site")) }
+
+/// A look that many characters with the same rig share. It stands on one of them, and all of them have a
+/// [[gaze_member]]. A game has either these or a [[gaze]] for each one.
+pub fn gaze_style(joint: [f64; 4], o: GazeMore = GazeMore {}, @caller site: std.Site) -> Part needs { Scene } { gaze_row(joint, o).part_of("AttentionStyle", line_of("$site")) }
+
+priv fn gaze_row(joint: [f64; 4], o: GazeMore) -> Row {
+    let row = Row.new()
+    row.counts("placement", joint); row.counts("mesh", o.mesh); row.numbers("basis", o.basis); row.numbers("point", o.point); row.text("target", o.target)
+    row.numbers("limits", o.limits); row.numbers("response", o.response); row.number("noise", o.noise); row.number("weight", o.weight); row.count("cadence", o.cadence)
+    if o.capture { row.flag("capture", true) }
+    row
+}
+
+@derive(Copy)
+pub struct MemberLookMore {
+    cadence: f64 = UNSET
+    capture: bool = false
+}
+
+/// Looks as the [[gaze_style]] on the thing `style` says.
+pub fn gaze_member(style: str, o: MemberLookMore = MemberLookMore {}, @caller site: std.Site) -> Part needs { Scene } {
+    let row = Row.new()
+    row.text("style", style); row.count("cadence", o.cadence)
+    if o.capture { row.flag("capture", true) }
+    row.part_of("AttentionMember", line_of("$site"))
+}
+
+pub struct GazePlanMore {
+    /// The thing that `point` counts from, in metres. Without one it is a place in the world.
+    anchor: str = ""
+    point: [f64; 3] = UNSET3
+    /// Characters that always look, up to 8.
+    keep: Vec<str> = []
+    /// How many look at once, 1 to 32, and how many of them change at a time, 1 to 8.
+    slots: f64 = UNSET
+    changes: f64 = UNSET
+    /// Ticks from one choice to the next, and ticks in which a look comes and goes.
+    interval: f64 = UNSET
+    fade: f64 = UNSET
+    /// Metres that one who looks already is ahead of the others.
+    margin: f64 = UNSET
+    /// Only those within so many metres of the point.
+    radius: f64 = UNSET
+    /// Two who begin and stop together.
+    pairs: Vec<(str, str)> = []
+    /// Remembers how characters turned while they did not look. For upright ones with a fixed point.
+    heading_history: bool = false
+}
+
+/// Who of a crowd looks, if not all can: the ones nearest to a point. A game has one, on any thing that stays.
+pub fn gaze_plan(o: GazePlanMore = GazePlanMore {}, @caller site: std.Site) -> Part needs { Scene } {
+    let row = Row.new()
+    row.text("anchor", o.anchor); row.numbers("point", o.point)
+    if o.keep.len() != 0u64 { row.put("keep", texts(o.keep)) }
+    row.count("slots", o.slots); row.count("changes", o.changes); row.count("interval", o.interval); row.count("fade", o.fade)
+    row.number("margin", o.margin); row.number("radius", o.radius)
+    let both: Vec<str> = []
+    for p in o.pairs { both.push(p.0.clone()); both.push(p.1.clone()) }
+    if both.len() != 0u64 { row.put("pairs", texts(both)) }
+    if o.heading_history { row.flag("headingHistory", true) }
+    row.part_of("AttentionPlan", line_of("$site"))
+}
+
+// Steps and hands.
+
+pub struct PerformerMore {
+    /// Metres in a second, to the side and ahead, and the direction that it faces.
+    velocity: [f64; 2] = UNSET2
+    facing: [f64; 2] = UNSET2
+    /// Which of the styles of the bank, 0 to 1.
+    style: f64 = UNSET
+    /// Feet that stay where they are: 1 the left, 2 the right, 3 both.
+    hold_feet: f64 = UNSET
+    in_the_air: bool = false
+    /// Where a hand reaches, and how much of it, 0 to 1.
+    reach_left: [f64; 4] = UNSET4
+    reach_right: [f64; 4] = UNSET4
+    gaze: [f64; 3] = UNSET3
+    /// Four numbers from -1 to 1.
+    mood: [f64; 4] = UNSET4
+    /// Up to eight sounds that the mouth makes: the seconds of the middle, half the length, the number of the sound, and
+    /// how much of it, 0 to 1.
+    cues: Vec<[f64; 4]> = []
+    /// Looks for a better pose every so many ticks, 1 to 24.
+    interval: f64 = UNSET
+}
+
+/// Moves with the poses of a `MotionBank` on the thing `bank`: feet that hold, hands that reach, a face with a mood.
+pub fn performer(bank: str, o: PerformerMore = PerformerMore {}, @caller site: std.Site) -> Part needs { Scene } {
+    let row = Row.new()
+    row.text("bank", bank); row.numbers("velocity", o.velocity); row.numbers("facing", o.facing); row.number("style", o.style); row.count("holdFeet", o.hold_feet)
+    if o.in_the_air { row.flag("grounded", false) }
+    row.numbers("reachL", o.reach_left); row.numbers("reachR", o.reach_right); row.numbers("gaze", o.gaze); row.numbers("mood", o.mood); row.count("interval", o.interval)
+    if o.cues.len() != 0u64 {
+        let all = [list_of([std.json.Value.from_f64(n + 0.0) for n in c]) for c in o.cues]
+        // The plugin wants all eight.
+        while all.len() < 8u64 { all.push(list_of([std.json.Value.from_f64(0.0) for _ in 0u64..4u64])) }
+        row.put("speech", list_of(all))
+    }
+    row.part_of("Performer", line_of("$site"))
+}
+
+@derive(Copy)
+pub struct FollowerMore {
+    /// How far its step is behind that of the leader, 0 to 1.
+    phase: f64 = UNSET
+    /// How closely it is worked out, 1 to 4.
+    detail: f64 = UNSET
+}
+
+/// Walks at the pace of another character, for groups.
+pub fn follower(leader: str, o: FollowerMore = FollowerMore {}, @caller site: std.Site) -> Part needs { Scene } {
+    let row = Row.new()
+    row.text("leader", leader); row.number("phase", o.phase); row.count("detail", o.detail)
+    row.part_of("Follower", line_of("$site"))
+}
+
+pub struct WarpMore {
+    /// The thing that `point` and `heading` count from. Without one they are in the world.
+    target: str = ""
+    point: [f64; 3] = UNSET3
+    /// Where it faces at the end, as X and Z.
+    heading: [f64; 2] = UNSET2
+    /// The metres in a second of the clip, so that it can play faster or slower.
+    travel: f64 = 0.0
+    /// How much the way is bent, 0 to 1.
+    blend: f64 = 1.0
+    /// At most: metres and radians in a second, how fast the clip plays, and metres that it may miss.
+    bounds: [f64; 4] = UNSET4
+}
+
+/// Bends the way of a movement so that it ends at a point, such as a ledge or a chair, between two ticks.
+pub fn warp(first: f64, last: f64, o: WarpMore = WarpMore {}, @caller site: std.Site) -> Part needs { Scene } {
+    let row = Row.new()
+    row.text("target", o.target); row.numbers("point", o.point); row.numbers("heading", o.heading)
+    row.numbers("window", [first, last, o.travel, o.blend]); row.numbers("bounds", o.bounds)
+    row.part_of("Warp", line_of("$site"))
+}
+
+// Ragdolls.
+
+pub struct RagdollMore {
+    /// Which of the bodies is the hip, counted from 0.
+    root: f64 = UNSET
+    /// 0 to 1.
+    strength: f64 = UNSET
+    /// The clips that it gets up with, by number: lying on its back and on its front.
+    recovery: [f64; 2] = UNSET2
+    /// The room that it needs to stand: the radius, half the height between the ends, and how high the hip is.
+    clearance: [f64; 3] = UNSET3
+    /// The direction of its front.
+    axis: [f64; 3] = UNSET3
+    /// The layers that it stands on.
+    ground: f64 = UNSET
+}
+
+/// A character whose joints hang on loose bodies, up to 16. Each of these things has a [[ragdoll_body]].
+pub fn ragdoll(bodies: Vec<str>, o: RagdollMore = RagdollMore {}, @caller site: std.Site) -> Part needs { Scene } {
+    let row = Row.new()
+    row.count("count", bodies.len().to_f64()); row.put("bodies", texts(bodies)); row.count("root", o.root); row.number("strength", o.strength)
+    row.counts("recoveryClips", o.recovery); row.numbers("clearance", o.clearance); row.numbers("axis", o.axis); row.count("worldMask", o.ground)
+    row.part_of("Puppet", line_of("$site"))
+}
+
+pub struct RagdollBodyMore {
+    /// Goes after the clip that plays, instead of after `point` and `orientation`.
+    follows_clip: bool = false
+    point: [f64; 3] = UNSET3
+    orientation: [f64; 4] = UNSET4
+    /// From the body to the joint.
+    offset: [f64; 3] = UNSET3
+    joint_rotation: [f64; 4] = UNSET4
+    /// How hard it is pulled and braked, then how hard it is turned and braked.
+    stiffness: [f64; 4] = UNSET4
+    /// At most: force, torque, metres in a second, radians in a second.
+    clamp: [f64; 4] = UNSET4
+    /// The body that it hangs on, and its turn to that at rest.
+    parent: str = ""
+    rest: [f64; 4] = UNSET4
+    /// How far it bends from there in radians, then how hard it is held back, braked, and at most.
+    cone: [f64; 4] = UNSET4
+}
+
+/// The body of one joint of the [[ragdoll]] `of`, by the number of the joint.
+pub fn ragdoll_body(of: str, joint: f64, o: RagdollBodyMore = RagdollBodyMore {}, @caller site: std.Site) -> Part needs { Scene } {
+    let row = Row.new()
+    row.text("puppet", of); row.count("joint", joint)
+    if o.follows_clip { row.flag("followBase", true) }
+    row.numbers("point", o.point); row.numbers("orientation", o.orientation); row.numbers("offset", o.offset); row.numbers("jointRotation", o.joint_rotation)
+    row.numbers("stiffness", o.stiffness); row.numbers("clamp", o.clamp); row.text("relativeTo", o.parent); row.numbers("rest", o.rest); row.numbers("cone", o.cone)
+    row.part_of("Drive", line_of("$site"))
+}
+
+// Faces.
+
+pub struct SpeaksMore {
+    /// How the mouth moves: 1 with the loudness, 2 with the cues of the line, 3 with its sounds.
+    level: f64 = UNSET
+    /// Which of these it may use, added up from 1, 2 and 4.
+    allowed: f64 = UNSET
+    speed: f64 = UNSET
+    /// Says nothing until the script goes on.
+    paused: bool = false
+    again: bool = false
+    /// Four numbers from -1 to 1.
+    mood: [f64; 4] = UNSET4
+    /// The point that it talks to, and how much the head turns there, 0 to 1.
+    aim: [f64; 3] = UNSET3
+    head_weight: f64 = UNSET
+    /// Never blinks by itself.
+    still_eyes: bool = false
+}
+
+/// The face says a line: the thing with the `Utterance` that `animation.compile` made of a recording.
+pub fn speaks(line: str, o: SpeaksMore = SpeaksMore {}, @caller site: std.Site) -> Part needs { Scene } {
+    let row = Row.new()
+    row.text("line", line); row.count("requested", o.level); row.count("allowed", o.allowed); row.number("speed", o.speed)
+    if o.paused { row.flag("pause", true) }
+    if o.again { row.flag("loop", true) }
+    row.numbers("mood", o.mood); row.numbers("aim", o.aim); row.number("headWeight", o.head_weight)
+    if o.still_eyes { row.flag("autoBlink", false) }
+    row.part_of("Dialogue", line_of("$site"))
+}
+
+pub struct FaceRigMore {
+    /// `metahuman_arkit52`, `metahuman`, `arkit52` or `default`.
+    preset: str = ""
+    /// The number of the joint of the head.
+    head_joint: f64 = UNSET
+    /// 0 is the finest, 7 the coarsest.
+    lod: f64 = UNSET
+    /// Moves with the shapes that the game sets for faces.
+    from_shapes: bool = false
+    /// Moves only the shapes, not the joints.
+    shapes_only: bool = false
+    /// The material that shows the wrinkles.
+    wrinkles: str = ""
+    /// Controls by name with their value: `fields().number("CTRL_expressions_jawOpen", 0.4)`.
+    controls: Data = NO_DATA
+}
+
+/// The rig of a face with its controls, as MetaHumans have it.
+pub fn face_rig(o: FaceRigMore = FaceRigMore {}, @caller site: std.Site) -> Part needs { Scene } {
+    let row = Row.new()
+    row.text("preset", o.preset); row.count("headJoint", o.head_joint); row.count("lod", o.lod)
+    if o.from_shapes { row.flag("syncFromFacs", true) }
+    if o.shapes_only { row.flag("applyToBones", false) }
+    row.text("wrinkleMaterialId", o.wrinkles); row.data("controls", o.controls)
+    row.part_of("RigLogic", line_of("$site"))
+}

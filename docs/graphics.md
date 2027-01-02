@@ -1,6 +1,15 @@
 # Author a WebGPU pass
 
-The programmable screen-pass stage shares the renderer with games and film. Put a graph in the game's `gpu` field, or use `gpu.validate` followed by `gpu.install` with a base revision and request key. The same operations are available from the CLI, a Venom script and MCP. Check the current graph with `gpu.inspect`. Clear it with `gpu.install` and `clear:true`. A new build pins the new revision. Existing running builds keep their own graph.
+The programmable screen-pass stage shares the renderer with games and film. The [code of the scene](scene-recipes.md) says which passes there are:
+
+```venom
+screen_passes([
+    screen_pass("ink", "return abs(p.left - p.right) + abs(p.up - p.down);"),
+    screen_pass("drawn", "return p.color * 0.5 + p.layer * p.params.xyz;", reads: ["scene", "ink"], params: [0.1, 0.9, 1.0]),
+])
+```
+
+`pe guide "scene materials"` lists the options. A build refuses a shader that does not compile, with its line. `gpu.validate` checks a graph without a project, and `gpu.inspect` tells what the project has and what it costs. Below are the names that the finished `game.gpu` uses. A new build of the game pins the new revision, and existing running builds keep their own graph.
 
 > **Looking for programmable materials?** Reserve `game.gpu.passes` for compute and linear post-processing screen chains. For custom surface/mask materials, zero-compile `MaterialInstance`s, reusable WGSL `MaterialFunction`s, typed named parameters, built-in `oe_*` stdlib helpers, and `material.bake` texture baking, use the first-class `material.*` system documented in [Custom programmable materials](custom-materials.md) (`pe guide materials`).
 

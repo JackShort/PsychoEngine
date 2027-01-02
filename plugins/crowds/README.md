@@ -1,12 +1,25 @@
 # Crowds
 
-Groups of people, birds or fish that keep formations, follow shared routes, queue at counters and give way to each other. Up to 256 members have a physical body, and 5,000 more can walk in lanes without one.
+Groups of people, birds or fish that keep formations, follow shared routes, queue at counters and give way to each other. Members have a physical body. Thousands more can walk in lanes without one.
 
 **The players do not draw the walkers in lanes and the audience yet.** A member is an actor, so it shows the model that you give it.
 
 ## Use it
 
-- `crowds.configure` turns the plugin on for a project and `crowds.clear` removes it. `crowds.create` starts a group recipe, `crowds.plan` checks its capacity and `crowds.query` reads a run.
+Write the crowd in the [code of the scene](../../docs/scene-recipes.md):
+
+```venom
+crowd(1.0, speed: 1.4, separation: 0.5, clearance: 0.2)
+for i in 1u64..9u64 {
+    place("guest${i}", shape(capsule(0.27, 1.7), color: "#9a5b5b"), [i.to_f64(), 0.9, 6.0],
+        with: [loose(capsule(0.27, 1.7), 70.0).with(r#"{"gravityScale":0,"friction":0}"#), member(i.to_f64(), 1.0)])
+}
+place("post", shape(cylinder(0.4, 2.0), color: "#777777"), [4.0, 1.0, 3.0], with: [solid(cylinder(0.4, 2.0)), avoided(0.4, 2.0)])
+walkers(1.0, 40.0, [0.0, 0.0, -18.0], 30.0, columns: 4.0, speed: [1.0, 1.5])
+```
+
+- `crowd` says how a group moves, by its number. `member` makes a thing one of its people and `avoided` makes one that they walk around. `walkers` is a lane of people without bodies. `crowds` has what holds for all of them.
+- `crowds.plan` checks the capacity of a group recipe and `crowds.query` reads a run.
 - Every command is listed by `./pe api`. `sdk.types` lists the methods of the game script with their arguments.
 - In the game script, `f.plugin("crowds")` has the queries and commands. `query` answers at once with the state of the tick before. `call` takes a unique key first, and the answer is in `f.result(key)` on the next tick.
 
@@ -18,15 +31,15 @@ Run it with `script.run` in a blank project.
 
 ## Neighbours across levels
 
-Group members use world metres. For passive actors set `Member.footprint` to `[radius, verticalHalfExtent]` around the root. Bound capsules and spheres use their physical dimensions. For a capsule the half extent includes the radius. In a ground group, two upright footprints are eligible only when their closed height intervals overlap. Their horizontal distance determines range, ordering and reported clearance. A volumetric group uses full XYZ distance and velocity for both separation and closing warnings. Clearance is centre distance minus both radii. Negative clearance means overlap. In a mixed scene, the observing member's group selects the metric.
+Group members use world metres. For passive actors give `member` a `size` of `[radius, verticalHalfExtent]` around the root. Bound capsules and spheres use their physical dimensions. For a capsule the half extent includes the radius. In a ground group, two upright footprints are eligible only when their closed height intervals overlap. Their horizontal distance determines range, ordering and reported clearance. A volumetric group uses full XYZ distance and velocity for both separation and closing warnings. Clearance is centre distance minus both radii. Negative clearance means overlap. In a mixed scene, the observing member's group selects the metric.
 
 A route follows the actual supporting surfaces in the navigation graph. Use `navigation.inspect` to select a cell by the foot position and its support, since stacked cells can share an XZ column. Add one to a core cell index when passing it to `flowField`.
 
-A ground walker also looks at the floor just ahead when the project has `play.navigation` or `pluginConfigs.navigation`. It follows the floor it stands on, so stairs lead up and down, and a deck above the ground, a bridge over water or the room below a deck are places of their own. It turns away from a wall and stops at the edge of a deck. Without `play.navigation` only the terrain is known as a floor.
+A ground walker also looks at the floor just ahead when the scene has a [`navigation`](../../docs/navigation.md). It follows the floor it stands on, so stairs lead up and down, and a deck above the ground, a bridge over water or the room below a deck are places of their own. It turns away from a wall and stops at the edge of a deck. Without it only the terrain is known as a floor.
 
 ## Bind members and send an order
 
-Add a solid sphere or upright capsule Body and a `PluginData` record `crowds.Member` to each actor. Member IDs are integers from 1 to 256, stable across frames. Group IDs are 1 to 16, with 0 reserved for detached members. An optional slot is one-based. Zero allocates the first unused slot by member ID, after reserving authored slots. Use a project-specific record for gameplay relationships.
+Give each actor a solid sphere or upright capsule as its body and the part `member(id, group)`, which is the record `crowds.Member`. Member IDs are integers from 1, stable across frames. Groups are numbered from 1, with 0 reserved for detached members. An optional `slot` is one-based. Zero allocates the first unused slot by member ID, after reserving authored slots. Use a project-specific record for gameplay relationships.
 
 Dynamic ground members use impulses in XZ. On level fixtures the centre sits at 0.9 m and gravity is disabled. Volume members use all three axes. Keep exactly one owner for each movement request. A kinematic controller reads a displacement in metres per tick. Position, traversal and contact always come from the engine.
 
@@ -43,7 +56,7 @@ For an observer, `Member.social` stores nearest ID, retained count, minimum gap 
 
 ## Coordinates and movement
 
-The world uses metres, seconds, radians and +Y up. Headings are normalized XZ pairs. A formation's local +Z points forward. Local +X points to its right. Angles turn toward local +X. A simulation tick is 1/60 s. `configure` writes a complete group profile, including defaults for omitted fields. Set rarely changing steering preferences with `steering`. An individual `goal` overrides formation travel. Set `enabled:false` to restore the group order. `move` replaces the persistent destination. A nonzero `stamp` makes retries idempotent. `stop` cancels group travel. `pause` with a group ID temporarily brakes that group while preserving its order, own goals and bookings. Use group zero to hold the district lanes. Occupancy, external movement and expiry clocks remain live.
+The world uses metres, seconds, radians and +Y up. Headings are normalized XZ pairs. A formation's local +Z points forward. Local +X points to its right. Angles turn toward local +X. A simulation tick is 1/60 s. The command `configure` of the game script writes a complete group profile, including defaults for omitted fields. Set rarely changing steering preferences with `steering`. An individual `goal` overrides formation travel. Set `enabled:false` to restore the group order. `move` replaces the persistent destination. A nonzero `stamp` makes retries idempotent. `stop` cancels group travel. `pause` with a group ID temporarily brakes that group while preserving its order, own goals and bookings. Use group zero to hold the district lanes. Occupancy, external movement and expiry clocks remain live.
 
 | Input | Components and units |
 | --- | --- |
@@ -57,7 +70,7 @@ The world uses metres, seconds, radians and +Y up. Headings are normalized XZ pa
 | `stride` | Maximum ticks between open-space steering updates, 1 to 16 |
 | `priority` | Positive weight. The lower priority member takes a larger share of a predicted correction |
 
-After physics, each member enters the grid at its committed position. A shared ground layer uses nine XZ cells with a height test. Above 30 members, separate horizontal layers can compete for the scan limit. It checks the current band first and skips adjacent bands when all occupied bands are isolated. A mixed ground and volume grid also gives Y enough reach for an overlapping upright pair. Bands only select candidates. The final distance and height tests always use the actual members. The next step reads a frozen frame. Each member checks at most 30 cell candidates and keeps the nearest eight of those sampled, ordered by squared distance and ID. `truncated` counts discarded neighbours plus a scan-limit signal. Treat it as a lower bound. In crowded environments reduce the query radius or split the work. Core contact still enforces hard separation. Bind `Obstacle:{margin,weight}` on up to 32 bodies for explicit predictive steering around oriented boxes, spheres and upright capsules. Relative linear motion is sampled at five times over the look-ahead interval. The physical solver still handles fast contact between those samples.
+After physics, each member enters the grid at its committed position. A shared ground layer uses nine XZ cells with a height test. Above 30 members, separate horizontal layers can compete for the scan limit. It checks the current band first and skips adjacent bands when all occupied bands are isolated. A mixed ground and volume grid also gives Y enough reach for an overlapping upright pair. Bands only select candidates. The final distance and height tests always use the actual members. The next step reads a frozen frame. Each member checks at most 30 cell candidates and keeps the nearest eight of those sampled, ordered by squared distance and ID. `truncated` counts discarded neighbours plus a scan-limit signal. Treat it as a lower bound. In crowded environments reduce the query radius or split the work. Core contact still enforces hard separation. Give a body the part `avoided(margin, weight)` for explicit predictive steering around oriented boxes, spheres and upright capsules. Relative linear motion is sampled at five times over the look-ahead interval. The physical solver still handles fast contact between those samples.
 
 Steering returns to full frequency before a gate, a reservation, near a destination and while routing through intermediate cells. At 60 Hz, members with a reachable active trip compare remaining cost each second. Less than 0.035 m of progress starts a yielding correction. A second slow interval strengthens the lateral detour. Three flag a stall, with no teleport. Three materially opposing headings within a rolling 120-tick gap produce a reversal diagnostic held for 60 ticks. Authorized waits are separate. `trace.velocity` derives from true displacement. `requested` and `wish` are m/s. `accepted` is a one-tick displacement in m. `facing` is a unit vector and `phase` is a normalized travel cycle.
 
@@ -88,7 +101,7 @@ Optional congestion refreshes every `interval` ticks, or stays off at zero. A sm
 
 ### Import an engine navigation surface
 
-Set up the engine walk profile and dynamic blockers through `navigation.configure`. Read the handle with `surface({index,ignore,baked})` as a command before `flowField`. The profile index starts at zero. The optional ignore key must be a compatible controller. The default view includes live blockers. For a static-only import set `baked:true` and omit the actor. The command replies with its FNV-1a profile token in `detail`. Use the same token for `configure.profile` and `flowField.profile`. Set field radius to the profile radius. Profile, cell, directed edge and declared link pages are copied through the public navigation import. The largest supported graph has 256 cells, 2,048 directed edges and 32 declared links. Larger inputs produce code 6 before any graph is replaced. Host limits on live obstacle checks also apply.
+Set up the engine walk profile and dynamic blockers with the words [`navigation`, `walker` and `blocker`](../../docs/navigation.md#configure-a-level). Read the handle with `surface({index,ignore,baked})` as a command before `flowField`. The profile index starts at zero. The optional ignore key must be a compatible controller. The default view includes live blockers. For a static-only import set `baked:true` and omit the actor. The command replies with its FNV-1a profile token in `detail`. Use the same token for `configure.profile` and `flowField.profile`. Set field radius to the profile radius. Profile, cell, directed edge and declared link pages are copied through the public navigation import. The largest supported graph has 256 cells, 2,048 directed edges and 32 declared links. Larger inputs produce code 6 before any graph is replaced. Host limits on live obstacle checks also apply.
 
 Use one surface or one authored graph per simulation. Editing core edges through `link`, switching map sources or changing the imported profile is refused. Send another `surface` request after authoritative geometry changes. A cached static/live revision pair avoids copying unchanged rows. A changed pair invalidates all dependent trees. The current owner schedules these refreshes, so a moving door is read at the next sample after its body commits. The physical solver remains authoritative between refreshes.
 
@@ -130,7 +143,7 @@ The `junction` command pairs two existing one-way strips in a planar crossing. S
 
 ## Scale and presentation
 
-Logical streams have 5,000 additional stable, one-based identities numbered 257 through 5,256. Define up to eight independent, straight, certified pedestrian strips. Each has a forward direction, lane count, lateral and longitudinal spacing, body radius, speed range, acceleration and destination distance. Keep independent strips clear of each other or register a junction before their approach. A deterministic seed adds small trip variation. Within each lane the leader advances first. Followers cannot overtake or violate the configured gap. A `barrier` closes or opens a cross section. A `redirect` can change one destination if the new distance respects its neighbours. Inspect `population` and page `pedestrians` in cells of 32. State vectors are speed, remaining distance, update age and arrival tick. A lane trip has no physical controller, navigation request, perception or stall booking. A junction can reserve an entire crossing for one approach. Use a physical member for anything that can leave its lane or interact with other gameplay bodies.
+Logical streams have stable, one-based identities of their own, after those of the members. Each `walkers` is an independent, straight, certified pedestrian strip, and there can be up to 128. Each has a forward direction, lane count, lateral and longitudinal spacing, body radius, speed range, acceleration and destination distance. Keep independent strips clear of each other or register a junction before their approach. A deterministic seed adds small trip variation. Within each lane the leader advances first. Followers cannot overtake or violate the configured gap. A `barrier` closes or opens a cross section. A `redirect` can change one destination if the new distance respects its neighbours. Inspect `population` and page `pedestrians` in cells of 32. State vectors are speed, remaining distance, update age and arrival tick. A lane trip has no physical controller, navigation request, perception or stall booking. A junction can reserve an entire crossing for one approach. Use a physical member for anything that can leave its lane or interact with other gameplay bodies.
 
 Logical records carry identity, position, velocity, destination and arrival. All progress uses the 60 Hz simulation clock. A lane group with stride 8 staggers work by column. Steering age is at most seven ticks. The 10,000 optional `audience` figures have only layout, seat and appearance data. Shader animation derives from presentation time. The `distant` pass reserves 15,000 six-vertex instances. It submits the next multiple of four above or equal to the active total, including seats. With no active records it submits zero. This is the submission count before depth testing and visibility. The simulation publishes one unsigned index per four active entries in the `drawRows` channel, up to 15,000 extra bytes at capacity. Four equal layers read the same dense prefix, so the final partial row clips at most three entries. The figures and contact passes each have capacity 256. Procedural motion responds to accepted velocity and gait. Asset-based animation remains the project's choice.
 

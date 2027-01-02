@@ -1,0 +1,186 @@
+namespace scene_recipe
+
+/// A part of the thing `at`, as JSON.
+priv fn part_at(r: Report, at: u64, part: str) -> str {
+    for c in r.things[at].components { if c.name == "PluginData" { return std.json.encode(Row.of(c.value).value_of("character-animation.$part")) } }
+    ""
+}
+
+test "an animation reads as its states and the ways between them" {
+    let out = Report {}
+    provide { Scene.Live } {
+        animation("hero", "idle", [
+            state("idle", "stand"), state("walk", "walk", speed: 1.5).paced("pace"), state("jump", "jump", once: true)
+        ], [
+            transition("*", "jump", when: [fired("jump"), param("grounded").is_on()], blend: 0.5, inertial: true),
+            transition("jump", "idle", exit: 1.0, offset: 0.25, linear: true),
+            transition("idle", "walk", when: [param("speed").above(0.5), param("grounded").is_off()])
+        ], params: fields().number("speed", 0.0).number("pace", 1.0).flag("grounded", true), triggers: ["jump"], marks: [marks("walk", [("left", 0.25), ("right", 0.75)])])
+        out = report()
+    }
+    assert out.mistakes.is_empty()
+    std.test.assert_eq("graph", told(out, "play.animation"), "{\"graphs\":{\"hero\":{\"parameters\":{\"speed\":{\"type\":\"float\",\"default\":0.0},\"pace\":{\"type\":\"float\",\"default\":1.0},\"grounded\":{\"type\":\"bool\",\"default\":true},\"jump\":{\"type\":\"trigger\"}},\"entry\":\"idle\",\"states\":{\"idle\":{\"clip\":\"stand\"},\"walk\":{\"clip\":\"walk\",\"speed\":1.5,\"speedParameter\":\"pace\"},\"jump\":{\"clip\":\"jump\",\"looping\":false}},\"events\":{\"walk\":[{\"name\":\"left\",\"time\":0.25},{\"name\":\"right\",\"time\":0.75}]},\"transitions\":[{\"from\":\"*\",\"to\":\"jump\",\"when\":[{\"parameter\":\"jump\"},{\"parameter\":\"grounded\"}],\"blend\":0.5,\"mode\":\"inertialize\"},{\"from\":\"jump\",\"to\":\"idle\",\"exit\":1.0,\"offset\":0.25,\"curve\":\"linear\"},{\"from\":\"idle\",\"to\":\"walk\",\"when\":[{\"parameter\":\"speed\",\"op\":\">\",\"value\":0.5},{\"parameter\":\"grounded\",\"value\":false}]}]}}}")
+}
+
+test "each way to compare a param has its sign" {
+    let p = param("speed")
+    let signs = [Row.of(c.row.value()).value_of("op").as_str() ?? "" for c in [p.above(1.0), p.at_least(1.0), p.below(1.0), p.at_most(1.0), p.equals(1.0), p.differs(1.0)]]
+    std.test.assert_eq("signs", std.text.join(signs, " "), "> >= < <= == !=")
+}
+
+test "a blend space mixes clips by one param or by two" {
+    let out = Report {}
+    provide { Scene.Live } {
+        animation("mover", "travel", [
+            blend_space("travel", "speed", [(0.0, "stand"), (1.5, "walk")]).tells("all"),
+            blend_space_2d("aim", ["x", "z"], [([0.0, 0.0], "stand"), ([0.5, -1.0], "back")], speed: 0.5)
+        ], [transition("travel", "aim", exit: 0.5)], params: fields().number("speed", 0.0).number("x", 0.0).number("z", 0.0))
+        out = report()
+    }
+    assert out.mistakes.is_empty()
+    let hero = Row.of(Row.of(Row.of(Row.of(out.settings[0].value).value_of("graphs")).value_of("mover")).value())
+    std.test.assert_eq("states", std.json.encode(hero.value_of("states")), "{\"travel\":{\"blend\":\"travel\"},\"aim\":{\"blend\":\"aim\",\"speed\":0.5}}")
+    std.test.assert_eq("blends", std.json.encode(hero.value_of("blends")), "{\"travel\":{\"kind\":\"1d\",\"parameter\":\"speed\",\"children\":[{\"clip\":\"stand\",\"at\":0.0},{\"clip\":\"walk\",\"at\":1.5}],\"events\":\"all\"},\"aim\":{\"kind\":\"2d\",\"parameters\":[\"x\",\"z\"],\"children\":[{\"clip\":\"stand\",\"at\":[0.0,0.0]},{\"clip\":\"back\",\"at\":[0.5,-1.0]}]}}")
+}
+
+test "what an animation has twice is told" {
+    let out = Report {}
+    provide { Scene.Live } {
+        animation("a", "idle", [state("idle", "stand"), state("idle", "walk")], [])
+        animation("b", "idle", [state("idle", "stand")], [], params: fields().flag("jump", false), triggers: ["jump"])
+        animation("c", "idle", [state("idle", "stand")], [], marks: [marks("stand", [("a", 0.0)]), marks("stand", [("b", 0.0)])])
+        animation("c", "idle", [state("idle", "stand")], [])
+        animation("two words", "idle", [state("idle", "stand")], [])
+        out = report()
+    }
+    let codes = ""
+    for m in out.mistakes { codes.push(m.code); codes.push(" "); assert m.line is .Some(_) }
+    std.test.assert_eq("codes", codes, "set_twice set_twice set_twice set_twice bad_name ")
+}
+
+test "a model plays a clip at its speed" {
+    let out = Report {}
+    provide { Scene.Live } {
+        place("fan", model("fan").playing("turn", speed: -2.0, once: true), [0.0, 0.0, 0.0])
+        out = report()
+    }
+    std.test.assert_eq("fan", std.json.encode(out.things[0].components[0].value), "{\"kind\":\"model\",\"asset\":\"fan\",\"clip\":\"turn\",\"speed\":-2.0,\"looping\":false}")
+}
+
+test "the parts of a character turn the plugin on" {
+    let (alone, whole) = (Report {}, Report {})
+    provide { Scene.Live } {
+        place("a", model("hero"), [0.0, 0.0, 0.0], with: [character_part("Mover", NO_DATA), gaze([1.0, 0.0, 4.0, 5.0])])
+        alone = report()
+    }
+    provide { Scene.Live } {
+        place("a", model("hero"), [0.0, 0.0, 0.0], with: [character_part("Mover", NO_DATA)])
+        characters(most: 64.0, sample_rate: 30.0, more: fields().flag("publishPoses", false))
+        out_of_place()
+        whole = report()
+    }
+    assert alone.mistakes.is_empty() && whole.mistakes.len() == 1u64 && whole.mistakes[0].code == "unknown_part"
+    std.test.assert_eq("alone", told(alone, "pluginConfigs.character-animation"), "{\"enabled\":true}")
+    std.test.assert_eq("whole", told(whole, "pluginConfigs.character-animation"), "{\"enabled\":true,\"maxActors\":64,\"sampleRateHz\":30,\"publishPoses\":false}")
+}
+
+/// A part that characters do not have.
+priv fn out_of_place() needs { Scene } { place("b", model("hero"), [0.0, 0.0, 0.0], with: [character_part("Moover", NO_DATA)]) }
+
+/// These tests show how each part is spelled. What the parts name is not there.
+priv fn only_loose(r: Report) -> bool {
+    for m in r.mistakes { if m.code != "unknown_part" && m.code != "two_kinds" { return false } }
+    true
+}
+
+test "characters look at things, alone or as a crowd" {
+    let out = Report {}
+    provide { Scene.Live } {
+        place("a", model("hero"), [0.0, 0.0, 0.0], with: [
+            gaze([1.0, 0.0, 4.0, 5.0], target: "b", point: [0.0, 1.5, 0.0], limits: [1.0, 0.5], response: [12.0, 2.5], noise: 0.0, weight: 0.5, cadence: 2.0, capture: true, basis: [0.0, 0.0, 0.0, 1.0], mesh: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]),
+            gaze_style([1.0, 0.0, 4.0, 5.0], point: [0.0, 1.5, 0.0]), gaze_member("a", cadence: 3.0, capture: true),
+            gaze_plan(anchor: "a", point: [0.0, 1.0, 0.0], keep: ["a"], slots: 4.0, changes: 2.0, interval: 12.0, fade: 8.0, margin: 0.5, radius: 3.0, pairs: [("a", "b"), ("c", "d")], heading_history: true)
+        ])
+        out = report()
+    }
+    assert only_loose(out)
+    std.test.assert_eq("gaze", part_at(out, 0u64, "Attention"), "{\"placement\":[1,0,4,5],\"mesh\":[1,2,3,4,5,6,7,8],\"basis\":[0.0,0.0,0.0,1.0],\"point\":[0.0,1.5,0.0],\"target\":\"b\",\"limits\":[1.0,0.5],\"response\":[12.0,2.5],\"noise\":0.0,\"weight\":0.5,\"cadence\":2,\"capture\":true}")
+    std.test.assert_eq("style", part_at(out, 0u64, "AttentionStyle"), "{\"placement\":[1,0,4,5],\"point\":[0.0,1.5,0.0]}")
+    std.test.assert_eq("member", part_at(out, 0u64, "AttentionMember"), "{\"style\":\"a\",\"cadence\":3,\"capture\":true}")
+    std.test.assert_eq("plan", part_at(out, 0u64, "AttentionPlan"), "{\"anchor\":\"a\",\"point\":[0.0,1.0,0.0],\"keep\":[\"a\"],\"slots\":4,\"changes\":2,\"interval\":12,\"fade\":8,\"margin\":0.5,\"radius\":3.0,\"pairs\":[\"a\",\"b\",\"c\",\"d\"],\"headingHistory\":true}")
+}
+
+test "characters step, reach and arrive" {
+    let out = Report {}
+    provide { Scene.Live } {
+        place("a", model("hero"), [0.0, 0.0, 0.0], with: [
+            performer("bank", velocity: [0.0, 1.5], facing: [0.0, 1.0], style: 0.5, hold_feet: 3.0, in_the_air: true, reach_left: [0.5, 1.0, 0.5, 1.0], gaze: [0.0, 0.0, 1.0], mood: [0.5, 0.0, 0.0, 0.0], cues: [[0.25, 0.125, 1.0, 1.0]], interval: 4.0),
+            follower("b", phase: 0.5, detail: 2.0), warp(10.0, 50.0, target: "b", point: [0.0, 0.0, 1.0], heading: [0.0, 1.0], travel: 1.5, bounds: [1.5, 2.0, 1.5, 0.25])
+        ])
+        out = report()
+    }
+    assert only_loose(out)
+    let none = "[0.0,0.0,0.0,0.0]"
+    std.test.assert_eq("performer", part_at(out, 0u64, "Performer"), "{\"bank\":\"bank\",\"velocity\":[0.0,1.5],\"facing\":[0.0,1.0],\"style\":0.5,\"holdFeet\":3,\"grounded\":false,\"reachL\":[0.5,1.0,0.5,1.0],\"gaze\":[0.0,0.0,1.0],\"mood\":[0.5,0.0,0.0,0.0],\"interval\":4,\"speech\":[[0.25,0.125,1.0,1.0],$none,$none,$none,$none,$none,$none,$none]}")
+    std.test.assert_eq("follower", part_at(out, 0u64, "Follower"), "{\"leader\":\"b\",\"phase\":0.5,\"detail\":2}")
+    std.test.assert_eq("warp", part_at(out, 0u64, "Warp"), "{\"target\":\"b\",\"point\":[0.0,0.0,1.0],\"heading\":[0.0,1.0],\"window\":[10.0,50.0,1.5,1.0],\"bounds\":[1.5,2.0,1.5,0.25]}")
+}
+
+test "a ragdoll hangs on its bodies" {
+    let out = Report {}
+    provide { Scene.Live } {
+        place("a", model("hero"), [0.0, 0.0, 0.0], with: [ragdoll(["hip", "chest"], root: 0.0, strength: 0.5, recovery: [3.0, 4.0], clearance: [0.25, 0.5, 1.0], axis: [0.0, 0.0, 1.0], ground: 1.0)])
+        place("hip", shape(ball(0.25)), [0.0, 1.0, 0.0], with: [ragdoll_body("a", 1.0, point: [0.0, 1.0, 0.0])])
+        place("chest", shape(ball(0.25)), [0.0, 1.5, 0.0], with: [ragdoll_body("a", 2.0, follows_clip: true, parent: "hip", cone: [0.5, 40.0, 4.0, 30.0])])
+        out = report()
+    }
+    assert out.mistakes.is_empty()
+    std.test.assert_eq("ragdoll", part_at(out, 0u64, "Puppet"), "{\"count\":2,\"bodies\":[\"hip\",\"chest\"],\"root\":0,\"strength\":0.5,\"recoveryClips\":[3,4],\"clearance\":[0.25,0.5,1.0],\"axis\":[0.0,0.0,1.0],\"worldMask\":1}")
+    std.test.assert_eq("hip", part_at(out, 1u64, "Drive"), "{\"puppet\":\"a\",\"joint\":1,\"point\":[0.0,1.0,0.0]}")
+    std.test.assert_eq("chest", part_at(out, 2u64, "Drive"), "{\"puppet\":\"a\",\"joint\":2,\"followBase\":true,\"relativeTo\":\"hip\",\"cone\":[0.5,40.0,4.0,30.0]}")
+}
+
+test "a face says a line and has its rig" {
+    let out = Report {}
+    provide { Scene.Live } {
+        place("a", model("hero"), [0.0, 0.0, 0.0], with: [
+            speaks("line", level: 2.0, allowed: 3.0, speed: 1.5, paused: true, again: true, mood: [0.5, 0.0, 0.0, 0.0], aim: [0.0, 1.5, 2.0], head_weight: 0.5, still_eyes: true),
+            face_rig(preset: "arkit52", head_joint: 3.0, lod: 1.0, from_shapes: true, shapes_only: true, wrinkles: "skin", controls: fields().number("jawOpen", 0.5))
+        ])
+        out = report()
+    }
+    assert only_loose(out)
+    std.test.assert_eq("speaks", part_at(out, 0u64, "Dialogue"), "{\"line\":\"line\",\"requested\":2,\"allowed\":3,\"speed\":1.5,\"pause\":true,\"loop\":true,\"mood\":[0.5,0.0,0.0,0.0],\"aim\":[0.0,1.5,2.0],\"headWeight\":0.5,\"autoBlink\":false}")
+    std.test.assert_eq("rig", part_at(out, 0u64, "RigLogic"), "{\"preset\":\"arkit52\",\"headJoint\":3,\"lod\":1,\"syncFromFacs\":true,\"applyToBones\":false,\"wrinkleMaterialId\":\"skin\",\"controls\":{\"jawOpen\":0.5}}")
+}
+
+test "a part that names a thing without its counterpart is told" {
+    let out = Report {}
+    provide { Scene.Live } {
+        place("a", model("hero"), [0.0, 0.0, 0.0], with: [follower("nobody")])
+        place("b", model("hero"), [0.0, 0.0, 0.0], with: [speaks("a")])
+        place("c", model("hero"), [0.0, 0.0, 0.0], with: [speaks("line")])
+        place("line", character_part("Utterance", fields().texts("pages", ["page"])), [0.0, 0.0, 0.0])
+        out = report()
+    }
+    let said = ""
+    for m in out.mistakes { said.push(m.message); said.push("\n"); assert m.line is .Some(_) }
+    std.test.assert_eq("told", said, "The `Follower` of `a` names `nobody`, and no thing of that name has a `Mover`.\nThe `Dialogue` of `b` names `a`, and no thing of that name has a `Utterance`.\nThe `Utterance` of `line` names `page`, and no thing of that name has a `SpeechPage`.\n")
+}
+
+test "looks of two kinds, two plans and no plan are told" {
+    let (out, alone) = (Report {}, Report {})
+    provide { Scene.Live } {
+        place("a", model("hero"), [0.0, 0.0, 0.0], with: [gaze([1.0, 0.0, 4.0, 5.0]), gaze_plan()])
+        place("b", model("hero"), [0.0, 0.0, 0.0], with: [gaze_style([1.0, 0.0, 4.0, 5.0]), gaze_member("b"), gaze_plan()])
+        out = report()
+    }
+    provide { Scene.Live } {
+        place("a", model("hero"), [0.0, 0.0, 0.0], with: [gaze_style([1.0, 0.0, 4.0, 5.0]), gaze_member("a")])
+        alone = report()
+    }
+    let codes = ""
+    for m in out.mistakes { codes.push(m.code); codes.push(" "); assert m.line is .Some(_) }
+    for m in alone.mistakes { codes.push(m.code); assert m.line is .Some(_) }
+    std.test.assert_eq("codes", codes, "set_twice two_kinds set_twice no_plan")
+}

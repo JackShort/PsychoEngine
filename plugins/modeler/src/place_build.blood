@@ -54,7 +54,7 @@ priv fn place_clearing(
         let area=floor_contact_area(model,pose,scale,at,rotation)
         if area>=4.0 {
             let metres=std.f64.round(area).to_u64()
-            result.notices.push("`${name}` has a floor of ${metres} m² in the surface of the ground, which shows through it. If the floor replaces the ground, take that away: terrain.configure {\"value\":{\"form\":\"void\"}}. Another `elevation` does not help, because heights in the scene count from the ground. Or raise the floor by 0.06 with `at`.")
+            result.notices.push("`${name}` has a floor of ${metres} m² in the surface of the ground, which shows through it. If the floor replaces the ground, take that away in the code of the scene: `terrain(land(\"void\", water: \"dry\"))`. Another `elevation` does not help, because heights in the scene count from the ground. Or raise the floor by 0.06 with `at`.")
         }
     }
     let draft:Option<str>=if fixed {clearing_draft(model,pose,scale)} else {.None}
@@ -91,9 +91,13 @@ priv fn place_clearing(
     project.next.insert(name.clone(),fields.text())
 }
 
+/// The game and the scene that the code makes, for a placement before they are records of the project. The thing is
+/// there already, where the code puts it.
+pub struct PlaceInto { pub game:std.json.Value, pub scene:std.json.Value }
+
 pub fn build_placement(
     mut ctx:pe_plugin.AuthorCtx,id:str,model:kernel.Model,record:Record,fits:[Vec<FitRow>],
-    request:std.json.Value,previous:std.json.Value,
+    request:std.json.Value,previous:std.json.Value,into:Option<PlaceInto>=.None,
 )->PlaceResult fails {pe_plugin.PluginError} {
     let .Object {keys,..}=request else {fail pe_plugin.refused("invalid_request","place must be an object.","{}")}
     let allowed:[str;6]=["as","at","turn","fixed","drive","clip"]
@@ -102,13 +106,13 @@ pub fn build_placement(
     if !pe_plugin.valid_id(name) || (request.get_view("as") is .Some(_) && text_arg(request,"as") is .None) {
         fail pe_plugin.refused("invalid_request","place.as must be a valid entity name.","{}")
     }
-    let game=place_value(ctx.record("game.json")? ?? "{}")?
+    let game=match into {.Some(i)=>i.game.clone(),.None=>place_value(ctx.record("game.json")? ?? "{}")?}
     let scene_name=text_arg(game,"scene") ?? "main"
     let path="scenes/${scene_name}.scene.json"
-    let scene=place_value(ctx.record(path)? ?? "{\"entities\":[]}")?
+    let scene=match into {.Some(i)=>i.scene.clone(),.None=>place_value(ctx.record(path)? ?? "{\"entities\":[]}")?}
     let result=PlaceResult {scene_path:path}
     let prior=place_child(previous,name)
-    let project=StandProject {id:id.clone(),label:name.clone(),old:prior,entries:Map.new(),next:Map.new(),names:[],requested:request.clone(),stamps:Fields.new()}
+    let project=StandProject {id:id.clone(),label:name.clone(),old:prior,entries:Map.new(),next:Map.new(),names:[],requested:request.clone(),stamps:Fields.new(),in_code:into is .Some(_)}
     if scene.get_view("entities") is .Some(.List {items}) {
         for i in 0..items.len() {
             let e=items[i]

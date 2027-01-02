@@ -1,28 +1,25 @@
 # Two-dimensional physics
 
-Set `game.play.physics.plane` to `"xy"` for a side view or `"xz"` for a top-down world. Omit it for full 3D physics. For a [sprite game](planar.md) choose the matching `plane.axis` on the source passed to `ui.set`. Rendering and physical motion can also be tested independently.
+Write `setting("play.physics.plane", "\"xy\"")` in the [code of the scene](scene-recipes.md) for a side view, or `xz` for a top-down world. Omit it for full 3D physics. For a [sprite game](planar.md) choose the matching `plane.axis` on the source passed to `ui.set`. Rendering and physical motion can also be tested independently.
 
 A planar world runs the same 60 Hz actions, joint solver, contact delivery, snapshot, recording and query protocols as a [3D physical world](physics.md). It uses two-dimensional shape tests, projected broad-phase bounds, planar polar moments of inertia and continuous casts. Sprite layer order, size and draw depth do not determine collision.
 
 ## A short side-view crossing
 
-Add these operations to a blank scene with `scene.patch`. Include `script.set` in the same patch for the `game` module below.
+Write this into `recipes/main.scene.venom` of a new project, and the script below it into `scripts/game.venom`.
 
-```json
-[
-  {"op":"terrain.configure","value":{"form":"void","water":"dry"}},
-  {"op":"game.set","field":"play","value":{"physics":{"plane":"xy"},"state":{}}},
-  {"op":"create","id":"runner","at":[-2,0.35,4],"components":{"Body":{
-    "kind":"kinematic","ccd":true,"shape":{"type":"sphere","radius":0.35}}}},
-  {"op":"create","id":"ball","at":[-3,2,3],"components":{"Body":{
-    "shape":{"type":"sphere","radius":0.3},"ccd":true,"restitution":0.18}}},
-  {"op":"create","id":"wall","at":[1.5,1,-2],"components":{"Body":{
-    "kind":"static","shape":{"type":"box","halfExtents":[0.1,1,0.02]}}}},
-  {"op":"create","id":"floor","at":[0,-0.1,-4],"components":{"Body":{
-    "kind":"static","shape":{"type":"box","halfExtents":[5,0.1,0.02]}}}},
-  {"op":"create","id":"gate","at":[-0.5,0.75,9],"components":{"Body":{
-    "kind":"static","sensor":true,"shape":{"type":"box","halfExtents":[0.05,0.75,0.01]}}}}
-]
+```venom
+pub fn scene() needs { Scene } {
+    game("Side view", state: "{}")
+    terrain(land("void", water: "dry"))
+    setting("play.physics.plane", "\"xy\"")
+    camera([0.0, 1.0, 12.0], [0.0, 1.0, 0.0])
+    place("runner", steered(ball(0.35), fast: true), [-2.0, 0.35, 4.0])
+    place("ball", loose(ball(0.3), 1.0, restitution: 0.18).with("{\"ccd\":true}"), [-3.0, 2.0, 3.0])
+    place("wall", solid(box([0.2, 2.0, 0.04])), [1.5, 1.0, -2.0])
+    place("floor", solid(box([10.0, 0.2, 0.04])), [0.0, -0.1, -4.0])
+    place("gate", solid(box([0.1, 1.5, 0.02])).with("{\"sensor\":true}"), [-0.5, 0.75, 9.0])
+}
 ```
 
 ```venom

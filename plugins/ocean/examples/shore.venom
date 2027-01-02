@@ -57,85 +57,100 @@ pub fn step(mut s: State, mut f: pe.Frame) {
 }
 "##
 
-/// The height of the bed: a shelf that falls away from the beach, with ripples and a bar.
-priv fn seabed(x: f32, z: f32) -> f32 {
-    let edge = x + 0.62f32 * (z * 0.23f32).sin() + 1.44f32 * (z * 0.086f32).sin()
-    let deep = if edge > 11.0f32 { edge - 11.0f32 } else { 0.0f32 }
-    let bed = -0.111f32 * edge - 0.009f32 * deep * deep + 0.095f32 * (z * 0.7f32 + x * 0.28f32).sin() + 0.046f32 * (z * 0.93f32 + 0.13f32 * x).sin()
-    if bed < -13.0f32 { -13.0f32 } else if bed > 5.0f32 { 5.0f32 } else { bed }
+priv const SCENE: str = r###"/// The height of the bed: a shelf that falls away from the beach, with ripples and a bar.
+fn seabed(x: f64, z: f64) -> f64 {
+    let edge = x + 0.62 * (z * 0.23).sin() + 1.44 * (z * 0.086).sin()
+    let deep = if edge > 11.0 { edge - 11.0 } else { 0.0 }
+    let bed = -0.111 * edge - 0.009 * deep * deep + 0.095 * (z * 0.7 + x * 0.28).sin() + 0.046 * (z * 0.93 + 0.13 * x).sin()
+    if bed < -13.0 { -13.0 } else if bed > 5.0 { 5.0 } else { bed }
 }
 
-/// A rock as rings of a rough outline. It stands on the bed, from where its height counts. The plugin bends the waves around a rock of this radius and height.
-priv fn rock(id: str, x: f32, z: f32, radius: f32, top: f32, phase: f32, color: str, in_water: bool) -> str {
+/// A rock as rings of a rough outline. It stands on the bed, from where its height counts.
+fn rock(id: str, x: f64, z: f64, radius: f64, top: f64, phase: f64, color: str, parts: Vec<Part>) needs { Scene } {
     let rise = top - seabed(x, z)
-    let around = 24u32
-    let rings: [f32; 7] = [-0.6f32, -0.25f32, 0.02f32, 0.3f32, 0.56f32, 0.78f32, 0.94f32]
+    let around = 24u64
+    let rings: [f64; 7] = [-0.6, -0.25, 0.02, 0.3, 0.56, 0.78, 0.94]
     let points: Vec<str> = []
     let faces: Vec<str> = []
-    for j in 0u32..7u32 {
-        let up = if rings[j.to_u64()] > 0.0f32 { rings[j.to_u64()] } else { 0.0f32 }
-        for i in 0u32..around {
-            let a = i.to_f32() * 0.2617994f32
-            let vein = 0.11f32 * (3.0f32 * a.sin() + phase).sin() + 0.1f32 * (5.0f32 * a - 0.12f32 * j.to_f32() + phase).sin()
-            let chip = 0.042f32 * (9.0f32 * a + 2.1f32 * j.to_f32() + phase).sin()
-            let d = radius * (1.0f32 - 0.71f32 * up * up) * (1.1f32 + vein + chip)
-            let y = rings[j.to_u64()] * rise + radius * up * 0.12f32 * (a + phase).cos()
+    for j in 0u64..7u64 {
+        let up = if rings[j] > 0.0 { rings[j] } else { 0.0 }
+        for i in 0u64..around {
+            let a = i.to_f64() * 0.2617994
+            let vein = 0.11 * (3.0 * a.sin() + phase).sin() + 0.1 * (5.0 * a - 0.12 * j.to_f64() + phase).sin()
+            let chip = 0.042 * (9.0 * a + 2.1 * j.to_f64() + phase).sin()
+            let d = radius * (1.0 - 0.71 * up * up) * (1.1 + vein + chip)
+            let y = rings[j] * rise + radius * up * 0.12 * (a + phase).cos()
             points.push("[${a.cos() * d},${y},${a.sin() * d}]")
-            if j < 6u32 {
-                let (here, next) = (j * around + i, j * around + (i + 1u32) % around)
+            if j < 6u64 {
+                let (here, next) = (j * around + i, j * around + (i + 1u64) % around)
                 faces.push("${here},${here + around},${next},${next},${here + around},${next + around}")
             }
         }
     }
     points.push("[0,${rise},0]")
-    for i in 0u32..around { faces.push("${7u32 * around},${6u32 * around + (i + 1u32) % around},${6u32 * around + i}") }
-    let contact = if in_water { ",\"PluginData\":{\"ocean.Rock\":{\"radius\":${radius},\"top\":${rise}}}" } else { "" }
-    "{\"op\":\"create\",\"id\":\"${id}\",\"at\":[${x},0,${z}],\"components\":{\"Visual\":{\"kind\":\"mesh\",\"positions\":[${std.text.join(points, ",")}],\"indices\":[${std.text.join(faces, ",")}],\"color\":\"${color}\",\"roughness\":0.67}${contact}}}"
+    for i in 0u64..around { faces.push("${7u64 * around},${6u64 * around + (i + 1u64) % around},${6u64 * around + i}") }
+    let mesh = "{\"kind\":\"mesh\",\"positions\":[${std.text.join(points, ",")}],\"indices\":[${std.text.join(faces, ",")}],\"color\":\"${color}\",\"roughness\":0.67}"
+    place(id, component("Visual", mesh), [x, 0.0, z], with: parts.clone())
 }
+
+/// The sea bends its waves around a rock of this radius and height.
+fn reef(id: str, x: f64, z: f64, radius: f64, top: f64, phase: f64, color: str) needs { Scene } {
+    rock(id, x, z, radius, top, phase, color, [surf_rock(radius, top - seabed(x, z))])
+}
+
+/// The bed as a field of heights in centimetres, one every four metres.
+fn bed() needs { Scene } {
+    let heights: Vec<str> = []
+    for row in 0u64..33u64 {
+        for column in 0u64..33u64 {
+            heights.push("${(seabed(column.to_f64() * 4.0 - 64.0, row.to_f64() * 4.0 - 64.0) * 100.0).round().to_i64()}")
+        }
+    }
+    let field = "{\"origin\":[-64,-64],\"spacing\":4,\"columns\":33,\"rows\":33,\"cm\":[${std.text.join(heights, ",")}]}"
+    terrain(land("flat", water: "dry").with("{\"turf\":\"#c29d69\",\"beach\":\"#d4ad78\",\"waterColor\":\"#164252\",\"field\":${field}}"))
+}
+
+pub fn scene() needs { Scene } {
+    game("South Reach", about: "Cross-swell, shoaling and waves on a shore.")
+    controls([
+        action("view", "Switch camera", "Space", button: 0.0)
+        action("impact", "Ripple", "KeyR", button: 1.0)
+        action("weather", "Change wind", "KeyW", button: 2.0)
+        action("tide", "Tide", "KeyT", button: 3.0)
+    ])
+    camera([-4.0, 2.4, 14.0], [5.0, 0.16, 0.0], fov: 50.0)
+    environment(weather(sun: [0.68, 0.24, -0.62], sun_strength: 3.4, rain: 0.0, clouds: 0.32, wind: 1.8, vegetation: 0.0, water_y: 0.0,
+        exposure: 0.86, fog: 0.76))
+    bed()
+    // The script says how the sea is
+    open_sea()
+    reef("reef0", 7.0, -2.0, 1.82, 2.52, 1.0, "#514841")
+    reef("reef1", 5.1, -0.18, 0.96, 1.18, 2.0, "#74665b")
+    reef("reef2", 9.6, -3.3, 0.82, 0.76, 3.0, "#615850")
+    reef("reef3", 2.7, -6.0, 1.34, 1.05, 4.0, "#49484a")
+    // A ridge on land
+    for j in 0u64..9u64 {
+        let n = j.to_f64()
+        let (wide, tall) = ((n * 1.55).sin(), (n * 1.86 + 0.72).sin())
+        let x = -5.2 + 0.47 * n + 1.18 * (n * 3.46).sin()
+        rock("ridge$j", x, -16.0 - 1.93 * n, 2.28 + 2.1 * wide * wide, 1.8 + 3.9 * tall * tall, n * 1.457, "#60554b", [])
+    }
+}
+"###
 
 priv const CALLS: str = r##"{
   "calls": [
     {
       "op": "scene.patch",
       "args": {
-        "base": "$revision", "requestKey": "$task/scene",
+        "base": "$revision", "requestKey": "$task/script",
         "ops": [
-          {"op": "game.set", "field": "name", "value": "South Reach"},
-          {"op": "game.set", "field": "description", "value": "Cross-swell, shoaling and waves on a shore."},
-          {
-            "op": "game.set", "field": "environment",
-            "value": {
-              "sun": [0.68, 0.24, -0.62], "sunStrength": 3.4, "rain": 0, "clouds": 0.32, "wind": 1.8,
-              "vegetation": 0, "waterY": 0, "exposure": 0.86, "fog": 0.76
-            }
-          },
-          {
-            "op": "terrain.configure",
-            "value": {
-              "form": "flat", "water": "dry", "turf": "#c29d69", "beach": "#d4ad78", "waterColor": "#164252",
-              "field": {"origin": [-64, -64], "spacing": 4, "columns": 33, "rows": 33, "cm": [BED]}
-            }
-          },
-          ROCKS,
-          {
-            "op": "game.set", "field": "play.controls",
-            "value": {
-              "move": false, "look": false,
-              "actions": [
-                {"id": "view", "key": "Space", "label": "Switch camera", "button": 0},
-                {"id": "impact", "key": "KeyR", "label": "Ripple", "button": 1},
-                {"id": "weather", "key": "KeyW", "label": "Change wind", "button": 2},
-                {"id": "tide", "key": "KeyT", "label": "Tide", "button": 3}
-              ]
-            }
-          },
-          {"op": "game.set", "field": "rules", "value": "game"},
           {"op": "script.set", "id": "game", "source": "GAME"},
           {"op": "route.set", "id": "rising", "route": {"ticks": 144, "seat": 0, "commands": [PRESSES]}}
         ]
       }
     },
-    {"op": "water.configure", "args": {"base": "$revision", "value": {"spectral": {}}, "requestKey": "$task/sea"}},
+    {"op": "scene.build", "args": {"base": "$revision", "requestKey": "$task/scene", "source": "SCENE"}},
     {"op": "run.start", "args": {"revision": "$revision", "requestKey": "$task/run"}},
     INPUTS,
     {"op": "run.step", "args": {"run": "$run", "expectedTick": 0, "ticks": 144, "requestKey": "$task/step"}},
@@ -146,25 +161,6 @@ priv const CALLS: str = r##"{
 
 @deterministic
 pub fn run(_state: str, _input: str) -> Result<str, str> {
-    let bed: Vec<str> = []
-    for row in 0u32..33u32 {
-        for column in 0u32..33u32 {
-            let cm = seabed(column.to_f32() * 4.0f32 - 64.0f32, row.to_f32() * 4.0f32 - 64.0f32) * 100.0f32
-            bed.push("${cm.round().to_i32()}")
-        }
-    }
-    let rocks: Vec<str> = [
-        rock("reef0", 7.0f32, -2.0f32, 1.82f32, 2.52f32, 1.0f32, "#514841", true)
-        rock("reef1", 5.1f32, -0.18f32, 0.96f32, 1.18f32, 2.0f32, "#74665b", true)
-        rock("reef2", 9.6f32, -3.3f32, 0.82f32, 0.76f32, 3.0f32, "#615850", true)
-        rock("reef3", 2.7f32, -6.0f32, 1.34f32, 1.05f32, 4.0f32, "#49484a", true)
-    ]
-    for j in 0u32..9u32 {
-        let n = j.to_f32()
-        let (wide, tall) = ((n * 1.55f32).sin(), (n * 1.86f32 + 0.72f32).sin())
-        let x = -5.2f32 + 0.47f32 * n + 1.18f32 * (n * 3.46f32).sin()
-        rocks.push(rock("ridge${j}", x, -16.0f32 - 1.93f32 * n, 2.28f32 + 2.1f32 * wide * wide, 1.8f32 + 3.9f32 * tall * tall, n * 1.457f32, "#60554b", false))
-    }
     let presses: Vec<str> = []
     let inputs: Vec<str> = []
     for (tick, held) in [(22u32, "\"impact\":1"), (25u32, ""), (45u32, "\"view\":1"), (47u32, ""), (88u32, "\"tide\":1"), (93u32, ""), (112u32, "\"weather\":1"), (115u32, "")] {
@@ -172,6 +168,6 @@ pub fn run(_state: str, _input: str) -> Result<str, str> {
         inputs.push("{\"op\":\"run.input\",\"args\":{\"run\":\"$$run\",\"expectedTick\":0,\"requestKey\":\"$$task/${tick}\",\"command\":${press}}}")
         presses.push(press)
     }
-    .Ok(CALLS.replace("BED", std.text.join(bed, ",")).replace("ROCKS", std.text.join(rocks, ",")).replace("PRESSES", std.text.join(presses, ","))
-        .replace("INPUTS", std.text.join(inputs, ",")).replace("\"GAME\"", std.json.encode(GAME)))
+    .Ok(CALLS.replace("PRESSES", std.text.join(presses, ",")).replace("INPUTS", std.text.join(inputs, ","))
+        .replace("\"GAME\"", std.json.encode(GAME)).replace("\"SCENE\"", std.json.encode(SCENE)))
 }

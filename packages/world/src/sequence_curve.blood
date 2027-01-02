@@ -47,13 +47,15 @@ priv fn curve_number(value: std.json.Value, dim: u8, rotation: bool) -> Result<[
     .Ok(out)
 }
 
-priv fn curve_keys(raw: std.json.Value, start: f64, end: f64, dim: u8, rotation: bool) -> Result<CutsceneTrack,str> {
+priv fn curve_keys(raw: std.json.Value, start: f64, end: f64, dim: u8, rotation: bool, known: [str]) -> Result<CutsceneTrack,str> {
+    if seq_stray(raw,known) is .Some(key) { return .Err("unknown field ${key}") }
     let .Some(.List { items }) = raw.get_view("keys") else { return .Err("expected keys") }
     if items.len() == 0u64 || items.len() > 262144u64 { return .Err("expected 1–262144 keys") }
     let mode = if raw.get_view("interpolation") is .Some(m) { curve_mode(m)? } else { CutsceneInterp.Linear }
     let keys = Vec.with_capacity<CutsceneKey>(items.len())
     for i in 0u64..items.len() {
         let row = items[i]
+        if seq_stray(row,["frame","value","interpolation","inTangent","outTangent"]) is .Some(key) { return .Err("unknown field ${key} of a key") }
         let .Some(at) = row.get_view("frame") else { return .Err("expected a key frame") }
         let .Some(index) = at.as_u64() else { return .Err("expected a key frame") }
         let frame = index.to_f64()
@@ -86,7 +88,7 @@ fn SequenceCurve.read(raw: std.json.Value, start: f64, end: f64, dim: u8, rotati
         let constant = curve_number(raw,dim,rotation)?
         return .Ok(SequenceCurve { track: CutsceneTrack { dim,constant,default_interp:.Linear,keys:[] } })
     }
-    let track = curve_keys(raw,start,end,dim,rotation)?
+    let track = curve_keys(raw,start,end,dim,rotation,["interpolation","keys","additive"])?
     let layers = Vec.new<SequenceLayer>()
     if raw.get_view("additive") is .Some(value) {
         let .List { items } = value else { return .Err("additive must be an array") }
@@ -96,10 +98,15 @@ fn SequenceCurve.read(raw: std.json.Value, start: f64, end: f64, dim: u8, rotati
             let .Some(w) = layer.get_view("weight") else { return .Err("missing layer weight") }
             let weight = w.as_f64() ?? -1.0f64
             if !(weight >= 0.0 && weight <= 1.0) { return .Err("layer weight must be 0–1") }
-            layers.push(SequenceLayer { weight,track:curve_keys(layer,start,end,dim,rotation)? })
+            layers.push(SequenceLayer { weight,track:curve_keys(layer,start,end,dim,rotation,["weight","interpolation","keys"])? })
         }
     }
     .Ok(SequenceCurve { track:move track,layers:move layers })
+}
+
+/// The frames of its first keys.
+fn SequenceCurve.key_frames(curve: SequenceCurve, mut out: Vec<f64>) {
+    for i in 0u64..std.num.min<u64>(4096u64,curve.track.keys.len()) { out.push(curve.track.keys[i].frame) }
 }
 
 @deterministic

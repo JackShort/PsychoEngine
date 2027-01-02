@@ -4,8 +4,27 @@ Movement for characters: feet that stay on the ground, a gaze that follows a tar
 
 ## Use it
 
-- `animation.configure` turns the plugin on for a project and `animation.clear` removes it.
-- Each part is a component on the character, such as `"character-animation.Attention"` under `PluginData`.
+- Each part is a component on the character, which the [code of the scene](../../docs/scene-recipes.md) gives it after `with:`. The first one turns the plugin on. In this example `hello` is the entity with the `Utterance`.
+
+```venom
+place("guide", model("guide"), [0.0, 0.0, 0.0], with: [
+    gaze([1.0, 0.0, 4.0, 5.0], target: "player", point: [0.0, 1.6, 0.0], limits: [0.9, 0.4]),
+    speaks("hello", level: 2.0, allowed: 3.0)
+])
+```
+
+| Word | Component |
+| --- | --- |
+| `gaze` | `Attention`, a look of one's own |
+| `gaze_style`, `gaze_member`, `gaze_plan` | `AttentionStyle`, `AttentionMember`, `AttentionPlan`, for a crowd |
+| `performer`, `follower`, `warp` | `Performer`, `Follower`, `Warp` |
+| `ragdoll`, `ragdoll_body` | `Puppet`, and `Drive` on each of its bodies |
+| `speaks`, `face_rig` | `Dialogue`, `RigLogic` |
+| `character_part("Mover", fields()…)` | every other part by its name |
+
+- The four numbers of a gaze are `partKey` and `assetKey` of `plugin.animation.inspect`, then the node of the joint and the node of its tip, as `models.mesh` with `table:"nodes"` counts them. `mesh:` takes `meshWords` of the same row.
+- `characters(most: 64.0, sample_rate: 30.0)` changes the settings of the plugin. `more:` takes the fields that have no option.
+- Parts with a lot of data, such as a `Library` with its pages or an `Utterance`, come from `animation.compile`. Put its rows into `character_part(name, fields().with(r#"{…}"#))`.
 - `sdk.types` lists the components and the methods of the game script with their arguments.
 - In the game script, `f.plugin("character-animation")` has the queries and commands. `query` answers at once with the state of the tick before. `call` takes a unique key first, and the answer is in `f.result(key)` on the next tick.
 
@@ -76,14 +95,11 @@ One `Ensemble` shares an occurrence ID, timeline, markers, offsets, owner refere
 
 ### Reserve motion detail for selected actors
 
-Attach one optional `AttentionPlan` record to a stable actor or authored scene root to schedule this layer across all `Attention` subjects. For example, in a project with characters named `speaker` and `listener`:
+Attach one optional `AttentionPlan` record to a stable actor or authored scene root to schedule this layer across all `Attention` subjects. For example, on `speaker` in a project that also has a `listener`:
 
-```json
-{
-  "owner":"speaker", "anchor":"speaker", "point":[0,0,0],
-  "keep":["speaker","listener"], "slots":12, "changes":3,
-  "interval":12, "fade":8, "margin":0.45
-}
+```venom
+gaze_plan(anchor: "speaker", point: [0.0, 0.0, 0.0], keep: ["speaker", "listener"],
+    slots: 12.0, changes: 3.0, interval: 12.0, fade: 8.0, margin: 0.45)
 ```
 
 The focus point is in the anchor's space or in world metres when `anchor` is omitted. It guides priority. Each actor keeps its own independent gaze target. A retained subject gets the `margin` advantage in metres. Equal scores use stable numeric entity keys. The decision does not read a camera or rely on draw frequency.
@@ -95,30 +111,27 @@ The focus point is in the anchor's space or in world metres when `anchor` is omi
 
 ### Limit range and switch partners together
 
-Use a fixed world-space or actor-relative point of interest for cosmetic detail. This plan keeps a pilot and mount together, protects a speaking pair and applies a radius to other subjects.
+Use a fixed world-space or actor-relative point of interest for cosmetic detail. This plan keeps a pilot and mount together, protects a speaking pair and applies a radius to other subjects. It stands on `pilot`.
 
-```json
-{
-  "owner":"pilot","anchor":"pilot","point":[0,0,0],
-  "slots":12,"changes":4,"interval":12,"fade":8,
-  "keep":["pilot","speaker"],"margin":0.45,"radius":3,
-  "pairs":[["pilot","mount"],["speaker","listener"],["porter","partner"]]
-}
+```venom
+gaze_plan(anchor: "pilot", point: [0.0, 0.0, 0.0], keep: ["pilot", "speaker"],
+    slots: 12.0, changes: 4.0, interval: 12.0, fade: 8.0, margin: 0.45, radius: 3.0,
+    pairs: [("pilot", "mount"), ("speaker", "listener"), ("porter", "partner")])
 ```
 
 - **Ownership.** A pair consumes two actor slots. Reserving one reserves both. Pair members always enter and leave on the same sample with the same scheduler gain. Each retains its own target, response, sampling cadence and final authored weight. A pair needs at least two slots and two changes. The fixed candidate list holds up to `slots` nearest eligible units, then greedily admits complete units that fit. Odd spare places may remain empty. The engine independently chooses presentation detail.
-- `AttentionPlan.pairs` holds up to 128 disjoint pairs as a flat array of 256 entity IDs, padded with nulls. The `keep` field has eight entries. Retain a stable pairing during a running encounter. A change linking only one previously active actor to a dormant one is rejected. Status 76 means the budget cannot admit a complete unit, 77 means a reservation is invalid and 78 reports invalid links.
+- `AttentionPlan.pairs` holds up to 128 disjoint pairs as a flat array of 256 entity IDs, padded with nulls. `pairs:` writes it. The `keep` field has eight entries. Retain a stable pairing during a running encounter. A change linking only one previously active actor to a dormant one is rejected. Status 76 means the budget cannot admit a complete unit, 77 means a reservation is invalid and 78 reports invalid links.
 - **Inspection.** Read `eligible` at `sampleTick` before the slot cap and `watchers` after the animation pass for the requested records. Inspect current writes through `play.inspect.jointControls`. Check each recorded subject's `observedTick` before consulting a marker. Outside a ranking the planner visits only the saved slots and fade tail. With no watchers, it skips post-solve sampling. The radius is suitable for cosmetic layers. Reserve any actor whose exact contribution is required for gameplay.
 
 ### Reconstruct a turn when a character comes back into range
 
-For upright characters facing fixed world points, set `plan.headingHistory` to `true`. The planner retains two samples of the roots it already reads for ranking. It interpolates that angle through the missed spring steps, aligned to the character's sampling cadence. This does not read a past skeleton, evaluate a distant joint, request an additional host pose or change the authored weight. The core and project still advance gameplay every tick.
+For upright characters facing fixed world points, give the plan `heading_history: true`. The planner retains two samples of the roots it already reads for ranking. It interpolates that angle through the missed spring steps, aligned to the character's sampling cadence. This does not read a past skeleton, evaluate a distant joint, request an additional host pose or change the authored weight. The core and project still advance gameplay every tick.
 
 Inspect `Attention.historyTick` for the most recent admission and `Attention.history` for the two values `[spanTicks,previousBearingMinusCurrentRadians]`. A zero span means the ordinary current-direction estimate was used. This includes missing or reordered root history, an observation gap over 60 ticks, a direction behind the actor, an ambiguous change over 90 degrees, a target on the vertical axis and entity-relative targets. Pitch and higher-frequency movement between ranks remain approximations. Leave the option off when world targets move independently, the rig is not upright or the character teleports. Reserve important actors for uninterrupted sampling.
 
 ## Drive physical reactions
 
-Bind `Puppet` to a character and `Drive` to each of up to 16 distinct core dynamic bodies. Project data declares the sphere, capsule or other shapes, constraints, damping, masks and target offsets. A body can follow a fixed actor-relative point or the current authored animation with `followBase:true`. `offset` and `jointRotation` transform from the body to the joint. `relativeTo` identifies its immediate controlled parent. Set `rest` to their neutral orientation and `cone` to the permitted radians, stiffness, angular damping and maximum reaction torque.
+Put `ragdoll([…])` on a character with the names of its bodies, up to 16, and `ragdoll_body(character, joint)` on each of them beside `loose(…)`. They are the components `Puppet` and `Drive`. Project data declares the sphere, capsule or other shapes, constraints, damping, masks and target offsets. A body can follow a fixed actor-relative point or the current authored animation with `follows_clip: true`. `offset:` and `joint_rotation:` transform from the body to the joint. `parent:` names its immediate controlled parent. Set `rest` to their neutral orientation and `cone` to the permitted radians, stiffness, angular damping and maximum reaction torque.
 
 The pre-physics hook derives velocity from successive animation samples and adds the specified movement on entry. It applies bounded springs, damping and torque. A root handoff requires the whole body mask and full strength. Dynamic bodies have soft angular limits. Relative joints receive equal and opposite bounded torques and report angular overshoot under `violation`. During the animation hook the visual solver projects each controlled orientation into the cone and preserves segment length. `projected` identifies these corrections. Physical and drawn orientations can therefore differ.
 
@@ -130,7 +143,7 @@ Call `recover` to request a support ray and controller clearance sweep. Blocked 
 
 An `Utterance` can reference 128 pages. Split longer tracks at a pause. It estimates visible mouth movement from energy, spectral bands, nasality and onsets. Review lip closures and unvoiced consonants. The estimates do not transcribe words.
 
-Attach `Dialogue` with `line` set to the utterance entity. Call `f.sound_control` for pause, resume, rate, seek and stop. The hook reads the committed sample plus the fractional remainder on that exact playback generation. The `face` result exposes sample, rate, frame count, remainder, voice flags, generation, revision, source tick and curve values. This is the simulation's source clock. Device and speaker latency are outside this clock. For silent previews or isolated probes use instance 0 with `transport` and a simulation clock.
+`speaks(line)` puts a `Dialogue` on the character, where `line` is the entity with the `Utterance`. Call `f.sound_control` for pause, resume, rate, seek and stop. The hook reads the committed sample plus the fractional remainder on that exact playback generation. The `face` result exposes sample, rate, frame count, remainder, voice flags, generation, revision, source tick and curve values. This is the simulation's source clock. Device and speaker latency are outside this clock. For silent previews or isolated probes use instance 0 with `transport` and a simulation clock.
 
 | Requested level | Allowed bit | Input |
 | --- | --- | --- |

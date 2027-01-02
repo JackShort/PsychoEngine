@@ -200,64 +200,71 @@ pub fn step(mut s: State, mut f: pe.Frame) {
 }
 "####
 
-/// A body with a picture of the same size
-priv fn slab(id: str, at: str, half: [f32; 3], color: str, kind: str, more: str, visible: bool) -> str {
-    let size = "[${half[0] * 2.0f32},${half[1] * 2.0f32},${half[2] * 2.0f32}]"
-    let body = "{\"kind\":\"${kind}\",\"shape\":{\"type\":\"box\",\"halfExtents\":[${half[0]},${half[1]},${half[2]}]}${more}}"
-    ",{\"op\":\"create\",\"id\":\"${id}\",\"at\":${at},\"components\":{\"Body\":${body},\"Visual\":{\"kind\":\"box\",\"size\":${size},\"color\":\"${color}\",\"visible\":${visible}}}}"
+priv const SCENE: str = r###"
+@derive(std.Json)
+struct Look { kind: str, positions: Vec<[f64; 3]>, indices: Vec<u64>, color: str }
+
+@derive(std.Json)
+struct Mesh { r#type: str, vertices: Vec<[f64; 3]>, triangles: Vec<[u64; 3]> }
+
+@derive(std.Json)
+struct Stands { kind: str, shape: Mesh }
+
+/// Ground with two corners at each station, and two triangles between two stations.
+fn slope(stations: [(f64, f64)]) needs { Scene } {
+    let (corners, indices, triangles) = (Vec.new<[f64; 3]>(), Vec.new<u64>(), Vec.new<[u64; 3]>())
+    for i in 0u64..stations.len() {
+        let (x, y) = stations[i]
+        corners.push([x, y, -1.0])
+        corners.push([x, y, 1.0])
+        if i == 0u64 { continue }
+        let at = i * 2u64
+        for t in [[at - 2u64, at - 1u64, at], [at, at - 1u64, at + 1u64]] {
+            triangles.push(t)
+            for n in t { indices.push(n) }
+        }
+    }
+    let look = std.json.encode(Look { kind: "mesh", positions: corners.clone(), indices, color: "#698264" })
+    let stands = std.json.encode(Stands { kind: "static", shape: Mesh { r#type: "mesh", vertices: corners, triangles } })
+    place("slope", component("Visual", look), [0.0, 0.0, 0.0], with: [component("Body", stands)])
 }
+
+pub fn scene() needs { Scene } {
+    game("Crossing", about: "A courier rides over a gap and waits for a gate.", state: r#"{"unsupported":0,"slope":0,"ride":0,"east":0}"#)
+    environment(weather(vegetation: 0.0))
+    terrain(land("void", water: "dry"))
+    camera([0.0, 8.0, 16.0], [0.0, 1.0, 0.0])
+    event_type("checked", [tally("blocked", 0.0), tally("entered", 0.0), tally("waiting", 0.0)])
+    module("transit", hooks: ["onTick", "onTrigger"], reads: ["Body", "Transform"], writes: ["Body", "Visual"], sends: ["checked"], plugins: ["navigation"])
+    navigation([-8.0, -1.0], [8.0, 1.0], cell: 0.5)
+    ride("crossing", "deck", [-1.25, 0.0, 0.25], [1.25, 0.0, 0.25], [-0.5, 0.0, 0.25], [0.5, 0.0, 0.25], tolerance: 0.02)
+
+    slope([(-8.0, -0.6), (-7.0, -0.6), (-6.0, -0.52), (-5.0, -0.26), (-4.0, -0.3), (-3.0, -0.08), (-2.0, 0.0), (-1.0, 0.0)])
+    place("courier", shape(box([0.55, 1.8, 0.55]), color: "#FFB736").with(r#"{"bevel":0.16}"#), [-7.25, 0.3, 0.25],
+        with: [steered(capsule(0.3, 1.8)), runs("transit", named: "move", controls: ["gate"])])
+    let (landing, deck, gate, plate) = (box([7.0, 0.5, 2.0]), box([1.0, 0.2, 1.9]), box([0.36, 2.0, 2.1]), box([0.44, 0.08, 1.84]))
+    place("east", shape(landing, color: "#66788F"), [4.5, -0.25, 0.0], with: [solid(landing)])
+    place("deck", shape(deck, color: "#39899A"), [-0.5, -0.1, 0.0], with: [steered(deck)])
+    place("gate", shape(gate, color: "#BA3E33").with(r#"{"visible":false}"#), [4.0, 1.0, 0.0], with: [steered(gate).with(r#"{"enabled":false}"#)])
+    let sensor = r#"{"sensor":true,"layer":4}"#
+    place("plate", shape(plate, color: "#B9D973"), [2.25, 0.04, 0.0], with: [solid(plate).with(sensor)])
+    // Sparse background sensors expose full scene scans without adding any gameplay bindings or visible objects to the
+    // test span
+    for i in 0u64..64u64 {
+        place("remote$i", solid(box([0.4, 0.2, 0.4])).with(sensor), [3.0, 0.1, 8.0 + i.to_f64() * 2.0], with: [driver().with(r#"{"receive":false}"#)])
+    }
+}
+"###
+
+priv const CALLS: str = r##"{"calls": [
+    {"op": "scene.patch", "args": {"ops": [
+      {"op": "script.set", "id": "game", "source": "GAME"},
+      {"op": "script.set", "id": "transit", "source": "TRANSIT"}]}},
+    {"op": "scene.build", "args": {"source": "SCENE"}},
+    {"op": "navigation.route", "args": {"revision": "$revision", "actor": "courier", "to": [6.75, 0, 0.25]}}
+  ], "return": {"revision": "$revision", "route": "$calls.2"}}"##
 
 @deterministic
 pub fn run(_state: str, _input: str) -> Result<str, str> {
-    let out = std.bytes.Bytes.with_capacity(32768u64)
-    out.push_str(r##"{"calls":[{"op":"scene.patch","args":{"base":"$revision","requestKey":"$task/crossing","ops":[
-      {"op":"game.set","field":"play","value":{"state":{"unsupported":0,"slope":0,"ride":0,"east":0},"sdk":{"version":1,
-        "events":{"checked":{"type":"object","properties":{
-          "blocked":{"type":"integer","minimum":0,"default":0},
-          "entered":{"type":"integer","minimum":0,"default":0},
-          "waiting":{"type":"integer","minimum":0,"default":0}}}},
-        "behaviors":{"transit":{"script":"transit","hooks":["onTick","onTrigger"],"read":["Body","Transform"],"write":["Body","Visual"],
-          "publish":["checked"],"plugins":["navigation"]}}}}},
-      {"op":"game.set","field":"environment.vegetation","value":0},
-      {"op":"terrain.configure","value":{"form":"void","water":"dry"}}"##)
-
-    // Two points at each station of the slope, and two triangles between two stations
-    let stations: [(f32, f32); 8] = [(-8.0f32, -0.6f32), (-7.0f32, -0.6f32), (-6.0f32, -0.52f32), (-5.0f32, -0.26f32),
-        (-4.0f32, -0.3f32), (-3.0f32, -0.08f32), (-2.0f32, 0.0f32), (-1.0f32, 0.0f32)]
-    let mesh = ""
-    let triangles = ""
-    let indices = ""
-    for i in 0u64..stations.len() {
-        let (x, y) = stations[i]
-        let comma = if i == 0u64 { "" } else { "," }
-        mesh.push("${comma}[${x},${y},-1],[${x},${y},1]")
-        if i == 0u64 { continue }
-        if i > 1u64 { triangles.push(","); indices.push(",") }
-        let at = i * 2u64
-        triangles.push("[${at - 2u64},${at - 1u64},${at}],[${at},${at - 1u64},${at + 1u64}]")
-        indices.push("${at - 2u64},${at - 1u64},${at},${at},${at - 1u64},${at + 1u64}")
-    }
-    out.push_str(",{\"op\":\"create\",\"id\":\"slope\",\"at\":[0,0,0],\"components\":{")
-    out.push_str("\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"mesh\",\"vertices\":[${mesh}],\"triangles\":[${triangles}]}},")
-    out.push_str("\"Visual\":{\"kind\":\"mesh\",\"positions\":[${mesh}],\"indices\":[${indices}],\"color\":\"#698264\"}}}")
-    out.push_str(r##",{"op":"create","id":"courier","at":[-7.25,0.3,0.25],"components":{
-      "Driver":{"bindings":{"move":{"module":"transit","controls":["gate"]}}},
-      "Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}},
-      "Visual":{"kind":"box","size":[0.55,1.8,0.55],"bevel":0.16,"color":"#FFB736"}}}"##)
-    out.push_str(slab("east", "[4.5,-0.25,0]", [3.5f32, 0.25f32, 1.0f32], "#66788F", "static", "", true))
-    out.push_str(slab("deck", "[-0.5,-0.1,0]", [0.5f32, 0.1f32, 0.95f32], "#39899A", "kinematic", "", true))
-    out.push_str(slab("gate", "[4,1,0]", [0.18f32, 1.0f32, 1.05f32], "#BA3E33", "kinematic", ",\"enabled\":false", false))
-    out.push_str(slab("plate", "[2.25,0.04,0]", [0.22f32, 0.04f32, 0.92f32], "#B9D973", "static", ",\"sensor\":true,\"layer\":4", true))
-    // Sparse background sensors expose full scene scans without adding any
-    // gameplay bindings or visible objects to the test span.
-    for i in 0u64..64u64 {
-        out.push_str(",{\"op\":\"create\",\"id\":\"remote${i}\",\"at\":[3,0.1,${8u64 + i * 2u64}],\"components\":{\"Driver\":{\"receive\":false},")
-        out.push_str("\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[0.2,0.1,0.2]},\"sensor\":true,\"layer\":4}}}")
-    }
-    out.push_str(r##",{"op":"navigation.configure","value":{"bounds":[-8,-1,8,1],"cell":0.5,"links":[{"id":"crossing","kind":"platform","body":"deck",
-        "from":[-1.25,0,0.25],"to":[1.25,0,0.25],"ride":{"board":[-0.5,0,0.25],"exit":[0.5,0,0.25],"tolerance":0.02}}]}}"##)
-    out.push_str(",{\"op\":\"script.set\",\"id\":\"game\",\"source\":${std.json.encode<str>(GAME)}},{\"op\":\"script.set\",\"id\":\"transit\",\"source\":${std.json.encode<str>(TRANSIT)}}]}}")
-    out.push_str(r##",{"op":"navigation.route","args":{"revision":"$revision","actor":"courier","to":[6.75,0,0.25]}}],
-      "return":{"revision":"$revision","route":"$calls.1"}}"##)
-    .Ok(out.into_str_lossy())
+    .Ok(CALLS.replace("\"GAME\"", std.json.encode(GAME)).replace("\"TRANSIT\"", std.json.encode(TRANSIT)).replace("\"SCENE\"", std.json.encode(SCENE)))
 }

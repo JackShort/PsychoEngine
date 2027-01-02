@@ -174,11 +174,9 @@ def check(project, browser):
     call = project.call
     assert call("audio.inspect")["graphs"] == []
     import_tone(project)
-    ops = json.loads(sample("audio", "json"))
-    ops[0]["value"]["audio"]["graphMix"]["zones"] = [
-        {"id":"hall","center":[0,0,0],"halfExtents":[50,50,50],"fade":2,"send":.55}]
-    ops[0]["value"]["audio"]["cues"].update({
-        "beep":{"file":"tone"}, "alias":{"file":"tone","pitch":1.5}})
+    ops = [{"op":"game.set", "field":f"play.audio.{field}", "value":value} for field, value in {
+        "graphMix.zones":[{"id":"hall","center":[0,0,0],"halfExtents":[50,50,50],"fade":2,"send":.55}],
+        "cues.beep":{"file":"tone"}, "cues.alias":{"file":"tone","pitch":1.5}}.items()]
     # A node of the audio plugin must sound like the engine nodes it stands for, here and in the exported player.
     ring = {"id":"ring","type":"envelope","input":"body","attack":.004,"decay":.2,"sustain":.1,"release":.05}
     graphs = {
@@ -214,10 +212,10 @@ pub fn step(_state: str, input: str) -> Result<str, str> {
     write_script = """@deterministic
 pub fn run(_state: str, input: str) -> Result<str, str> {
     let _ = input
-    .Ok(r#"{"calls":[{"op":"scene.patch","args":{"base":"$revision","ops":"$input.ops","requestKey":"game"}},{"op":"audio.inspect","args":{"revision":"$revision","bake":true,"source":true}}]}"#)
+    .Ok(r#"{"calls":[{"op":"scene.build","args":{"base":"$revision","source":"$input.scene","requestKey":"scene"}},{"op":"scene.patch","args":{"base":"$revision","ops":"$input.ops","requestKey":"game"}},{"op":"audio.inspect","args":{"revision":"$revision","bake":true,"source":true}}]}"#)
 }
 """
-    plan = call("script.run", requestKey="write", input=dict(ops=ops), source=write_script)["result"]
+    plan = call("script.run", requestKey="write", input=dict(ops=ops, scene=sample("audio", "venom")), source=write_script)["result"]
     rev = plan["revision"]
     assert project.mcp("audio.inspect", bake=True, source=True) == plan
     assert plan["verdict"] == "pass" and len(plan["graphs"]) == 4, plan
@@ -235,10 +233,11 @@ pub fn run(_state: str, input: str) -> Result<str, str> {
                for c in clips.values()), clips
     assert clips["chime"]["digest"] == clips["chimePlain"]["digest"], clips
     strange = {"duration":1, "nodes":[{"id":"a","type":"plugin","plugin":"nobody","node":"glass"}]}
-    call("audio.set", base=rev, id="strange", value=strange, dryRun=True, reject="plugin nobody")
+    refused = lambda why, **op: call("scene.patch", base=rev, ops=[op], dryRun=True, reject=why)
+    refused("plugin nobody", op="audio.set", id="strange", value=strange)
     cycle = {"duration":1, "nodes":[{"id":"a","type":"gain","input":"a"}]}
-    call("audio.set", base=rev, id="bad", value=cycle, dryRun=True, reject="cycle")
-    call("audio.remove", base=rev, id="bell", dryRun=True, reject="bell")
+    refused("cycle", op="audio.set", id="bad", value=cycle)
+    refused("bell", op="audio.remove", id="bell")
     call("audio.render", mix={"events":[{"sample":8,"tick":0,"cue":"bell"}]},
          requestKey="bad-time", reject="choose either tick or sample")
     assert call("session.attach")["revision"] == rev
@@ -305,9 +304,10 @@ pub fn run(_state: str, input: str) -> Result<str, str> {
         if browser:
             info["browser"] = json.loads(project.node(BROWSER, project.dist, reference).splitlines()[-1])
     dry = {"duration":0.04,"nodes":[{"id":"tone","type":"oscillator","hz":220}]}
-    staged = call("audio.set", base=rev, id="draft", value=dry, requestKey="draft")
+    # As a person does it in Studio. An agent writes sound("draft", …) in the code of the scene
+    staged = call("scene.patch", base=rev, byHand=True, ops=[dict(op="audio.set", id="draft", value=dry)], requestKey="draft")
     assert call("audio.inspect", id="draft", source=True)["source"] == dry
-    call("audio.remove", base=staged["revision"], id="draft", requestKey="remove")
+    call("scene.patch", base=staged["revision"], byHand=True, ops=[dict(op="audio.remove", id="draft")], requestKey="remove")
     assert call("audio.inspect")["graphs"] == call("audio.inspect", revision=rev)["graphs"]
     print(json.dumps(info))
 

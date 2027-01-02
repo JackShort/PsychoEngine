@@ -6,24 +6,12 @@ A `sample` node plays one project WAV inside a graph. It can feed a filter, dela
 
 Import the source with `asset.import`. Use the resulting asset ID for `file`. Keep the build's source and distribution permissions in force. A project that uses the following graph needs a WAV named `reed` with at least 2,205 source frames.
 
-```json
-{
-  "parameters":{"speed":{"min":0.5,"max":2,"default":1,"smoothMs":9}},
-  "graphs":{
-    "pad":{
-      "continuous":true,
-      "bus":"effects",
-      "nodes":[
-        {"id":"clip","type":"sample","file":"reed","start":441,"end":2205,
-         "loop":true,"rate":{"parameter":"speed"}},
-        {"id":"low","type":"filter","input":"clip","hz":4500}
-      ]
-    }
-  }
-}
+```venom
+dial("speed", 0.5, 2.0, 1.0, smooth_ms: 9.0)
+sound("pad", FOREVER, 0.35, recording("reed", start: 441.0, end: 2205.0, again: true).follow("rate", "speed").filter("lowpass", 4500.0), bus: "effects")
 ```
 
-Set this as `play.audio` in `scene.patch`. With the Gameplay SDK enabled, a behavior controls the instance.
+This is a part of the [code of the scene](scene-recipes.md). A script controls the sound.
 
 ```venom
 @derive(std.Json)
