@@ -25,6 +25,7 @@ import sys
 
 sys.dont_write_bytecode = True
 import crash_symbols
+import disk_room
 import release_env
 import link_game
 import native_libraries
@@ -291,7 +292,7 @@ def native(binary, jobs=None, entry=ENTRY, *, dev=False, lto=None, symbols=None,
             store_args = ["--db", str(db_dir)]
         else:
             store_args = release_env.venom_store_args(env, slot=slot_name)
-        subprocess.run([*cmd, *store_args], cwd=workspace, check=True, stdout=sys.stderr, env=env)
+        subprocess.run(disk_room.watched([*cmd, *store_args]), cwd=workspace, check=True, stdout=sys.stderr, env=env)
     release_env.cleanup_publish_locks(built, binary)
     require(built.is_file(), f"Venom build did not produce {built}")
     if link and entry == ENTRY:

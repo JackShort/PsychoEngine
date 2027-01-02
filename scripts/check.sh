@@ -45,9 +45,9 @@ run_venom_slot() {
   shift
   if [ -n "${VENOM_DB:-}" ]; then
     mkdir -p "$VENOM_DB"
-    (cd "$ROOT" && "$VENOM_BIN" "$@" --db "$VENOM_DB")
+    (cd "$ROOT" && python3 -B scripts/disk_room.py "$VENOM_BIN" "$@" --db "$VENOM_DB")
   else
-    (cd "$ROOT" && "$VENOM_BIN" "$@" --slot "$slot")
+    (cd "$ROOT" && python3 -B scripts/disk_room.py "$VENOM_BIN" "$@" --slot "$slot")
   fi
 }
 
