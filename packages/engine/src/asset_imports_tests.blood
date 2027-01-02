@@ -499,6 +499,10 @@ priv layer MockVarSymlinkErrands: Errands {
 
     fn bring(_root: str, _path: str, _most: u64) -> Result<Vec<u8>, EngineFault> { .Err(no_folder()) }
     fn keep(_root: str, _file: pe_plugin.KeptFile) -> Result<(), EngineFault> { .Err(no_folder()) }
+    fn files_in(_root: str, folder: str) -> Result<Vec<str>, EngineFault> {
+        if folder == "assets/in/empty" { return .Ok(["notes.txt"]) }
+        .Ok(["Idle.fbx", "Walk.GLB", "hero.fbx", "notes.txt", "older.zip"])
+    }
     fn recording(_id: str, _name: str, _raw: [u8], _settings: std.json.Value, _fab: bool) -> Result<AssetFile, EngineFault> { .Err(no_folder()) }
     fn cache_exchange(_root: str, _asset: AssetRecord, _bytes: [u8]) {}
     fn whole_path(folder: str) -> Result<str, EngineFault> {
@@ -737,5 +741,21 @@ test "an import has the FBX files that it meets read by the host, and then goes 
             .Ok(CookedModelAsset { vmd1_bytes: [], digest: "", report_json: "", fbx: [raw.to_vec()] })
         })
         assert wrong is .Err(why) && why.message == "a.fbx asks for the same FBX file again"
+    }
+}
+
+test "a folder in clipFiles stands for the model files right in it" {
+    provide { MockVarSymlinkErrands } {
+        let named = |settings: str, path: str| -> str {
+            let value = object_value(settings)
+            match name_clip_files("", path, mut value) { .Ok(_) => std.json.encode<std.json.Value>(value), .Err(why) => why.message.clone() }
+        }
+        let hero = "assets/in/hero.fbx"
+        std.test.assert_eq("folder", named("{\"clipFiles\":\"moves/\"}", hero), "{\"clipFiles\":[\"moves/Idle.fbx\",\"moves/Walk.GLB\",\"moves/hero.fbx\"]}")
+        std.test.assert_eq("own folder", named("{\"clipFiles\":[\"./\",{\"file\":\"all.glb\"}]}", hero), "{\"clipFiles\":[\"Idle.fbx\",\"Walk.GLB\",{\"file\":\"all.glb\"}]}")
+        std.test.assert_eq("in a ZIP", named("{\"clipFiles\":[\"moves/\"]}", "assets/in/hero.zip"), "{\"clipFiles\":[\"moves/\"]}")
+        std.test.assert_eq("empty", named("{\"clipFiles\":[\"empty/\"]}", hero), "settings.clipFiles names empty/, and no model file lies in it")
+        std.test.assert_eq("outside", named("{\"clipFiles\":[\"../../../\"]}", hero), "settings.clipFiles names ../../../, which is not in this project's assets/ folder")
+        std.test.assert_eq("none", named("{\"clips\":[]}", hero), "{\"clips\":[]}")
     }
 }

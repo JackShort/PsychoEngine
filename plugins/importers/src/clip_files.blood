@@ -287,7 +287,7 @@ priv fn ImportedScene.metres(scene: ImportedScene) -> pe_math.Mat4 {
     pe_math.Mat4.from_scale(pe_math.Vec3.splat(scene.meters_per_unit)).mul_mat4(up_axis_rotation(scene.up_axis))
 }
 
-/// The nearest node above `of` for which `known` says true, and whether another one lies between.
+/// The nearest node above `of` for which `known` says true.
 priv fn known_above(nodes: [SceneNode], of: u64, known: [bool]) -> Option<u64> {
     let at = nodes[of].parent
     for _i in 0u64..nodes.len() {
@@ -306,9 +306,9 @@ priv fn ImportedScene.take_clips(mut scene: ImportedScene, move other: ImportedS
     let n = other.nodes.len()
     let moved = Vec.filled<bool>(n, false)
     for clip in other.animations { for ch in clip.channels { if clip.moves(ch, other.nodes[ch.node.to_u64()].local) { moved[ch.node.to_u64()] = true } } }
-    let (to, above) = scene.same_bones(other, moved.view_of(), file)?
-    let scale = scene.size_beside(other, to.view_of(), above.view_of(), file)?
-    let fits = scene.bone_fits(other, to.view_of(), above.view_of(), scale)
+    let same = scene.same_bones(other, moved.view_of(), file)?
+    let scale = scene.size_beside(other, same, file)?
+    let fits = scene.bone_fits(other, same, scale)
     let bones = scene.bones()
     let at = Vec.filled<Option<u64>>(n, .None)
     for k in 0u64..fits.len() { at[fits[k].from] = .Some(k) }
@@ -327,7 +327,7 @@ priv fn ImportedScene.take_clips(mut scene: ImportedScene, move other: ImportedS
         for ch in clip.channels {
             let of = ch.node.to_u64()
             if ch.path is .Weights { .. } {
-                match scene.same_shapes(other, of, to[of]) {
+                match scene.same_shapes(other, of, same.to[of]) {
                     .Some(node) => made.add(clip, ch, node.to_u32(), |v: [f32; 4], _slope: bool| -> [f32; 4] { v })
                     .None => if !shapes_lost.contains(other.nodes[of].name) { shapes_lost.push(other.nodes[of].name.clone()) }
                 }
@@ -354,10 +354,16 @@ priv fn ImportedScene.take_clips(mut scene: ImportedScene, move other: ImportedS
     scene.clip_files.push(move joined)
 }
 
-/// Which node of the model each node of the file is, and the next one above it that both have.
-priv fn ImportedScene.same_bones(
-    mut scene: ImportedScene, other: ImportedScene, moved: [bool], file: str,
-) -> (Vec<Option<u64>>, Vec<Option<u64>>) fails { ImportError } {
+/// What the nodes of a file are in the model.
+priv struct SameBones {
+    to: Vec<Option<u64>>
+    /// The next node above, in the file, that the model has too
+    above: Vec<Option<u64>>
+    /// Whether it hangs from the same one in both
+    hung: Vec<bool>
+}
+
+priv fn ImportedScene.same_bones(mut scene: ImportedScene, other: ImportedScene, moved: [bool], file: str) -> SameBones fails { ImportError } {
     let names = BoneNames.of(scene.nodes.view_of())
     let n = other.nodes.len()
     let to = Vec.filled<Option<u64>>(n, .None)
@@ -393,20 +399,20 @@ priv fn ImportedScene.same_bones(
     if !lost.is_empty() { scene.add_warning("$file also moves ${said_names(lost.view_of())}, which $model does not have. They were left out") }
     let torn = Vec.new<str>()
     let above = Vec.filled<Option<u64>>(n, .None)
+    let hung = Vec.filled<bool>(n, false)
     for i in 0u64..n {
         let .Some(at) = to[i] else { continue }
         above[i] = known_above(other.nodes.view_of(), i, met.view_of())
         let here = known_above(scene.nodes.view_of(), at, taken.view_of())
         let there: Option<u64> = match above[i] { .Some(p) => to[p], .None => .None }
-        if here == there { continue }
-        if moved[i] { torn.push("${other.nodes[i].name} (from ${node_name(other, above[i])} there and from ${node_name(scene, here)} here)") }
-        to[i] = .None
+        hung[i] = here == there
+        if !hung[i] && moved[i] { torn.push("${other.nodes[i].name} (from ${node_name(other, above[i])} there and from ${node_name(scene, here)} here)") }
     }
     if !torn.is_empty() { fail .InvalidData { reason: "these bones hang differently in $file than in $model: ${said_names(torn.view_of())}. $OTHER_SKELETON" } }
     let bones = scene.bones()
     let still = [scene.nodes[i].name.clone() for i in 0u64..bones.len() if bones[i] && !taken[i]]
     if !still.is_empty() { scene.add_warning("$file has no ${said_names(still.view_of())}. They rest in its clips") }
-    (move to, move above)
+    SameBones { to: move to, above: move above, hung: move hung }
 }
 
 priv const OTHER_SKELETON: str = "Import it as a model of its own, and bring its clips over with models.prepare and settings.retarget"
@@ -417,9 +423,7 @@ priv fn node_name(scene: ImportedScene, at: Option<u64>) -> str {
 
 /// What the sizes of `other` are multiplied with, so that its bones are as long as those of the model: 1 when they are.
 /// Bones that differ among each other are another figure, and are named.
-priv fn ImportedScene.size_beside(
-    scene: ImportedScene, other: ImportedScene, to: [Option<u64>], above: [Option<u64>], file: str,
-) -> f32 fails { ImportError } {
+priv fn ImportedScene.size_beside(scene: ImportedScene, other: ImportedScene, same: SameBones, file: str) -> f32 fails { ImportError } {
     let here = scene.rest_in_metres()
     let there = other.rest_in_metres()
     // A bone whose distance from the one above changes has no length
@@ -429,8 +433,8 @@ priv fn ImportedScene.size_beside(
     }
     // From the bone above to this one, in its own axes and in metres. That is the same in every pose
     let pairs = Vec.new<(pe_math.Vec3, pe_math.Vec3, u64)>()
-    for i in 0u64..to.len() {
-        if to[i] is .Some(at) && above[i] is .Some(p) && to[p] is .Some(q) && !slides[i] {
+    for i in 0u64..other.nodes.len() {
+        if same.hung[i] && same.to[i] is .Some(at) && same.above[i] is .Some(p) && same.to[p] is .Some(q) && !slides[i] {
             let own = scene.way_to(at, .Some(q)).transform_point3(scene.nodes[at].local_mat4().w_axis.truncate()).scale(size_of(here[q]))
             let told = other.way_to(i, .Some(p)).transform_point3(other.nodes[i].local_mat4().w_axis.truncate()).scale(size_of(there[p]))
             if own.length() > 1.0e-3f32 && told.length() > 1.0e-6f32 { pairs.push((own, told, i)) }
@@ -450,19 +454,17 @@ priv fn ImportedScene.size_beside(
     if std.f32.abs(middle - 1.0f32) <= SAME_LENGTH { 1.0f32 } else { middle }
 }
 
-priv fn ImportedScene.bone_fits(scene: ImportedScene, other: ImportedScene, to: [Option<u64>], above: [Option<u64>], scale: f32) -> Vec<BoneFit> {
+priv fn ImportedScene.bone_fits(scene: ImportedScene, other: ImportedScene, found: SameBones, scale: f32) -> Vec<BoneFit> {
     let here = scene.rest_in_metres()
     let there = other.rest_in_metres()
     let fits = Vec.new<BoneFit>()
-    for i in 0u64..to.len() {
-        let .Some(at) = to[i] else { continue }
+    for i in 0u64..other.nodes.len() {
+        if !found.hung[i] { continue }
+        let .Some(at) = found.to[i] else { continue }
         // Inside the bone above, which is as large as its file made it. Without one, in metres
-        let share = match above[i] {
-            .Some(p) => scale * size_of(there[p]) / pe_math.f32_max(size_of(here[to[p] ?? 0u64]), 1.0e-12f32)
-            .None => scale
-        }
-        let over: Option<u64> = match above[i] { .Some(p) => to[p], .None => .None }
-        let (size_a, turn_a, shift_a) = other.way_to(i, above[i]).to_scale_rotation_translation()
+        let over: Option<u64> = match found.above[i] { .Some(p) => found.to[p], .None => .None }
+        let share = if found.above[i] is .Some(p) && over is .Some(q) { scale * size_of(there[p]) / pe_math.f32_max(size_of(here[q]), 1.0e-12f32) } else { scale }
+        let (size_a, turn_a, shift_a) = other.way_to(i, found.above[i]).to_scale_rotation_translation()
         let (size_b, turn_b, shift_b) = scene.way_to(at, over).to_scale_rotation_translation()
         let (back, whole) = (turn_b.conjugate(), 1.0f32 / pe_math.f32_max(size_b.x, 1.0e-12f32))
         let (turn, size) = (back.mul_quat(turn_a), share * size_a.x * whole)
