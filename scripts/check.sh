@@ -393,7 +393,7 @@ run_changed() {
   fi
 
   if [ "$unit_count" -gt 0 ]; then
-    echo "==> [changed] running $unit_count modified unit test file(s)"
+    echo "==> [changed] running $unit_count unit test file(s) of changed scripts"
     while IFS= read -r ut; do
       [ -n "$ut" ] || continue
       case "$ut" in

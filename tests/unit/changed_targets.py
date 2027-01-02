@@ -1,4 +1,4 @@
-"""Which tests scripts/check.sh --changed adds because they start a player as a program of its own."""
+"""Which tests scripts/check.sh --changed adds: those that start a player, and the unit tests of changed scripts."""
 from pathlib import Path
 import sys
 import unittest
@@ -37,6 +37,25 @@ class StartPlayers(unittest.TestCase):
             self.assertTrue((ROOT / other).is_file(), other)
             self.assertFalse(NATIVE & picked(other), other)
 
+
+class UnitTests(unittest.TestCase):
+    def of(self, *changed):
+        return {Path(name).name for name in changed_targets.unit_tests_of(ROOT, changed)}
+
+    def test_a_script_runs_the_unit_tests_that_name_it(self):
+        self.assertLessEqual({"player_sources.py", "ready_players.py"}, self.of("scripts/player_sources.py"))
+        self.assertLessEqual({"ready_players.py", "changed_targets.py"}, self.of("scripts/player_tests.txt"))
+        self.assertIn("material-queue.test.mjs", self.of("web/video.mjs"))
+
+    def test_a_file_among_the_tests_runs_the_check_of_their_list(self):
+        # This file names it as well.
+        self.assertEqual({"manifest.test.mjs", Path(__file__).name}, self.of("tests/e2e/first_use.py"))
+        self.assertLessEqual({"manifest.test.mjs", "wgpu_library.py"}, self.of("tests/unit/wgpu_library.py"))
+        self.assertIn("manifest.test.mjs", self.of("package.json"))
+
+    def test_what_is_gone_or_has_none_runs_nothing(self):
+        self.assertEqual({"manifest.test.mjs"}, self.of("tests/unit/no_such_test.py"))
+        self.assertEqual(set(), self.of("scripts/venom.pin", "packages/render/src/cut.blood"))
 
 if __name__ == "__main__":
     unittest.main()

@@ -126,6 +126,28 @@ def _embeds_of(root: Path, pkg: str, rel: str) -> list[str]:
     return found
 
 
+def unit_tests_of(root: Path, changed: Iterable[str]) -> set[str]:
+    """The unit tests of changed scripts and page modules: those that name the file, and the one that keeps the list."""
+    found: set[str] = set()
+    folder = root / "tests/unit"
+    wanted = []
+    for rel in changed:
+        path = Path(rel)
+        if rel.startswith("tests/") or rel == "package.json":
+            found.add("tests/unit/manifest.test.mjs")
+        if rel.startswith("tests/unit/") and path.suffix in (".py", ".mjs"):
+            found.add(rel)
+        elif path.parts[0] in ("scripts", "web", "tests") and path.suffix in (".py", ".sh", ".mjs", ".txt"):
+            # Python imports the name alone, everything else names the file.
+            wanted.append(rf"\b{re.escape(path.stem)}\b" if path.suffix == ".py" else rf"\b{re.escape(path.name)}\b")
+    if wanted and folder.is_dir():
+        names = re.compile("|".join(wanted))
+        for path in folder.iterdir():
+            if path.suffix in (".py", ".mjs") and names.search(path.read_text(encoding="utf-8")):
+                found.add(path.relative_to(root).as_posix())
+    return {rel for rel in found if (root / rel).is_file()}
+
+
 def tests_that_start_players(root: Path, changed: Iterable[str]) -> list[str]:
     """The tests that start the desktop player or the author worker, if that program has a changed file in it.
 
@@ -154,7 +176,6 @@ def plan_changed_targets(
     normalized = sorted({str(p).replace("\\", "/").lstrip("./") for p in changed_paths if str(p).strip()})
     test_targets: set[str] = set()
     lint_files: set[str] = set()
-    unit_tests: set[str] = set()
 
     check_pin = False
     toolchain_changed = False
@@ -237,9 +258,6 @@ def plan_changed_targets(
                     continue
                 test_targets.add(f"{pkg}/{blood_file.name}")
 
-        if rel.startswith("tests/unit/") and rel.endswith((".py", ".mjs")) and abs_p.is_file():
-            unit_tests.add(rel)
-
     # A name stands beside the files: what both pick runs once.
     test_targets.update(tests_that_start_players(root, normalized))
 
@@ -249,7 +267,7 @@ def plan_changed_targets(
         "changedFiles": normalized,
         "testTargets": sorted(test_targets),
         "lintFiles": sorted(lint_files),
-        "unitTests": sorted(unit_tests),
+        "unitTests": sorted(unit_tests_of(root, normalized)),
         "checkPin": check_pin,
         "toolchainChanged": toolchain_changed,
         "checkShaders": check_shaders,
