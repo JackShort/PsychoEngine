@@ -1,0 +1,185 @@
+/// Finds the sun, the moon and other small, strong lights in a picture of the sky.
+namespace art_cook
+
+/// A small, strong light of a picture.
+@derive(Copy)
+pub struct SkySource {
+    /// Towards it, in the picture
+    pub direction: pe_math.Vec3
+    /// On a surface that faces it, beyond the sky around it
+    pub light: pe_math.Vec3
+    /// Across what holds half of its light
+    pub degrees: f32
+    /// Whether it is as bright as the camera could hold over more than the width of a sun
+    pub cut: bool
+}
+
+/// A light counts from this part of what the whole sky sends on.
+priv const LEAST_PART: f32 = 0.01f32
+/// Wider ones are clouds and windows.
+priv const WIDEST_SOURCE: f32 = 5.0f32
+/// Lights below are reflections in water and lamps.
+priv const LOWEST_SOURCE: f32 = -0.05f32
+priv const MOST_SOURCES: u64 = 4u64
+
+/// The mean of the ring around a source for each row of `fields`. None where the row is far from the source. A row
+/// that closes around a source straight above gets the mean of the whole ring.
+priv fn rings_around(fields: art.SkyFields, dir: pe_math.Vec3) -> Vec<Option<pe_math.Vec3>> {
+    let rows = art.SKY_FIELDS / 2u64
+    let out = Vec.with_capacity<Option<pe_math.Vec3>>(rows)
+    let closed = Vec.new<u64>()
+    let (around, around_size) = (pe_math.Vec3.zero(), 0.0f32)
+    for y in 0u64..rows {
+        out.push(.None)
+        if !art.source_row(dir, y, rows) { continue }
+        let (_, inner_size, ring, size) = fields.source_in_row(0.0f32, dir, y)
+        let flat = std.f32.sin((y.to_f32() + 0.5f32) * pe_math.PI_F32 / rows.to_f32())
+        around = around.add(ring.scale(flat))
+        around_size += size * flat
+        if size > 0.0f32 { out[y] = .Some(ring.div(pe_math.Vec3.splat(size))) } else if inner_size > 0.0f32 { closed.push(y) }
+    }
+    if around_size > 0.0f32 { for y in closed.view_of() { out[y] = .Some(around.div(pe_math.Vec3.splat(around_size))) } }
+    move out
+}
+
+/// The ring at the height of row `y` of a picture, between the rows of the fields.
+priv fn ring_at(rings: [Option<pe_math.Vec3>], y: u64, down: u64) -> Option<pe_math.Vec3> {
+    let v = pe_math.f32_clamp((y.to_f32() + 0.5f32) * rings.len().to_f32() / down.to_f32() - 0.5f32, 0.0f32, (rings.len() - 1u64).to_f32())
+    let a = v.to_u64()
+    let b = std.num.min(a + 1u64, rings.len() - 1u64)
+    match (rings[a], rings[b]) {
+        (.Some(p), .Some(q)) => .Some(p.lerp(q, v - std.f32.floor(v)))
+        (.Some(p), .None) => .Some(p)
+        (.None, .Some(q)) => .Some(q)
+        _ => .None
+    }
+}
+
+/// The picture where the sky around the source goes on behind it, and the light that it lost, on a surface
+/// that faces the source. Both together are the picture as it was.
+fn without_source(rgb: [f32], width: u64, fields: art.SkyFields, dir: pe_math.Vec3) -> (SkyField, pe_math.Vec3) {
+    let rings = rings_around(fields, dir)
+    let down = width / 2u64
+    let data = Vec.with_capacity<pe_math.Vec3>(width * down)
+    let lost = pe_math.DVec3.zero()
+    for y in 0u64..down {
+        let size = std.f32.sin((y.to_f32() + 0.5f32) * pe_math.PI_F32 / down.to_f32()) * pe_math.TAU_F32 * pe_math.PI_F32 / (width * down).to_f32()
+        let ring: Option<pe_math.Vec3> = if art.source_row(dir, y, down) { ring_at(rings.view_of(), y, down) } else { .None }
+        for x in 0u64..width {
+            let at = 3u64 * (y * width + x)
+            let c = pe_math.vec3(rgb[at], rgb[at + 1u64], rgb[at + 2u64])
+            if ring is .Some(behind) {
+                let near = sky_pixel(width, x, y).dot(dir)
+                if near > art.SOURCE_EDGE[1u64] {
+                    let left = c.lerp(behind, art.source_shares(near)[0u64])
+                    lost = lost.add(c.sub(left).scale(near * size).as_dvec3())
+                    c = left
+                }
+            }
+            data.push(c)
+        }
+    }
+    (SkyField { width, data: move data }, lost.as_vec3().max(pe_math.Vec3.zero()))
+}
+
+/// The light at `start` or close to it, or none if nothing there is brighter than the sky around it.
+priv fn source_near(rgb: [f32], width: u64, fields: art.SkyFields, start: pe_math.Vec3) -> Option<SkySource> {
+    let down = width / 2u64
+    let dir = start
+    let size = pe_math.TAU_F32 * pe_math.PI_F32 / (width * down).to_f32()
+    // Towards the middle of the light, in steps that look less and less far.
+    for reach in [0.98768836f32, 0.9945219f32, 0.9945219f32, 0.99862953f32, 0.99862953f32, 0.99965732f32, 0.99965732f32] {
+        let rings = rings_around(fields, dir)
+        let sum = pe_math.Vec3.zero()
+        for y in 0u64..down {
+            if !art.source_row(dir, y, down) { continue }
+            let behind = match ring_at(rings.view_of(), y, down) { .Some(c) => sky_luminance(c), .None => 0.0f32 }
+            let flat = std.f32.sin((y.to_f32() + 0.5f32) * pe_math.PI_F32 / down.to_f32())
+            for x in 0u64..width {
+                let p = sky_pixel(width, x, y)
+                if p.dot(dir) < reach { continue }
+                let at = 3u64 * (y * width + x)
+                let over = sky_luminance(pe_math.vec3(rgb[at], rgb[at + 1u64], rgb[at + 2u64])) - behind
+                if over > 0.0f32 { sum = sum.add(p.scale(over * flat)) }
+            }
+        }
+        if !(sum.length() > 0.0f32) { return .None }
+        dir = sum.normalize()
+    }
+    let light = fields.source(0.0f32, dir)
+    if !(sky_luminance(light) > 0.0f32) { return .None }
+    // How far its light reaches, and whether many points end at the same brightness.
+    let rings = rings_around(fields, dir)
+    let steps = Vec.filled<f32>(90u64, 0.0f32)
+    let (most, all) = (0.0f32, 0.0f32)
+    let near = Vec.new<(f32, f32)>()
+    for y in 0u64..down {
+        if !art.source_row(dir, y, down) { continue }
+        let behind = match ring_at(rings.view_of(), y, down) { .Some(c) => sky_luminance(c), .None => 0.0f32 }
+        let flat = std.f32.sin((y.to_f32() + 0.5f32) * pe_math.PI_F32 / down.to_f32())
+        for x in 0u64..width {
+            let cosine = sky_pixel(width, x, y).dot(dir)
+            if cosine < art.SOURCE_EDGE[1u64] { continue }
+            let at = 3u64 * (y * width + x)
+            let here = sky_luminance(pe_math.vec3(rgb[at], rgb[at + 1u64], rgb[at + 2u64]))
+            let over = pe_math.f32_max(here - behind, 0.0f32) * flat
+            let degrees = std.f32.acos(pe_math.f32_clamp(cosine, -1.0f32, 1.0f32)) * 180.0f32 / pe_math.PI_F32
+            steps[std.num.min((degrees * 10.0f32).to_u64(), 89u64)] += over
+            all += over
+            most = pe_math.f32_max(most, here)
+            near.push((here, flat))
+        }
+    }
+    let (held, degrees) = (0.0f32, 0.0f32)
+    for i in 0u64..steps.len() {
+        held += steps[i]
+        if held >= 0.5f32 * all { degrees = (i + 1u64).to_f32() * 0.2f32; break }
+    }
+    let same = 0.0f32
+    for i in 0u64..near.len() { if near[i].0 >= 0.97f32 * most { same += near[i].1 * size } }
+    // A sun and a moon are half a degree wide.
+    let plateau = 2.0f32 * std.f32.sqrt(same / pe_math.PI_F32) * 180.0f32 / pe_math.PI_F32
+    .Some(SkySource { direction: dir, light, degrees, cut: plateau > 1.1f32 })
+}
+
+/// The small, strong lights of a picture, the strongest first.
+fn sky_sources(rgb: [f32], width: u64, fields: art.SkyFields) -> Vec<SkySource> {
+    let out = Vec.new<SkySource>()
+    let whole = 0.0f32
+    let step = pe_math.TAU_F32 / art.SKY_FIELDS.to_f32()
+    let open = Vec.with_capacity<bool>(fields.light.len())
+    for i in 0u64..fields.light.len() {
+        let d = sky_pixel(art.SKY_FIELDS, i % art.SKY_FIELDS, i / art.SKY_FIELDS)
+        whole += sky_luminance(fields.light[i]) * std.f32.sqrt(1.0f32 - d.y * d.y) * step * step
+        open.push(d.y > LOWEST_SOURCE)
+    }
+    for _ in 0u64..24u64 {
+        let best: Option<u64> = .None
+        for i in 0u64..open.len() {
+            if !open[i] { continue }
+            if best is .Some(b) && sky_luminance(fields.light[b]) >= sky_luminance(fields.light[i]) { continue }
+            best = .Some(i)
+        }
+        let .Some(b) = best else { break }
+        let start = sky_pixel(art.SKY_FIELDS, b % art.SKY_FIELDS, b / art.SKY_FIELDS)
+        let found = source_near(rgb, width, fields, start)
+        for i in 0u64..open.len() {
+            let d = sky_pixel(art.SKY_FIELDS, i % art.SKY_FIELDS, i / art.SKY_FIELDS)
+            if d.dot(start) > 0.985f32 { open[i] = false }
+            if found is .Some(s) && d.dot(s.direction) > 0.97f32 { open[i] = false }
+        }
+        let .Some(s) = found else { continue }
+        if s.degrees > WIDEST_SOURCE || sky_luminance(s.light) < LEAST_PART * whole || s.direction.y < LOWEST_SOURCE { continue }
+        let twice = for i in 0u64..out.len() { if out[i].direction.dot(s.direction) > 0.99f32 { break true } } else { false }
+        if twice { continue }
+        out.push(s)
+        let place = out.len() - 1u64
+        while place > 0u64 && sky_luminance(out[place - 1u64].light) < sky_luminance(s.light) {
+            out[place] = out[place - 1u64]
+            out[place - 1u64] = s
+            place -= 1u64
+        }
+    }
+    out.truncate(MOST_SOURCES)
+    move out
+}

@@ -194,9 +194,39 @@ pub fn cook_sky(data: [u8], plain: bool) -> Vec<u8> fails { art.ArtError } {
     out
 }
 
+/// The lamp that the import took out of the light of a sky, as the file of the asset has it before everything else
+/// (`DMS1`, then three numbers for the direction and three for the light). So a file that goes on to another game
+/// has all of its light.
+pub struct StoredLamp {
+    pub direction: pe_math.Vec3
+    pub light: pe_math.Vec3
+}
 
-/// `cook_sky` for the file of an asset, which may hold a finer picture of the same sky (`DMB1`).
-pub fn package_sky(data: [u8], plain: bool) -> art.SkyPackage fails { art.ArtError } {
+priv const LAMP_HEADER: u64 = 28u64
+
+fn with_lamp(file: [u8], lamp: StoredLamp) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(LAMP_HEADER + file.len())
+    for c in [68u8, 77u8, 83u8, 49u8] { out.push(c) }
+    for v in [lamp.direction, lamp.light] { for c in v.to_array() { push_sky_word(mut out, std.f32.to_bits(c)) } }
+    art.push_slice(mut out, file)
+    move out
+}
+
+/// Takes the lamp off the file of a sky.
+fn lamp_of_file(data: [u8]) -> (Option<StoredLamp>, [u8]) fails { art.ArtError } {
+    if !art.starts_with4(data, 68u8, 77u8, 83u8, 49u8) { return (.None, data) }
+    if data.len() < LAMP_HEADER { fail .Truncated("incomplete lamp of a sky") }
+    let six = [0.0f32; 6]
+    for i in 0u64..6u64 { six[i] = art.read_f32_le(data, 4u64 + 4u64 * i) }
+    let lamp = StoredLamp { direction: pe_math.vec3(six[0u64], six[1u64], six[2u64]), light: pe_math.vec3(six[3u64], six[4u64], six[5u64]) }
+    let long = lamp.direction.length()
+    if !(long > 0.999f32 && long < 1.001f32 && lamp.light.min_element() >= 0.0f32 && std.f32.is_finite(lamp.light.length())) { fail .InvalidData("invalid lamp of a sky") }
+    (.Some(lamp), data[LAMP_HEADER..data.len()])
+}
+
+/// `cook_sky` for the file of an asset, which may hold a finer picture of the same sky (`DMB1`) and a lamp (`DMS1`).
+pub fn package_sky(file: [u8], plain: bool) -> art.SkyPackage fails { art.ArtError } {
+    let (_, data) = lamp_of_file(file)?
     if !art.starts_with4(data, 68u8, 77u8, 66u8, 49u8) { return art.SkyPackage { base: cook_sky(data, plain)? } }
     if data.len() < 9u64 { fail .Truncated("invalid background source length") }
     let size = art.read_u32_le(data, 4u64).to_u64()

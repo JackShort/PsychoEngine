@@ -3,18 +3,40 @@ namespace art_cook
 
 priv const WARM: [f32; 3] = [1.0f32, 0.82f32, 0.6f32]
 
-/// A sky 512 wide that gets darker downwards, with a disc of `degrees` at `at`.
-priv fn drawn_sky(level: f32, at: pe_math.Vec3, degrees: f32, bright: f32) -> Vec<u8> {
-    let edge = std.f32.cos(0.5f32 * degrees * pe_math.PI_F32 / 180.0f32)
+/// A sky 512 wide that gets darker downwards, with these discs: where each is, how wide and how bright.
+priv fn drawn_light(level: f32, discs: [(pe_math.Vec3, f32, f32)]) -> Vec<f32> {
     let rgb = Vec.with_capacity<f32>(3u64 * 512u64 * 256u64)
     for y in 0u64..256u64 {
         for x in 0u64..512u64 {
             let d = sky_pixel(512u64, x, y)
-            let (sky, in_disc) = (level * (1.0f32 + 0.5f32 * d.y), d.dot(at) > edge)
-            for c in 0u64..3u64 { rgb.push(if in_disc { bright * WARM[c] } else { sky * [0.6f32, 0.8f32, 1.0f32][c] }) }
+            let c = pe_math.vec3(0.6f32, 0.8f32, 1.0f32).scale(level * (1.0f32 + 0.5f32 * d.y))
+            for i in 0u64..discs.len() {
+                let (at, degrees, bright) = discs[i]
+                if d.dot(at) > std.f32.cos(0.5f32 * degrees * pe_math.PI_F32 / 180.0f32) { c = pe_math.Vec3.from_array(WARM).scale(bright) }
+            }
+            for v in c.to_array() { rgb.push(v) }
         }
     }
-    radiance_file("", "-Y 256 +X 512", rgb.view_of(), 512u64, true)
+    move rgb
+}
+
+priv fn drawn_discs(level: f32, discs: [(pe_math.Vec3, f32, f32)]) -> Vec<u8> { radiance_file("", "-Y 256 +X 512", drawn_light(level, discs).view_of(), 512u64, true) }
+
+priv fn drawn_sky(level: f32, at: pe_math.Vec3, degrees: f32, bright: f32) -> Vec<u8> { drawn_discs(level, [(at, degrees, bright)]) }
+
+/// What a matt surface that faces `n` gets from every point of a picture 512 wide.
+priv fn falls_on(rgb: [f32], n: pe_math.Vec3) -> pe_math.Vec3 {
+    let sum = pe_math.DVec3.zero()
+    for y in 0u64..256u64 {
+        for x in 0u64..512u64 {
+            let d = sky_pixel(512u64, x, y)
+            if d.dot(n) <= 0.0f32 { continue }
+            let size = std.f32.sqrt(1.0f32 - d.y * d.y) * pe_math.TAU_F32 * pe_math.PI_F32 / (512.0f32 * 256.0f32)
+            let at = 3u64 * (512u64 * y + x)
+            sum = sum.add(pe_math.vec3(rgb[at], rgb[at + 1u64], rgb[at + 2u64]).scale(d.dot(n) * size).as_dvec3())
+        }
+    }
+    sum.as_vec3()
 }
 
 /// What the disc sends to a surface that faces it: how many points it has, each as large as it is.
@@ -31,7 +53,8 @@ test "a measured sun lights matt surfaces with all of its light, far above what 
     let at = pe_math.vec3(-0.3f32, 0.7f32, 0.5f32).normalize()
     // A sun behind haze, and one in a clear sky, which is more than 16 bits can say
     for bright in [2000.0f32, 300000.0f32] {
-        let sky = import_sky(drawn_sky(0.5f32, at, 3.0f32, bright).view_of(), SkyAsk {})?
+        let sky = import_sky(drawn_sky(0.5f32, at, 3.0f32, bright).view_of(), SkyAsk { sun: .Sky })?
+        assert sky.sun is .Some(found) && found.doubt == .Some(.Asked)
         assert sky.width == 512u64 && sky.height == 256u64 && sky.background == 0u64 && sky.form == "Radiance"
         assert sky.brightest > 0.975f32 * bright && sky.brightest < 1.01f32 * bright && sky.above > 0.1f32
         let made = package_sky(sky.file.view_of(), false)?
@@ -51,6 +74,57 @@ test "a measured sun lights matt surfaces with all of its light, far above what 
     let (once, twice) = (import_sky(calm.view_of(), SkyAsk {})?, import_sky(calm.view_of(), SkyAsk { strength: 2.0f32 })?)
     assert once.above == 0.0f32 && once.mean.scale(2.0f32).distance(twice.mean) < 0.0001f32
     assert once.mean.distance(pe_math.vec3(0.3f32, 0.4f32, 0.5f32)) < 0.01f32
+}
+
+test "a clear sun becomes a lamp, and the lamp and the sky together are all the light of the picture" {
+    for at in [pe_math.vec3(0.5f32, 0.6f32, -0.4f32).normalize(), pe_math.vec3(-0.9f32, 0.05f32, 0.1f32).normalize(), pe_math.vec3(-0.01f32, 0.99f32, 0.02f32).normalize()] {
+        let rgb = drawn_light(0.5f32, [(at, 1.6f32, 9000.0f32)])
+        let sky = import_sky(radiance_file("", "-Y 256 +X 512", rgb.view_of(), 512u64, true).view_of(), SkyAsk {})?
+        let .Some(sun) = sky.sun else { assert false; return }
+        std.test.assert_eq("${sun.doubt} ${std.f32.acos(sun.source.direction.dot(at)) * 57.3f32} ${sky.above} ${sun.source.degrees} ${sun.source.cut}", sun.doubt is .None && sun.source.direction.dot(at) > 0.99999f32 && sky.above == 0.0f32, true)
+        let ways = [at, pe_math.Vec3.unit_y(), pe_math.Vec3.unit_x(), pe_math.Vec3.unit_x().neg(), pe_math.Vec3.unit_z(), pe_math.Vec3.unit_z().neg(), at.add(pe_math.Vec3.unit_y()).normalize(), at.neg()]
+        let soft = read_sky_light(sky.file.view_of(), ways, 1.0f32)?
+        for i in 0u64..ways.len() {
+            let whole = falls_on(rgb.view_of(), ways[i])
+            let both = sun.source.light.scale(pe_math.f32_max(sun.source.direction.dot(ways[i]), 0.0f32)).add(soft.diffuse[i].scale(pe_math.PI_F32))
+            std.test.assert_eq("${ways[i]} ${whole} ${both}", whole.distance(both) < 0.015f32 * whole.length(), true)
+        }
+
+        // What is rougher than a mirror reflects the sky as if there were no sun: the lamp gives that light.
+        let calm = import_sky(drawn_sky(0.5f32, at, 0.0f32, 0.0f32).view_of(), SkyAsk {})?
+        assert calm.sun is .None
+        for rough in [0.35f32, 0.7f32, 1.0f32] {
+            let (a, b) = (read_sky_light(sky.file.view_of(), ways, rough)?, read_sky_light(calm.file.view_of(), ways, rough)?)
+            for i in 0u64..ways.len() { assert a.radiance[i].distance(b.radiance[i]) < 0.03f32 }
+        }
+        // Who looks up or into a mirror sees it where the lamp is.
+        assert read_sky_light(sky.file.view_of(), [at], 0.0f32)?.radiance[0u64].x > 60.0f32
+    }
+}
+
+test "a light out of haze, at the horizon, too weak or one of many stays in the sky" {
+    let at = pe_math.vec3(0.5f32, 0.6f32, -0.4f32).normalize()
+    let low = pe_math.vec3(0.8f32, 0.01f32, 0.6f32).normalize()
+    let other = pe_math.vec3(-0.5f32, 0.6f32, 0.4f32).normalize()
+    let none = import_sky(drawn_sky(0.5f32, at, 0.0f32, 0.0f32).view_of(), SkyAsk {})?
+    let cases: [(Vec<(pe_math.Vec3, f32, f32)>, SkyDoubt, SkySunAsk); 5] = [
+        ([(at, 5.0f32, 2000.0f32)], .Wide, .Auto), ([(low, 1.6f32, 9000.0f32)], .Low, .Auto), ([(low, 1.6f32, 9000.0f32)], .Low, .Lamp)
+        ([(at, 1.6f32, 250.0f32)], .Faint, .Auto), ([(at, 1.6f32, 9000.0f32), (other, 1.6f32, 5000.0f32)], .Many, .Auto),
+    ]
+    for i in 0u64..cases.len() {
+        let (discs, why, ask) = cases[i]
+        let file = drawn_discs(0.5f32, discs.view_of())
+        let sky = import_sky(file.view_of(), SkyAsk { sun: ask })?
+        std.test.assert_eq("${why}", sky.sun is .Some(found) && found.doubt == .Some(why), true)
+        // Nothing of its light is gone.
+        assert sky.file == import_sky(file.view_of(), SkyAsk { sun: .Sky })?.file && sky.mean.x > none.mean.x
+        if why is .Low { continue }
+        let taken = import_sky(file.view_of(), SkyAsk { sun: .Lamp })?
+        assert taken.sun is .Some(lamp) && lamp.doubt is .None && taken.mean.x < sky.mean.x
+    }
+    // A camera that ends at some brightness makes a sun wide and too weak.
+    let cut = import_sky(drawn_sky(0.5f32, at, 2.4f32, 9000.0f32).view_of(), SkyAsk { sun: .Lamp })?
+    assert cut.sun is .Some(found) && found.source.cut && found.doubt is .None
 }
 
 test "a sky in the wrong shape and a file that is none are refused in plain words" {

@@ -1,0 +1,88 @@
+namespace world
+
+/// A game with a picture of the sky that holds a sun, and `environment` as it is given.
+priv fn under_picture(environment: str, lamp: str) -> Project needs { std.test.Asserts } {
+    let texts = ProjectTexts.new("{\"schema\":1,\"id\":\"yard\",\"name\":\"Yard\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":60,\"environment\":${environment}}")
+    let _ = texts.scenes.insert("main", "{\"schema\":1,\"scene\":\"main\",\"entities\":[]}")
+    let _ = texts.assets.insert("noon", "{\"digest\":\"${pe_codec.digest_str("noon")}\",\"format\":\"sky\",\"source\":\"assets/data/noon.sky\",\"license\":\"CC0\",\"settings\":{\"kind\":\"sky\"${lamp}}}")
+    let read = read_project_playable(texts)
+    for i in 0u64..read.issues.len() { std.test.assert_eq(read.issues[i].path, read.issues[i].message, "") }
+    move read.project
+}
+
+priv const NOON: str = ",\"lamp\":{\"direction\":[0.6,0.8,0],\"light\":[4,3,2]}"
+
+priv fn light_of(e: Environment) -> Ephemeris {
+    let optics = match e.atmosphere { .Some(a) => a.optics ?? AtmosphereOptics {}, .None => AtmosphereOptics {} }
+    Ephemeris.evaluate(optics, e.weather(), 1.0f32, 0.0f32, e.day_cycle)
+}
+
+priv fn alike_light(a: pe_math.Vec3, b: pe_math.Vec3) -> bool { a.distance(b) < 0.0002f32 }
+
+test "a scene without a sun of its own has the one of the picture in its sky" {
+    let e = under_picture("{\"sky\":{\"asset\":\"noon\"}}", NOON).game.environment
+    let s = light_of(e)
+    // What the picture measured arrives on the ground. The air takes nothing more from it.
+    assert alike_light(s.direct, pe_math.vec3(4.0f32, 3.0f32, 2.0f32)) && alike_light(s.primary, pe_math.vec3(0.6f32, 0.8f32, 0.0f32)) && !s.is_moon
+    assert alike_light(Ephemeris.evaluate((e.atmosphere ?? Atmosphere {}).optics ?? AtmosphereOptics {}, e.weather(), 3000.0f32, 0.0f32, 0.0f32).direct, s.direct)
+    // Turned a quarter, twice as bright, and blue only.
+    let turned = under_picture("{\"sky\":{\"asset\":\"noon\",\"yaw\":1.5707963,\"brightness\":2,\"tint\":\"#0000ff\"}}", NOON).game.environment
+    let t = light_of(turned)
+    assert alike_light(t.primary, pe_math.vec3(0.0f32, 0.8f32, -0.6f32)) && alike_light(t.direct, pe_math.vec3(0.0f32, 0.0f32, 4.0f32))
+    // A weather that a script changes keeps it, however strong it is.
+    let w = turned.weather()
+    w.sun_strength = 200.0f32
+    assert w.validate() is .Ok(_)
+}
+
+test "a sun of the scene's own stays, and sunStrength alone is for the sun of the picture" {
+    let plain = Environment.default()
+    for own in ["\"sun\":[0,1,0],", "\"dayCycle\":2,", "\"atmosphere\":{\"optics\":{\"moonDirection\":[0,1,1]}},", "\"atmosphere\":{\"optics\":{\"orbitPeriodS\":60}},"] {
+        let p = under_picture("{${own}\"sky\":{\"asset\":\"noon\"}}", NOON)
+        let e = p.game.environment
+        assert e.own_sun() && e.sun_strength == plain.sun_strength
+        assert e.sun == (if own.starts_with("\"sun\"") { [0.0f32, 1.0f32, 0.0f32] } else { plain.sun })
+        assert e.lamp_of_sky(p.assets) is .Some(seen) && seen.light == [4.0f32, 3.0f32, 2.0f32]
+    }
+    let weak = light_of(under_picture("{\"sunStrength\":1,\"sky\":{\"asset\":\"noon\"}}", NOON).game.environment)
+    assert alike_light(weak.primary, pe_math.vec3(0.6f32, 0.8f32, 0.0f32)) && alike_light(weak.direct, pe_math.vec3(1.28f32, 0.96f32, 0.64f32))
+    let none = light_of(under_picture("{\"sunStrength\":0,\"sky\":{\"asset\":\"noon\"}}", NOON).game.environment)
+    assert none.direct == pe_math.Vec3.zero()
+}
+
+test "a sky without a sun changes nothing" {
+    for lamp in ["", ",\"lamp\":null", ",\"lamp\":{\"direction\":[0,0,0],\"light\":[1,1,1]}", ",\"lamp\":{\"direction\":[0,1,0],\"light\":[1,-1,1]}", ",\"report\":{\"lamp\":{\"direction\":[0,1,0],\"light\":[1,1,1]}}"] {
+        let e = under_picture("{\"sky\":{\"asset\":\"noon\"}}", lamp).game.environment
+        assert e.sun == Environment.default().sun && e.sun_strength == 3.6f32 && e.atmosphere is .None
+    }
+    let other = under_picture("{\"sky\":{\"asset\":\"dusk\"}}", NOON).game.environment
+    assert other.sun == Environment.default().sun && other.atmosphere is .None
+}
+
+test "a level with a sky of its own has the sun of that one" {
+    let p = under_picture("{\"sun\":[0,1,0]}", NOON)
+    let plan = LevelPlan { version: 1i64, initial: "yard", shared: [], streamed: false, scenes: [
+        LevelScene { id: "yard", roots: [], tags: [], camera: .None, environment_json: .Some("{\"sky\":{\"asset\":\"noon\"}}") }
+        LevelScene { id: "hall", roots: [], tags: [], camera: .None }
+    ] }
+    let .Ok(.Some(yard)) = plan.scene_environment("yard", p.assets) else { assert false; return }
+    assert alike_light(light_of(yard).direct, pe_math.vec3(4.0f32, 3.0f32, 2.0f32))
+    assert p.game.environment.sun == [0.0f32, 1.0f32, 0.0f32] && plan.scene_environment("hall", p.assets) is .Ok(.None)
+}
+
+test "every change of the air, the picture and the mirrors is a change of the environment" {
+    let base = "\"fog\":0.5"
+    let of = |text: str| -> Environment {
+        let issues = Vec.new<Issue>()
+        let e = Environment.of_text("{${text}}", "environment", pe_codec.SortedMap.new<Asset>(), mut issues) ?? Environment.default()
+        if issues.is_empty() { move e } else { Environment.default() }
+    }
+    let before = of(base)
+    assert before.same(of(base)) && !before.same(Environment.default())
+    for more in ["\"atmosphere\":{\"snow\":0.5}", "\"atmosphere\":{\"volumes\":[{\"id\":\"mist\",\"kind\":\"mist\"}]}", "\"atmosphere\":{\"optics\":{\"ozone\":2}}", "\"clouds\":{\"density\":2}",
+        "\"grade\":{\"saturation\":0.5}", "\"shadowMode\":\"vsm\"", "\"reflectionProbes\":[{\"id\":\"room\",\"center\":[0,1,0],\"halfExtents\":[2,2,2]}]"] {
+        let after = of("${base},${more}")
+        std.test.assert_eq(more, after.fog == 0.5f32, true)
+        std.test.assert_eq(more, before.same(after), false)
+    }
+}

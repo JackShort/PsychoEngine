@@ -1,0 +1,94 @@
+/// The sun or moon in a picture of the sky. The import of the picture measures it and takes it out of
+/// the light that comes from all around, so that it can shine as a light with shadows.
+namespace world
+
+@derive(Copy, Eq, Show)
+pub struct SkyLamp {
+    /// Towards it, in the picture
+    pub direction: [f32; 3]
+    /// Red, green and blue on a surface that faces it, as bright as the picture is
+    pub light: [f32; 3]
+}
+
+priv fn three_numbers(v: std.json.Value, name: str) -> Option<[f32; 3]> {
+    let .Some(.List { items }) = v.get_view(name) else { return .None }
+    if items.len() != 3u64 { return .None }
+    let out = [0.0f32; 3]
+    for i in 0u64..3u64 {
+        let .Some(n) = items[i].as_f64() else { return .None }
+        out[i] = n.to_f32()
+        if !std.f32.is_finite(out[i]) { return .None }
+    }
+    .Some(out)
+}
+
+/// What the import of a sky kept of it. None for a sky without one, or with one that stayed in its light.
+pub fn SkyLamp.of(a: Asset) -> Option<SkyLamp> {
+    if a.format != "sky" || !a.settings.contains("\"lamp\"") { return .None }
+    let .Ok(kept) = json_parse(a.settings) else { return .None }
+    let .Some(lamp) = kept.get_view("lamp") else { return .None }
+    let (.Some(direction), .Some(light)) = (three_numbers(lamp, "direction"), three_numbers(lamp, "light")) else { return .None }
+    if !valid_direction(direction) || light[0u64] < 0.0f32 || light[1u64] < 0.0f32 || light[2u64] < 0.0f32 { return .None }
+    .Some(SkyLamp { direction, light })
+}
+
+/// The light that a colour such as #789741 lets through, as `art.linear` has it.
+@deterministic
+priv fn tint_light(tint: str) -> pe_math.Vec3 {
+    let c = color_of(tint) ?? 0xffffffu32
+    let part = |shift: u32| -> f32 { let x = ((c >> shift) & 255u32).to_f32() / 255.0f32; x * x }
+    pe_math.vec3(part(16u32), part(8u32), part(0u32))
+}
+
+/// The lamp as a sky shows it that is turned, tinted and made brighter.
+@deterministic
+pub fn SkyLamp.under(l: SkyLamp, sky: Sky) -> SkyLamp {
+    let (s, c) = pe_math.libm_sin_cos_f32(sky.yaw)
+    let d = l.direction
+    SkyLamp {
+        direction: [c * d[0u64] + s * d[2u64], d[1u64], c * d[2u64] - s * d[0u64]]
+        light: pe_math.Vec3.from_array(l.light).mul(tint_light(sky.tint)).scale(sky.brightness).to_array()
+    }
+}
+
+/// Gives a scene the sun of the picture in its sky. One that says where its own sun or moon is, or lets
+/// it travel, keeps that. `sunStrength` alone makes the sun of the picture stronger or weaker.
+fn Environment.light_by_sky(mut e: Environment, assets: pe_codec.SortedMap<Asset>) {
+    let .Some(lamp) = e.lamp_of_sky(assets) else { return }
+    if e.own_sun() { return }
+    let most = pe_math.Vec3.from_array(lamp.light).max_element()
+    e.sun = lamp.direction
+    if !e.strength_told { e.sun_strength = most / SUN_PER_STRENGTH }
+    let air = e.atmosphere.take() ?? Atmosphere {}
+    let optics = air.optics ?? AtmosphereOptics {}
+    optics.sun_on_ground = true
+    if most > 0.0f32 { optics.solar_rgb = pe_math.Vec3.from_array(lamp.light).scale(1.0f32 / most).to_array() }
+    air.optics = .Some(optics)
+    e.atmosphere = .Some(move air)
+}
+
+/// Whether the scene places its sun or moon itself.
+pub fn Environment.own_sun(e: Environment) -> bool {
+    if e.sun_told || e.day_cycle != 0.0f32 { return true }
+    let .Some(air) = e.atmosphere else { return false }
+    let .Some(o) = air.optics else { return false }
+    !o.sun_on_ground && (o.moon_direction is .Some(_) || o.orbit_period_s != 0.0f32)
+}
+
+/// The sun or moon of the picture in the sky, as the scene shows it, whether or not it shines.
+pub fn Environment.lamp_of_sky(e: Environment, assets: pe_codec.SortedMap<Asset>) -> Option<SkyLamp> {
+    let .Some(sky) = e.sky else { return .None }
+    let .Some(id) = sky.asset else { return .None }
+    let .Some(a) = assets.get_view(id) else { return .None }
+    let .Some(lamp) = SkyLamp.of(a) else { return .None }
+    .Some(lamp.under(sky))
+}
+
+/// What `text`, the `environment` of a game or a level, describes, and what is wrong with it. The sky
+/// takes its sun from `assets`.
+pub fn Environment.of_text(text: str, path: str, assets: pe_codec.SortedMap<Asset>, mut issues: Vec<Issue>) -> Option<Environment> {
+    let .Some(fields) = Fields.of_text(text, path, mut issues) else { return .None }
+    let e = read_environment(move fields, mut issues)
+    e.light_by_sky(assets)
+    .Some(move e)
+}

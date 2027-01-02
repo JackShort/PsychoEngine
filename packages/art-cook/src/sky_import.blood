@@ -1,13 +1,53 @@
 /// Turns a measured picture of the sky, in full brightness, into the file that a scene hangs up: the picture to look
 /// at, and the light that matt and shiny surfaces get from it. That light comes from the measured numbers, not from the
 /// texels, which end far below the light of a sun.
+///
+/// A sun or moon in it becomes a light of its own, as only that throws a shadow. Then the light from all around has it no
+/// longer, and both together are what the file holds. The picture itself keeps it for everybody who looks up.
 namespace art_cook
+
+/// What an import does with the sun or moon of the picture.
+@derive(Copy, Eq, Show)
+pub enum SkySunAsk {
+    /// It becomes a lamp if it is small and clear enough
+    Auto
+    /// It becomes a lamp, even out of haze
+    Lamp
+    /// Its light stays in the sky
+    Sky
+}
 
 pub struct SkyAsk {
     /// Whether the sky gets a finer picture that is only looked at
     pub background: bool = true
     /// Multiplies all of its light
     pub strength: f32 = 1.0f32
+    pub sun: SkySunAsk = .Auto
+}
+
+/// Why the sun or moon of a picture is no lamp.
+@derive(Copy, Eq, Show)
+pub enum SkyDoubt {
+    /// The import was asked to leave it
+    Asked
+    /// Its light comes from a wide place, as through clouds
+    Wide
+    /// It stands at the horizon or below
+    Low
+    /// Too little of the light is its own to throw a shadow that anybody sees
+    Faint
+    /// Others are about as strong
+    Many
+}
+
+/// The sun or moon of a picture, or the strongest of its small lights.
+@derive(Copy)
+pub struct SkySun {
+    pub source: SkySource
+    /// None for one that became a lamp
+    pub doubt: Option<SkyDoubt>
+    /// The part of the light on level ground that is its own
+    pub share: f32
 }
 
 pub struct SkyImport {
@@ -20,10 +60,11 @@ pub struct SkyImport {
     pub background: u64
     /// The brightest point of the picture, times the strength
     pub brightest: f32
-    /// The mean light of the whole sky, with the strength
+    /// The mean light of the whole sky, with the strength and without the lamp
     pub mean: pe_math.Vec3
     /// The part of that light which lies above what a texel can hold. Matt surfaces get it all the same.
     pub above: f32
+    pub sun: Option<SkySun>
 }
 
 /// The brightest light that a texel of a stored sky can say.
@@ -305,10 +346,11 @@ priv fn mirrored(fields: [SkyField], width: u64, r: f32, count: u32) -> SkyField
 fn sky_luminance(c: pe_math.Vec3) -> f32 { c.dot(pe_math.vec3(0.2126f32, 0.7152f32, 0.0722f32)) }
 
 /// A file with all levels, and the picture `fine` of the sky alone if there is one.
-priv fn sky_file(shown: SkyField, fine: Option<SkyField>) -> Vec<u8> fails { art.ArtError } {
+/// `shown` is what one sees in the sky and in a mirror, and `lights` what shines on everything that is rougher.
+priv fn sky_file(shown: SkyField, lights: SkyField, fine: Option<SkyField>) -> Vec<u8> fails { art.ArtError } {
     let base = Vec.with_capacity<u8>(4u64 * 1024u64 * 1024u64)
     for c in [68u8, 77u8, 69u8, 50u8] { base.push(c) }
-    let half = shown.halved()
+    let half = lights.halved()
     let bands = half.diffuse()
     for i in 0u64..9u64 {
         for c in bands[i].truncate().to_array() {
@@ -319,7 +361,7 @@ priv fn sky_file(shown: SkyField, fine: Option<SkyField>) -> Vec<u8> fails { art
     art.push_slice(mut base, sky_return_table().view_of())
     let add = |mut out: Vec<u8>, bytes: Vec<u8>| { push_sky_word(mut out, bytes.len().to_u32()); art.push_slice(mut out, bytes.view_of()) }
     add(mut base, shown.encoded()?)
-    add(mut base, half.encoded()?)
+    add(mut base, shown.halved().encoded()?)
     let fields: Vec<SkyField> = [move half]
     while fields[fields.len() - 1u64].width > 8u64 { fields.push(fields[fields.len() - 1u64].halved()) }
     for (i, count) in [(2u64, 64u32), (3u64, 128u32), (4u64, 256u32), (5u64, 512u32), (6u64, 1024u32)] {
@@ -338,6 +380,28 @@ priv fn field_of(rgb: [f32], width: u64) -> SkyField {
     SkyField { width, data: [pe_math.vec3(rgb[3u64 * i], rgb[3u64 * i + 1u64], rgb[3u64 * i + 2u64]) for i in 0u64..width * width / 2u64] }
 }
 
+/// The light of a clear sun comes from half a degree and a little glow. From this width on it is haze, and a
+/// lamp would throw shadows that are too sharp.
+priv const WIDEST_LAMP: f32 = 1.6f32
+/// Lower lamps throw shadows without an end.
+priv const LOWEST_LAMP: f32 = 0.0175f32
+/// The least part of the light on a surface that faces it.
+priv const FAINTEST_LAMP: f32 = 0.1f32
+/// From this part of the strongest light on another one is its equal.
+priv const EQUAL_LIGHT: f32 = 0.3f32
+
+priv fn sun_doubt(found: [SkySource], around: f32, ask: SkySunAsk) -> Option<SkyDoubt> {
+    let s = found[0u64]
+    if ask is .Sky { return .Some(.Asked) }
+    if s.direction.y < LOWEST_LAMP { return .Some(.Low) }
+    if ask is .Lamp { return .None }
+    if s.degrees > WIDEST_LAMP { return .Some(.Wide) }
+    let light = sky_luminance(s.light)
+    if light < FAINTEST_LAMP * (light + around) { return .Some(.Faint) }
+    for i in 1u64..found.len() { if sky_luminance(found[i].light) > EQUAL_LIGHT * light { return .Some(.Many) } }
+    .None
+}
+
 /// Reads a picture and makes the file of a sky of it. What is in `data` may come from anywhere.
 pub fn import_sky(data: [u8], ask: SkyAsk) -> SkyImport fails { art.ArtError } {
     let (pixels, form) = SkyPixels.open(data)?
@@ -353,13 +417,30 @@ pub fn import_sky(data: [u8], ask: SkyAsk) -> SkyImport fails { art.ArtError } {
     if !(brightest > 0.0f32) { fail .InvalidData("The picture of the sky is black everywhere.") }
     for k in 0u64..sizes.len() { for i in 0u64..sizes[k].len() { sizes[k][i] *= ask.strength } }
 
-    let shown = field_of(sizes[0u64].view_of(), art.SKY_TOP)
+    let base = sizes[0u64].view_of()
+    let shown = field_of(base, art.SKY_TOP)
+    // An ordinary picture ends at white. Its sun is a white spot.
+    let fields = art.SkyFields.of_light(base, art.SKY_TOP)
+    let found = if pixels is .Plain { .. } { Vec.new<SkySource>() } else { sky_sources(base, art.SKY_TOP, fields) }
+    let lights = field_of(base, art.SKY_TOP)
+    let sun: Option<SkySun> = .None
+    if !found.is_empty() {
+        let source = found[0u64]
+        let (calm, light) = without_source(base, art.SKY_TOP, fields, source.direction)
+        source.light = light
+        let bands = calm.halved().diffuse()
+        let doubt = sun_doubt(found.view_of(), pe_math.PI_F32 * sky_luminance(art.sh_diffuse(bands, source.direction)), ask.sun)
+        let falls = sky_luminance(light) * pe_math.f32_max(source.direction.y, 0.0f32)
+        let ground = pe_math.PI_F32 * sky_luminance(art.sh_diffuse(bands, pe_math.Vec3.unit_y()))
+        sun = .Some(SkySun { source, doubt, share: falls / pe_math.f32_max(falls + ground, 1.0e-9f32) })
+        if doubt is .None { lights = move calm }
+    }
     let (whole, weights) = (pe_math.DVec3.zero(), 0.0f64)
     let (all, above) = (0.0f64, 0.0f64)
     for y in 0u64..art.SKY_TOP / 2u64 {
         let weight = std.f64.sin((y.to_f64() + 0.5) * std.f64.TAU / art.SKY_TOP.to_f64())
         for x in 0u64..art.SKY_TOP {
-            let c = shown.data[y * art.SKY_TOP + x]
+            let c = lights.data[y * art.SKY_TOP + x]
             whole = whole.add(c.as_dvec3().scale(weight))
             all += c.max_element().to_f64() * weight
             above += pe_math.f32_max(c.max_element() - BRIGHTEST_TEXEL, 0.0f32).to_f64() * weight
@@ -367,6 +448,6 @@ pub fn import_sky(data: [u8], ask: SkyAsk) -> SkyImport fails { art.ArtError } {
         }
     }
     let fine: Option<SkyField> = if background == 0u64 { .None } else { .Some(field_of(sizes[1u64].view_of(), background)) }
-    let file = sky_file(shown, fine)?
-    SkyImport { file: move file, form, width, height, background, brightest: brightest * ask.strength, mean: whole.scale(1.0 / weights).as_vec3(), above: if all > 0.0 { (above / all).to_f32() } else { 0.0f32 } }
+    let file = sky_file(shown, lights, fine)?
+    SkyImport { file: move file, form, width, height, background, brightest: brightest * ask.strength, mean: whole.scale(1.0 / weights).as_vec3(), above: if all > 0.0 { (above / all).to_f32() } else { 0.0f32 }, sun }
 }

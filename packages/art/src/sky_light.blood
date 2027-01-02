@@ -1,0 +1,149 @@
+/// The light that a picture of the sky sends, in fields as wide as a moon with its halo, and the sun
+/// or moon in it. The import, the clouds over a picture and the lamp of a scene ask the same numbers.
+namespace art
+
+/// Fields around the horizon. They are fine enough to keep a moon apart from its halo.
+pub const SKY_FIELDS: u64 = 128u64
+
+/// The mean radiance of each field: `SKY_FIELDS` around the horizon from azimuth -π on, and half as
+/// many from above to below.
+pub struct SkyFields {
+    pub light: Vec<pe_math.Vec3> = Vec.new<pe_math.Vec3>()
+}
+
+/// From the texels of a picture `width` wide, four bytes each. A texel holds the logarithm of its light.
+pub fn SkyFields.of_texels(pixels: [u8], width: u32) -> SkyFields {
+    let table = Vec.with_capacity<f32>(256u64)
+    for i in 0u32..256u32 { table.push((std.f32.exp2(i.to_f32() * (15.0f32 / 255.0f32)) - 1.0f32) / 512.0f32) }
+    let side = width.to_u64() / SKY_FIELDS
+    let share = 1.0f32 / (side * side).to_f32()
+    let out = Vec.with_capacity<pe_math.Vec3>(SKY_FIELDS * SKY_FIELDS / 2u64)
+    for y in 0u64..SKY_FIELDS / 2u64 {
+        for x in 0u64..SKY_FIELDS {
+            let (r, g, b) = (0.0f32, 0.0f32, 0.0f32)
+            for v in y * side..(y + 1u64) * side {
+                for u in x * side..(x + 1u64) * side {
+                    let at = (v * width.to_u64() + u) * 4u64
+                    r += table[pixels[at].to_u64()]
+                    g += table[pixels[at + 1u64].to_u64()]
+                    b += table[pixels[at + 2u64].to_u64()]
+                }
+            }
+            out.push(pe_math.vec3(r, g, b).scale(share))
+        }
+    }
+    SkyFields { light: move out }
+}
+
+/// From light itself, three numbers for a point of a picture `width` wide and half as high.
+pub fn SkyFields.of_light(rgb: [f32], width: u64) -> SkyFields {
+    let side = width / SKY_FIELDS
+    let share = 1.0f32 / (side * side).to_f32()
+    let out = Vec.with_capacity<pe_math.Vec3>(SKY_FIELDS * SKY_FIELDS / 2u64)
+    for y in 0u64..SKY_FIELDS / 2u64 {
+        for x in 0u64..SKY_FIELDS {
+            let (r, g, b) = (0.0f32, 0.0f32, 0.0f32)
+            for v in y * side..(y + 1u64) * side {
+                for u in x * side..(x + 1u64) * side {
+                    let at = (v * width + u) * 3u64
+                    r += rgb[at]
+                    g += rgb[at + 1u64]
+                    b += rgb[at + 2u64]
+                }
+            }
+            out.push(pe_math.vec3(r, g, b).scale(share))
+        }
+    }
+    SkyFields { light: move out }
+}
+
+/// What a matt surface gets from all of them, as the numbers that `sh_diffuse` takes.
+pub fn SkyFields.bands(s: SkyFields) -> [pe_math.Vec4; 9] {
+    let flat = Vec.with_capacity<f32>(s.light.len() * 3u64)
+    for i in 0u64..s.light.len() { for c in s.light[i].to_array() { flat.push(c) } }
+    project_sh_latlong(flat.view_of(), SKY_FIELDS.to_u32(), (SKY_FIELDS / 2u64).to_u32())
+}
+
+/// The same light in every direction.
+pub fn SkyFields.even(light: pe_math.Vec3) -> SkyFields { SkyFields { light: Vec.filled(SKY_FIELDS * SKY_FIELDS / 2u64, light) } }
+
+/// Cosines of 6, 9, 13 and 16 degrees. A moon with its halo lies within the first two, and between
+/// the last two ends the ring that says how bright the sky behind it is. Both have soft edges, so
+/// that a moon which moves past the fields changes nothing by a jump.
+pub const SOURCE_EDGE: [f32; 4] = [0.9945219f32, 0.98768836f32, 0.97437006f32, 0.9612617f32]
+
+@inline
+priv fn soft_step(from: f32, to: f32, x: f32) -> f32 {
+    let t = pe_math.f32_clamp((x - from) / (to - from), 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+/// How much of the light from somewhere belongs to a source, and how much to the ring around it, by
+/// the cosine between both directions.
+@inline
+pub fn source_shares(near: f32) -> [f32; 2] {
+    let own = soft_step(SOURCE_EDGE[1u64], SOURCE_EDGE[0u64], near)
+    [own, (1.0f32 - own) * soft_step(SOURCE_EDGE[3u64], SOURCE_EDGE[2u64], near)]
+}
+
+/// Whether row `y` of `rows` comes near enough to `dir` to have a part of its source or ring.
+@inline
+pub fn source_row(dir: pe_math.Vec3, y: u64, rows: u64) -> bool {
+    let down = (y.to_f32() + 0.5f32) * pe_math.PI_F32 / rows.to_f32()
+    // No field of this row comes nearer than the difference in height.
+    let level = std.f32.sqrt(pe_math.f32_max(1.0f32 - dir.y * dir.y, 0.0f32))
+    std.f32.cos(down) * dir.y + std.f32.sin(down) * level >= SOURCE_EDGE[3u64]
+}
+
+/// The mean light of a row in the source and in its ring, and how many fields each has there.
+@budget(max_heap_allocs: 0)
+pub fn SkyFields.source_in_row(s: SkyFields, yaw: f32, dir: pe_math.Vec3, y: u64) -> (pe_math.Vec3, f32, pe_math.Vec3, f32) {
+    let step = pe_math.TAU_F32 / SKY_FIELDS.to_f32()
+    let down_angle = (y.to_f32() + 0.5f32) * step
+    let (height, flat) = (std.f32.cos(down_angle), std.f32.sin(down_angle))
+    let (inner, ring) = (pe_math.Vec3.zero(), pe_math.Vec3.zero())
+    let (inner_size, ring_size) = (0.0f32, 0.0f32)
+    for x in 0u64..SKY_FIELDS {
+        let around = (x.to_f32() + 0.5f32) * step - pe_math.PI_F32 - yaw
+        let near = height * dir.y + flat * (std.f32.cos(around) * dir.x + std.f32.sin(around) * dir.z)
+        if near < SOURCE_EDGE[3u64] { continue }
+        let light = s.light[y * SKY_FIELDS + x]
+        let shares = source_shares(near)
+        inner = inner.add(light.scale(shares[0u64]))
+        inner_size += shares[0u64]
+        ring = ring.add(light.scale(shares[1u64]))
+        ring_size += shares[1u64]
+    }
+    (inner, inner_size, ring, ring_size)
+}
+
+/// The light of the sun or moon that the picture, turned by `yaw`, shows at `dir`, on a surface that
+/// faces it: what is there beyond the sky around it. Lamps and bright clouds elsewhere do not count.
+/// Without a source, or with one behind thick clouds, nothing is left. The picture has to hold all
+/// of its light: the texels of a stored sky end far below the light of a sun.
+@budget(max_heap_allocs: 0)
+pub fn SkyFields.source(s: SkyFields, yaw: f32, dir: pe_math.Vec3) -> pe_math.Vec3 {
+    if s.light.is_empty() { return pe_math.Vec3.zero() }
+    let step = pe_math.TAU_F32 / SKY_FIELDS.to_f32()
+    let over = pe_math.Vec3.zero()
+    let (around, around_size) = (pe_math.Vec3.zero(), 0.0f32)
+    let (alone, alone_size) = (pe_math.Vec3.zero(), 0.0f32)
+    for y in 0u64..SKY_FIELDS / 2u64 {
+        if !source_row(dir, y, SKY_FIELDS / 2u64) { continue }
+        // Each row is compared with the sky at its own height. So the glow and the lights along a
+        // horizon are no moon.
+        let (inner, inner_size, ring, ring_size) = s.source_in_row(yaw, dir, y)
+        let flat = std.f32.sin((y.to_f32() + 0.5f32) * step)
+        around = around.add(ring.scale(flat))
+        around_size += ring_size * flat
+        if ring_size > 0.0f32 {
+            over = over.add(inner.sub(ring.scale(inner_size / ring_size)).scale(flat * step * step))
+        } else {
+            alone = alone.add(inner.scale(flat))
+            alone_size += inner_size * flat
+        }
+    }
+    // Straight above, a row closes around the source and has no ring of its own.
+    if around_size > 0.0f32 { over = over.add(alone.sub(around.scale(alone_size / around_size)).scale(step * step)) }
+    pe_math.vec3(pe_math.f32_max(over.x, 0.0f32), pe_math.f32_max(over.y, 0.0f32), pe_math.f32_max(over.z, 0.0f32))
+}
