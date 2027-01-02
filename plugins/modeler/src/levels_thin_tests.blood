@@ -102,3 +102,57 @@ test "thin is a distance, or false for an entry that stays, and leaves cloth alo
     assert (try thin_wishes(ask("{\"thin\":5}"),pieces,[])) is .Err(_)
     assert (try thin_wishes(ask("{\"thin\":\"fine\"}"),pieces,[])) is .Err(_)
 }
+
+/// A ball of ten centimetres. Two of them lie side by side.
+priv fn level_ball(node:u64)->MeshPiece {
+    let p=MeshPiece{name:"ball",node:.Some(node),material_index:0u32,material_name:"skin",color:[1.0f32;4],roughness:0.5f32,
+        metallic:0.0f32,positions:[],normals:[],uvs:[],colors:[],joints:[],weights:[],triangles:[]}
+    for i in 0u64..25u64 {
+        for k in 0u64..48u64 {
+            let (a,b)=(i.to_f64()*3.14159265358979/24.0,k.to_f64()*6.28318530717959/48.0)
+            let n=DVec3.new(std.f64.sin(a)*std.f64.cos(b),std.f64.cos(a),std.f64.sin(a)*std.f64.sin(b))
+            p.normals.push(n)
+            p.positions.push(DVec3.new(n.x*0.1+0.5*node.to_f64(),n.y*0.1,n.z*0.1))
+        }
+    }
+    for i in 0u64..24u64 {
+        for k in 0u64..48u64 {
+            let (a,b)=((i*48u64+k).to_u32(),(i*48u64+(k+1u64)%48u64).to_u32())
+            p.triangles.push([a,b,b+48u32])
+            p.triangles.push([a,b+48u32,a+48u32])
+        }
+    }
+    p
+}
+
+test "a finer entry keeps more of its triangles than its twin" {
+    let ask=|s:str| (try std.json.decode<std.json.Value>(s)).ok() ?? std.json.Value.Null
+    let pieces:Vec<MeshPiece> = [level_ball(0u64),level_ball(1u64)]
+    assert (try finer_wishes(ask("{\"pieces\":[{},{\"finer\":4}]}"),mut pieces)).is_ok() && pieces[0].finer==1.0 && pieces[1].finer==4.0
+    assert (try finer_wishes(ask("{\"pieces\":[{\"finer\":0}]}"),mut pieces)).is_err()
+    assert (try finer_wishes(ask("{\"pieces\":[{\"finer\":\"much\"}]}"),mut pieces)).is_err()
+    let (coarse,_)=cheaper_set(MeshSet{pieces:move pieces,rig:world.Rig.none(),keys:[],maps:[]},LevelWant{triangles:.Some(1000u64)})
+    let (plain,fine)=(coarse.pieces[0].triangles.len(),coarse.pieces[1].triangles.len())
+    assert plain+fine<=1000u64 && plain>20u64 && fine>2u64*plain
+}
+
+/// How many triangles each of two balls has in levels that share the vertices.
+priv fn shared_balls(finer:f64,wants:[LevelWant])->Vec<[u64;2]> fails {pe_plugin.PluginError} {
+    let set=MeshSet{pieces:[level_ball(0u64),level_ball(1u64)],rig:world.Rig.none(),keys:[],maps:[]}
+    set.pieces[1].finer=finer
+    let made=shared_cook(cook_layers("balls",set,[],[])?,wants,.None,level_times(set))?
+    [[s.ranges[0][1].to_u64()/3u64,s.ranges[1][1].to_u64()/3u64] for s in made.file.model.steps]
+}
+test "a finer entry stays finer in levels that share the vertices" {
+    let asked=shared_balls(4.0,[LevelWant{triangles:.Some(1000u64)}])?
+    assert asked.len()==1 && asked[0][0]+asked[0][1]<=1000u64 && asked[0][0]>20u64 && asked[0][1]>2u64*asked[0][0]
+    // Without a wish each level is for a distance. The ball beside it stays as it was.
+    let (even,fine)=(shared_balls(1.0,[])?,shared_balls(3.0,[])?)
+    let same=0u64
+    for a in even { for b in fine {
+        if a[0]!=b[0] {continue}
+        same+=1
+        assert 2u64*b[1]>3u64*a[1]
+    } }
+    assert same>=2u64
+}

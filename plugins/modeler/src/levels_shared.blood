@@ -268,11 +268,15 @@ priv fn SharedTries.next(t:SharedTries,first:f64,pixels:f64)->Option<u64> {
     .Some(k)
 }
 
+/// The size of the whole model as one piece counts it. A piece that is looked at twice as near as the rest fills
+/// twice the pixels, as it would in a model of half the size.
+priv fn shared_size(size:f64,finer:[f64],piece:u64)->f64 {if finer.is_empty() {size} else {size/finer[piece]}}
+
 /// The coarsest version of every piece for each number of pixels across the whole model that looks the
 /// same. One run of the reducer makes all versions of a piece, and what a comparison tells holds for
 /// every level.
-priv fn shared_search(file:art.ModelFile,pieces:[SharedPiece],judges:[SharedJudge],ladder:[f64],size:f64)->Vec<Vec<SharedCut>> {
-    let first=|i:u64,pixels:f64|->f64 {size/pixels*pieces[i].own/kernel.max(pieces[i].stands,1.0e-12)}
+priv fn shared_search(file:art.ModelFile,pieces:[SharedPiece],judges:[SharedJudge],ladder:[f64],size:f64,finer:[f64])->Vec<Vec<SharedCut>> {
+    let first=|i:u64,pixels:f64|->f64 {shared_size(size,finer,i)/pixels*pieces[i].own/kernel.max(pieces[i].stands,1.0e-12)}
     let known=kernel.check.each(pieces.len(),1,|i:u64|->SharedTries {
         let limits=Vec.new<f32>()
         let last=kernel.min(4.0*first(i,ladder[ladder.len()-1]),first(i,1.0/SHARED_MOST_OFF))
@@ -301,7 +305,7 @@ priv fn shared_search(file:art.ModelFile,pieces:[SharedPiece],judges:[SharedJudg
         let made=kernel.check.each(jobs.len(),1,|j:u64|->SharedCut {
             let (i,k)=jobs[j]
             let rung: view art.MeshRung=known[i].rungs[k]
-            shared_cut(file,pieces[i],judges[i],i,rung.indices,rung.error.to_f64(),size)
+            shared_cut(file,pieces[i],judges[i],i,rung.indices,rung.error.to_f64(),shared_size(size,finer,i))
         })
         made.reverse()
         for (i,k) in jobs {known[i].cuts[k]=.Some(made.pop() ?? shared_whole(pieces[i]))}
@@ -323,17 +327,21 @@ priv fn shared_search(file:art.ModelFile,pieces:[SharedPiece],judges:[SharedJudg
     out
 }
 
-/// What was asked for, one level after the other.
-priv fn shared_wanted(file:art.ModelFile,pieces:[SharedPiece],judges:[SharedJudge],wants:[LevelWant],total:u64,size:f64)->Vec<Vec<SharedCut>> {
+/// What was asked for, one level after the other. An error falls about as the number of triangles grows, so a piece
+/// that is to be twice as fine as the rest counts for twice the triangles that it has.
+priv fn shared_wanted(file:art.ModelFile,pieces:[SharedPiece],judges:[SharedJudge],wants:[LevelWant],size:f64,finer:[f64])->Vec<Vec<SharedCut>> {
+    let times=|i:u64|->f64 {if finer.is_empty() {1.0} else {finer[i]}}
+    let total=0.0
+    for i in 0..pieces.len() {total+=(pieces[i].indices.len()/3).to_f64()*times(i)}
     let made=kernel.check.each(pieces.len()*wants.len(),1,|k:u64|->SharedCut {
         let (i,w)=(k/wants.len(),wants[k%wants.len()])
         let p: view SharedPiece=pieces[i]
-        let error=match w.error {.Some(e)=>e*p.own/kernel.max(p.stands,1.0e-12),.None=>std.f32.MAX.to_f64()}
-        let triangles=match w.triangles {.Some(n)=>std.num.max(n*(p.indices.len()/3)/total,1),.None=>0}
+        let error=match w.error {.Some(e)=>e/times(i)*p.own/kernel.max(p.stands,1.0e-12),.None=>std.f32.MAX.to_f64()}
+        let triangles=match w.triangles {.Some(n)=>std.num.max((n.to_f64()*((p.indices.len()/3).to_f64()*times(i))/total).to_u64(),1),.None=>0}
         let spec=shared_spec(p,triangles,error)
         let (kept,result)=art.MeshoptSeam.simplify_with_attributes(art.PureQemMeshopt{},p.indices,p.positions,p.attributes,p.weights,p.locks,spec)
         if kept.is_empty() || kept.len()>=p.indices.len() {return shared_whole(p)}
-        shared_cut(file,p,judges[i],i,kept,result.result_error.to_f64(),size)
+        shared_cut(file,p,judges[i],i,kept,result.result_error.to_f64(),shared_size(size,finer,i))
     })
     made.reverse()
     let out=Vec.with_capacity<Vec<SharedCut>>(pieces.len())
@@ -346,8 +354,9 @@ priv fn shared_wanted(file:art.ModelFile,pieces:[SharedPiece],judges:[SharedJudg
 }
 
 /// Replaces the levels of a model by ones that share its vertices, and says what each is good for. The
-/// pieces in `bound` get no wider strands.
-priv fn shared_levels(mut file:art.ModelFile,wants:[LevelWant],bound:[u64])->Vec<LodRow> fails {pe_plugin.PluginError} {
+/// pieces in `bound` get no wider strands. `finer` has how many times as near as the rest each piece is looked at,
+/// or nothing if all are alike.
+priv fn shared_levels(mut file:art.ModelFile,wants:[LevelWant],bound:[u64],finer:[f64])->Vec<LodRow> fails {pe_plugin.PluginError} {
     if file.model.detail is .Some(_) {
         fail pe_plugin.refused("levels_shared","These levels need the finest mesh to be the one that is always in memory. Make the model without levels first.","{\"fix\":\"levels: []\"}")
     }
@@ -374,7 +383,7 @@ priv fn shared_levels(mut file:art.ModelFile,wants:[LevelWant],bound:[u64])->Vec
     let owner=strands_rows(file)
     let strands=kernel.check.each(count,1,|i:u64|->Option<SharedStrands> {
         let kept=for k in bound {if k==i {break true}} else {false}
-        if owner is .None || !wants.is_empty() || kept {.None} else {shared_strands(file,i,size,stand[i],SHARED_LADDER)}
+        if owner is .None || !wants.is_empty() || kept {.None} else {shared_strands(file,i,shared_size(size,finer,i),stand[i],SHARED_LADDER)}
     })
     let pieces=kernel.check.each(count,1,|i:u64|->SharedPiece {
         let p: view art.Piece=file.model.pieces[i]
@@ -387,7 +396,7 @@ priv fn shared_levels(mut file:art.ModelFile,wants:[LevelWant],bound:[u64])->Vec
     let judges=kernel.check.each(count,1,|i:u64|->SharedJudge {
         shared_judge(file,i,pieces[i],if file.model.pieces[i].skin is .Some(skin) {poses[skin].view_of()} else {none.view_of()})
     })
-    let cuts=if wants.is_empty() {shared_search(file,pieces,judges,SHARED_LADDER,size)} else {shared_wanted(file,pieces,judges,wants,total,size)}
+    let cuts=if wants.is_empty() {shared_search(file,pieces,judges,SHARED_LADDER,size,finer)} else {shared_wanted(file,pieces,judges,wants,size,finer)}
     // What the whole model is good for is what its worst piece is.
     let rows=Vec.new<LodRow>()
     for level in 0..levels {
@@ -466,12 +475,12 @@ priv fn shared_levels(mut file:art.ModelFile,wants:[LevelWant],bound:[u64])->Vec
 }
 
 /// Writes the levels into a cooked model and names it anew. The vertices come into another order, and `cloth`
-/// follows them if the model has any that is fitted.
-priv fn shared_cook(move cooked:CookedModel,wants:[LevelWant],move cloth:Option<AnchorHold>=.None)->CookedModel fails {pe_plugin.PluginError} {
+/// follows them if the model has any that is fitted. `finer` is as in `shared_levels`.
+priv fn shared_cook(move cooked:CookedModel,wants:[LevelWant],move cloth:Option<AnchorHold>=.None,finer:Vec<f64>=[])->CookedModel fails {pe_plugin.PluginError} {
     let start=std.perf.now_ns()
     let CookedModel{file,notices,..}=move cooked
     let none:Vec<u64> = []
-    let rows=shared_levels(mut file,wants,if cloth is .Some(h) {h.pieces.view_of()} else {none.view_of()})?
+    let rows=shared_levels(mut file,wants,if cloth is .Some(h) {h.pieces.view_of()} else {none.view_of()},finer)?
     let (mesh_id,_)=art.model_mesh_ids(file)
     file.model.mesh_id=move mesh_id
     let bytes=file.write()
