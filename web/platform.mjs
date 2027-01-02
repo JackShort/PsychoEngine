@@ -486,7 +486,8 @@ function change(next){
     // Held controls, one-shot actions and look deltas always reset.
     if(action.release)rules.clearMenu()
     resetInput()
-    cut=true;previous=0
+    if(action.cut)cut=true
+    previous=0
   }
 }
 // Audio initialization can take hundreds of milliseconds on the first click.

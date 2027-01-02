@@ -36,13 +36,15 @@ function page(t,phase='menu'){
     block('function deviceState(','function inGame('),block('function route(','let quietOutput'),
     block('let launchSeed','function pollDevices('),
     block('function feedbackReceived(','function headsetShape('),
-    ';({receive,route,step,feedbackReceived})',
+    ';({receive,route,step,change,feedbackReceived})',
   ].join('\n'),ctx)
   const reply=(type,id='menu')=>api.receive({data:{type,id}})
   const cameras=z=>api.receive({data:{type:'levelCameras',cameras:[lens(z)]}})
   cameras(0)
   return {
-    sent,reply,cameras,route:api.route,step:()=>api.step(time+=34),
+    sent,reply,cameras,route:api.route,change:api.change,step:()=>api.step(time+=34),
+    // The worker has drawn the last frame that was asked for.
+    drawn:()=>{ctx.busy=false},
     preview:(...levels)=>api.feedbackReceived({commands:levels.map(level=>({
       kind:'platform',name:'menu',data:{level}
     }))},[]),
@@ -104,6 +106,15 @@ test('a paused same-level return unlocks on acknowledgement without another came
   assert.equal(frame.menu,true)
   assert.equal(frame.interface.model.phase,'menu')
   assert.equal(frame.interface.events[0].key,'ArrowRight')
+})
+
+test('a pause goes on with the picture as it is, and leaving the game starts it afresh',t=>{
+  const p=page(t,'playing')
+  p.step()
+  for(const phase of ['paused','playing','paused','menu']){p.drawn();p.change(phase);p.step()}
+  const frames=p.frames()
+  assert.deepEqual(frames.map(f=>f.menu),[false,false,false,false,true])
+  assert.deepEqual(frames.slice(1).map(f=>!!f.cut),[false,false,false,true])
 })
 
 test('an ordinary menu frame is immediately available without a pending request',t=>{
