@@ -45,14 +45,8 @@ pub fn review_live_model_host(
     .Ok((report.rest, report.clocks, report.refit, report.bounds))
 }
 
-/// Core pure-Venom metered model cooking helper backing `ImportersAssetCooker` and `import_model_asset_host`.
-/// With `imported`, it takes only what the settings select. A stored document is read without it.
-pub fn cook_model_via_importers(
-    file: str,
-    raw: [u8],
-    settings_json: str,
-    imported: bool = false,
-) -> Result<engine.CookedModelAsset, engine.EngineFault> {
+/// The limits of an import that is this large, or why it is too large.
+priv fn limits_of_model(file: str, raw: [u8]) -> Result<pe_importers.ImportLimits, engine.EngineFault> {
     let limits = pe_importers.ImportLimits.verified_model(raw.len())
     if raw.len() > limits.max_file_bytes {
         return .Err(engine.EngineFault.new("limit_exceeded", "${file}: input asset exceeds max_file_bytes"))
@@ -62,22 +56,23 @@ pub fn cook_model_via_importers(
     if mem.try_reserve(est_bytes).is_err() {
         return .Err(engine.EngineFault.new("limit_exceeded", "${file}: input exceeds deterministic MemoryBudget"))
     }
-    let err_opt: Option<pe_importers.ImportError> = .None
-    let metered = std.fuel.run_metered<Option<pe_importers.CookedModelOutput>>(limits.fuel_budget, || {
-        let made = if imported { try pe_importers.import_selected_model(file, raw, settings_json, limits) }
-            else { try pe_importers.import_model_asset_with_limits(file, raw, settings_json, limits) }
-        match move made {
-            .Ok(out) => .Some(move out)
-            .Err(e) => { err_opt = .Some(move e); .None }
-        }
-    })
-    match metered {
-        .Ok(.Some(out)) => .Ok(engine.CookedModelAsset {
+    .Ok(limits)
+}
+/// What became of an import: the model, the files that it wants first, or why there is none.
+priv fn cooked_model(
+    file: str,
+    limits: pe_importers.ImportLimits,
+    move metered: Result<Option<pe_importers.ModelStep>, std.fuel.FuelExhausted>,
+    move wrong: Option<pe_importers.ImportError>,
+) -> Result<engine.CookedModelAsset, engine.EngineFault> {
+    match move metered {
+        .Ok(.Some(.Cooked(out))) => .Ok(engine.CookedModelAsset {
             vmd1_bytes: move out.vmd1_bytes
             digest: out.digest
             report_json: out.report_json
         })
-        .Ok(.None) => match err_opt {
+        .Ok(.Some(.Wants(names))) => .Ok(engine.CookedModelAsset { vmd1_bytes: [], digest: "", report_json: "", wants: move names })
+        .Ok(.None) => match move wrong {
             .Some(e) => .Err(import_error_to_fault(file, e))
             .None => .Err(engine.EngineFault.new("import_failed", "${file}: model import failed"))
         }
@@ -88,42 +83,48 @@ pub fn cook_model_via_importers(
     }
 }
 
+/// Cooks a model within the limits of an import. With `imported`, it takes only what the settings select, and may want
+/// files beside the model that are not `brought` yet. A stored document is read without that.
+pub fn cook_model_via_importers(
+    file: str,
+    raw: [u8],
+    settings_json: str,
+    imported: bool = false,
+    brought: Option<view pe_codec.SortedMap<Vec<u8>>> = .None,
+) -> Result<engine.CookedModelAsset, engine.EngineFault> {
+    let limits = limits_of_model(file, raw)?
+    let wrong: Option<pe_importers.ImportError> = .None
+    let metered = std.fuel.run_metered<Option<pe_importers.ModelStep>>(limits.fuel_budget, || {
+        if imported {
+            return match try pe_importers.import_model_with_files(file, raw, settings_json, limits, brought) {
+                .Ok(step) => .Some(move step)
+                .Err(e) => { wrong = .Some(move e); .None }
+            }
+        }
+        match try pe_importers.import_model_asset_with_limits(file, raw, settings_json, limits) {
+            .Ok(out) => .Some(pe_importers.ModelStep.Cooked(move out))
+            .Err(e) => { wrong = .Some(move e); .None }
+        }
+    })
+    cooked_model(file, limits, move metered, move wrong)
+}
+
+/// An import on every core. A layer may start no threads and takes `cook_model_via_importers`.
 pub fn cook_model_via_importers_parallel(
     file: str,
     raw: [u8],
     settings_json: str,
+    brought: Option<view pe_codec.SortedMap<Vec<u8>>>,
 ) -> Result<engine.CookedModelAsset, engine.EngineFault> {
-    let limits = pe_importers.ImportLimits.verified_model(raw.len())
-    if raw.len() > limits.max_file_bytes {
-        return .Err(engine.EngineFault.new("limit_exceeded", "${file}: input asset exceeds max_file_bytes"))
-    }
-    let mem = std.fuel.MemoryBudget.new(limits.memory_budget)
-    let est_bytes = raw.len() * 4u64 + 4096u64
-    if mem.try_reserve(est_bytes).is_err() {
-        return .Err(engine.EngineFault.new("limit_exceeded", "${file}: input exceeds deterministic MemoryBudget"))
-    }
-    let err_opt: Option<pe_importers.ImportError> = .None
-    let metered = std.fuel.run_metered<Option<pe_importers.CookedModelOutput>>(limits.fuel_budget, || {
-        match try pe_importers.import_model_asset_with_limits_parallel(file, raw, settings_json, limits) {
-            .Ok(out) => .Some(move out)
-            .Err(e) => { err_opt = .Some(move e); .None }
+    let limits = limits_of_model(file, raw)?
+    let wrong: Option<pe_importers.ImportError> = .None
+    let metered = std.fuel.run_metered<Option<pe_importers.ModelStep>>(limits.fuel_budget, || {
+        match try pe_importers.import_model_with_files_parallel(file, raw, settings_json, limits, brought) {
+            .Ok(step) => .Some(move step)
+            .Err(e) => { wrong = .Some(move e); .None }
         }
     })
-    match metered {
-        .Ok(.Some(out)) => .Ok(engine.CookedModelAsset {
-            vmd1_bytes: move out.vmd1_bytes
-            digest: out.digest
-            report_json: out.report_json
-        })
-        .Ok(.None) => match err_opt {
-            .Some(e) => .Err(import_error_to_fault(file, e))
-            .None => .Err(engine.EngineFault.new("import_failed", "${file}: model import failed"))
-        }
-        .Err(_) => .Err(engine.EngineFault.new(
-            "fuel_exhausted",
-            "${file}: importer fuel exhausted (${std.fuel.consumed()}/${limits.fuel_budget})",
-        ))
-    }
+    cooked_model(file, limits, move metered, move wrong)
 }
 
 /// Core pure-Venom metered hair groom cooking helper backing `asset.import` for Alembic `.abc`
@@ -359,7 +360,10 @@ priv fn try_import_hair_or_alembic_host(
 
     // Alembic `.abc` containing `IPolyMesh`: cook into canonical `VMD1` `"format": "model"`!
     if ending == "abc" {
-        let cooked = cook_model_via_importers(name, raw.view_of(), settings_str)?
+        let cooked = engine.cook_model_with_files(svc.store.root_label, old, rel_path, raw.view_of(), raw_digest, settings_str,
+            |file: str, source: [u8], wishes: str, brought: Option<view pe_codec.SortedMap<Vec<u8>>>| -> Result<engine.CookedModelAsset, engine.EngineFault> {
+                cook_model_via_importers_parallel(file, source, wishes, brought)
+            })?
         let file = engine.package_cooked_model(raw_digest, move settings, move cooked)?
         let payload = match move file.cooked {
             .Some(b) => move b
@@ -396,8 +400,8 @@ priv fn try_import_hair_or_alembic_host(
 /// `std.fuel.run_metered`) and cooks roundtrip-verified `art.ModelFile` (`VMD1`) bytes +
 /// BLAKE3 digest + canonical JSON report.
 pub layer ImportersAssetCooker: engine.AssetCooker {
-    fn cook_model(file: str, raw: [u8], settings_json: str) -> Result<engine.CookedModelAsset, engine.EngineFault> {
-        cook_model_via_importers(file, raw, settings_json, true)
+    fn cook_model(file: str, raw: [u8], settings_json: str, brought: Option<view pe_codec.SortedMap<Vec<u8>>>) -> Result<engine.CookedModelAsset, engine.EngineFault> {
+        cook_model_via_importers(file, raw, settings_json, true, brought)
     }
 }
 
@@ -412,8 +416,8 @@ pub fn import_model_asset_host(
     }
     // One route for direct, resident, SDK and custom authoring calls.
     // Decoding uses the native codec service only in the child.
-    svc.import_asset_with(args_json, |file: str, raw: [u8], settings_json: str| -> Result<engine.CookedModelAsset, engine.EngineFault> {
-        cook_model_via_importers_parallel(file, raw, settings_json)
+    svc.import_asset_with(args_json, |file: str, raw: [u8], settings_json: str, brought: Option<view pe_codec.SortedMap<Vec<u8>>>| -> Result<engine.CookedModelAsset, engine.EngineFault> {
+        cook_model_via_importers_parallel(file, raw, settings_json, brought)
     }, true)
 }
 

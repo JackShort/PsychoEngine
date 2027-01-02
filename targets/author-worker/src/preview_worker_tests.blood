@@ -551,5 +551,32 @@ test "pwe_clustered_geometry_pages_whole_single_and_tight_parity" {
         std.test.assert_eq("single diff mean=${s_mean} far=${s_far}", s_mean < 0.5 && s_far < 0.001, true)
         std.test.assert_eq("tight diff mean=${t_mean} > single=${s_mean}, far=${t_far}", t_mean > s_mean && t_far < 0.035, true)
         std.test.assert_eq("some diff mean=${m_mean} > single=${s_mean} and < tight, far=${m_far}", m_mean > s_mean && m_mean < t_mean && m_far < 0.01, true)
+
+        // 5. A diagnosis waits for the same wall as a still. Pages that come late have to be there when it measures, and
+        //    where the pool is too small for the view, it has to be as coarse as it will stay. That takes many pictures
+        //    in which now and then no page is under way.
+        let run_diag = |mut ss: PreviewWorkerSession, tag: str, pool_mib: u32, camera: str, extra_json: str| -> (f32, Vec<u8>) {
+            write_game(pool_mib)
+            let work = "${wdir}/diag-${tag}"
+            let ask = match try std.json.Value.parse("{\"op\":\"diagnose\",\"project\":${std.json.encode<str>(dir)},\"work\":${std.json.encode<str>(work)},\"profile\":\"standard\",\"width\":${tw},\"height\":${th},\"tick\":0,\"warmup\":8,\"camera\":${camera}${extra_json}}") { .Ok(v) => move v, .Err(_) => std.json.Value.Null }
+            let said = match try std.json.Value.parse(handle_gpu_view_diagnose(mut ss, ask)) { .Ok(v) => move v, .Err(_) => std.json.Value.Null }
+            std.test.assert_eq("${tag} ok", pwe_j_bool(said, "ok", false), true)
+            let report = match try std.json.Value.parse(std.sys.Fs.read_text("${work}/report.json") ?? "") { .Ok(v) => move v, .Err(_) => std.json.Value.Null }
+            let waited = pwe_j_get(report, "sampling") ?? std.json.Value.Null
+            std.test.assert_eq("${tag} missing pages", pwe_j_u64(waited, "missingPages", 99u64), 0u64)
+            let scale = pwe_j_f32(waited, "errorScale", 0.0f32)
+            let pb = match try std.sys.Fs.read("${work}/presented.png") { .Ok(b) => move b, .Err(_) => Vec.new<u8>() }
+            let dec = try { art.png_decode_rgba(pb.view_of())? } catch { _ => return (scale, Vec.new<u8>()) }
+            (scale, move dec.rgba)
+        }
+        for (k, name, camera) in [(0u64, "front", front), (1u64, "back", back)] {
+            let (_, at_once) = run_diag(mut sess, "${name}-whole", 64u32, camera, "")
+            let (one, late) = run_diag(mut sess, "${name}-single", 1u32, camera, ",\"graphicsMemoryMiB\":${single_gmem}")
+            let (d_mean, d_far) = pwe_test_img_diff(at_once.view_of(), late.view_of())
+            std.test.assert_eq("diagnosis of the ${name}: scale=${one} mean=${d_mean} far=${d_far}", one == 1.0f32 && d_mean < 0.05 && d_far < 0.001, true)
+            let (coarse, _) = run_diag(mut sess, "${name}-some", 1u32, camera, ",\"graphicsMemoryMiB\":${some_gmem}")
+            let still = pwe_j_f32(m_rows[k], "errorScale", 0.0f32)
+            std.test.assert_eq("diagnosis of the ${name}: scale=${coarse}, in a still ${still}", coarse > still / 1.3f32 && coarse < still * 1.3f32, true)
+        }
     }
 }

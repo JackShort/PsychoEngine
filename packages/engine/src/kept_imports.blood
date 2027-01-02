@@ -1,0 +1,55 @@
+/// Imports that need no work, because the same file came in with the same settings before.
+///
+/// A note in `.engine/cook-parts` says which model came out of what went in: the file, its settings, every file that
+/// was brought along, and the very build of the engine. So a note never goes stale, and an engine that imports
+/// differently makes its own. The model itself is in the project anyway, under its digest. Without a note, or when the
+/// model is gone or damaged, it is cooked again.
+namespace engine
+
+/// Under which name the import is noted. Empty when the host cannot say which engine it is.
+fn kept_import_name(raw_digest: str, file: str, settings_json: str, brought: str) -> str needs { Errands } {
+    let build = Errands.build()
+    if build.is_empty() { return "" }
+    let h = pe_codec.Blake3Hasher.new()
+    for part in ["pe-import-1", ENGINE_VERSION, build, raw_digest.clone(), file.clone(), settings_json.clone(), brought.clone()] {
+        h.update_u64_le(part.len())
+        h.update_str(part)
+    }
+    "i-${h.finish_hex()}"
+}
+/// What came of this import before. Either a model, or the names of the files that it wants first.
+fn kept_import(root: str, name: str) -> Option<CookedModelAsset> needs { Errands } {
+    if name.is_empty() { return .None }
+    let .Some(bytes) = Errands.part(root, name) else { return .None }
+    let .Ok(note) = try std.json.Value.parse(std.text.from_utf8_lossy(bytes.view_of())) else { return .None }
+    let made = CookedModelAsset { vmd1_bytes: [], digest: j_opt_str(note, "digest") ?? "", report_json: j_opt_str(note, "report") ?? "" }
+    if note.get_view("wants") is .Some(.List { items }) {
+        for i in 0u64..items.len() { if items[i] is .Str { value } { made.wants.push(value.clone()) } }
+    }
+    if !made.wants.is_empty() { return .Some(move made) }
+    if made.digest.is_empty() { return .None }
+    made.vmd1_bytes = match Errands.run(root, pe_plugin.Ask.Stored { digest: made.digest.clone(), format: "model" }) {
+        .Bytes { bytes: found } => move found
+        _ => match Errands.part(root, kept_model_name(made.digest)) {
+            .Some(found) => if pe_codec.digest(found.view_of()) == made.digest { move found } else { return .None }
+            .None => return .None
+        }
+    }
+    .Some(move made)
+}
+fn keep_import(root: str, name: str, made: CookedModelAsset) needs { Errands } {
+    if name.is_empty() || (made.digest.is_empty() && made.wants.is_empty()) { return }
+    let note = empty_object()
+    set_member(mut note, "digest", text_value(made.digest))
+    set_member(mut note, "report", text_value(made.report_json))
+    let wants = Vec.new<std.json.Value>()
+    for want in made.wants { wants.push(text_value(want)) }
+    set_member(mut note, "wants", list_value(move wants))
+    let text: [u8] = std.json.encode<std.json.Value>(note)
+    Errands.keep_part(root, name, text)
+}
+/// A document that the project has as it came. Its model is not among the files of the project, so it is kept here.
+fn keep_model_of_document(root: str, made: CookedModelAsset) needs { Errands } {
+    if !made.digest.is_empty() { Errands.keep_part(root, kept_model_name(made.digest), made.vmd1_bytes.view_of()) }
+}
+priv fn kept_model_name(digest: str) -> str { "m-$digest" }

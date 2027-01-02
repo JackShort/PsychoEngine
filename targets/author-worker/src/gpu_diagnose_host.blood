@@ -168,15 +168,28 @@ priv fn gd_run_once(
     let feed = StreamedCellFeed {}
     if stream_root is .Some(_) { gd_prepare_cells(mut feed, mut running, mut keeper, mut files, proj_for_run, run.state().play, 1.0f32)? }
 
-    // 5. Stream model detail pages & textures until settled at `prev_tick`
+    // 5. Load textures and the pages of the models at `prev_tick` as a still does, until the view
+    // wants no more, and let bounced light come to rest. What is measured is what a still shows.
     let (maps, tiles, pages) = (files.reader(.Maps), files.reader(.Tiles), files.page_reader())
     defer { maps.close(); tiles.close(); pages.close() }
-    for step_i in 0u32..160u32 {
+    pwe_upload_mesh_pages(ctx, mut keeper, mut running, mut files, mut pages, mut maps, "")?
+    pwe_cut_afresh(mut running)
+    let (held, all) = pwe_resident_page_count(running)
+    let page_wait = PageWait { scale: pwe_cut_error_scale(running) }
+    while held < all && page_wait.more() {
         running.stream(mut keeper, mut files)?
-        let _ = gd_draw_step(ctx, mut skin, mut keeper, mut running, run.state().play, prev_sec, step_i == 0u32, false, true, lights, 1.0f32)?
+        let _ = gd_draw_step(ctx, mut skin, mut keeper, mut running, run.state().play, prev_sec, page_wait.frames == 0u32, false, true, lights, 1.0f32)?
+        let served = pwe_serve_pages(ctx, mut keeper, mut running, mut files, mut pages)?
+        page_wait.drawn(served, pwe_cut_error_scale(running))
+    }
+    for step_i in 1u32..LIGHT_PICTURES + 1u32 {
+        running.stream(mut keeper, mut files)?
+        let cut = page_wait.frames == 0u32 && step_i == 1u32
+        let _ = gd_draw_step(ctx, mut skin, mut keeper, mut running, run.state().play, prev_sec, cut, false, true, lights, 1.0f32)?
         let (m_busy, p_busy) = (maps.step(), pages.step())
         let _ = read_wanted(tiles)
-        if step_i >= 4u32 && !m_busy && !p_busy && !running.is_loading(files) { break }
+        if step_i < 5u32 || m_busy || p_busy || running.is_loading(files) { continue }
+        if warmup < LIGHT_WARMUP || !running.painter.light_settling() { break }
     }
     let waited = settle_tiles(ctx, mut skin, mut keeper, mut running, run.state().play, 1.0f32, mut files, maps, tiles)?
     if waited is .Some(_) {
@@ -231,6 +244,7 @@ priv fn gd_run_once(
     let pres_path = "${out_dir}/presented.png"
     std.sys.Fs.write(pres_path, presented_png) catch { _ => return .Err("failed writing '${pres_path}'") }
 
+    let (missing_pages, error_scale) = (pwe_missing_wanted_count(mut running), pwe_cut_error_scale(running))
     let pre_painter_fp = running.painter.diag_state_fingerprint()
 
     // 7. Mirror `LivingModels.table` morph deltas (base + any refined fine-LOD pages)
@@ -484,6 +498,9 @@ priv fn gd_run_once(
     rw.begin_object()
     rw.field_u64("previousTick", prev_tick.to_u64())
     rw.field_u64("warmup", warmup.to_u64())
+    rw.field_u64("pagePictures", page_wait.frames.to_u64())
+    rw.field_u64("missingPages", missing_pages)
+    rw.field_f64("errorScale", error_scale.to_f64())
     rw.field_f64("alpha", alpha.to_f64())
     rw.field_str("temporal", "one held camera warmup followed by a committed frame without jitter")
     if waited is .Some(row) { rw.key("virtualTiles"); row.write(mut rw) }

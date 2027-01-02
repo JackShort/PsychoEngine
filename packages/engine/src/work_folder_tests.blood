@@ -1,4 +1,5 @@
-/// Files that cannot be written. A plain file stands where a folder should be, so that it fails for every user.
+/// Work copies of a project: what they hold, who owns them, and files that cannot be written. There a plain
+/// file stands where a folder should be, so that it fails for every user.
 namespace engine
 
 priv fn write_plain(path: str, text: str) needs { std.sys.Fs, std.test.Asserts } {
@@ -44,5 +45,81 @@ test "evidence that cannot be written fails, and is whole when it is there" {
             .Ok(_) => assert false
             .Err(f) => assert f.code == "io_error" && f.message.contains("${root}/file/abc")
         }
+    }
+}
+
+priv fn has(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { _ => false } }
+
+priv fn project_with_files(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.test.Asserts } {
+    let root = test_folder.fresh(name)
+    for folder in ["assets/data", "assets/fonts", "ui", ".engine/blobs", ".engine/light/key"] {
+        assert (try std.sys.Fs.make_dir_all("${root}/${folder}")).is_ok()
+    }
+    for file in ["assets/data/aa.model", "assets/hero.asset.json", "assets/fonts/plain.ttf", "ui/game.css", ".engine/blobs/bb", ".engine/light/key/parts.bin"] {
+        write_plain("${root}/${file}", file)
+    }
+    root
+}
+
+test "the copy of a project leaves the files that are named by their content where they are" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let root = project_with_files("work-copy")
+        let copy = "${root}/.engine/work/preview-cap_00112233445566778899/project"
+        assert stage_project_files(root, copy) is .Ok(_)
+        for file in ["assets/hero.asset.json", "assets/fonts/plain.ttf", "ui/game.css"] { assert has("${copy}/${file}") }
+        for file in ["assets/data", ".engine/blobs", ".engine/light"] { assert !has("${copy}/${file}") }
+        std.test.assert_eq("a model", pe_project.stored_path(copy, "assets/data/aa.model"), "${root}/assets/data/aa.model")
+
+        // What is written in the copy never reaches the project.
+        write_plain("${copy}/ui/game.css", "changed")
+        assert (std.sys.Fs.read_text("${root}/ui/game.css") catch { _ => "" }) == "ui/game.css"
+        // Nor does the end of the copy.
+        assert (try std.sys.Fs.remove_tree("${root}/.engine/work")).is_ok()
+        assert has("${root}/assets/data/aa.model") && has("${root}/.engine/blobs/bb") && has("${root}/ui/game.css")
+
+        // A copy that lies elsewhere cannot find them, so it gets its own.
+        let far = test_folder.fresh("work-copy-elsewhere")
+        assert stage_project_files(root, far) is .Ok(_)
+        for file in ["assets/data/aa.model", ".engine/blobs/bb", "assets/hero.asset.json", "ui/game.css"] { assert has("${far}/${file}") }
+        assert !has("${far}/.engine/light")
+    }
+}
+
+test "the work folder of a killed process goes at once, and never that of a living one" {
+    provide { std.os.Libc, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let root = project_with_files("killed-work")
+        // No name that the rule for old folders knows
+        let (mine, theirs) = ("${root}/.engine/work/mine", "${root}/.engine/work/theirs")
+        let .Ok(hold) = WorkHold.take(mine) else { assert false; return }
+        assert (try std.sys.Fs.make_dir_all(theirs)).is_ok()
+        write_plain("${theirs}/image.png", "half a picture")
+        write_plain("${theirs}/${HELD_FILE}", "")
+        let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+        let child = std.sys.spawn_io(holds_the_lock("${theirs}/${HELD_FILE}"), options) catch { _ => { assert false; let _ = hold.end(); return } }
+        // It says so once it has the lock
+        let said = std.bytes.Bytes.with_capacity(64u64)
+        let began = std.perf.now_ns()
+        while said.len() == 0u64 && std.perf.now_ns() - began < 20_000_000_000u64 {
+            let _ = child.read_stdout_within(mut said, 100_000_000u64) catch { _ => 0u64 }
+        }
+        let nobody: [str; 0] = []
+        // In the year 2100, when nothing in them has changed for long
+        let before = sweep_forgotten_work_dirs(root, nobody, 4102444800u64)
+        let kept = has("${theirs}/image.png")
+        child.abort()
+        assert said.len() > 0u64 && kept && before == .Ok(Vec.new<str>())
+
+        // A minute after it was made, and not a day
+        let soon = changed_at("${theirs}/${HELD_FILE}") + 60u64
+        let gone = Vec.new<str>()
+        let ended = std.perf.now_ns()
+        while gone.is_empty() && std.perf.now_ns() - ended < 5_000_000_000u64 {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+            if sweep_forgotten_work_dirs(root, nobody, soon) is .Ok(names) { gone = names }
+        }
+        assert gone.len() == 1u64 && gone[0u64] == "theirs"
+        assert !has(theirs) && has(mine)
+        assert hold.end()
+        assert !has(mine) && has("${root}/assets/data/aa.model")
     }
 }

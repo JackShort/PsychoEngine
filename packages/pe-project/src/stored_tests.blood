@@ -1,0 +1,35 @@
+/// A work copy reads the large files of its project, and nothing else of it.
+namespace pe_project
+
+test "a work copy belongs to the project in whose folder it lies" {
+    assert copied_from("/games/castle/.engine/work/preview-cap_01/project") == .Some("/games/castle")
+    assert copied_from("/games/castle/.engine/light/ab/gpu_stage") == .Some("/games/castle")
+    assert copied_from("C:\\games\\castle\\.engine\\work\\a\\project") == .Some("C:\\games\\castle")
+    // A project that lies in the folder of another one is the nearer of the two.
+    assert copied_from("/a/.engine/drafts/b/.engine/work/c/project") == .Some("/a/.engine/drafts/b")
+    assert copied_from("/games/castle") is .None
+    assert copied_from("/.engine/work/a") is .None
+    assert copied_from("") is .None
+}
+
+test "a work copy finds only files that are named by their content in its project" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("pe-stored")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = std.r#test.TempDir.path(dir)
+        let copy = "${home}/.engine/work/preview-cap_01/project"
+        for folder in ["${home}/assets/data", "${home}/ui", "${copy}/assets/data", "${home}/.engine/blobs"] {
+            assert (try std.sys.Fs.make_dir_all(folder)).is_ok()
+        }
+        for file in ["${home}/assets/data/aa.wav", "${home}/.engine/blobs/bb", "${home}/ui/game.css", "${home}/assets/data/cc.wav", "${copy}/assets/data/cc.wav"] {
+            assert (try std.sys.Fs.write(file, std.bytes.of_str(file))).is_ok()
+        }
+        std.test.assert_eq("a sound", stored_path(copy, "assets/data/aa.wav"), "${home}/assets/data/aa.wav")
+        std.test.assert_eq("a stored file", stored_path(copy, ".engine/blobs/bb"), "${home}/.engine/blobs/bb")
+        // What the copy has itself is its own.
+        std.test.assert_eq("its own", stored_path(copy, "assets/data/cc.wav"), "${copy}/assets/data/cc.wav")
+        // A file that an edit may have changed is never taken from the project.
+        std.test.assert_eq("a style sheet", stored_path(copy, "ui/game.css"), "${copy}/ui/game.css")
+        std.test.assert_eq("the project", stored_path(home, "assets/data/nothing.wav"), "${home}/assets/data/nothing.wav")
+    }
+}

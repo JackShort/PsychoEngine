@@ -580,7 +580,7 @@ Input and `ui.reload` need a control attachment. Build the replacement revision 
 
 What one frame shows has to fit into 16 pages, and a glyph with its border into one. If a screen needs more, letters vanish from it while the layout, labels and semantic tree stay complete. That takes very large type in many sizes: at 300 physical pixels a page holds about 100 letters. A screen can pass at pixel ratio 1 and lose text at 3.
 
-`build.create`, `pe export` and `qa.check` lay the interface out at pixel ratios 1, 2 and 3 and warn about each screen that would lose draws. A build still succeeds and carries the warning in `result.warnings`. An interface that fits adds nothing to the result. For example:
+`build.create`, `pe export` and `qa.check` lay the interface out at pixel ratios 1, 2 and 3 and warn about each screen that would lose draws. A build still succeeds and carries one warning for all screens in `result.warnings`. `qa.check` has one for each. An interface that fits adds nothing to the result. For example:
 
 ```json
 {"severity":"warning","kind":"ui_dropped_draws","target":"ui",

@@ -411,6 +411,62 @@ export function hunkSpliceWgsl(moduleCode, originalCode, overrideCode, options =
   return { matched: false }
 }
 
+// The declarations at the top of a WGSL text, each with its name, its place and its words without spaces or comments.
+function wgslDeclarations(text) {
+  const bare = text.replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g, c => ' '.repeat(c.length))
+  const out = []
+  let from = 0, deep = 0
+  for (let i = 0; i < bare.length; i++) {
+    const c = bare[i]
+    if (c === '{' || c === '(' || c === '[') deep++
+    else if (c === '}' || c === ')' || c === ']') deep--
+    if (deep !== 0 || (c !== ';' && c !== '}')) continue
+    const own = bare.slice(from, i + 1)
+    const name = /\b(?:(?:fn|const|struct|override|alias)\s+|var\s*(?:<[^>]*>)?\s*)(\w+)/.exec(own)?.[1]
+    if (name) {
+      const start = from + own.search(/\S/)
+      const words = own.match(/\w+|[^\s\w]/g)
+      out.push({ name, start, end: i + 1, words, key: words.join(' ') })
+    }
+    from = i + 1
+  }
+  return out
+}
+
+// A released player holds its shaders without line breaks and without the functions that a pass does not need, so no
+// line of the source is found there. Its declarations are: each changed one takes the place of the one it came from,
+// and brings along what it now needs and the pass did not have.
+export function declarationSpliceWgsl(moduleCode, originalCode, overrideCode) {
+  const mod = normalizeText(moduleCode)
+  const over = normalizeText(overrideCode)
+  const there = new Map(wgslDeclarations(mod).map(d => [d.name, d]))
+  const before = new Map(wgslDeclarations(normalizeText(originalCode)).map(d => [d.name, d]))
+  const after = new Map(wgslDeclarations(over).map(d => [d.name, d]))
+  const swaps = []
+  for (const [name, d] of after) {
+    const old = before.get(name), own = there.get(name)
+    if (!old || !own || old.key === d.key) continue
+    if (own.key !== old.key) return { matched: false }
+    swaps.push({ own, d })
+  }
+  if (!swaps.length) return { matched: false }
+  const needed = swaps.map(s => s.d), added = []
+  for (let i = 0; i < needed.length; i++) {
+    for (const word of needed[i].words) {
+      const d = after.get(word)
+      if (!d || there.has(word) || needed.includes(d)) continue
+      needed.push(d)
+      added.push(d)
+    }
+  }
+  let code = mod
+  for (const { own, d } of swaps.sort((a, b) => b.own.start - a.own.start)) {
+    code = code.slice(0, own.start) + over.slice(d.start, d.end) + code.slice(own.end)
+  }
+  for (const d of added) code += '\n' + over.slice(d.start, d.end)
+  return { matched: true, code, mode: 'declaration-splice' }
+}
+
 export function applyShaderOverrides(label, code, overrides, recordMatch, aliases = CORE_SHADER_LABEL_ALIASES, genericStems = GENERIC_SHADER_STEMS) {
   let curCode = typeof code === 'string' ? code : ''
   let changed = false
@@ -427,8 +483,9 @@ export function applyShaderOverrides(label, code, overrides, recordMatch, aliase
         applied = { code: spliced.code, mode: spliced.mode }
       } else if (!spliced.fullModuleOverride) {
         const hunked = hunkSpliceWgsl(curCode, ov.originalCode, ov.code, { labelMatched: labelHit })
-        if (hunked.matched) {
-          applied = { code: hunked.code, mode: hunked.mode }
+        const found = hunked.matched ? hunked : declarationSpliceWgsl(curCode, ov.originalCode, ov.code)
+        if (found.matched) {
+          applied = { code: found.code, mode: found.mode }
         }
       }
       if (!applied && labelHit) {
@@ -561,6 +618,8 @@ function buildWorkerPatchModuleSource(overrides, channelName) {
     locateHunk,
     hunkSpliceLines,
     hunkSpliceWgsl,
+    wgslDeclarations,
+    declarationSpliceWgsl,
     applyShaderOverrides,
   ].map(fn => fn.toString()).join('\n\n')
 
@@ -681,6 +740,8 @@ export async function installShaderOverrides(page, overrides) {
     locateHunk,
     hunkSpliceLines,
     hunkSpliceWgsl,
+    wgslDeclarations,
+    declarationSpliceWgsl,
     applyShaderOverrides,
   ].map(fn => fn.toString()).join('\n\n')
 

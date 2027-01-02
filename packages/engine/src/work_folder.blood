@@ -1,9 +1,78 @@
 /// The folder in which one operation works, and what it keeps from there.
 namespace engine
 
+/// The file in a work folder that its owner has locked as long as it works there.
+const HELD_FILE: str = ".held"
+
+/// A folder in which an operation of this process works. The system gives the lock in it back when the
+/// process ends, however that happens (`flock`, on Windows `LockFileEx`), and no child process gets it. So
+/// `sweep_forgotten_work_dirs` knows at once which folder nobody owns any more, whatever its name is.
+pub linear struct WorkHold {
+    folder: str
+    fd: Option<std.os.Fd>
+}
+
+/// Makes the folder and holds it. Where files cannot be locked it has no such file, and counts as forgotten
+/// when nothing in it has changed for a day.
+pub fn WorkHold.take(folder: str) -> Result<WorkHold, EngineFault> needs { std.sys.Fs } {
+    if (try std.sys.Fs.make_dir_all(folder)).is_err() {
+        return .Err(EngineFault.new("io_error", "failed creating work directory '${folder}'"))
+    }
+    let path = "${folder}/${HELD_FILE}"
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNoFollow) catch {
+        std.sys.IoError { .. } => return .Ok(WorkHold { folder: folder.clone(), fd: .None })
+    }
+    if (try std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)).is_err() {
+        std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.remove(path) catch {
+            std.sys.IoError { kind, .. } => return .Err(EngineFault.new("io_error", "cannot remove '${path}': ${kind.message()}"))
+        }
+        return .Ok(WorkHold { folder: folder.clone(), fd: .None })
+    }
+    .Ok(WorkHold { folder: folder.clone(), fd: .Some(move fd) })
+}
+
+/// Removes the folder with all that is in it. Says whether it is gone. If not, it has no owner from here on,
+/// and the next sweep takes it.
+pub fn WorkHold.end(move h: WorkHold) -> bool needs { std.sys.Fs } {
+    let WorkHold { folder, fd } = move h
+    let gone = (try std.sys.Fs.remove_tree(folder)).is_ok()
+    if move fd is .Some(open) { std.sys.Fs.close_quiet(move open) }
+    // Windows removes no file that is open.
+    gone || (try std.sys.Fs.remove_tree(folder)).is_ok()
+}
+
+/// Whether a work folder has an owner.
+enum WorkOwner {
+    /// A living process works in it
+    Alive
+    /// Its process has ended
+    Gone
+    /// Nothing says so: it was made by an older engine, or where files cannot be locked
+    Unknown
+}
+
+/// A file that is this new may belong to a process that is about to lock it.
+priv const HELD_SOON_SECONDS: u64 = 10u64
+
+/// `now` is in seconds since 1970.
+fn owner_of_work_folder(folder: str, now: u64) -> WorkOwner needs { std.sys.Fs } {
+    let path = "${folder}/${HELD_FILE}"
+    if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => return .Unknown }) { return .Unknown }
+    if !has_not_changed_for(HELD_SOON_SECONDS, path, now) { return .Alive }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteNoFollow) catch { std.sys.IoError { .. } => return .Unknown }
+    let locked = try std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)
+    std.sys.Fs.close_quiet(move fd)
+    match locked {
+        .Ok(_) => .Gone
+        .Err(e) => if e.kind is .WouldBlock { .Alive } else { .Unknown }
+    }
+}
+
 /// Where an operation works: in the project, or among the temporary files of the system. The
-/// operation removes the folder on every way out. `name` ends in a token of the store, so
-/// `sweep_forgotten_work_dirs` recognises what a killed process has left in a project.
+/// operation removes the folder on every way out. One that may leave much holds it, see `WorkHold`.
+/// For all others `name` ends in a token of the store, so that `sweep_forgotten_work_dirs` recognises what a
+/// killed process has left in a project.
 fn work_folder(root: Option<str>, name: str) -> str needs { std.sys.Env, std.sys.Process } {
     match root {
         .Some(r) => "${r}/.engine/work/${name}"
