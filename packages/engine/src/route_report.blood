@@ -1,26 +1,30 @@
 /// The commands of a route and the report about it.
 namespace engine
 
-priv fn svc_route_resolve_revision(svc: EngineService, selected_rev: str, args: std.json.Value) -> str {
-    if j_opt_str(args, "revision") is .Some(explicit_rev) && !explicit_rev.is_empty() {
-        return explicit_rev
-    }
-    if j_opt_str(args, "build") is .Some(bid) && !bid.is_empty() {
-        if svc.jobs.seals.get_view(bid) is .Some(seal) && !seal.revision.is_empty() {
-            return seal.revision.clone()
-        }
-        if svc.jobs.sealed_builds.get_view(bid) is .Some(sb) && !sb.revision.is_empty() {
-            return sb.revision.clone()
-        }
+/// The revision that a run starts from: the one that is named, or that of the finished build that is named. A build that
+/// is not there, or that is of another revision, is refused, so nobody plays something else without a word.
+priv fn svc_route_resolve_revision(svc: EngineService, selected_rev: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let asked: Option<str> = match j_opt_str(args, "revision") { .Some(name) if !name.is_empty() => .Some(name), _ => .None }
+    let .Some(bid) = j_opt_str(args, "build") else { return .Ok(asked ?? selected_rev.clone()) }
+    if bid.is_empty() { return .Ok(asked ?? selected_rev.clone()) }
+    let built = ""
+    if svc.jobs.seals.get_view(bid) is .Some(seal) && !seal.revision.is_empty() {
+        built = seal.revision.clone()
+    } else if svc.jobs.sealed_builds.get_view(bid) is .Some(sb) && !sb.revision.is_empty() {
+        built = sb.revision.clone()
+    } else {
         for i in 0u64..svc.evidence.descriptors.len() {
             if svc.evidence.descriptors.val_at_view(i) is .Some(desc) {
                 if desc.kind == "application/x-pe-build-manifest" && desc.metadata_json.contains("\"${bid}\"") && !desc.revision.is_empty() {
-                    return desc.revision.clone()
+                    built = desc.revision.clone()
+                    break
                 }
             }
         }
     }
-    selected_rev.clone()
+    if built.is_empty() { return .Err(EngineFault.new("unknown_build", "unknown build '${bid}'")) }
+    if asked is .Some(name) && name != built { return .Err(EngineFault.new("invalid_request", "build '${bid}' is of revision ${built}, not of ${name}")) }
+    .Ok(move built)
 }
 
 priv fn svc_route_pointer_get(root: std.json.Value, ptr: str) -> Option<std.json.Value> {

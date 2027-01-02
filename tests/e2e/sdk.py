@@ -185,7 +185,7 @@ def run(folder, engine, reuse=False, browser=True):
     late=step(r,88,100)
     assert late["tick"]==rec["ticks"]+9 and state(r)["state"]["open"],late
     changed=recording(r)
-    restored=start(revision=rev,baseBuild=bid,recording=changed)
+    restored=start(revision=rev,recording=changed)
     assert recording(restored)==changed
     print("Reloaded, refused invalid migration, reproduced",late["tick"],flush=True)
     # Trigger a bounded behavior failure while other late tick work is pending.
