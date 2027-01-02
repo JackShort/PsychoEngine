@@ -131,6 +131,11 @@ export function installStudio() {
       .chip button{background:none;border:none;color:#9edfff;cursor:pointer;padding:0;font:inherit}
       .toast{position:fixed;bottom:44px;left:10px;background:rgba(16,32,48,.94);border:1px solid #38e8ff;
         color:#e6fbff;padding:5px 10px;border-radius:6px;font-size:11px;pointer-events:none;transition:opacity .2s}
+      .standing{position:fixed;top:10px;left:50%;transform:translateX(-50%);max-width:min(640px,80vw);background:rgba(16,32,48,.97);
+        border:1px solid #ffc35a;color:#fff4dc;padding:10px 12px;border-radius:6px;font-size:12px;line-height:1.45;pointer-events:auto;
+        display:flex;gap:12px;align-items:flex-start;overflow-wrap:anywhere}
+      .standing button{flex:none;background:rgba(255,195,90,.18);border:1px solid #ffc35a;color:#fff4dc;border-radius:4px;
+        padding:3px 9px;font:inherit;cursor:pointer}
       svg.gizmo{position:fixed;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible}
       .hidden{display:none!important}
     `
@@ -174,6 +179,27 @@ export function installStudio() {
     const toastEl = document.createElement('div')
     toastEl.className = 'toast hidden'
     shadow.appendChild(toastEl)
+
+    // News that nobody may miss: it stays until somebody closes it, and the next one waits behind it.
+    const standingEl = document.createElement('div')
+    standingEl.className = 'standing hidden'
+    standingEl.setAttribute('data-panel', 'notice')
+    standingEl.setAttribute('role', 'alert')
+    const standingText = document.createElement('span')
+    const standingClose = document.createElement('button')
+    standingClose.textContent = 'Close'
+    standingEl.append(standingText, standingClose)
+    shadow.appendChild(standingEl)
+    const standing = []
+    const showStanding = () => {
+      standingText.textContent = standing[0]?.text ?? ''
+      standingEl.classList.toggle('hidden', !standing.length)
+    }
+    standingClose.onclick = async () => {
+      const { event } = standing.shift()
+      showStanding()
+      if (event) await callBroker({ op: 'noticeRead', event })
+    }
 
     let toastTimer = null
     let lastToast = null
@@ -258,6 +284,7 @@ export function installStudio() {
     globalThis.__studioTold = news => {
       if (news.revision || news.build) edit.setMeta(news)
       if (news.error) notify(news.error, true)
+      if (news.notice) { standing.push({ text: news.notice, event: news.event }); showStanding() }
       diffCache.clear()
       if (edit.state().historyOpen) refreshFeed()
     }

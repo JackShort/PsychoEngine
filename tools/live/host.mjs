@@ -35,6 +35,9 @@ function emptyDiffGroups(){
   return {entities:[],scripts:[],ui:[],environment:[],game:[],assets:[],other:[]}
 }
 
+/** What the engine keeps of its own about a scene. The changes that stand there are in the scene too. */
+const OWN_FILES=/^recipes\/.*\.(edits|built)\.json$/
+
 export function groupDiffRows(rows=[]){
   const groups=emptyDiffGroups()
   const entityMap=new Map()
@@ -295,8 +298,9 @@ export function createStudioBroker({
     const key=`${base}:${revision}:${limit}`
     if(diffSummaryCache.has(key))return diffSummaryCache.get(key)
     const raw=await runPe('revision.diff',{base,revision,limit})
-    const rows=Array.isArray(raw?.rows)?raw.rows:[]
-    const total=Number.isFinite(raw?.total)?raw.total:rows.length
+    const all=Array.isArray(raw?.rows)?raw.rows:[]
+    const rows=all.filter(row=>!OWN_FILES.test(splitPointer(String(row?.path||''))[0]))
+    const total=(Number.isFinite(raw?.total)?raw.total:all.length)-(all.length-rows.length)
     const invalidated=Array.isArray(raw?.invalidated)?raw.invalidated:[]
     const summary=summarizeRevisionDiff(rows,'')
     const entry={
@@ -885,6 +889,8 @@ export function createStudioBroker({
         try{return await buildAndSwapRevision(revision,'preserve')}
         catch(e){setLiveState(prevState);return {error:`The newest state of the project can't be shown: ${e?.message||e}`}}
       }
+      // Somebody has closed it, so no later session tells it again.
+      if(op==='noticeRead'){await runPe('workspace.status',{read:[Number(req.event)]});return {ok:true}}
       if(op==='undo'){
         for(let tries=0;tries<64;tries++){
           const entry=undoStack.at(-1)??await newestLeft()
@@ -1304,8 +1310,10 @@ if(config.editable&&config.controls){
 }
 if(engine&&config.controls&&config.projectRoot)watchRecipe({
   root:config.projectRoot,runPe,show:()=>studioBroker.handleAction({op:'showNewest'}),
-  tell:news=>{
-    if(news.error)console.error(news.error)
+  tell:async news=>{
+    if(news.error||news.notice)console.error(news.error||news.notice)
+    // Studio may still be on its way when the project is opened
+    if(config.editable)await page.waitForFunction(()=>typeof globalThis.__studioTold==='function',null,{timeout:60000}).catch(()=>{})
     return page.evaluate(n=>globalThis.__studioTold?.(n),news).catch(()=>{})
   },
 })

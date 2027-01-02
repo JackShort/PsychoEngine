@@ -42,7 +42,8 @@ function resolveEngineBin() {
 }
 
 async function runRealPe(engineBin, stateDir, args, session = null) {
-  const argv = session ? ['--session', session, ...args] : args
+  const [op, data, ...more] = args
+  const argv = [...(session ? ['--session', session] : []), op, JSON.stringify({ byHand: true, ...JSON.parse(data) }), ...more]
   try {
     const { stdout } = await execFileAsync(engineBin, argv, {
       cwd: ROOT,
@@ -747,6 +748,19 @@ test('installStudio Shadow DOM Activity Feed renders revisions, structured/visua
     assert.equal(errToast.error, true)
     assert.match(errToast.message, /rolled back cleanly/i)
     assert.ok(brokerCalls.some(c => c.op === 'revertRevision' && c.revision === 'rev_0002_blue'))
+
+    // News that nobody may miss stay until somebody closes them, one after the other.
+    const notice = shadow.find(el => el.getAttribute('data-panel') === 'notice')
+    assert.ok(notice.classList.contains('hidden'))
+    const news = [{ notice: 'lamp is as the code says', event: 7 }, { notice: 'stone is as the code says', event: 9 }]
+    for (const one of news) globalThis.__studioTold(one)
+    for (const one of news) {
+      assert.ok(!notice.classList.contains('hidden'))
+      assert.equal(notice.childNodes[0].textContent, one.notice)
+      await notice.childNodes[1].click()
+    }
+    assert.ok(notice.classList.contains('hidden'))
+    assert.deepEqual(brokerCalls.filter(c => c.op === 'noticeRead').map(c => c.event), [7, 9])
   } finally {
     for (const [k, v] of Object.entries(prevGlobals)) {
       if (v === undefined) delete globalThis[k]

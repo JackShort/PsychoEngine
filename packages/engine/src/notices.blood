@@ -1,0 +1,80 @@
+/// What somebody has to know about a project. It stays in the history until somebody has read it, so it survives a restart, and
+/// whoever works on the project next hears of it as well.
+namespace engine
+
+/// Says something that stays in the history until somebody has read it, as the one who works on a project is often not the
+/// one who has to know. Gives it as `workspace.status` has it. What already waits to be read is not said twice.
+pub fn EngineService.tell(mut svc: EngineService, code: str, message: str) -> Result<std.json.Value, EngineFault> {
+    for row in svc.store.unread()? { if j_opt_str(row, "code") == .Some(code.clone()) && j_opt_str(row, "message") == .Some(message.clone()) { return .Ok(row.clone()) } }
+    let n = svc.store.emit_event(NOTICE, svc.actor, "{\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}")
+    .Ok(notice_row(code, message, n))
+}
+
+priv const NOTICE: str = "notice"
+priv const HAS_READ: str = "notices_read"
+
+priv fn notice_row(code: str, message: str, event: u64) -> std.json.Value {
+    let row = empty_object()
+    set_member(mut row, "code", text_value(code))
+    set_member(mut row, "message", text_value(message))
+    set_member(mut row, "paths", texts_value([]))
+    set_member(mut row, "event", std.json.Value.from_u64(event))
+    row
+}
+
+/// What [[EngineService.tell]] said and nobody has read yet, the oldest first.
+fn ProjectStore.unread(st: ProjectStore) -> Result<Vec<std.json.Value>, EngineFault> {
+    let (read, out) = (Set.new<u64>(), Vec.new<std.json.Value>())
+    let at = st.events.len()
+    while at > 0u64 {
+        at -= 1u64
+        let e = st.events[at]
+        if e.kind != HAS_READ && (e.kind != NOTICE || read.contains(e.sequence)) { continue }
+        let data = parse_json_obj(e.data_json)?
+        if e.kind == HAS_READ { for n in numbers_in(data, "events") { let _ = read.insert(n) }; continue }
+        out.push(notice_row(j_opt_str(data, "code") ?? "", j_opt_str(data, "message") ?? "", e.sequence))
+    }
+    out.reverse()
+    .Ok(move out)
+}
+
+/// Somebody has read these. Each is told no more, here and in every later session.
+fn EngineService.has_read(mut svc: EngineService, events: Vec<u64>) {
+    if !events.is_empty() { let _ = svc.store.emit_event(HAS_READ, svc.actor, "{\"events\":[${std.text.join(events.map({ n => "$n" }), ",")}]}") }
+}
+
+fn numbers_in(args: std.json.Value, name: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if args.get_view(name) is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let .Number { value } = items[i] else { continue }
+            let n: Option<u64> = try std.num.parse_u64(value.text)
+            if n is .Some(event) { out.push(event) }
+        }
+    }
+    move out
+}
+
+/// The answer to `asked`, a command or the message around it, with one line more if something waits to be read. So whoever only
+/// saves files and calls other commands hears of it too. An answer that is no object stays as it is.
+pub fn EngineService.mention_unread(svc: EngineService, asked: str, answer: str) -> str {
+    if asked.contains("workspace.status") || asked.contains("workspace_status") { return answer.clone() }
+    let n = match svc.store.unread() { .Ok(all) => all.len(), .Err(_) => 0u64 }
+    if n == 0u64 { return answer.clone() }
+    let line = if n == 1u64 { "1 unread notice, see workspace.status" } else { "$n unread notices, see workspace.status" }
+    let text = answer.trim_end()
+    if text.starts_with("{\"jsonrpc\":") {
+        // A text of its own, as clients show those
+        let at = text.rfind(MCP_TEXTS_END) ?? return answer.clone()
+        return "${text[..at]},{\"type\":\"text\",\"text\":\"$line\"}${text[at..]}"
+    }
+    // The object itself, the one in an envelope, or the one that an envelope has for a command line
+    for end in ["},\"text\":null}}", "}}", "}"] {
+        if !text.ends_with(end) || (end != "}" && !text.starts_with("{\"api\":")) { continue }
+        let before = text[..text.len() - end.len()]
+        return "$before${if before.ends_with("{") { "" } else { "," }}\"unread\":\"$line\"$end"
+    }
+    answer.clone()
+}
+
+priv const MCP_TEXTS_END: str = "],\"isError\":false"

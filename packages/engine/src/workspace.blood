@@ -343,9 +343,13 @@ priv fn EngineService.root(svc: EngineService) -> Result<str, EngineFault> {
     match svc.folder { .Some(folder) => .Ok(folder.root.clone()), .None => .Err(no_folder()) }
 }
 
-/// `workspace.status`: which revision the files are, and which of them somebody has changed since.
-priv fn EngineService.workspace_status(svc: EngineService, args_json: str) -> Result<str, EngineFault> needs { Errands } {
-    let sess = svc.session_with(parse_json_obj(args_json)?, .Read)?
+/// `workspace.status`: which revision the files are, and which of them somebody has changed since. `read` has the numbers
+/// of the notices that somebody has read.
+priv fn EngineService.workspace_status(mut svc: EngineService, args_json: str) -> Result<str, EngineFault> needs { Errands } {
+    let args = parse_json_obj(args_json)?
+    let read = numbers_in(args, "read")
+    let sess = svc.session_with(args, if read.is_empty() { .Read } else { .Commit })?
+    svc.has_read(read)
     let disk = Errands.look(svc.root()?)?
     let pending = match svc.folder {
         .Some(folder) => match folder.unfinished { .Some(save) => text_value(save.revision), .None => std.json.Value.Null }
@@ -360,11 +364,13 @@ priv fn EngineService.workspace_status(svc: EngineService, args_json: str) -> Re
     set_member(mut out, "disk", text_value(folder_digest(disk)))
     set_member(mut out, "dirty", texts_value(changes_in_order(svc.store.checkout_files, disk).view_of()))
     set_member(mut out, "pending", move pending)
-    // What was found on opening, such as files that changed outside or a recipe with a mistake
+    // What was found on opening, such as files that changed outside or a recipe with a mistake, and what nobody has read yet
+    let told = svc.store.unread()?
     if svc.folder is .Some(folder) && !folder.notices.is_empty() {
-        let told = std.json.Value.parse(folder.notices_json()) catch { why => return .Err(EngineFault.new("storage_error", "The notices of the project can't be read: ${why}")) }
-        set_member(mut out, "notices", move told)
+        let now = std.json.Value.parse(folder.notices_json()) catch { why => return .Err(EngineFault.new("storage_error", "The notices of the project can't be read: ${why}")) }
+        if now is .List { items } { for i in 0u64..items.len() { told.push(items[i].clone()) } }
     }
+    if !told.is_empty() { set_member(mut out, "notices", scene_edits.json_list(told)) }
     .Ok(std.json.encode<std.json.Value>(out))
 }
 

@@ -194,15 +194,23 @@ pub fn EngineService.note_unbuilt(mut svc: EngineService, why: str) {
 
 priv const UNBUILT: str = "scene_not_built"
 
-/// What [[told_built_anew]] says of `main` since a revision.
-pub fn EngineService.built_anew_since(svc: EngineService, revision: str) -> Result<Option<str>, EngineFault> {
-    .Ok(told_built_anew(svc.store.read_revision(revision)?, svc.store.read_revision(svc.store.branch_head("main")?)?, revision))
+/// A revision, if a build over it can change something that nobody asked for ([[told_built_anew]]). Otherwise there is no
+/// need to read it a second time.
+pub fn EngineService.worth_comparing(svc: EngineService, revision: str) -> Result<Option<Project>, EngineFault> {
+    let p = svc.store.read_revision(revision)?
+    let built = text_of_file(p.files, scene_edits.recipe_files(p.game.scene).built)
+    let known = match built { .Some(b) => !scene_edits.is_from_another_engine(b) && scene_edits.unsure_in(b).is_empty(), .None => false }
+    .Ok(if known { Option<Project>.None } else { .Some(move p) })
 }
 
-/// Tells the same way what [[told_built_anew]] found.
-pub fn EngineService.note_built_anew(mut svc: EngineService, what: str) {
-    svc.add_notice(StoreNotice { code: "scene_built_anew", message: what.clone(), paths: [] })
+/// Says what a build of `was` into the revision `now` has changed without anybody asking for it. None if there is nothing.
+pub fn EngineService.tell_built_anew(mut svc: EngineService, was: Project, from: str, now: str) -> Result<Option<std.json.Value>, EngineFault> {
+    match told_built_anew(was, svc.store.read_revision(now)?, from) { .Some(text) => .Ok(.Some(svc.tell(BUILT_ANEW, text)?)), .None => .Ok(.None) }
 }
+
+pub const BUILT_ANEW: str = "scene_built_anew"
+/// The code of a scene and somebody by hand want something different.
+pub const BY_HAND_COUNTS: str = "changed_by_hand"
 
 pub fn EngineService.drop_unbuilt(mut svc: EngineService) { svc.drop_notices(UNBUILT) }
 

@@ -39,6 +39,13 @@ The engine builds the scene if a file of the code or the list is not the one tha
 
 A mistake in a changed recipe stops nothing. The scene from before stays, and so does the running game. The mistake is told with its line in the terminal and in Studio, and `workspace.status` has it under `notices` as `scene_not_built` until a build works. What you change by hand meanwhile is kept, and written once the recipe is right (`files_not_written` until then).
 
+Whoever saves a file doesn't see the answer of the build. So what came out otherwise than somebody wanted stays in the project until somebody has read it. Studio shows it at the top until you press `Close`, also if it happened before you opened it. `workspace.status` has it under `notices`, each with its number `event`, and `workspace.status {"read": [7]}` takes number 7 away. Until then the answer of every other command says `"unread": "1 unread notice, see workspace.status"`. The answer of `scene.build` has its own ones too.
+
+| Notice | What happened |
+| :--- | :--- |
+| `changed_by_hand` | The recipe has a new value, and one from somebody by hand counts instead. Or the recipe no longer has what somebody had changed. Or it begins to place what somebody had added. |
+| `scene_built_anew` | The engine could not know whether the recipe or somebody had changed some things, so they are as the recipe says. The revision with everything as it was is named. |
+
 If the files of a folder don't agree, as after a merge in Git, the recipe and the list count and not the scene. So write an edit of the scene's file itself only while the engine doesn't run: it then goes into the list the next time that the project is opened. If the list was changed too, the list wins.
 
 ## How a build works
@@ -62,7 +69,7 @@ Changes count value by value. A moved lamp keeps its place and still gets a new 
 | The recipe no longer names a setting, a sound or a material | It goes, and a setting is as in an empty game again. |
 | Another program wrote the scene file, and nobody changed a value | Nothing counts as changed: not the order of the members, spaces, line ends, `5` for `5.0`, `-0.0`, `1e-5` for `0.00001`, or a number that only went through single precision. |
 | The scene file was changed outside, and the history of the project is not there, as after a clone | The build compares it with what the recipe makes. Only the values that differ count as changed by hand. |
-| The same, and the recipe was changed too | Nobody can tell the two apart. The thing is as the recipe says, the answer names it under `unsure`, and the notice `scene_built_anew` names the revision with everything as it was. |
+| The same, and the recipe was changed too | Nobody can tell the two apart. The thing is as the recipe says, the answer names it under `unsure`, and a [notice](#when-the-engine-builds-by-itself) names the revision with everything as it was. |
 
 `reset` forgets changes by hand, for single things and settings or for all. You can also take them out of the list in an editor:
 

@@ -5,6 +5,8 @@ namespace pe_script
 /// The words of a library with the struct that holds the options of each, and the fields of every struct.
 struct LibraryOptions {
     priv words: Vec<(str, str)>
+    /// How each word is written: the names of what it takes, one after the other
+    priv takes: Map<str, Vec<str>>
     priv fields: Map<str, Vec<str>>
     /// Structs in which no field has to be given
     priv optional: std.Set<str>
@@ -14,7 +16,7 @@ struct LibraryOptions {
 priv const MOST_PLACES: u64 = 6u64
 
 fn LibraryOptions.of(library: ScriptLibrary, source: str) -> LibraryOptions {
-    let out = LibraryOptions { words: [], fields: Map.new<str, Vec<str>>(), optional: std.Set.new<str>() }
+    let out = LibraryOptions { words: [], takes: Map.new<str, Vec<str>>(), fields: Map.new<str, Vec<str>>(), optional: std.Set.new<str>() }
     // The script's own functions and structs take options in the same way
     out.read(source)
     for (_, text) in library.files { out.read(text) }
@@ -47,8 +49,9 @@ priv fn LibraryOptions.read(mut o: LibraryOptions, text: str) {
             o.fields.insert(name, fields)
             continue
         }
-        let last = ""
-        for item in items { if !item.starts_with("@") { last = item.clone() } }
+        let (last, takes) = ("", Vec.new<str>())
+        for item in items { if !item.starts_with("@") { last = item.clone(); takes.push((before(item, ":") ?? item).replace("move ", "").replace("mut ", "").trim().clone()) } }
+        if !takes.is_empty() { o.takes.insert(name.clone(), takes) }
         if after(last, ":") is .Some(kind) { o.words.push((name, first_word(kind.trim().clone()))) }
     }
 }
@@ -159,6 +162,60 @@ fn LibraryOptions.about(o: LibraryOptions, source: str, option: str, line: u32, 
     if near is .None && !places.is_empty() { fix = "`$option` is an option of ${std.text.join(places, ", ")}." }
     if !has.is_empty() { fix = "$fix The options of `$short` are ${std.text.join(has, ", ")}.".trim().clone() }
     .Some((told, fix, short))
+}
+
+/// What to say about a call that lacks something: what comes next in it, and how the word is written. An option `at` stands
+/// where that should be. None for a word that neither the library nor the script has.
+fn LibraryOptions.about_early_option(o: LibraryOptions, source: str, at: str, line: u32, column: u32) -> Option<(str, str)> {
+    let code = without_comments_and_strings(source)
+    let place = place_of_option(code, at, line, column)?
+    let (word, written_out) = word_around(code, place)?
+    if written_out { return .None }
+    let (takes, options) = o.taken_by(word)?
+    // What stands before the option, each with a comma or a line end after it
+    let open = code[..place].rfind("$word(") ?? return .None
+    let given = items_between("${code[open + word.len()..place]})", 0u64).len()
+    let needed = if options { takes.len() - 1u64 } else { takes.len() }
+    if given >= needed { return .None }
+    let short = after_last(word, ".")
+    .Some(("`$short` needs `${takes[given]}` before its options. It is written ${written(short, takes, options)}.", short))
+}
+
+/// How the word is written that has another number of arguments than it takes, `expected` with the thing before a `.word`.
+/// The compiler names the beginning of a chain such as `part(1.0).wrapped(2.0)`, so the number tells which word of it is meant.
+fn LibraryOptions.about_count(o: LibraryOptions, source: str, at: str, expected: u64, line: u32) -> Option<(str, str)> {
+    let lines = without_comments_and_strings(source).split("\n")
+    if line == 0u32 || line.to_u64() > lines.len() { return .None }
+    let text: str = lines[line.to_u64() - 1u64]
+    let rest: str = text[text.find(at) ?? 0u64..]
+    let b: [u8] = rest
+    let (from, i) = (0u64, 0u64)
+    while i < b.len() {
+        if is_word_byte(b[i]) || b[i] == '.' { i += 1u64; continue }
+        let word = rest[from..i].clone()
+        if b[i] == '(' && !word.is_empty() && o.taken_by(word) is .Some((takes, options)) {
+            let whole = takes.len() + (if word.contains(".") { 1u64 } else { 0u64 })
+            if whole == expected { return .Some(("It is written ${written(after_last(word, "."), takes, options)}.", after_last(word, "."))) }
+        }
+        i += 1u64
+        from = i
+    }
+    .None
+}
+
+/// The names of what a word takes, and whether the last one holds its options. `.wrapped` takes what comes after the thing before it.
+priv fn LibraryOptions.taken_by(o: LibraryOptions, word: str) -> Option<(Vec<str>, bool)> {
+    for (known, kind) in o.words {
+        if known != word && !(known.contains(".") && known.ends_with(".${after_last(word, ".")}") && word.contains(".")) { continue }
+        let takes = o.takes.lookup(known)?
+        return .Some((if known.contains(".") && word != known { takes[1u64..].to_vec() } else { takes.clone() }, !o.options_of(kind).is_empty()))
+    }
+    .None
+}
+
+priv fn written(word: str, takes: Vec<str>, options: bool) -> str {
+    let plain = if options { takes[..takes.len() - 1u64].to_vec() } else { takes.clone() }
+    "$word(${std.text.join(plain, ", ")}${if !options { "" } else if plain.is_empty() { "…" } else { ", …" }})"
 }
 
 /// The one that is written most alike, if it is alike at all: one letter in three may differ, and one more.

@@ -9,9 +9,6 @@ priv fn builds_by_itself(op: str) -> bool { op == "scene.build" || op == "projec
 /// Whether the text of a request holds a command whose answer depends on the scene.
 fn asks_about_scene(request: str) -> bool { !request.is_empty() && !request.contains("scene.build") && !request.contains("scene_build") }
 
-/// A scene that is built, with something to tell about it ([[engine.told_built_anew]]).
-priv const BUILT_ANEW: str = "scene_built_anew"
-
 /// Builds the scene in a folder from its recipe, if it has to be. A folder without a recipe is refused. A mistake in the recipe is given back if the
 /// scene from before is still there, and refused otherwise.
 fn bring_scene_up(folder: str, actor: str, op: str = "") -> Result<Option<engine.EngineFault>, engine.EngineFault>
@@ -33,17 +30,26 @@ needs {
     let db = open_project_database_waiting(folder, mut svc, 20_000u64)?
     tell_time(mut svc)
     // Another service has the project. It looks at the recipe by itself
-    let from = svc.store.branch_head("main")?
-    let done = if svc.jobs.hold.ours { build_open_scene(mut svc, StockPluginBundle.new(filter), .None) } else { Result<bool, engine.EngineFault>.Ok(false) }
+    let done = if svc.jobs.hold.ours { build_open_scene(mut svc, StockPluginBundle.new(filter), .None) } else { Result<BuiltScene, engine.EngineFault>.Ok(not_built()) }
     let there = svc.has_made_scene()
-    let other = if done == .Ok(true) { svc.built_anew_since(from)? } else { Option<str>.None }
     let saved: Option<engine.SqliteProjectStore> = .Some(move db)
     let unsaved = save_changes(saved, mut svc)
     if saved is .Some(d) { close_project_database(d, mut svc) }
-    if done is .Err(f) { return if there? { .Ok(.Some(f)) } else { .Err(f) } }
+    let built = match done { .Ok(b) => b, .Err(f) => return if there? { .Ok(.Some(f)) } else { .Err(f) } }
     if unsaved is .Some(f) { return .Err(f) }
-    .Ok(match other { .Some(what) => .Some(engine.EngineFault.new(BUILT_ANEW, what)), .None => .None })
+    .Ok(if built.news.is_empty() { .None } else { .Some(engine.EngineFault.new(HAS_NEWS, built.news)) })
 }
+
+/// A scene that is built, with something to tell about it.
+priv const HAS_NEWS: str = "scene_built"
+
+/// Keeps for `workspace.status` why [[bring_scene_up]] could not build the scene. Its news are in the history already.
+fn note_scene(mut svc: engine.EngineService, f: engine.EngineFault) { if f.code != HAS_NEWS { svc.note_unbuilt(unbuilt_text(f)) } }
+
+/// What became of a scene: whether there is a new one, and what it has to tell ([[build_and_tell]]).
+struct BuiltScene { is_new: bool, news: str }
+
+priv fn not_built() -> BuiltScene { BuiltScene { is_new: false, news: "" } }
 
 /// Why a tool without the modeler leaves a scene as it is.
 fn no_scene_builder() -> engine.EngineFault {
@@ -88,28 +94,28 @@ fn folder_named(op: str, args: [str]) -> str {
     if takes_folder { "." } else { "" }
 }
 
-fn unbuilt_text(f: engine.EngineFault) -> str { if f.code == BUILT_ANEW { return f.message.clone() }; "The scene is not built, and the one from before stays. ${f.message}" }
+fn unbuilt_text(f: engine.EngineFault) -> str { if f.code == HAS_NEWS { return f.message.clone() }; "The scene is not built, and the one from before stays. ${f.message}" }
 
 /// Builds the scene of an open project, or only writes it into the folder, if one of them has to be done.
-/// `saved` is what somebody has saved in the folder since. Says whether there is a new scene.
-fn build_open_scene(mut svc: engine.EngineService, bundle: StockPluginBundle, saved: Option<engine.SavedRecipe>) -> Result<bool, engine.EngineFault>
+/// `saved` is what somebody has saved in the folder since.
+fn build_open_scene(mut svc: engine.EngineService, bundle: StockPluginBundle, saved: Option<engine.SavedRecipe>) -> Result<BuiltScene, engine.EngineFault>
 needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
     let work = svc.scene_work()?
-    if work == .Save { let _ = svc.sync_main_to_disk()?; return .Ok(false) }
-    if (work == .Nothing && saved is .None) || !svc.plugins.commands.contains("scene.build") { return .Ok(false) }
+    if work == .Save { let _ = svc.sync_main_to_disk()?; return .Ok(not_built()) }
+    if (work == .Nothing && saved is .None) || !svc.plugins.commands.contains("scene.build") { return .Ok(not_built()) }
     // The rights are those of the program. Whoever asked for something else keeps theirs
     let allowed = svc.allowed_grants
     svc.allowed_grants = pe_plugin.GrantSet.all()
     let done = build_in_session(mut svc, bundle, match saved { .Some(s) => s.args, .None => "{}" })
     svc.allowed_grants = allowed
-    let changed = done?
+    let built = done?
     svc.drop_unbuilt()
     if saved is .Some(s) { svc.has_taken(s) }
     let _ = svc.sync_main_to_disk()?
-    .Ok(changed)
+    .Ok(built)
 }
 
-priv fn build_in_session(mut svc: engine.EngineService, bundle: StockPluginBundle, given: str) -> Result<bool, engine.EngineFault>
+priv fn build_in_session(mut svc: engine.EngineService, bundle: StockPluginBundle, given: str) -> Result<BuiltScene, engine.EngineFault>
 needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
     let key = new_random_hex()?
     let opened = engine.parse_json_obj(svc.call("session.open", "{\"branch\":\"main\",\"requestKey\":\"recipe-$key\"}")?)?
@@ -120,14 +126,59 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env
         cli_set_member(mut args, name, cli_text(value))
     }
     let text = std.json.encode<std.json.Value>(args)
-    let told = with_ground(mut svc, bundle, text, move execute_plugin_author_loop(mut svc, bundle, "scene.build", text))
+    let told = build_and_tell(mut svc, bundle, text)
     let _ = svc.call("session.close", "{\"session\":${encode_str_json(session)},\"requestKey\":\"done-$key\"}")?
-    let _ = told?
-    .Ok(svc.store.branch_head("main")? != base)
+    let answer = told?
+    let news = if answer.contains(NEWS_KEY) { [engine.j_opt_str(row, "message") ?? "" for row in list_in(engine.parse_json_obj(answer)?, "notices")] } else { Vec.new<str>() }
+    .Ok(BuiltScene { is_new: svc.store.branch_head("main")? != base, news: std.text.join(news, " ") })
+}
+
+priv const NEWS_KEY: str = "\"notices\":"
+
+priv fn list_in(v: std.json.Value, name: str) -> Vec<std.json.Value> {
+    match v.get_view(name) { .Some(.List { items }) => [items[i].clone() for i in 0u64..items.len()], _ => [] }
+}
+
+/// `scene.build` with what comes after it: the sculpted ground, and under `notices` what came out otherwise than somebody
+/// wanted. That stays in the project until somebody has read it, as whoever saves a file never sees this answer.
+fn build_and_tell(mut svc: engine.EngineService, bundle: StockPluginBundle, asked: str) -> Result<str, engine.EngineFault>
+needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let from = engine.j_opt_str(engine.parse_json_obj(asked)?, "base") ?? ""
+    // An unknown base is refused by the command itself
+    let was = match svc.worth_comparing(from) { .Ok(p) => move p, .Err(_) => Option<engine.Project>.None }
+    let had = svc.store.revision_order.len()
+    let answer = with_ground(mut svc, bundle, asked, move execute_plugin_author_loop(mut svc, bundle, "scene.build", asked))?
+    // The same request once more has the answer from before, and was told then
+    if svc.store.revision_order.len() == had || (was is .None && !["both", "dropped", "taken"].any({ name => answer.contains("\"$name\":[") })) { return .Ok(answer) }
+    let (said, news) = (engine.parse_json_obj(answer)?, Vec.new<std.json.Value>())
+    let .Some(revision) = engine.j_opt_str(said, "revision") else { return .Ok(answer) }
+    if was is .Some(before) && svc.tell_built_anew(before, from, revision)? is .Some(row) { news.push(row) }
+    let by_hand = match said.get_view("details") { .Some(d) => told_by_hand(d), .None => "" }
+    if !by_hand.is_empty() { news.push(svc.tell(engine.BY_HAND_COUNTS, by_hand)?) }
+    if news.is_empty() { return .Ok(answer) }
+    cli_set_member(mut said, "notices", scene_edits.json_list(news))
+    .Ok(std.json.encode<std.json.Value>(said))
+}
+
+/// Where the code and somebody by hand wanted something different, and which of them counts. Empty if nowhere.
+priv fn told_by_hand(answer: std.json.Value) -> str {
+    let list = (engine.j_opt_str(answer, "recipe") ?? "").replace(".scene.venom", ".edits.json")
+    let out = Vec.new<str>()
+    for (name, before, after) in [
+        ("both", "The code has new values for these, but somebody has changed them by hand, and that counts: ", "To take the value of the code, build with `reset` for the thing, or take the value out of $list.")
+        ("dropped", "Somebody had changed these by hand, and the code no longer has them, so the change is gone: ", "")
+        ("taken", "The code now places these, which somebody had added by hand. They stay as they are: ", "What differs from the code is in $list.")
+    ] {
+        let names = [it.as_str() ?? "" for it in list_in(answer, name)]
+        if names.is_empty() { continue }
+        let some = if names.len() > 12u64 { "${std.text.join(names[..12].to_vec(), ", ")} and ${names.len() - 12u64} more" } else { std.text.join(names, ", ") }
+        out.push("$before$some. $after".trim().clone())
+    }
+    std.text.join(out, " ")
 }
 
 /// The answer of `scene.build`, after the sculpted ground was made for which the code has another plan now.
-fn with_ground(mut svc: engine.EngineService, bundle: StockPluginBundle, asked: str, move told: Result<str, engine.EngineFault>) -> Result<str, engine.EngineFault>
+priv fn with_ground(mut svc: engine.EngineService, bundle: StockPluginBundle, asked: str, move told: Result<str, engine.EngineFault>) -> Result<str, engine.EngineFault>
 needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let answer = (move told)?
     let args = engine.parse_json_obj(asked)?
@@ -170,8 +221,7 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env
         if engine.scene_is_gone_in(folder) { let _ = svc.sync_main_to_disk()? }
         return .Ok(false)
     }
-    if !build_open_scene(mut svc, bundle, .Some(saved))? { return .Ok(false) }
-    if svc.built_anew_since(before)? is .Some(what) { svc.note_built_anew(what) }
+    if !build_open_scene(mut svc, bundle, .Some(saved))?.is_new { return .Ok(false) }
     svc.show_in_games(before)?
     .Ok(true)
 }

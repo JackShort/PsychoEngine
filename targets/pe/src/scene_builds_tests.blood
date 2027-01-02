@@ -54,6 +54,23 @@ priv fn edit(root: str, ops: str) -> str needs {
     out
 }
 
+/// What `workspace.status` answers in a session of its own, after somebody has read the notices of these numbers.
+priv fn status(root: str, read: str) -> str needs {
+    std.os.Libc, engine.Errands, std.sys.Fs, std.sys.Clock, std.sys.Random, pe.ffi.sqlite.SqliteRaw,
+} {
+    let svc = engine.EngineService.local(root, engine.Project.blank("woods", "Woods"))
+    svc.jobs.seed = match new_random_hex() { .Ok(s) => s, .Err(f) => return f.message }
+    let db = match open_project_database(root, mut svc) { .Ok(d) => move d, .Err(f) => return f.message }
+    tell_time(mut svc)
+    let told = match svc.call("session.open", "{\"branch\":\"main\"}") { .Ok(t) => t, .Err(f) => f.message.clone() }
+    let seen = if read.is_empty() { "" } else { ",\"read\":$read" }
+    let out = match svc.run("workspace.status", "{\"session\":\"${text_of_answer(told, "session")}\"$seen}") { .Ok(t) => t, .Err(f) => "${f.code}: ${f.message}" }
+    let kept: Option<engine.SqliteProjectStore> = .Some(move db)
+    if save_changes(kept, mut svc) is .Some(f) { out = f.message }
+    if kept is .Some(d) { close_project_database(d, mut svc) }
+    out
+}
+
 test "a scene file that somebody deletes comes back the same from the recipe and the list" {
     provide { std.os.Libc, std.sys.Random.Live, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()) } {
         let root = test_folder.fresh("scene-builds")
@@ -93,7 +110,7 @@ test "a scene file that somebody deletes comes back the same from the recipe and
         put_file(root, BUILT, built.replace("\"version\": ${scene_edits.BUILT_VERSION}", "\"version\": 2"))
         put_file(root, SCENE, scene.replace("450", "451").replace("300", "301"))
         let told = look(root)
-        has(told, ["scene_built_anew", "lamp", LIST, "revision r_"])
+        has(told, ["scene_built: ", "lamp", LIST, "revision r_"])
         same("the scene of the code and the list", file_of(root, SCENE), scene)
         same("is told once", look(root), "")
 
@@ -176,15 +193,23 @@ test "only what somebody has changed counts as changed by hand, whoever wrote th
             let moved = |x: str| -> str { next.replace("[3.0, 0.5, 0.0]", "[$x, 0.5, 0.0]") }
             wrote("[ 3 , 0.5", "[ 4 , 0.5")
             put_file(root, RECIPE, moved("5.0"))
-            has(look(root), ["scene_built_anew", "Nobody can say", ": stone.", LIST, "revision r_"])
+            has(look(root), ["scene_built: ", "Nobody can say", ": stone.", LIST, "revision r_"])
             has(flat(root, SCENE), ["[5.0,0.5,0.0]", "451"])
             same("$name: the list of the lamp", flat(root, LIST), one)
             same("$name: is told once", look(root), "")
+            // And it waits for somebody who reads it, in every later session
+            let waits = status(root, "")
+            has(waits, ["\"code\":\"scene_built_anew\"", ": stone.", "\"event\":"])
+            let (at, mark) = (waits.find("\"event\":") ?? 0u64, "\"event\":")
+            let rest = waits[at + mark.len()..]
+            let number = rest[..rest.find("}") ?? 0u64].clone()
+            has(status(root, "[999999]"), ["\"event\":$number"])
+            assert !status(root, "[$number]").contains("scene_built_anew") && !status(root, "").contains("notices")
 
             // The same without what the last build has noted
             take_away(root, [BUILT, LIST])
             wrote("[ 5 , 0.5", "[ 4 , 0.5")
-            has(look(root), ["scene_built_anew", "recipes/main.built.json", "is gone", ": lamp, stone.", "revision r_"])
+            has(look(root), ["scene_built: ", "recipes/main.built.json", "is gone", ": lamp, stone.", "revision r_"])
             has(flat(root, SCENE), ["[5.0,0.5,0.0]", "450"])
             same("$name: is told once", look(root), "")
         }
@@ -214,6 +239,23 @@ test "a saved recipe or list counts, and a mistake leaves the scene alone" {
         put_file(root, RECIPE, LAMP.replace("300.0", "450.0"))
         same("the new recipe", look(root), "")
         has(flat(root, SCENE), ["450", "[5.0,2.0,0.0]"])
+
+        // The code has another place for it as well. His counts, and whoever wrote the code has to hear of it
+        assert !status(root, "").contains("notices")
+        let elsewhere = LAMP.replace("300.0", "450.0").replace("[1.0, 2.0, 0.0]", "[7.0, 2.0, 0.0]")
+        put_file(root, RECIPE, elsewhere)
+        has(look(root), ["scene_built: The code has new values", ": lamp components/Transform/translation", LIST])
+        has(flat(root, SCENE), ["[5.0,2.0,0.0]"])
+        has(status(root, ""), ["\"code\":\"changed_by_hand\"", "lamp components/Transform/translation"])
+        // The same again is no second notice
+        put_file(root, RECIPE, elsewhere.replace("[7.0,", "[8.0,"))
+        has(look(root), ["The code has new values"])
+        std.test.assert_eq("one notice", status(root, "").split("changed_by_hand").len(), 2u64)
+        // Every look is a service of its own, so here one starts anew before anybody has read it
+        same("the restart", look(root), "")
+        std.test.assert_eq("still one notice", status(root, "").split("changed_by_hand").len(), 2u64)
+        put_file(root, RECIPE, LAMP.replace("300.0", "450.0"))
+        has(look(root), ["The code has new values"])
 
         // Somebody writes the list. Its value goes into the scene, and what is no longer in it goes.
         put_file(root, LIST, flat(root, LIST).replace("5.0", "6.0"))
