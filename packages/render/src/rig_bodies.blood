@@ -20,6 +20,10 @@ struct BodyRig {
     due: bool = false
 }
 
+fn BodyRig.same(rig: view BodyRig) -> BodyRig {
+    BodyRig { root: rig.root, drivers: [d for d in rig.drivers], bones: Vec.with_capacity<world.DrivenBone>(rig.drivers.len()) }
+}
+
 struct BodyRows {
     links: std.Map<str, u64>
     bodies: std.Map<str, u64>
@@ -95,30 +99,93 @@ priv fn body_on(states: ActorStates, now: world.Poses, row: u64) -> bool {
     place < now.len() && states.rows[row].known && !now.is_off(place)
 }
 
+/// Where a body stands in this picture, if it is there. The visibility path does not blend hidden bodies between two
+/// ticks, and they can still carry what shows of an actor.
+priv fn body_place(states: ActorStates, now: world.Poses, row: u64) -> Option<(pe_math.Vec3, pe_math.Quat)> {
+    if !body_on(states, now, row) { return .None }
+    let body: view ActorState = states.rows[row]
+    let location = body.translation
+    let orientation = body.rotation
+    let t = states.shown ?? 1.0f32
+    if !body.visible && t < 1.0f32 {
+        let index = states.places[row].to_u64()
+        if now.saved_before_at(index) is .Some(old) {
+            location = pe_math.Vec3.from_array(old.at.translation).scale(1.0f32-t).add(location.scale(t))
+            orientation = pe_math.Quat.from_array(old.at.rotation).toward(orientation,t)
+        }
+    }
+    .Some((location, orientation.normalize()))
+}
+
 fn BodyRig.read(mut rig: BodyRig, states: ActorStates, now: world.Poses) {
     rig.bones.clear()
     if !body_on(states, now, rig.root) { return }
     for driver in rig.drivers {
-        let row = driver.row
-        if !body_on(states, now, row) { continue }
-        let body: view ActorState = states.rows[row]
-        let location = body.translation
-        let orientation = body.rotation
-        // The regular visibility path skips interpolation for hidden drivers.
-        // Hidden bodies can nevertheless carry vertices of a visible actor.
-        let t = states.shown ?? 1.0f32
-        if !body.visible && t < 1.0f32 {
-            let index = states.places[row].to_u64()
-            if now.saved_before_at(index) is .Some(old) {
-                location = pe_math.Vec3.from_array(old.at.translation).scale(1.0f32-t).add(location.scale(t))
-                orientation = pe_math.Quat.from_array(old.at.rotation).toward(orientation,t)
-            }
-        }
-        let q = orientation.normalize()
+        let .Some((location, q)) = body_place(states, now, driver.row) else { continue }
         let place = pe_math.Mat4.from_scale_rotation_translation(
             pe_math.Vec3.one(), q.mul_quat(driver.rotation).normalize(),
             location.add(q.mul_vec3(driver.offset))
         )
         rig.bones.push(world.DrivenBone { node: driver.node, place })
     }
+}
+
+/// How a figure has moved since its pose was made.
+@derive(Copy)
+struct BodyRide { moved: pe_math.Mat4, drift: PoseDrift }
+
+/// The bodies that carry a figure, as all of its skins that keep a pose follow them. What they show is made of
+/// bodies alone and would stand still between two poses, also in a man who falls. So it rides along with the root
+/// body, as long as the other bodies are about where that takes it.
+struct Rider {
+    rig: BodyRig
+    /// Where the root body stood for the pose, or None if it was not there
+    root: Option<(pe_math.Vec3, pe_math.Quat)> = .None
+    /// Whether `rig` and `root` are those of the pose that the skins have
+    known: bool = false
+    /// What this picture wants: whether poses may last, whether this one should, and how far a limb may be off,
+    /// as a share of the size of the figure
+    lasting: bool = false
+    holds: bool = false
+    slack: f32 = 0.0f32
+    ride: Option<BodyRide> = .None
+}
+
+/// Decides whether the pose lasts for this picture too, and otherwise reads the bodies for a new one.
+fn Rider.advance(mut r: Rider, states: ActorStates, now: world.Poses) {
+    r.ride = .None
+    if r.holds { r.holds = r.known && r.follow(states, now) }
+    if r.holds { return }
+    r.known = r.lasting
+    if !r.lasting { return }
+    r.root = body_place(states, now, r.rig.root)
+    r.rig.read(states, now)
+}
+
+priv fn Rider.follow(mut r: Rider, states: ActorStates, now: world.Poses) -> bool {
+    let here = body_place(states, now, r.rig.root)
+    let .Some((from, old)) = r.root else { return here is .None }
+    let .Some((at, turned)) = here else { return false }
+    let drift = PoseDrift.between(
+        pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.one(), old, from),
+        pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.one(), turned, at)
+    )
+    let .Some(d) = drift else { return false }
+    let turn = turned.mul_quat(old.conjugate()).normalize()
+    let moved = pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.one(), turn, at.sub(turn.mul_vec3(from)))
+    let (off, size, n) = (0.0f32, 0.05f32, 0u64)
+    for driver in r.rig.drivers {
+        let there = body_place(states, now, driver.row)
+        let had = n < r.rig.bones.len() && r.rig.bones[n].node == driver.node
+        // A body that has come or gone changes the pose.
+        if had != (there is .Some(_)) { return false }
+        let .Some((p, q)) = there else { continue }
+        let was = r.rig.bones[n].place.w_axis.truncate()
+        n += 1u64
+        off = pe_math.f32_max(off, moved.transform_point3(was).distance(p.add(q.mul_vec3(driver.offset))))
+        size = pe_math.f32_max(size, 2.0f32 * was.distance(from))
+    }
+    if !(off <= r.slack * size) { return false }
+    r.ride = .Some(BodyRide { moved, drift: d })
+    true
 }
