@@ -2092,9 +2092,16 @@ fn sample_lut_3d_tetrahedral(rgb:vec3f)->vec3f{
     let c2=textureLoad(color_lut,clamp(base+o2,vec3i(0),max_i),0).rgb;
     return c000*w0+c1*w1+c2*w2+c111*w3;
 }
-// Contrast round mid grey, in stops. In plain light it takes the same amount away from every shadow, and a contrast of
-// 1.06 already turns all that is darker than 26 of 255 into black.
-fn even_contrast(c:vec3f,contrast:f32)->vec3f{return .18*pow(max(c,vec3f(1e-7))*(1./.18),vec3f(contrast));}
+// Contrast round mid grey. Shadows are counted in stops from there, and highlights the same way from white downward,
+// so neither end is cut off. In plain light it takes the same amount away from every shadow: a contrast of 1.06 then
+// turns all that is darker than 26 of 255 into black, and one of 1.25 all above 235 into white. `white` is the brightest the
+// display goes.
+fn even_contrast(c:vec3f,contrast:f32,white:f32)->vec3f{
+    let dark=.18*pow(max(c,vec3f(1e-7))*(1./.18),vec3f(contrast));
+    let room=white-.18;
+    let light=white-room*pow(max(vec3f(white)-c,vec3f(1e-7))*(1./room),vec3f(contrast));
+    return select(select(light,c,c>=vec3f(white)),dark,c<=vec3f(.18));
+}
 // Film has a layer for each colour. One that has all the light it can take passes the rest on to
 // the others, so that a bright pure colour becomes white too. `white` is the brightest the display goes.
 fn film_spill(v:vec3f,white:f32)->vec3f{
@@ -2130,7 +2137,7 @@ fn display_rgb(input_rgb:vec3f,r2:f32)->vec3f{
         mapped=agx_tonemap(v,true);
     }
     let contrast=f.display[4].y;
-    if contrast!=1.{mapped=even_contrast(mapped,contrast);}
+    if contrast!=1.{mapped=even_contrast(mapped,contrast,1.);}
     let tinted=max(vec3f(0.),mix(vec3f(luma(mapped)),mapped,gain.w)*gain.rgb+lift.rgb);
     if lift.w==1.{return sat3(tinted);}
     return pow(sat3(tinted),vec3f(lift.w));
@@ -2162,7 +2169,7 @@ fn hdr_display_rgb(v:vec3f,headroom:f32)->vec3f{
         mapped=sdr+(headroom-1.)*t*t;
     }
     let contrast=f.display[4].y;
-    if contrast!=1.{mapped=even_contrast(mapped,contrast);}
+    if contrast!=1.{mapped=even_contrast(mapped,contrast,headroom);}
     let tinted=clamp(mix(vec3f(luma(mapped)),mapped,gain.w)*gain.rgb+lift.rgb,vec3f(0.),vec3f(headroom));
     if lift.w==1.{return tinted;}
     return select(pow(tinted,vec3f(lift.w)),tinted,tinted>vec3f(1.));
