@@ -1,0 +1,154 @@
+/// Closed pieces of a mesh whose faces look inward. Nobody sees their near side, because it is culled, and the far
+/// inner side that shows instead lies in the shadow of the near one.
+namespace art
+
+/// What `inward_shells` found.
+pub struct InwardShells {
+    pub count: u64 = 0u64
+    /// Of all of them together
+    pub triangles: u64 = 0u64
+    /// A triangle of the largest one
+    pub face: u64 = 0u64
+}
+
+priv struct ShellSum {
+    first: u64
+    count: u64 = 0u64
+    /// Sum of the marks of all edges
+    mark: u64 = 0u64
+    /// Six times the volume, and twice the area
+    volume: f64 = 0.0
+    area: f64 = 0.0
+    low: pe_math.Vec3
+    high: pe_math.Vec3
+}
+
+/// The mark of an edge, and its opposite when the edge is walked the other way.
+@overflow(wrap)
+priv fn edge_mark(a: u32, b: u32) -> u64 {
+    if a == b { return 0u64 }
+    let k = if a < b { a.to_u64() << 32u64 | b.to_u64() } else { b.to_u64() << 32u64 | a.to_u64() }
+    k = (k ^ k >> 33u64) * 0xff51_afd7_ed55_8ccdu64
+    k = (k ^ k >> 33u64) * 0xc4ce_b9fe_1a85_ec53u64
+    k = k ^ k >> 33u64
+    if a < b { k } else { 0u64 - k }
+}
+
+@overflow(wrap)
+priv fn ShellSum.add_edges(mut s: ShellSum, a: u32, b: u32, c: u32) {
+    s.mark += edge_mark(a, b) + edge_mark(b, c) + edge_mark(c, a)
+}
+
+/// Every edge of a closed surface is walked once each way, so the marks cancel. Sheets without thickness are left out.
+priv fn ShellSum.closed(s: ShellSum) -> bool {
+    s.count >= 4u64 && s.mark == 0u64 && std.f64.abs(s.volume) > 0.00001 * s.area * s.high.sub(s.low).length().to_f64()
+}
+
+priv fn shell_top(mut roots: Vec<u32>, start: u32) -> u32 {
+    let v = start
+    while roots[v.to_u64()] != v {
+        let next = roots[roots[v.to_u64()].to_u64()]
+        roots[v.to_u64()] = next
+        v = next
+    }
+    v
+}
+
+/// How often a line from `p` along +x leaves the surface less how often it enters it.
+priv fn around(points: [pe_math.Vec3], indices: [u32], faces: [u32], p: pe_math.Vec3) -> i64 {
+    let (x, y, z) = (p.x.to_f64(), p.y.to_f64(), p.z.to_f64())
+    let turns = 0i64
+    for face in faces {
+        let j = face.to_u64() * 3u64
+        let (a, b, c) = (points[indices[j].to_u64()], points[indices[j + 1u64].to_u64()], points[indices[j + 2u64].to_u64()])
+        let (ay, az) = (a.y.to_f64() - y, a.z.to_f64() - z)
+        let (by, bz) = (b.y.to_f64() - y, b.z.to_f64() - z)
+        let (cy, cz) = (c.y.to_f64() - y, c.z.to_f64() - z)
+        let (u, v, w) = (by * cz - bz * cy, cy * az - cz * ay, ay * bz - az * by)
+        let out = u > 0.0 && v >= 0.0 && w >= 0.0
+        let into = u < 0.0 && v <= 0.0 && w <= 0.0
+        if !out && !into { continue }
+        let hit = (u * a.x.to_f64() + v * b.x.to_f64() + w * c.x.to_f64()) / (u + v + w)
+        if hit > x { turns += if out { 1i64 } else { -1i64 } }
+    }
+    turns
+}
+
+// The search for an outer wall stops after this many triangles. What is left then is not reported.
+priv const WALL_TRIANGLES: u64 = 40_000_000u64
+
+/// Looks for closed shells that face inward. Corners in the same place belong together, whatever their normals and
+/// pictures. The inner wall of something hollow faces inward by right and is not counted.
+pub fn inward_shells(points: [pe_math.Vec3], indices: [u32]) -> InwardShells {
+    let found = InwardShells {}
+    let count = indices.len() / 3u64
+    if count < 4u64 { return found }
+    let same = meshopt_position_remap(points)
+    let roots = same.clone()
+    for i in 0u64..count {
+        let a = shell_top(mut roots, same[indices[i * 3u64].to_u64()])
+        for corner in 1u64..3u64 {
+            let b = shell_top(mut roots, same[indices[i * 3u64 + corner].to_u64()])
+            if a < b { roots[b.to_u64()] = a }
+            if b < a { roots[a.to_u64()] = b; a = b }
+        }
+    }
+    let places = Vec.filled<u32>(points.len(), 0xffff_ffffu32)
+    let shells = Vec.new<ShellSum>()
+    let owner = Vec.with_capacity<u32>(count)
+    for i in 0u64..count {
+        let j = i * 3u64
+        let root = shell_top(mut roots, same[indices[j].to_u64()]).to_u64()
+        let (a, b, c) = (points[indices[j].to_u64()], points[indices[j + 1u64].to_u64()], points[indices[j + 2u64].to_u64()])
+        if places[root] == 0xffff_ffffu32 {
+            places[root] = shells.len().to_u32()
+            shells.push(ShellSum { first: i, low: a, high: a })
+        }
+        let at = places[root].to_u64()
+        owner.push(at.to_u32())
+        let origin = points[indices[shells[at].first * 3u64].to_u64()]
+        let (u, v, w) = (a.sub(origin).as_dvec3(), b.sub(origin).as_dvec3(), c.sub(origin).as_dvec3())
+        shells[at].volume += u.dot(v.cross(w))
+        shells[at].area += v.sub(u).cross(w.sub(u)).length()
+        shells[at].count += 1u64
+        shells[at].low = shells[at].low.min(a).min(b).min(c)
+        shells[at].high = shells[at].high.max(a).max(b).max(c)
+        shells[at].add_edges(same[indices[j].to_u64()], same[indices[j + 1u64].to_u64()], same[indices[j + 2u64].to_u64()])
+    }
+    let inward: Vec<u64> = []
+    for i in 0u64..shells.len() { if shells[i].volume < 0.0 && shells[i].closed() { inward.push(i) } }
+    if inward.is_empty() { return found }
+    // Faces in the order of their shells
+    let starts = Vec.filled<u64>(shells.len() + 1u64, 0u64)
+    for s in owner { starts[s.to_u64() + 1u64] += 1u64 }
+    for i in 0u64..shells.len() { starts[i + 1u64] += starts[i] }
+    let next = starts.clone()
+    let faces = Vec.filled<u32>(count, 0u32)
+    for i in 0u64..count {
+        let s = owner[i].to_u64()
+        faces[next[s]] = i.to_u32()
+        next[s] += 1u64
+    }
+    let outward: Vec<u64> = []
+    for i in 0u64..shells.len() { if shells[i].volume > 0.0 && shells[i].closed() { outward.push(i) } }
+    let left = WALL_TRIANGLES
+    let most = 0u64
+    for i in inward {
+        let j = shells[i].first * 3u64
+        let p = points[indices[j].to_u64()].add(points[indices[j + 1u64].to_u64()]).add(points[indices[j + 2u64].to_u64()]).scale(1.0f32 / 3.0f32)
+        let walled = false
+        for k in outward {
+            let (low, high) = (shells[k].low, shells[k].high)
+            if shells[k].volume <= -shells[i].volume { continue }
+            if p.x < low.x || p.y < low.y || p.z < low.z || p.x > high.x || p.y > high.y || p.z > high.z { continue }
+            if shells[k].count > left { return found }
+            left -= shells[k].count
+            if around(points, indices, faces.items.slice(starts[k], starts[k + 1u64]), p) != 0i64 { walled = true; break }
+        }
+        if walled { continue }
+        found.count += 1u64
+        found.triangles += shells[i].count
+        if shells[i].count > most { most = shells[i].count; found.face = shells[i].first }
+    }
+    found
+}
