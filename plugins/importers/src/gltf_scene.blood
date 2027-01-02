@@ -353,8 +353,12 @@ pub fn parse_gltf_scene<C: ImporterCodecSeam>(
                             im.normals = compute_vertex_normals(im.positions.view_of(), im.indices.view_of())
                         }
 
-                        // Tangents
-                        if json_u64_opt(attrs, "TANGENT") is .Some(tai) {
+                        // The file's tangents belong to its own coordinates, not to those that a texture transform makes.
+                        let mapping = match im.material_index {
+                            .Some(mi) => MaterialMapping.of(scene.materials[mi.to_u64()])
+                            .None => MaterialMapping {}
+                        }
+                        if mapping.transform is .None && json_u64_opt(attrs, "TANGENT") is .Some(tai) {
                             let tacc = accessors[tai]
                             if tacc.num_components == 4u64 && tacc.count == vcount {
                                 let traw = read_accessor_f32_s(tacc, views.view_of(), glb_buf_idx, glb_bin_slice, buffers.view_of())?
@@ -365,40 +369,21 @@ pub fn parse_gltf_scene<C: ImporterCodecSeam>(
                             }
                         }
 
-                        // UV0 + KHR_texture_transform
-                        let uv_xform: Option<UvTransform> = match im.material_index {
-                            .Some(mi) => match scene.materials[mi.to_u64()].base_color_tex {
-                                .Some(tr) => tr.transform
-                                .None => .None
-                            }
-                            .None => .None
+                        // The set that the material names, with its KHR_texture_transform
+                        let drawn = gltf_uv_set(attrs, mapping.set, vcount, accessors.view_of(), views.view_of(), glb_buf_idx, glb_bin_slice, buffers.view_of())?
+                        let missing = mapping.textures > 0u32 && drawn is .None
+                        im.uv0 = drawn ?? Vec.filled<[f32; 2]>(vcount, [0.0f32, 0.0f32])
+                        if mapping.transform is .Some(xf) {
+                            for vi in 0u64..vcount { im.uv0[vi] = xf.apply(pe_math.Vec2.from_array(im.uv0[vi])).to_array() }
                         }
-                        if json_u64_opt(attrs, "TEXCOORD_0") is .Some(uai) {
-                            let uacc = accessors[uai]
-                            if uacc.num_components != 2u64 || uacc.count != vcount {
-                                fail .ValidationFailed { reason: "TEXCOORD_0 layout or count mismatch" }
-                            }
-                            if uv_xform is .Some(xf) {
-                                let uraw = read_accessor_f32_s(uacc, views.view_of(), glb_buf_idx, glb_bin_slice, buffers.view_of())?
-                                im.uv0 = Vec.with_capacity<[f32; 2]>(vcount)
-                                for vi in 0u64..vcount {
-                                    let uv = pe_math.Vec2.new(uraw[vi * 2u64], uraw[vi * 2u64 + 1u64])
-                                    im.uv0.push(xf.apply(uv).to_array())
-                                }
-                            } else {
-                                im.uv0 = read_accessor_vec2_s(uacc, views.view_of(), glb_buf_idx, glb_bin_slice, buffers.view_of())?
-                            }
-                        } else {
-                            im.uv0 = Vec.filled<[f32; 2]>(vcount, [0.0f32, 0.0f32])
+                        let surface = Vec.new<[f32; 2]>()
+                        if mapping.lit {
+                            im.uv1 = gltf_uv_set(attrs, 1u32, vcount, accessors.view_of(), views.view_of(), glb_buf_idx, glb_bin_slice, buffers.view_of())? ?? Vec.new<[f32; 2]>()
+                            surface = gltf_uv_set(attrs, 0u32, vcount, accessors.view_of(), views.view_of(), glb_buf_idx, glb_bin_slice, buffers.view_of())? ?? Vec.new<[f32; 2]>()
                         }
-
-                        // UV1
-                        if json_u64_opt(attrs, "TEXCOORD_1") is .Some(u1ai) {
-                            let u1acc = accessors[u1ai]
-                            if u1acc.num_components == 2u64 && u1acc.count == vcount {
-                                im.uv1 = read_accessor_vec2_s(u1acc, views.view_of(), glb_buf_idx, glb_bin_slice, buffers.view_of())?
-                            }
-                        }
+                        im.mapping = .Some(PrimitiveMapping {
+                            mesh: mesh_idx.to_u32(), primitive: pi.to_u32(), set: mapping.set, mixed: mapping.mixed, missing, surface: move surface
+                        })
 
                         // COLOR_0 (gamma-2 RGB + alpha packing matching `gltf_scene.rs`)
                         if json_u64_opt(attrs, "COLOR_0") is .Some(cai) {

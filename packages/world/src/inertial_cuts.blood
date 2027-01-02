@@ -24,44 +24,52 @@ pub struct InertialCut {
     pub destination: Vec<CutSample>
 }
 
-fn Animation.cut_to(mut a: Animation, duration: f32, move source: Vec<CutSample>, move destination: Vec<CutSample>) {
-    let n = a.inertialize.len()
-    let serial = if n == 0u64 { 1u32 } else { a.inertialize[n - 1u64].serial.wrapping_add(1u32) }
+/// Adds a cut to those that are not over. `serial` tells this one from the others.
+fn chain_cut(mut cuts: Vec<InertialCut>, serial: u32, duration: f32, move source: Vec<CutSample>, move destination: Vec<CutSample>) {
+    let n = cuts.len()
     let first = std.u64.saturating_sub(n, MAX_INERTIALIZE_CHAIN)
     for i in first..n {
-        if a.inertialize[i].elapsed >= a.inertialize[i].duration { first = i + 1u64 }
+        if cuts[i].elapsed >= cuts[i].duration { first = i + 1u64 }
     }
-    if first > 0u64 { a.inertialize = [a.inertialize[i].clone() for i in first..n] }
-    a.inertialize.push(InertialCut { serial, duration, source: move source, destination: move destination })
-    a.transition = .None
-    a.history.clear()
+    if first > 0u64 { cuts = [cuts[i].clone() for i in first..n] }
+    cuts.push(InertialCut { serial, duration, source: move source, destination: move destination })
 }
 
-fn Animation.advance_cut(mut a: Animation) {
-    if a.inertialize.is_empty() { return }
-    let i = a.inertialize.len() - 1u64
-    let elapsed = advance_seconds(a.inertialize[i].elapsed, 1.0f32)
-    if elapsed >= a.inertialize[i].duration { a.inertialize.clear() }
-    else { a.inertialize[i].elapsed = elapsed }
+/// The newest cut decays one tick on. What came before it stands still.
+fn step_cut(mut cuts: Vec<InertialCut>) {
+    if cuts.is_empty() { return }
+    let i = cuts.len() - 1u64
+    let elapsed = advance_seconds(cuts[i].elapsed, 1.0f32)
+    if elapsed >= cuts[i].duration { cuts.clear() }
+    else { cuts[i].elapsed = elapsed }
 }
 
-fn Animation.cut_between(mut a: Animation, old: Animation, t: f32) {
-    if t >= 1.0f32 || old.inertialize.is_empty() { return }
-    let i = old.inertialize.len() - 1u64
-    let before: view InertialCut = old.inertialize[i]
-    if !a.inertialize.is_empty() {
-        let j = a.inertialize.len() - 1u64
-        if a.inertialize[j].serial == before.serial {
-            a.inertialize[j].elapsed = before.elapsed + (a.inertialize[j].elapsed - before.elapsed) * t
+/// The cuts `t` of the way from those of the tick before
+fn cuts_between(mut cuts: Vec<InertialCut>, old: [InertialCut], t: f32) {
+    if t >= 1.0f32 || old.len() == 0u64 { return }
+    let i = old.len() - 1u64
+    let before: view InertialCut = old[i]
+    if !cuts.is_empty() {
+        let j = cuts.len() - 1u64
+        if cuts[j].serial == before.serial {
+            cuts[j].elapsed = before.elapsed + (cuts[j].elapsed - before.elapsed) * t
         }
         return
     }
     let next = advance_seconds(before.elapsed, 1.0f32)
     let elapsed = before.elapsed + (next - before.elapsed) * t
     if next >= before.duration && elapsed < before.duration {
-        a.inertialize = old.inertialize.clone()
-        a.inertialize[i].elapsed = elapsed
+        cuts = [c.clone() for c in old]
+        cuts[i].elapsed = elapsed
     }
+}
+
+fn Animation.cut_to(mut a: Animation, duration: f32, move source: Vec<CutSample>, move destination: Vec<CutSample>) {
+    let n = a.inertialize.len()
+    let serial = if n == 0u64 { 1u32 } else { a.inertialize[n - 1u64].serial.wrapping_add(1u32) }
+    chain_cut(mut a.inertialize, serial, duration, move source, move destination)
+    a.transition = .None
+    a.history.clear()
 }
 
 /// Its clock was set to `seconds`, so what was measured between two samples of its clip no longer fits.

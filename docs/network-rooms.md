@@ -204,7 +204,7 @@ The game in the player stands until the host's clock runs (`network.play`, or a 
 
 ### How the port is protected
 
-- Everything a player says is encrypted with DTLS 1.2 through OpenSSL. A listener without OpenSSL fails to start with `datagram: true`. There is no plain port to fall back to.
+- Everything a player says is encrypted with DTLS 1.2 through OpenSSL. A listener without OpenSSL fails to start with `datagram: true`. There is no plain port to fall back to. On Windows OpenSSL is `libssl-3.dll` and `libcrypto-3.dll` beside the program. The build and the export put them there, and they load with the first encrypted connection.
 - The host's certificate is its own, so no authority vouches for it. The offer names its SHA-256 hash, and a player compares the two before saying anything. Whoever changes the offer on its way can name a certificate of their own, so send the offer and the invitation over a connection that you trust: serve the page over HTTPS with `wss://`.
 - A player first knocks with a signed STUN check. The name and password for it come from the hash in the offer. Anybody else gets no answer, and the port keeps nothing about them.
 - The player needs no certificate. The invitation says who they are, inside the encrypted connection.
@@ -267,7 +267,7 @@ pe host --project /srv/games/arena --bind 0.0.0.0:7777 --public-url https://play
 pe host --project /srv/games/arena --rooms 4 --mode projected --package dist/arena
 ```
 
-Pass `--tls-cert FILE` and `--tls-key FILE` (PEM) to serve `https://` and `wss://` directly. Without them the server speaks plain HTTP and WebSocket. You can also put a reverse proxy with TLS in front of it and pass its address as `--public-url`. A `pe` built without a TLS library, as on Windows by default, refuses a certificate with `tls_unavailable`. Use the proxy there.
+Pass `--tls-cert FILE` and `--tls-key FILE` (PEM) to serve `https://` and `wss://` directly. Without them the server speaks plain HTTP and WebSocket. You can also put a reverse proxy with TLS in front of it and pass its address as `--public-url`. A `pe` on Windows without `libssl-3.dll` and `libcrypto-3.dll` beside it refuses a certificate with `tls_unavailable`.
 
 In multi-room mode (`--rooms N` or `--rooms-file FILE`), one shared listener mounts each room at `/<slug>/...` (`/<slug>/ws`, `/<slug>/transport.json`) and serves a live discovery index at `GET /rooms.json` and readiness probe at `GET /healthz` (returning `503` once draining starts). A page that cannot use a WebSocket sends its messages to `POST /<slug>/messages` with its invitation as `Authorization: Bearer`.
 

@@ -1,0 +1,390 @@
+/// The pose of bodies over the pose of the clips: requests, exact ticks, how a picture shows it, and the whole
+/// way from a fall to a get-up in a scripted run. The numbers are those of the Rust engine
+/// (`visual/ragdoll/tests.rs`).
+namespace world
+
+priv const QUARTER: f32 = 1.57079632679f32
+
+/// Lying on the back turns the chest (+Z) to the sky.
+priv fn face_up() -> pe_math.Quat { pe_math.Quat.from_rotation_x(-QUARTER) }
+priv fn face_down() -> pe_math.Quat { pe_math.Quat.from_rotation_x(QUARTER) }
+
+priv fn bone_text(node: str, q: pe_math.Quat, at: str) -> str {
+    "{\"node\":\"${node}\",\"rotation\":[${q.x},${q.y},${q.z},${q.w}]${if at.is_empty() { "" } else { ",\"translation\":${at}" }}}"
+}
+
+priv fn fresh_look() -> ActorLook { ActorPose.new(Presentation.default()).look }
+
+/// Sends it as a script would, and answers what is wrong with it.
+priv fn send_to(mut look: ActorLook, text: str) -> str { match look.apply_animation_json(text) { .Ok(_) => "", .Err(why) => why.clone() } }
+
+priv fn doll_of(look: ActorLook) -> Option<RagdollBlend> {
+    let .Some(a) = look.animation else { return .None }
+    match a.view().ragdoll { .Some(r) => .Some(r.get()), .None => .None }
+}
+
+/// The weights of the next ticks
+priv fn weights_of(mut look: ActorLook, ticks: u32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for _ in 0u32..ticks {
+        look.advance_animation()
+        out.push(match doll_of(look) { .Some(r) => r.weight, .None => -1.0f32 })
+    }
+    out
+}
+
+test "a request starts, eases and lets go of a ragdoll on exact ticks" {
+    let look = fresh_look()
+    // Bones need a ragdoll to belong to, and a request that fails changes nothing.
+    assert send_to(mut look, "{\"ragdoll\":{\"bones\":[]}}").contains("active: true")
+    assert send_to(mut look, "{\"ragdoll\":{\"active\":false,\"blendOut\":0.2}}") == "" && doll_of(look) is .None
+
+    let hips = bone_text("hips", face_up(), "[3,0.2,-1]")
+    assert send_to(mut look, "{\"graph\":{\"id\":\"hero\"},\"ragdoll\":{\"active\":true,\"blendIn\":0.1,\"bones\":[${hips}]}}") == ""
+    assert doll_of(look) is .Some(live) && live.phase is .Simulated && live.weight == 0.0f32 && live.bones.view().len() == 1u64
+    let many = ""
+    for i in 0u64..(RAGDOLL_MAX_BONES + 1u64) { many.push("${if i > 0u64 { "," } else { "" }}{\"node\":\"b${i}\",\"rotation\":[0,0,0,1]}") }
+    for bad in [
+        "{\"bones\":[{\"node\":\"hips\",\"rotation\":[0,0,0,0]}]}",
+        "{\"bones\":[{\"node\":\"hips\",\"rotation\":[0,0,0,2]}]}",
+        "{\"bones\":[{\"node\":\"\",\"rotation\":[0,0,0,1]}]}",
+        "{\"bones\":[{\"node\":\"hips\",\"rotation\":[0,0,0,1],\"translation\":[1e9,0,0]}]}",
+        "{\"bones\":[{\"node\":\"a\",\"rotation\":[0,0,0,1]},{\"node\":\"a\",\"rotation\":[0,0,0,1]}]}",
+        "{\"bones\":[${many}]}",
+        "{\"blendIn\":11}", "{\"blendOut\":-1}", "{\"weight\":1}",
+        "{\"active\":false,\"getUp\":{\"node\":\"head\"}}",
+        "{\"active\":false,\"getUp\":{\"node\":\"hips\",\"axis\":[0,0,0]}}",
+        "{\"active\":false,\"getUp\":{\"node\":\"hips\",\"up\":\"bad id\"}}",
+    ] {
+        let before = look.clone()
+        if send_to(mut look, "{\"ragdoll\":${bad}}") == "" { std.test.assert_eq("taken", bad, "") }
+        assert look.animation == before.animation
+    }
+    // A rotation that is a little too long is taken, and kept as a unit.
+    assert send_to(mut look, "{\"ragdoll\":{\"bones\":[{\"node\":\"hips\",\"rotation\":[0,0,0,1.005]}]}}") == ""
+    assert doll_of(look) is .Some(unit) && unit.bones.view()[0u64].rotation == [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    assert send_to(mut look, "{\"ragdoll\":{\"active\":true,\"bones\":[${hips}]}}") == ""
+
+    // Six ticks in: half way after three, whole after six
+    let grown = weights_of(mut look, 7u32)
+    assert grown[2u64] == 0.5f32 && grown[5u64] == 1.0f32 && grown[6u64] == 1.0f32
+    for i in 1u64..7u64 { assert grown[i - 1u64] <= grown[i] }
+
+    // Letting go reads how the body lies, sends the graph to the state to get up with and holds the pose.
+    let plan = "{\"node\":\"hips\",\"up\":\"rise\",\"down\":\"roll\"}"
+    assert send_to(mut look, "{\"ragdoll\":{\"active\":false,\"blendOut\":0.2,\"getUp\":${plan}}}") == ""
+    let .Some(held) = doll_of(look) else { assert false; return }
+    assert held.phase is .Recovering && held.weight == 1.0f32 && held.elapsed == 0.0f32
+    let .Some(back) = held.recovery else { assert false; return }
+    assert back.face_up && back.state == .Some("rise") && back.position == .Some([3.0f32, 0.2f32, -1.0f32])
+    assert std.f32.abs(back.heading[0u64]) < 1.0e-6f32 && std.f32.abs(back.heading[1u64] + 1.0f32) < 1.0e-6f32
+    assert look.animation is .Some(a) && a.view().graph is .Some(m) && m.view().enter == .Some(GraphEnter { state: "rise" })
+    // Later bones do not move it.
+    assert send_to(mut look, "{\"ragdoll\":{\"active\":false,\"bones\":[${bone_text("hips", face_down(), "[9,9,9]")}]}}") == ""
+    assert doll_of(look) is .Some(still) && still.bones.view() == held.bones.view()
+
+    // Twelve ticks out. It leaves in the tick after nothing is left.
+    let shrunk = weights_of(mut look, 12u32)
+    assert shrunk[5u64] == 0.5f32 && shrunk[11u64] == 0.0f32
+    for i in 1u64..12u64 { assert shrunk[i - 1u64] >= shrunk[i] }
+    look.advance_animation()
+    assert doll_of(look) is .None
+
+    // Face down takes the other state. It needs no graph to get up.
+    let prone = fresh_look()
+    assert send_to(mut prone, "{\"ragdoll\":{\"active\":true,\"bones\":[${bone_text("hips", face_down(), "")}]}}") == ""
+    assert doll_of(prone) is .Some(whole) && whole.weight == 1.0f32
+    assert send_to(mut prone, "{\"ragdoll\":{\"active\":false,\"blendOut\":0,\"getUp\":${plan}}}") == ""
+    assert doll_of(prone) is .Some(gone) && gone.weight == 0.0f32 && gone.recovery is .Some(other)
+        && !other.face_up && other.state == .Some("roll") && other.position is .None && other.heading == [0.0f32, 1.0f32]
+    // A hit while it gets up starts again from the pose that is held.
+    assert send_to(mut prone, "{\"ragdoll\":{\"active\":true}}") == ""
+    assert doll_of(prone) is .Some(again) && again.phase is .Simulated && again.weight == 1.0f32 && again.bones.view().len() == 1u64 && again.recovery is .None
+    assert send_to(mut prone, "{\"ragdoll\":{\"enabled\":false}}") == "" && doll_of(prone) is .None
+}
+
+// --- What is seen of it
+
+/// hips → spine → head, with an arm on the spine
+priv fn doll_rig() -> Rig {
+    let rig = Rig.none()
+    let add = |mut r: Rig, name: str, parent: Option<u64>, at: [f32; 3]| -> () {
+        r.nodes.push(RigNode { name: name.clone(), parent, rest: BoneTrs { translation: at, ..BoneTrs.identity() }, matrix: .None })
+    }
+    add(mut rig, "hips", .None, [0.0f32, 1.0f32, 0.0f32])
+    add(mut rig, "spine", .Some(0u64), [0.0f32, 0.5f32, 0.0f32])
+    add(mut rig, "head", .Some(1u64), [0.0f32, 0.4f32, 0.0f32])
+    add(mut rig, "arm", .Some(1u64), [0.3f32, 0.0f32, 0.0f32])
+    rig
+}
+
+priv fn bone_at(node: str, q: pe_math.Quat, at: Option<[f32; 3]>) -> RagdollBone {
+    RagdollBone { node: node.clone(), rotation: q.to_array(), translation: at, body_region: Region.of_name(node) }
+}
+
+/// An animation with a ragdoll that has this pose and this weight
+priv fn doll_with(move bones: Vec<RagdollBone>, weight: f32, move weights: RagdollWeights) -> Animation {
+    let r = RagdollBlend { weight, settings: std.Cow.new(RagdollSettings { weights: move weights }) }
+    r.set_bones(move bones)
+    Animation { ragdoll: .Some(std.Cow.new(move r)) }
+}
+
+priv fn doll_shown(rig: Rig, move animation: Animation, model: pe_math.Mat4) -> (RigPose, RigMotion) {
+    let look = fresh_look()
+    look.set_animation(.Some(move animation))
+    let keys = RigTracks { exact: [] }
+    let pose = RigPose.none()
+    pose.begin(rig, keys, look, .None, 0.0f32, true)
+    let stats = pose.controlled(rig, keys, look, model, 1.0f32, true)
+    (move pose, move stats)
+}
+
+/// Turn and place of a node in the world, as the physics would see it
+priv fn in_world(pose: RigPose, model: pe_math.Mat4, node: u64) -> (pe_math.Quat, pe_math.Vec3) {
+    let (_, q, p) = model.mul_mat4(pose.nodes[node]).to_scale_rotation_translation()
+    (q, p)
+}
+
+priv fn close_to(a: pe_math.Vec3, b: [f32; 3]) -> bool { a.sub(pe_math.Vec3.from_array(b)).length() < 1.0e-4f32 }
+priv fn same_turn(a: pe_math.Quat, b: pe_math.Quat) -> bool { std.f32.abs(a.dot(b)) > 1.0f32 - 1.0e-5f32 }
+priv fn angle_of(a: pe_math.Quat, b: pe_math.Quat) -> f32 { 2.0f32 * std.f32.acos(pe_math.f32_min(std.f32.abs(a.dot(b)), 1.0f32)) }
+
+test "a picture shows the bones of the world over the pose of the clip" {
+    let rig = doll_rig()
+    // The actor stands away from the origin and is turned a quarter.
+    let model = pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.new(1.0f32, 1.0f32, 1.0f32), pe_math.Quat.from_rotation_y(QUARTER), pe_math.Vec3.new(10.0f32, 0.0f32, 5.0f32))
+    let (standing, _) = doll_shown(rig, Animation {}, model)
+    assert close_to(in_world(standing, model, 0u64).1, [10.0f32, 1.0f32, 5.0f32]) && close_to(in_world(standing, model, 3u64).1, [10.0f32, 1.5f32, 4.7f32])
+
+    // The hips lie on their side somewhere. The spine has only a turn, so it stays as far from them as it was.
+    let side = pe_math.Quat.from_rotation_z(QUARTER)
+    let fallen: Vec<RagdollBone> = [bone_at("spine", side, .None), bone_at("hips", side, .Some([12.0f32, 0.2f32, 5.0f32])), bone_at("tail", side, .None)]
+    let (pose, stats) = doll_shown(rig, doll_with(fallen.clone(), 1.0f32, RagdollWeights {}), model)
+    assert stats.ragdoll == 2u64 && stats.unresolved == 1u64
+    for i in 0u64..3u64 { assert same_turn(in_world(pose, model, i).0, side) }
+    assert close_to(in_world(pose, model, 0u64).1, [12.0f32, 0.2f32, 5.0f32]) && close_to(in_world(pose, model, 1u64).1, [11.5f32, 0.2f32, 5.0f32])
+    // What nobody said anything of goes along in its own pose.
+    assert close_to(in_world(pose, model, 2u64).1, [11.1f32, 0.2f32, 5.0f32]) && close_to(in_world(pose, model, 3u64).1, [11.5f32, 0.5f32, 5.0f32])
+
+    // Half of the weight is half of the way, in place and in angle.
+    let (half, _) = doll_shown(rig, doll_with(fallen.clone(), 0.5f32, RagdollWeights {}), model)
+    let (turn, place) = in_world(half, model, 0u64)
+    assert close_to(place, [11.0f32, 0.6f32, 5.0f32])
+    let upright = in_world(standing, model, 0u64).0
+    let whole = angle_of(upright, side)
+    assert std.f32.abs(angle_of(turn, upright) - whole * 0.5f32) < 1.0e-3f32 && std.f32.abs(angle_of(turn, side) - whole * 0.5f32) < 1.0e-3f32
+    // Without weight, or without bones, nothing is changed.
+    for (bones, weight) in [(fallen.clone(), 0.0f32), (Vec.new<RagdollBone>(), 1.0f32)] {
+        let (idle, none) = doll_shown(rig, doll_with(bones.clone(), weight, RagdollWeights {}), model)
+        assert none.ragdoll == 0u64 && idle.nodes == standing.nodes
+    }
+    // Who lies on the ground shares no pose with those who stand, in neither direction.
+    for (lies, reads) in [(false, false), (true, false), (false, true), (true, false)] {
+        let animation = if lies { doll_with(fallen.clone(), 1.0f32, RagdollWeights {}) } else { Animation {} }
+        assert (ClipTime.resolve(rig, RigPlayback { animation: .Some(move animation), model }, false) is .None) == lies
+        assert !(lies && reads)
+    }
+    // To take a pose and to give it back changes nothing. So the bodies start where the model stands.
+    let seed: Vec<RagdollBone> = []
+    for (i, name) in [(0u64, "hips"), (1u64, "spine"), (2u64, "head"), (3u64, "arm")] {
+        let (q, p) = in_world(pose, model, i)
+        seed.push(bone_at(name, q, .Some(p.to_array())))
+    }
+    assert check_ragdoll_bones(mut seed) is .Ok(_)
+    let (again, counts) = doll_shown(rig, doll_with(move seed, 1.0f32, RagdollWeights {}), model)
+    assert counts.ragdoll == 4u64
+    for i in 0u64..4u64 { assert same_turn(in_world(again, model, i).0, in_world(pose, model, i).0) && close_to(in_world(again, model, i).1, in_world(pose, model, i).1.to_array()) }
+
+    // Between two ticks the weight and the bones are half way from the last.
+    let (now, old) = (fresh_look(), fresh_look())
+    old.set_animation(.Some(doll_with([bone_at("hips", pe_math.Quat.identity(), .Some([0.0f32, 1.0f32, 0.0f32]))], 0.2f32, RagdollWeights {})))
+    now.set_animation(.Some(doll_with([bone_at("hips", side, .Some([2.0f32, 0.0f32, 0.0f32]))], 0.4f32, RagdollWeights {})))
+    let .Some(mixed) = doll_of(now.sample(old, 0.0f32, 0.5f32)) else { assert false; return }
+    assert std.f32.abs(mixed.weight - 0.3f32) < 1.0e-6f32 && mixed.bones.view()[0u64].translation == .Some([1.0f32, 0.5f32, 0.0f32])
+    assert same_turn(pe_math.Quat.from_array(mixed.bones.view()[0u64].rotation), pe_math.Quat.from_rotation_z(QUARTER * 0.5f32))
+    assert doll_of(now.sample(old, 0.0f32, 1.0f32)) == doll_of(now)
+    // One that began in this tick grows from nothing.
+    assert doll_of(now.sample(fresh_look(), 0.0f32, 0.5f32)) is .Some(fresh) && std.f32.abs(fresh.weight - 0.2f32) < 1.0e-6f32
+}
+
+test "weights by region and by bone drive a part of the body" {
+    let rig = doll_rig()
+    let model = pe_math.Mat4.identity()
+    let (standing, _) = doll_shown(rig, Animation {}, model)
+    let side = pe_math.Quat.from_rotation_z(QUARTER)
+    let bones: Vec<RagdollBone> = [bone_at("hips", side, .Some([2.0f32, 0.2f32, 0.0f32])), bone_at("spine", side, .None), bone_at("arm", side, .None)]
+    let arms = RagdollWeights { base: 0.0f32, regions: [NamedWeight { name: "upperArm", value: 1.0f32 }] }
+    let whole = doll_with(bones.clone(), 1.0f32, arms.clone())
+    let (pose, stats) = doll_shown(rig, whole.clone(), model)
+    assert stats.ragdoll == 1u64 && pose.nodes[0u64] == standing.nodes[0u64] && pose.nodes[1u64] == standing.nodes[1u64]
+    let (turn, place) = in_world(pose, model, 3u64)
+    assert same_turn(turn, side) && close_to(place, in_world(standing, model, 3u64).1.to_array())
+    // What is said of a bone goes before what is said of its region.
+    let less = RagdollWeights { bones: [NamedWeight { name: "arm", value: 0.5f32 }], ..arms.clone() }
+    let part = doll_with(bones.clone(), 1.0f32, move less)
+    let (half, _) = doll_shown(rig, part.clone(), model)
+    let upright = in_world(standing, model, 3u64).0
+    assert std.f32.abs(angle_of(in_world(half, model, 3u64).0, upright) - angle_of(upright, side) * 0.5f32) < 1.0e-3f32
+    // Between two ticks these go little by little too.
+    let (now, old) = (fresh_look(), fresh_look())
+    old.set_animation(.Some(move part))
+    now.set_animation(.Some(move whole))
+    assert doll_of(now.sample(old, 0.0f32, 0.5f32)) is .Some(mid) && std.f32.abs(mid.bones.view()[2u64].share - 0.75f32) < 1.0e-5f32
+}
+
+test "drives, weights and triggers are checked, kept and read back" {
+    let look = fresh_look()
+    // It waits for a hit, and a tick does not change that.
+    assert send_to(mut look, "{\"ragdoll\":{\"impactTrigger\":{\"impulse\":25,\"regions\":[\"chest\",\"head\"],\"blendIn\":0.05,\"drive\":{\"frequency\":4,\"dampingRatio\":0.8,\"regions\":{\"upperArm\":{\"frequency\":0,\"dampingRatio\":0}}}}}}") == ""
+    assert doll_of(look) is .Some(armed) && armed.phase is .Armed && armed.weight == 0.0f32 && armed.settings.view().trigger is .Some(_)
+    let before = look.clone()
+    look.advance_animation()
+    assert look.animation is .Some(kept) && before.animation is .Some(was) && kept.shares(was)
+
+    assert send_to(mut look, "{\"ragdoll\":{\"active\":true,\"drive\":{\"frequency\":6,\"dampingRatio\":1,\"maxAcceleration\":500,\"regions\":{\"forearm\":{\"frequency\":2,\"dampingRatio\":0.7}},\"bones\":{\"mixamorig:LeftForeArm\":{\"frequency\":0,\"dampingRatio\":0}}},\"weights\":{\"default\":0.2,\"regions\":{\"upperArm\":0.8},\"bones\":{\"arm\":1}},\"bones\":[{\"node\":\"hips\",\"rotation\":[0,0,0,1]}]}}") == ""
+    let .Some(live) = doll_of(look) else { assert false; return }
+    let settings = live.settings.get()
+    let .Some(drive) = settings.drive else { assert false; return }
+    let profile = drive.profile()
+    assert profile.resolve("mixamorig:LeftForeArm", .Some("forearm")).frequency == 0.0f32
+    assert profile.resolve("mixamorig:RightForeArm", .Some("forearm")).frequency == 2.0f32
+    assert profile.resolve("mixamorig:Spine", .Some("spine")).frequency == 6.0f32
+    assert settings.weights.of("arm", .Some(.UpperArm)) == 1.0f32 && settings.weights.of("leftArm", .Some(.UpperArm)) == 0.8f32 && settings.weights.of("hips", .Some(.Pelvis)) == 0.2f32
+    assert live.bones.view()[0u64].share == 0.2f32
+
+    // What a script reads back can be sent again and changes nothing.
+    let jb = JsonBuf.with_capacity(256u64)
+    push_ragdoll_json(mut jb, live, true)
+    let text = jb.into_str()
+    let copy = look.clone()
+    std.test.assert_eq("read back", send_to(mut copy, "{\"ragdoll\":${text}}"), "")
+    assert doll_of(copy) == doll_of(look)
+
+    // `null` lets the joints hang, and takes the trigger away.
+    assert send_to(mut look, "{\"ragdoll\":{\"drive\":null}}") == "" && doll_of(look) is .Some(limp) && limp.settings.view().drive is .None
+    // After it got up it waits for the next hit.
+    assert send_to(mut look, "{\"ragdoll\":{\"active\":false,\"blendOut\":0}}") == ""
+    look.advance_animation()
+    assert doll_of(look) is .Some(waits) && waits.phase is .Armed && waits.bones.view().is_empty()
+    assert send_to(mut look, "{\"ragdoll\":{\"impactTrigger\":null}}") == "" && doll_of(look) is .Some(no_trigger) && no_trigger.settings.view().trigger is .None
+    assert send_to(mut look, "{\"ragdoll\":{\"enabled\":false}}") == "" && doll_of(look) is .None
+
+    for bad in [
+        "{\"active\":true,\"drive\":{\"frequency\":31,\"dampingRatio\":1}}",
+        "{\"active\":true,\"drive\":{\"frequency\":3,\"dampingRatio\":1,\"regions\":{\"wing\":{\"frequency\":2,\"dampingRatio\":1}}}}",
+        "{\"active\":true,\"weights\":{\"default\":1.5}}",
+        "{\"active\":true,\"weights\":{\"regions\":{\"wing\":0.5}}}",
+        "{\"impactTrigger\":{\"impulse\":0}}",
+        "{\"impactTrigger\":{\"impulse\":10,\"regions\":[\"tail\"]}}",
+        "{\"impactTrigger\":{\"impulse\":10,\"impulseScale\":3}}",
+    ] {
+        if send_to(mut look, "{\"ragdoll\":${bad}}") == "" { std.test.assert_eq("taken", bad, "") }
+        assert doll_of(look) is .None
+    }
+}
+
+// --- A whole run
+
+/// Falls on tick 20 with bones that the script makes up, lets go on tick 50 and moves the actor to where the body
+/// came to rest.
+priv const FALL_BODY: str = r###"    let seen = 0i64
+    let leaked = 0i64
+    let events = 0i64
+    if own.get_view("seen") is .Some(v) { seen = v.as_i64() ?? 0i64 }
+    if own.get_view("leaked") is .Some(v) { leaked = v.as_i64() ?? 0i64 }
+    if own.get_view("events") is .Some(v) { events = v.as_i64() ?? 0i64 }
+    let weight = -1.0f64
+    let phase = ""
+    let node = ""
+    let rest = 0.0f64
+    let z = 0.0f64
+    if all.get_view("actors") is .Some(actors) && actors.get_view("actor") is .Some(a) {
+        if a.get_view("markers") is .Some(list) { events += list.len().to_i64() }
+        if a.get_view("translation") is .Some(p) {
+            if p.at_view(0u64) is .Some(px) { rest = px.as_f64() ?? 0.0f64 }
+            if p.at_view(2u64) is .Some(pz) { z = pz.as_f64() ?? 0.0f64 }
+        }
+        if a.get_view("animation") is .Some(an) && an.get_view("graph") is .Some(g) && g.get_view("state") is .Some(s) { node = s.as_str() ?? "" }
+        if a.get_view("animation") is .Some(an2) && an2.get_view("ragdoll") is .Some(r) {
+            seen += 1i64
+            if r.get_view("bones") is .Some(list2) { leaked += 1i64 }
+            if r.get_view("weight") is .Some(w) { weight = w.as_f64() ?? 0.0f64 }
+            if r.get_view("phase") is .Some(ph) { phase = ph.as_str() ?? "" }
+            if r.get_view("recovery") is .Some(back) && back.get_view("position") is .Some(at) {
+                if at.at_view(0u64) is .Some(bx) { rest = bx.as_f64() ?? 0.0f64 }
+                if at.at_view(2u64) is .Some(bz) { z = bz.as_f64() ?? 0.0f64 }
+            }
+        }
+    }
+    let doll = ""
+    let along = (tick - 20i64).to_f64() * 0.05f64
+    if tick >= 20i64 && tick < 50i64 {
+        doll = ",\"ragdoll\":{\"active\":true,\"blendIn\":0.1,\"bones\":[{\"node\":\"hips\",\"rotation\":[-0.70710677,0,0,0.70710677],\"translation\":[${along},0.2,1]},{\"node\":\"spine\",\"rotation\":[-0.70710677,0,0,0.70710677]}]}"
+    }
+    if tick >= 50i64 { doll = ",\"ragdoll\":{\"active\":false,\"blendOut\":0.2,\"getUp\":{\"node\":\"hips\",\"up\":\"rise\",\"down\":\"roll\"}}" }
+    .Ok("{\"state\":{\"seen\":${seen},\"leaked\":${leaked},\"weight\":${weight},\"phase\":\"${phase}\",\"node\":\"${node}\",\"events\":${events}},\"actors\":{\"actor\":{\"translation\":[${rest},0,${z}],\"animation\":{\"graph\":{\"id\":\"hero\"}${doll}}}}}")
+}"###
+
+priv fn rising_graph() -> str {
+    hero_graph_text().replace("\"jump\":{\"clip\":\"jump\",\"looping\":false}", "\"jump\":{\"clip\":\"jump\",\"looping\":false},\"rise\":{\"clip\":\"jump\",\"looping\":false},\"roll\":{\"clip\":\"walk\",\"looping\":false}")
+        .replace("{\"from\":\"jump\",\"to\":\"idle\",\"exit\":1,\"blend\":0.2}", "{\"from\":\"jump\",\"to\":\"idle\",\"exit\":1,\"blend\":0.2},{\"from\":\"rise\",\"to\":\"idle\",\"exit\":1,\"blend\":0.2},{\"from\":\"roll\",\"to\":\"idle\",\"exit\":1,\"blend\":0.2}")
+}
+
+fn Run.doll_of(r: Run<VenomScriptModule, NoPlugins>, id: str) -> Option<RagdollBlend> {
+    let .Some(a) = r.look_of(id) else { return .None }
+    match a.ragdoll { .Some(b) => .Some(b.get()), .None => .None }
+}
+
+test "a scripted fall eases into a get-up state, and goes the same way again" {
+    let texts = graph_game("\"hero\":${rising_graph()}", graph_script(FALL_BODY), "", "", "")
+    let started = start_game(texts)
+    if started is .Err(why) { std.test.assert_eq("start", why, "") }
+    let .Ok(run) = started else { assert false; return }
+    std.test.assert_eq("to 19", run.play_on(19u32), "")
+    assert run.doll_of("actor") is .None
+    std.test.assert_eq("to 23", run.play_on(4u32), "")
+    // It began in tick 20 with nothing, and is three ticks into the six.
+    assert run.doll_of("actor") is .Some(live) && live.phase is .Simulated && live.weight == 0.5f32 && live.bones.view().len() == 2u64
+        && live.bones.view()[0u64].translation == .Some([0.05f32 * 3.0f32, 0.2f32, 1.0f32])
+    std.test.assert_eq("to 49", run.play_on(26u32), "")
+    let saved = run.recording_text()
+    assert run.doll_of("actor") is .Some(lying) && lying.weight == 1.0f32 && run.graph_of("actor").state == "idle"
+
+    // Tick 50 lets go: the pose that is held is the last one, and the graph is in the state to get up with.
+    std.test.assert_eq("to 50", run.play_on(1u32), "")
+    assert run.doll_of("actor") is .Some(held) && held.phase is .Recovering && held.weight == 1.0f32 && held.bones.view()[0u64].translation == .Some([0.05f32 * 29.0f32, 0.2f32, 1.0f32])
+        && held.recovery is .Some(back) && back.face_up && back.state == .Some("rise")
+    let m = run.graph_of("actor")
+    assert m.state == "rise" && m.since == 50u32 && m.samples.len() == 1u64 && m.samples[0u64].clip == "jump"
+    // The script saw that in the next tick and moved the actor there.
+    std.test.assert_eq("to 51", run.play_on(1u32), "")
+    assert run.state.play.poses.get_view("actor") is .Some(pose) && std.f32.abs(pose.at.translation[0u64] - 1.45f32) < 1.0e-5f32 && pose.at.translation[2u64] == 1.0f32
+    std.test.assert_eq("to 56", run.play_on(5u32), "")
+    assert run.doll_of("actor") is .Some(half) && half.weight == 0.5f32
+    std.test.assert_eq("to 62", run.play_on(6u32), "")
+    assert run.doll_of("actor") is .Some(none) && none.weight == 0.0f32
+    std.test.assert_eq("to 63", run.play_on(1u32), "")
+    assert run.doll_of("actor") is .None && run.graph_of("actor").state == "rise"
+    std.test.assert_eq("to 103", run.play_on(40u32), "")
+    assert run.graph_of("actor").state == "idle"
+    // There from tick 20 to tick 62, which a script sees a tick later. The clip told its two markers like any other.
+    std.test.assert_eq("state ${run.module.state_json}", run.module.state_json, "{\"seen\":43,\"leaked\":0,\"weight\":-1.0,\"phase\":\"\",\"node\":\"idle\",\"events\":2}")
+
+    let digest = run.digest()
+    std.test.assert_eq("seek", run.goes_the_same_way(35u32), "")
+    std.test.assert_eq("restore", digest_after_restore(texts, saved, 103u32), digest)
+}
+
+test "a frozen animation holds the blend, and a state that is not there stops the run" {
+    let .Ok(run) = start_game(graph_game("\"hero\":${rising_graph()}", graph_script(FALL_BODY), "", "", "")) else { assert false; return }
+    std.test.assert_eq("to 22", run.play_on(22u32), "")
+    let before = run.doll_of("actor")
+    assert before is .Some(_) && run.intervene(frozen_animation()) is .Ok(_)
+    std.test.assert_eq("frozen", run.play_on(10u32), "")
+    assert run.doll_of("actor") == before
+
+    let .Ok(lost) = start_game(graph_game("\"hero\":${rising_graph()}", graph_script(FALL_BODY.replace("\\\"up\\\":\\\"rise\\\"", "\\\"up\\\":\\\"stand\\\"")), "", "", "")) else { assert false; return }
+    std.test.assert_eq("to 49", lost.play_on(49u32), "")
+    let why = lost.play_on(1u32)
+    assert why.contains("actor") && why.contains("stand")
+}

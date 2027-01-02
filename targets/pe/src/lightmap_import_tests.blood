@@ -1,0 +1,106 @@
+/// A lightmap from a file on the disk to the model that a game draws, through the command that an author gives.
+namespace pe
+
+priv fn lit_floats(mut bin: Vec<u8>, values: [f32]) {
+    for v in values {
+        let word = std.f32.to_bits(v)
+        for shift in [0u32, 8u32, 16u32, 24u32] { bin.push((word >> shift & 255u32).to_u8()) }
+    }
+}
+
+/// Eight texels each way, with one color on the left and one on the right.
+priv fn lit_picture(left: [u8; 3], right: [u8; 3]) -> Vec<u8> fails { art.ArtError } {
+    let rgba = Vec.new<u8>()
+    for _ in 0u64..8u64 {
+        for x in 0u64..8u64 {
+            for k in 0u64..3u64 { rgba.push(if x < 4u64 { left[k] } else { right[k] }) }
+            rgba.push(255u8)
+        }
+    }
+    art.png_encode_rgba(rgba.view_of(), 8u32, 8u32)?
+}
+
+/// A wall of two triangles. Its concrete repeats twice over the first set of coordinates. The second set mirrors X,
+/// and has the light, which is red at the one end and blue at the other.
+priv fn lit_wall() -> Vec<u8> fails { art.ArtError } {
+    let bin = Vec.new<u8>()
+    lit_floats(mut bin, [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32])
+    lit_floats(mut bin, [0.0f32, 2.0f32, 2.0f32, 2.0f32, 0.0f32, 0.0f32, 2.0f32, 0.0f32])
+    lit_floats(mut bin, [1.0f32, 1.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32])
+    for i in [0u8, 1u8, 2u8, 2u8, 1u8, 3u8] { bin.push(i); bin.push(0u8) }
+    let views = "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":48},{\"buffer\":0,\"byteOffset\":48,\"byteLength\":32},{\"buffer\":0,\"byteOffset\":80,\"byteLength\":32},{\"buffer\":0,\"byteOffset\":112,\"byteLength\":12}"
+    for image in [lit_picture([40u8, 40u8, 40u8], [200u8, 200u8, 200u8])?, lit_picture([224u8, 32u8, 32u8], [32u8, 32u8, 224u8])?] {
+        while bin.len() % 4u64 != 0u64 { bin.push(0u8) }
+        views = "${views},{\"buffer\":0,\"byteOffset\":${bin.len()},\"byteLength\":${image.len()}}"
+        for byte in image { bin.push(byte) }
+    }
+    let doc = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0,\"name\":\"wall\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"TEXCOORD_0\":1,\"TEXCOORD_1\":2},\"indices\":3,\"material\":0}]}],\"materials\":[{\"name\":\"Concrete\",\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0},\"metallicFactor\":0},\"emissiveTexture\":{\"index\":1,\"texCoord\":1},\"emissiveFactor\":[1,1,1]}],\"textures\":[{\"source\":0},{\"source\":1}],\"images\":[{\"mimeType\":\"image/png\",\"bufferView\":4},{\"mimeType\":\"image/png\",\"bufferView\":5}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]},{\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"},{\"bufferView\":2,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"},{\"bufferView\":3,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}],\"bufferViews\":[${views}],\"buffers\":[{\"byteLength\":${bin.len()}}]}"
+    pe_importers.encode_glb_container(doc, bin.view_of())
+}
+
+priv fn lit_tiles(file: art.ModelFile, slot: Option<u32>) -> Vec<art.MaterialTile> fails { art.ArtError } {
+    let .Some(at) = slot else { return [] }
+    let stream = file.maps[at.to_u64()].view_of()
+    let tiles = Vec.new<art.MaterialTile>()
+    for span in art.parse_material_stream(stream)? { tiles.push(art.decode_material_tile(stream, span)?) }
+    move tiles
+}
+
+test "asset.import takes a wall with its lightmap from a GLB to the model" {
+    provide {
+        std.os.Libc, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live,
+        pe.ffi.codecs.CodecsRaw, pe.ffi.net_tls.NetTlsRaw, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live,
+        pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()),
+    } {
+        let (root, svc, bundle, sid, head) = hw_setup_project("lightmap")
+        svc.folder = .Some(engine.ProjectFolder { root: root.clone(), handle: 0u64, notices: Vec.new<engine.StoreNotice>(), unfinished: .None })
+        assert (try std.sys.Fs.write("${root}/assets/in/wall.glb", lit_wall()?)).is_ok()
+        let request = |base: str, id: str, settings: str| -> str {
+            "{\"base\":\"${base}\",\"id\":\"${id}\",\"path\":\"assets/in/wall.glb\",\"settings\":${settings},\"author\":\"Test\",\"license\":\"CC0-1.0\",\"distribute\":true,\"requestKey\":\"${id}\"}"
+        }
+        let reply = hw_mcp_call(mut svc, bundle, sid, "asset.import",
+            request(head, "wall", "{\"visual\":true,\"materials\":{\"Concrete\":{\"lightmap\":true,\"textureEdge\":1024}}}"))
+        std.test.assert_eq("asset.import: ${reply}", reply.contains("\"isError\":false"), true)
+
+        let next = match svc.store.branch_head("main") { .Ok(h) => h, .Err(_) => "" }
+        let project = match svc.store.read_revision(next) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+        let .Some(asset) = project.assets.get_view("wall") else { assert false; return }
+        // asset.settings.report.lightmaps, as the guide says
+        let settings = std.json.Value.parse(asset.settings_json)?
+        let .Some(report) = settings.get_view("report") else { assert false; return }
+        let .Some(.List { items }) = report.get_view("lightmaps") else { assert false; return }
+        std.test.assert_eq("the report", std.json.encode(items[0u64]),
+            "{\"material\":\"Concrete\",\"mesh\":0,\"primitive\":0,\"texCoord\":1,\"emissive\":true,\"occlusion\":false,\"mode\":\"reproject\"}")
+        assert items.len() == 1u64
+
+        let file = art.ModelFile.read(std.sys.Fs.read("${root}/.engine/blobs/${asset.digest}")?.view_of())?
+        let finish = file.model.pieces[0u64].material
+        let light = lit_tiles(file, finish.emissive_map)?
+        let base = lit_tiles(file, finish.texture)?
+        assert !light.is_empty() && !base.is_empty()
+        for tile in light {
+            std.test.assert_eq("${tile.edge}: the light's flags", tile.flags, art.MAT_FLAG_MODEL | art.MAT_FLAG_LIGHTMAP)
+            let n = tile.edge.to_u64()
+            let row = n * n / 2u64
+            let (left, right) = ((row + n / 4u64) * 4u64, (row + 3u64 * n / 4u64) * 4u64)
+            assert tile.color[left] > 200u8 && tile.color[left + 2u64] < 60u8
+            assert tile.color[right] < 60u8 && tile.color[right + 2u64] > 200u8
+        }
+        // The concrete repeats twice in the atlas, drawn at the size that the settings want.
+        assert base[base.len() - 1u64].edge == 1024u32 || art.check_detail_stack(art.parse_material_stream(file.maps[finish.texture.unwrap_or(0u32).to_u64()].view_of())?)? == .Some(1024u32)
+        for tile in base {
+            assert tile.flags & art.MAT_FLAG_LIGHTMAP == 0u32
+            let n = tile.edge.to_u64()
+            // From the right, as the atlas is mirrored: dark, bright, dark, bright
+            let seen = [0u8; 4]
+            for k in 0u64..4u64 { seen[k] = tile.color[(n * n / 2u64 + n / 8u64 + (3u64 - k) * n / 4u64) * 4u64] }
+            std.test.assert_eq("${n}: ${seen[0u64]} ${seen[1u64]} ${seen[2u64]} ${seen[3u64]}", seen[0u64] < 80u8 && seen[1u64] > 160u8 && seen[2u64] < 80u8 && seen[3u64] > 160u8, true)
+        }
+        for v in file.stream.vertices { assert v.uv[0u64] >= 0.0f32 && v.uv[0u64] <= 1.0f32 && v.uv[1u64] >= 0.0f32 && v.uv[1u64] <= 1.0f32 }
+
+        // What cannot be done is told, and leaves the project as it was.
+        let wrong = hw_mcp_call(mut svc, bundle, sid, "asset.import", request(next, "other", "{\"visual\":true,\"materials\":{\"Steel\":{\"lightmap\":true}}}"))
+        std.test.assert_eq("no such material: ${wrong}", wrong.contains("\"isError\":true") && wrong.contains("missing lightmap on Steel"), true)
+        assert (match svc.store.branch_head("main") { .Ok(h) => h, .Err(_) => "" }) == next
+    }
+}

@@ -1,0 +1,71 @@
+/// The cloth, the crowds and the plants that plugins put into a scene, in real pictures of the card.
+namespace pe_player_desktop
+
+/// A flat plain with a camera four metres up, the settings of one plugin and `entities`
+priv fn placed_game(work: str, id: str, plugin: str, entities: str) needs { std.sys.Fs, std.test.Asserts } {
+    assert (try std.sys.Fs.make_dir_all("${work}/${id}/scenes")).is_ok()
+    let camera = "{\"id\":\"cam\",\"components\":{\"Transform\":{\"translation\":[0,2.4,9]},\"Camera\":{\"target\":[0,1.4,0],\"fov\":50}}}"
+    for (file, text) in [
+        ("game.json", "{\"schema\":1,\"id\":\"${id}\",\"name\":\"Placed\",\"version\":\"0.1.0\",\"scene\":\"main\",\"seed\":1,\"terrain\":{\"form\":\"flat\",\"water\":\"dry\"},\"environment\":{\"vegetation\":0.0,\"clouds\":0.0},\"pluginConfigs\":{${plugin}}}"),
+        ("scenes/main.scene.json", "{\"scene\":\"main\",\"entities\":[${camera}${entities}]}"),
+    ] { assert (try std.sys.Fs.write("${work}/${id}/${file}", std.bytes.of_str(text))).is_ok() }
+}
+
+/// The picture of a game at a tick, and what the worker said about it
+priv fn placed_picture(mut s: PreviewWorkerSession, work: str, id: str, tick: u32) -> (art.RgbaImage, str)
+needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.test.Asserts, pe_script.GameDlRaw, std.Unsafe, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+    let out = "${work}/${id}/out"
+    let places = "\"project\":${std.json.encode<str>("${work}/${id}")},\"resolution\":[480,270],\"width\":480,\"height\":270,\"warmup\":2,\"outDir\":${std.json.encode<str>(out)},\"outputPng\":${std.json.encode<str>("${out}/sheet.png")}"
+    let (text, _) = pwe_dispatch_request(mut s, "{\"op\":\"sweep\",${places},\"series\":[{\"samples\":[{\"tick\":${tick},\"label\":\"now\"}]}]}")
+    std.test.assert_eq("${id}: ${text}", text.contains("\"ok\":true"), true)
+    let file = std.sys.Fs.read("${out}/tile-0.png") catch { _ => { assert false; return (art.RgbaImage { width: 0u32, height: 0u32, rgba: [] }, text) } }
+    let image = art.png_decode_rgba(file.view_of()) catch { _ => { assert false; return (art.RgbaImage { width: 0u32, height: 0u32, rgba: [] }, text) } }
+    (move image, text)
+}
+
+/// How many thousandths of the picture differ clearly from the other one
+priv fn placed_change(a: art.RgbaImage, b: art.RgbaImage) -> u64 {
+    if a.rgba.len() != b.rgba.len() || a.rgba.is_empty() { return 0u64 }
+    let (n, pixels) = (0u64, a.rgba.len() / 4u64)
+    for p in 0u64..pixels {
+        let far = 0u32
+        for c in 0u64..3u64 {
+            let (x, y) = (a.rgba[p * 4u64 + c].to_u32(), b.rgba[p * 4u64 + c].to_u32())
+            far += if x > y { x - y } else { y - x }
+        }
+        if far > 36u32 { n += 1u64 }
+    }
+    n * 1000u64 / pixels
+}
+
+test "a picture shows the sheets, the crowd and the plants of the plugins" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, pe.ffi.wgpu.WgpuRaw, card_turn.Shared, pe.ffi.wgpu.MetalVramObjc, objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        let work = test_folder.fresh("placed-pictures")
+        placed_game(work, "empty", "", "")
+        placed_game(work, "sail", "\"cloth\":{}", ",{\"id\":\"rig\",\"components\":{\"Transform\":{\"translation\":[0,3,0]},\"PluginData\":{\"cloth.Fabric\":{\"kind\":2,\"pins\":49,\"width\":3.15,\"height\":2.5}}}}")
+        placed_game(work, "audience", "\"crowds\":{\"audience\":{\"count\":40,\"columns\":10,\"origin\":[-4.5,0,-3],\"step\":[1,0.2,1]}}", "")
+        placed_game(work, "lanes", "\"crowds\":{\"streams\":[{\"stream\":1,\"count\":16,\"columns\":4,\"origin\":[-5,0,0],\"direction\":[1,0,0],\"distance\":10}]}", "")
+        let walkers = ""
+        for i in 1u32..7u32 {
+            let x = (i.to_f32() - 3.5f32) * 1.2f32
+            walkers.push(",{\"id\":\"walker${i}\",\"components\":{\"Transform\":{\"translation\":[${x},0.9,0]},\"Body\":{\"kind\":\"dynamic\",\"gravityScale\":0,\"terrain\":false,\"friction\":0,\"mass\":70,\"shape\":{\"type\":\"capsule\",\"radius\":0.3,\"halfHeight\":0.6}},\"PluginData\":{\"crowds.Member\":{\"id\":${i},\"group\":1}}}}")
+        }
+        placed_game(work, "figures", "\"crowds\":{\"groups\":[{\"group\":1,\"style\":2,\"tint\":[0.8,0.2,0.1]}]}", walkers)
+        placed_game(work, "grove", "\"vegetation\":{\"groundcover\":{\"density\":4,\"maxDistanceM\":14,\"bladeHeightM\":[0.3,0.7],\"bladeWidthM\":0.06},\"canopies\":[{\"id\":\"crown\",\"center\":[3,0,1],\"radiusM\":2.5,\"heightM\":3.0,\"guild\":1,\"density\":1.0}],\"stands\":[{\"id\":\"stand\",\"biome\":\"woodland\",\"bounds\":[-6,-6,0,5],\"density\":2}]}", ",{\"id\":\"oak\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"PluginData\":{\"vegetation.Plot\":{\"guild\":1,\"initial\":0.6}}}}")
+        placed_game(work, "bare", "\"vegetation\":{\"budgets\":{\"maxGpuInstances\":0}}", ",{\"id\":\"oak\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"PluginData\":{\"vegetation.Plot\":{\"guild\":1,\"initial\":0.6}}}}")
+
+        let s = PreviewWorkerSession.open(work, 480u32, 270u32, .None)
+        defer { s.close() }
+        if !s.backend.has_wgpu_native { return }
+        let (empty, _) = placed_picture(mut s, work, "empty", 30u32)
+        for (id, least) in [("sail", 20u64), ("audience", 20u64), ("lanes", 10u64), ("figures", 20u64), ("grove", 8u64)] {
+            let (shown, text) = placed_picture(mut s, work, id, 30u32)
+            let change = placed_change(empty, shown)
+            std.test.assert_eq("${id} changes ${change} thousandths of the picture", change >= least, true)
+            std.test.assert_eq("nothing is left out of ${id}: ${text}", text.contains("left_out"), false)
+        }
+        // Without room for tufts the plants only grow.
+        let (bare, _) = placed_picture(mut s, work, "bare", 30u32)
+        std.test.assert_eq("a bare plain changes ${placed_change(empty, bare)} thousandths", placed_change(empty, bare) == 0u64, true)
+    }
+}

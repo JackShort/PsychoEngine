@@ -459,9 +459,12 @@ def _is_valid_x64_pe_dll(path):
 
 
 def _stage_windows_dlls(src_dir, dst_dir, *, allow_sdl=False, allow_dxc=False, expected_vc=None, fixture=False):
+    import native_libraries
     import shader_compiler
     import vc_runtime
 
+    # A command line has no window, but it opens encrypted ports like a player.
+    beside = {name.lower() for name in native_libraries.BESIDE if allow_sdl or name != "SDL3.dll"}
     reviewed_dxc = {
         f["sha256"]
         for f in json.loads(shader_compiler.RECORD.read_text(encoding="utf-8"))["files"]
@@ -480,8 +483,8 @@ def _stage_windows_dlls(src_dir, dst_dir, *, allow_sdl=False, allow_dxc=False, e
                 require(info["sha256"] == exp_sha, f"Modified VC++ runtime DLL {entry.name}")
             write(dst_dir / entry.name, entry.read_bytes())
             staged.add(low)
-        elif allow_sdl and low == "sdl3.dll":
-            require(_is_valid_x64_pe_dll(entry), "Invalid SDL3.dll")
+        elif low in beside:
+            require(_is_valid_x64_pe_dll(entry), f"Invalid {entry.name}")
             write(dst_dir / entry.name, entry.read_bytes())
             staged.add(low)
         elif allow_dxc and low == "dxcompiler.dll":

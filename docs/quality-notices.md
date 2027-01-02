@@ -34,7 +34,6 @@ Models that ask for clusters and can't have them are also [warnings of `build.cr
 | `lamp_shadows_waiting` | Lamps have tiles and use simpler shadows while their maps update |
 | `decals_cut` | More decals overlap than one place can hold |
 | `particles_left_out` | A capture shows one moment, and the particles of the named [emitters](../plugins/vfx/README.md) live on the graphics card |
-| `cloth_left_out` | The named entities have a sheet or a garment of the [cloth plugin](../plugins/cloth/README.md), which the players do not draw yet |
 | `past_left_out` | A capture of the browser does not play fire, smoke, live cloth and hair up to its moment |
 | `rays_simplified` | [Traced](mesh-tracing.md) light sees boxes in place of the models |
 

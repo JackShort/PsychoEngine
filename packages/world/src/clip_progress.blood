@@ -79,6 +79,26 @@ priv fn Arcade.clip_span(a: Arcade, place: u64, look: ActorLook, delay: f32, spe
     ClipSpan { from: delay + before * speed, to: delay + now * speed, entered }
 }
 
+/// Whether the graph of an actor stands where it stood a tick ago. An actor that is locked keeps the state of
+/// its graph, and what that told of its last step is told once.
+fn Arcade.holds_graph(a: Arcade, place: u64, look: ActorLook) -> bool {
+    let .Some(shared) = look.animation else { return false }
+    let shows: view Animation = shared.view()
+    let .Some(now) = shows.graph else { return false }
+    let .Some(old) = a.poses.before_at(place) else { return false }
+    let .Some(before) = old.look.animation else { return false }
+    let showed: view Animation = before.view()
+    let .Some(last) = showed.graph else { return false }
+    now.shares(last) || now.view() == last.view()
+}
+
+/// What a way in the room of the model is in the world, for an actor that shows it as `binding` says
+priv fn ActorMotionBinding.in_world(b: ActorMotionBinding, at: Presentation, way: [f32; 3]) -> [f32; 3] {
+    let own = pe_math.Vec3.from_array(way).mul(pe_math.Vec3.from_array(b.scale))
+    let on_actor = pe_math.Quat.from_array(b.rotation).mul_vec3(own).mul(pe_math.Vec3.from_array(at.scale))
+    pe_math.Quat.from_array(at.rotation).normalize().mul_vec3(on_actor).to_array()
+}
+
 /// What the clip of the actor at this place of the poses did. None if it plays none, or a model without
 /// the times of its clips.
 fn Arcade.clip_progress_at(a: Arcade, place: u64, first_tick: bool) -> Option<ClipProgress> {
@@ -89,6 +109,14 @@ fn Arcade.clip_progress_at(a: Arcade, place: u64, first_tick: bool) -> Option<Cl
     let binding = a.timelines.actors.get_view(id) ?? return .None
     let clips = a.timelines.clips.get_view(binding.asset) ?? return .None
     let clip = clips.get_view(name) ?? return .None
+    if shown.look.playing_graph() is .Some(m) && !m.state.is_empty() {
+        let held = a.holds_graph(place, shown.look)
+        return .Some(ClipProgress {
+            time: a.poses.seconds_at(place), duration: clip.seconds, ended: m.ended
+            root: .Some(binding.in_world(shown.at, if held { [0.0f32, 0.0f32, 0.0f32] } else { m.root }))
+            markers: if held { [] } else { [e.name.clone() for e in m.events] }
+        })
+    }
     let looping = binding.looping
     if gait_of(shown.look) is .Some((_, repeats)) { looping = repeats }
     let speed = binding.speed
@@ -99,11 +127,7 @@ fn Arcade.clip_progress_at(a: Arcade, place: u64, first_tick: bool) -> Option<Cl
     if looping && clip.seconds > 0.0f32 { time = span.to - std.f32.floor(span.to / clip.seconds) * clip.seconds }
     let root: Option<[f32; 3]> = .None
     let moved = a.timelines.sample_clip_root_delta(binding.asset, name, if span.entered { span.to } else { span.from }, span.to, looping)
-    if moved.valid {
-        let own = pe_math.Vec3.from_array(moved.translation).mul(pe_math.Vec3.from_array(binding.scale))
-        let on_actor = pe_math.Quat.from_array(binding.rotation).mul_vec3(own).mul(pe_math.Vec3.from_array(shown.at.scale))
-        root = .Some(pe_math.Quat.from_array(shown.at.rotation).normalize().mul_vec3(on_actor).to_array())
-    }
+    if moved.valid { root = .Some(binding.in_world(shown.at, moved.translation)) }
     .Some(ClipProgress {
         time, duration: clip.seconds, root
         ended: !looping && (if speed < 0.0f32 { span.to <= 0.0f32 } else { span.to >= clip.seconds })
@@ -135,7 +159,7 @@ fn Arcade.animation_json(a: Arcade, id: str, tick: u32) -> str {
     let progress = a.clip_progress_at(place, tick <= 1u32)
     if shown.look.animation is .None && progress is .None { return "" }
     let controls = JsonBuf.with_capacity(192u64)
-    match shown.look.animation { .Some(shared) => push_animation_json(mut controls, shared.view(), true), .None => controls.push_raw("{}") }
+    match shown.look.animation { .Some(shared) => push_animation_json(mut controls, shared.view(), true, a.holds_graph(place, shown.look)), .None => controls.push_raw("{}") }
     let .Some(p) = progress else { return controls.into_str() }
     let text = controls.into_str()
     let out = JsonBuf.with_capacity(text.len() + 160u64)

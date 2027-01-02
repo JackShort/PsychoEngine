@@ -31,6 +31,7 @@ for _p in (str(SCRIPTS_DIR), str(RELEASE_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import native_libraries
 import player_sources
 import release_env
 import release_licenses
@@ -336,6 +337,7 @@ def stage_current_host(output, *, root=ROOT, skip_tests=False, allow_dirty=False
             import vc_runtime
             vc_cli = vc_runtime.stage(cli_dst, bin_dir, arch="x64")
             cli_runtime_dlls = vc_cli.get("runtimeDlls") or {}
+            native_libraries.put_beside(cli_dst, bin_dir)
 
         ver_out = json.loads(subprocess.check_output([str(cli_dst), "version"], cwd=root, env=env, text=True))
         require(ver_out.get("version") == version, f"CLI reported {ver_out.get('version')!r}, expected {version!r}")
@@ -372,7 +374,7 @@ def stage_current_host(output, *, root=ROOT, skip_tests=False, allow_dirty=False
                 lib_src = native_dir / lib_name
                 require(sha256_file(lib_src) == expected_sha, f"Modified VC++ DLL: {lib_name}")
                 _copy_if_file(lib_src, nat_dir / lib_name)
-            for optional_dll in ("SDL3.dll", "dxcompiler.dll"):
+            for optional_dll in (*native_libraries.BESIDE, "dxcompiler.dll"):
                 dll_src = native_dir / optional_dll
                 if dll_src.is_file():
                     _copy_if_file(dll_src, nat_dir / optional_dll)
@@ -393,7 +395,7 @@ def stage_current_host(output, *, root=ROOT, skip_tests=False, allow_dirty=False
             elif target == "windows-x64":
                 import vc_runtime
                 vc_runtime.stage(auth_dst, auth_dir, arch="x64")
-                for optional_dll in ("SDL3.dll", "dxcompiler.dll"):
+                for optional_dll in (*native_libraries.BESIDE, "dxcompiler.dll"):
                     dll_src = (native_dir / "authoring" / optional_dll)
                     if not dll_src.is_file():
                         dll_src = native_dir / optional_dll
