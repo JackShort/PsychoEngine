@@ -233,10 +233,10 @@ def run(*cmd, env=None, root=ROOT):
 def workspace_version(root=ROOT):
     """Read `ENGINE_VERSION` from Pure-Venom `packages/engine/src/lib.blood`."""
     manifest = Path(root) / VERSION_FILE
-    require(manifest.is_file(), f"Missing Venom version file {VERSION_FILE}")
+    require(manifest.is_file(), f"Missing Venom version file {VERSION_FILE.as_posix()}")
     text = manifest.read_text(encoding="utf-8")
     match = ENGINE_VERSION_RE.search(text)
-    require(match is not None, f"Missing ENGINE_VERSION constant in {VERSION_FILE}")
+    require(match is not None, f"Missing ENGINE_VERSION constant in {VERSION_FILE.as_posix()}")
     return match.group(2)
 
 
@@ -244,7 +244,7 @@ def update_workspace_version_text(lib_blood_text, new_version):
     """Update only `pub const ENGINE_VERSION: str = \"...\"` in `packages/engine/src/lib.blood`."""
     validate_version_text(new_version, prerelease="-" in new_version)
     updated, count = ENGINE_VERSION_RE.subn(rf'\g<1>{new_version}\g<3>', lib_blood_text, count=2)
-    require(count == 1, f"Expected exactly one ENGINE_VERSION constant in {VERSION_FILE}")
+    require(count == 1, f"Expected exactly one ENGINE_VERSION constant in {VERSION_FILE.as_posix()}")
     return updated
 
 
@@ -320,7 +320,7 @@ def resolve_engine_version(args, *, current_workspace=None, tag_source=None, pro
         tags, tag_origin = tag_source() if tag_source is not None else origin_tags(dry_run=args.dry_run)
         latest_tag = latest_stable_tag(tags)
         base = latest_tag or ws_ver
-        base_source = f"tag:v{latest_tag}" if latest_tag else str(VERSION_FILE)
+        base_source = f"tag:v{latest_tag}" if latest_tag else VERSION_FILE.as_posix()
         if args.bump:
             chosen = bump_version(base, args.bump)
             source = f"bump:{args.bump}:{base_source}"
@@ -331,7 +331,7 @@ def resolve_engine_version(args, *, current_workspace=None, tag_source=None, pro
             minor_v = bump_version(base, "minor")
             major_v = bump_version(base, "major")
             prompt_text = (
-                f"Current {VERSION_FILE} version: {ws_ver}\n"
+                f"Current {VERSION_FILE.as_posix()} version: {ws_ver}\n"
                 f"Latest {tag_origin} tag: {'v' + latest_tag if latest_tag else '(none)'}\n"
                 f"  [1] patch   -> {patch_v} (default)\n"
                 f"  [2] minor   -> {minor_v}\n"
@@ -359,7 +359,7 @@ def resolve_engine_version(args, *, current_workspace=None, tag_source=None, pro
 
     needs_bump = semver_key(chosen) > semver_key(ws_ver)
     if not args.dry_run and semver_key(chosen) < semver_key(ws_ver):
-        raise ValueError(f"Target version {chosen} is older than {VERSION_FILE} version {ws_ver}")
+        raise ValueError(f"Target version {chosen} is older than {VERSION_FILE.as_posix()} version {ws_ver}")
     return {
         "version": chosen,
         "tag": "v" + chosen,
@@ -921,7 +921,7 @@ def execute_engine(args, *, resolved=None, confirmed=False, out_override=None):
             confirmed = True
         if not confirmed:
             bump_note = (
-                f" (will bump {VERSION_FILE} {version_info['workspaceVersion']} -> {args.version}, commit & push first)"
+                f" (will bump {VERSION_FILE.as_posix()} {version_info['workspaceVersion']} -> {args.version}, commit & push first)"
                 if version_info["needsBump"] else ""
             )
             confirm_action(
