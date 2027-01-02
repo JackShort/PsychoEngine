@@ -24,7 +24,7 @@ Read `rgb8` for expected sRGB code values and `linearDisplay` to inspect highlig
 | `curve` | `film` | `film` retains the engine’s original toe, shoulder and split tone. `neutral` keeps midtones linear and rolls the brightest channel above 0.72 smoothly toward white. `linear` leaves values uncompressed for calibration. |
 | `stops` | 0 | −10 to +10 EV. Each stop doubles the scene exposure multiplier. |
 | `whiteBalance` | [1,1,1] | 0.05–8 per channel before the curve. |
-| `contrast`, `saturation` | 1 | 0–3. Contrast pivots around 18% gray. Saturation blends from luminance toward the mapped color. |
+| `contrast`, `saturation` | 1 | 0–3. Contrast pivots around 18% gray and is counted in stops, so shadows get darker and never cut off to black. Saturation blends from luminance toward the mapped color. |
 | `gain`, `lift` | [1,1,1], [0,0,0] | Per-channel multipliers 0–8 and offsets −1 to 1 in display-linear space. |
 | `gamma` | 1 | 0.2–5. A value above 1 lightens intermediate values. |
 | `vignette` | 1 | 0–4. Zero disables edge falloff. |
