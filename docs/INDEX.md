@@ -164,7 +164,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [instrumentation.md](instrumentation.md) | Native replay profiling (`run.profile`), custom `f.span_begin`/`f.gauge`/`f.counter` marks, spike isolation, and Perfetto traces. |
 | [shared-state.md](shared-state.md) | How ticks, forks and snapshots share one game state until someone writes to it, and what that asks of a plug-in. |
 | [parallel-simulation.md](parallel-simulation.md) | Multi-core counterfactual simulation sweeps (`run.sweep`) with deterministic probes across any number of variants. |
-| [qa.md](qa.md) | Headless static preflight audits (`qa.check`) and multi-seed autonomous playtesting with minimal reproducers (`qa.playtest`). |
+| [qa.md](qa.md) | Headless preflight audits with a played second (`qa.check`) and multi-seed autonomous playtesting with minimal reproducers (`qa.playtest`). |
 | [gameplay-recording.md](gameplay-recording.md) | Record live desktop gameplay captures with audio for presentation review. |
 | [presentation-review.md](presentation-review.md) | Collect and organize existing captures and measurements offline with Python. |
 | [motion-sweep.md](motion-sweep.md) | Measure geometry residency, skinned palettes, contact motion, and temporal stability across a motion sweep. |

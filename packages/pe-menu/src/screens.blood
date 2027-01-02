@@ -1,0 +1,370 @@
+/// Opens the screens of an interface as a player gets to them, and says what is wrong with each.
+///
+/// In every phase of a game it starts with the state that the project opens with, presses each control that it finds,
+/// and goes on from the screens that come up. So it sees what the code only makes when it runs: a button from a loop,
+/// one that another element covers, a handler that fails, and text for which a dense display has no room.
+/// It plays no game. A screen that needs progress stays unseen.
+namespace pe_menu
+
+priv const WALKED_PHASES: [str; 5] = ["menu", "loading", "playing", "paused", "result"]
+/// Physical pixels for each pixel of CSS. The web player goes up to 2.
+priv const WALKED_RATIOS: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
+/// How many controls are pressed in one phase, and how many one after another to get to a screen
+priv const WALKED_PRESSES: u64 = 64u64
+priv const WALKED_DEPTH: u64 = 4u64
+/// A control that did nothing is pressed again on this many other states of its screen.
+priv const SECOND_CHANCES: u64 = 8u64
+priv const KEPT_STATES: u64 = 32u64
+/// Long enough for the transitions of a screen that opens
+priv const SETTLED_AFTER: f32 = 5000.0f32
+priv const ONE_FRAME: f32 = 16.667f32
+
+pub struct ScreenFault {
+    /// `error` or `warning`
+    pub severity: str
+    pub kind: str
+    pub target: str
+    pub message: str
+    pub hint: str
+}
+
+/// A screen that would lose letters or drawings on a dense display.
+pub struct LostText {
+    pub phase: str
+    pub screen: str
+    /// The controls that lead to it
+    pub opened: Vec<str>
+    pub draws: u64
+    /// How many go missing at the pixel ratios 1, 2 and 3
+    pub dropped: [u64; 3]
+    /// The largest letter without room, and the largest room that was left, in pixels of a page
+    pub unfit: [Option<([u32; 2], [u32; 2])>; 3]
+}
+
+pub struct ScreenWalk {
+    pub faults: Vec<ScreenFault>
+    /// The worst first
+    pub lost: Vec<LostText>
+    /// How many controls it looked at
+    pub controls: u64
+    pub screens: u64
+    /// The places in the code whose controls it has seen
+    pub seen: std.Set<str>
+}
+
+/// A screen that it will press the controls of
+priv struct OpenedScreen {
+    save: std.json.Value
+    way: Vec<str>
+    shows: str
+}
+
+priv struct Walker {
+    surf: interface.Surface
+    program: UiScriptRuntime
+    /// One for each of `WALKED_RATIOS`, so letters are drawn once
+    atlases: Vec<interface.Atlas>
+    /// Sets of controls that were tried, and what every screen showed
+    sets: std.Set<str>
+    texts: std.Set<str>
+    told: std.Set<str>
+    /// What was wrong with a control on one screen. It counts if it is never right on any other, in any phase: a button
+    /// that waits under a loading picture is not covered for good.
+    maybe: Vec<ScreenFault>
+    fine: std.Set<str>
+    walk: ScreenWalk
+}
+
+/// Starts a surface again in the state of a saved one. What it showed has to be laid out anew.
+priv fn Walker.back_to(mut w: Walker, save: std.json.Value) -> Result<(), str> {
+    w.surf.restore(save) catch { e => return .Err(e.message()) }
+    w.surf.invalidate_cache()
+    w.program.invalidate()
+    .Ok(())
+}
+
+/// One frame. Answers with how many commands the interface gave.
+priv fn Walker.frame(mut w: Walker, model: std.json.Value, ratio: f32, at: f32) -> Result<u64, str> {
+    let view = interface.Viewport.default()
+    view.pixel_ratio = ratio
+    let events = std.mem.replace(mut w.surf.router.events, Vec.new<std.json.Value>())
+    w.program.render_events(mut w.surf, model, view, at, events.view_of(), false)?
+    .Ok(w.surf.take_commands().len())
+}
+
+/// What a player would notice: the state of the interface, and what is on the screen. Focus and hovering are left out,
+/// since pressing anything moves those.
+priv fn Walker.shows(w: Walker) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    let save = w.surf.snapshot()
+    let input = interface.j_get(save, "interaction")
+    for part in [interface.j_get(save, "state"), interface.j_get(save, "local"), interface.j_get(save, "overlays"), interface.j_get(input, "popup"), interface.j_get(input, "text")] {
+        out.push_str(part.encode())
+        out.push_byte(10u8)
+    }
+    for i in 0u64..w.surf.tree.nodes.len() {
+        let n = w.surf.tree.nodes[i]
+        if !n.visible { continue }
+        out.push_str("${n.id}|${n.tag}|${n.text}|${n.disabled}|${n.edit_value ?? ""}\n")
+    }
+    pe_codec.digest(out.view_of())
+}
+
+/// The text of a screen and how large it is, which is all that decides whether its letters have room
+priv fn Walker.text_of_screen(w: Walker) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    for i in 0u64..w.surf.tree.nodes.len() {
+        let n = w.surf.tree.nodes[i]
+        if n.visible { out.push_str("${n.id}|${n.text}|${n.edit_value ?? ""}|${n.paint.text.size}\n") }
+    }
+    pe_codec.digest(out.view_of())
+}
+
+/// The controls that a press would reach
+priv fn Walker.controls(w: Walker) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..w.surf.tree.nodes.len() {
+        let n = w.surf.tree.nodes[i]
+        if n.visible && !n.disabled && n.action() && w.surf.tree.in_scope(i) { out.push(n.id.clone()) }
+    }
+    out
+}
+
+priv fn Walker.tell(mut w: Walker, severity: str, kind: str, target: str, message: str, hint: str) {
+    if !w.told.insert("${kind} ${target}") { return }
+    w.walk.faults.push(ScreenFault { severity: severity.clone(), kind: kind.clone(), target: target.clone(), message: message.clone(), hint: hint.clone() })
+}
+
+priv fn Walker.judge(mut w: Walker, wrong: bool, severity: str, kind: str, target: str, message: str, hint: str) {
+    if !wrong { w.fine.insert("${kind} ${target}"); return }
+    if !w.told.insert("${kind} ${target}") { return }
+    w.maybe.push(ScreenFault { severity: severity.clone(), kind: kind.clone(), target: target.clone(), message: message.clone(), hint: hint.clone() })
+}
+
+/// Under which name an element is told: its own, or its place in the code if it has none.
+priv fn told_as(n: interface.Node) -> (str, str) {
+    if interface.j_has(n.props, "id") { return (n.id.clone(), "ui/${n.id}") }
+    (n.path.clone(), n.path.clone())
+}
+
+priv fn is_used(n: interface.Node) -> bool {
+    n.action() || (match n.tag { "button" | "input" | "textarea" | "select" | "tab" | "checkbox" | "slider" => true, _ => false })
+}
+
+priv fn does_something(n: interface.Node) -> bool {
+    if n.editable() || n.tag == "select" || n.tag == "tab" || n.tag == "tabs" || n.flag("draggable") || n.flag("dropTarget") { return true }
+    for name in ["action", "onPress", "onInput", "onChange", "onSubmit", "onSelect", "onPointerDown", "onPointerUp", "onDrag", "onDrop", "onDismiss", "onKey", "optionOf", "listOf"] {
+        if interface.j_has(n.props, name) { return true }
+    }
+    false
+}
+
+/// Whether a press is what this one waits for. A pad that hears a finger go down does nothing when it is pressed.
+priv fn waits_for_a_press(n: interface.Node) -> bool { interface.j_has(n.props, "action") || interface.j_has(n.props, "onPress") }
+
+/// Looks at every control of the screen that is open.
+priv fn Walker.look_at_controls(mut w: Walker, phase: str) {
+    for i in 0u64..w.surf.tree.nodes.len() {
+        let n = w.surf.tree.nodes[i].clone()
+        if !is_used(n) { continue }
+        // One that is hidden on purpose, or that waits outside of the screen, is not there yet
+        let no_room = n.bounds.width <= 0.0f32 || n.bounds.height <= 0.0f32
+        if !n.visible && !(no_room && w.should_show(i)) { continue }
+        w.walk.seen.insert(n.path.clone())
+        let (name, target) = told_as(n)
+        if w.told.insert("looked ${target}") { w.walk.controls += 1u64 }
+        let whose = "'${name}' (<${n.tag}>) in phase '${phase}'"
+        if !does_something(n) {
+            w.tell("error", "dead_ui_control", target, "Interactive UI node ${whose} has no action or event handler", "Attach onPress, action, onChange, or another handler prop and handle it in handle(event, state, ui).")
+        }
+        if !n.disabled && w.surf.tree.in_scope(i) {
+            w.judge(!n.focusable || n.tab < 0i32, "error", "unfocusable_ui_node", target, "Interactive UI node ${whose} is not reachable by keyboard/gamepad focus", "Use a focusable element such as <button>, and remove the negative tabIndex or focusable={false} so keyboard and gamepad players can reach it.")
+            w.judge(no_room, "error", "zero_area_ui_node", target, "Interactive UI node ${whose} takes no room on the screen", "Give it a width and a height, padding or a text, in ui/game.css.")
+            if !no_room && n.action() {
+                w.judge(w.surf.tree.hit_point(i) is .None, "error", "occluded_ui_node", target, "Interactive UI node ${whose} cannot be pointed at, because something else lies over it", "Look at what overlaps it and at their z-index with ui.test.")
+            }
+        }
+        w.judge(n.label().trim().is_empty() && !n.editable(), "warning", "ui_missing_label", target, "Interactive UI node ${whose} has no visible text or aria-label", "Provide inner text or an aria-label attribute for accessibility and automation.")
+    }
+}
+
+/// Whether neither the element nor anything around it is hidden.
+priv fn Walker.should_show(w: Walker, place: u64) -> bool {
+    let at = place
+    while true {
+        let n = w.surf.tree.nodes[at]
+        if !n.paint.visible || n.alpha <= 0.001f32 { return false }
+        let .Some(up) = n.parent else { return true }
+        // Whatever lies in a closed box has no room, and that is the box's doing
+        if at != place && (n.bounds.width <= 0.0f32 || n.bounds.height <= 0.0f32) { return false }
+        at = up
+    }
+    true
+}
+
+priv fn Walker.name_of_screen(w: Walker) -> str {
+    let first = ""
+    let last = ""
+    for i in 0u64..w.surf.tree.nodes.len() {
+        let n = w.surf.tree.nodes[i]
+        if !n.visible { continue }
+        if first.is_empty() { first = n.id.clone() }
+        if n.tag == "screen" || n.tag == "dialog" { last = n.id.clone() }
+    }
+    if last.is_empty() { first } else { last }
+}
+
+/// Draws the screen for each pixel ratio, the densest first. What has room there has room on the others.
+priv fn Walker.measure_text(mut w: Walker, phase: str, model: std.json.Value, at: f32, way: [str]) -> Result<(), str> {
+    let lost = LostText { phase: phase.clone(), screen: w.name_of_screen(), opened: way.to_vec(), draws: 0u64, dropped: [0u64; 3], unfit: [.None, .None, .None] }
+    let k = WALKED_RATIOS.len()
+    while k > 0u64 {
+        k -= 1u64
+        if k + 1u64 < WALKED_RATIOS.len() { let _ = w.frame(model, WALKED_RATIOS[k], at)? }
+        w.atlases[k].prepare(w.surf) catch { e => return .Err(e.message()) }
+        // Only a renderer needs the pixels
+        w.atlases[k].patches.clear()
+        w.atlases[k].color_patches.clear()
+        lost.dropped[k] = w.atlases[k].dropped
+        lost.unfit[k] = w.atlases[k].unfit()
+        lost.draws = std.num.max(lost.draws, w.atlases[k].quads.len() + w.atlases[k].dropped)
+        if w.atlases[k].dropped == 0u64 { break }
+    }
+    if lost.losing() == 0u64 { return .Ok(()) }
+    // A switched option is still the same screen, and the shortest way to it is the best to tell, unless it fails on
+    // more displays in another state.
+    for i in 0u64..w.walk.lost.len() {
+        if w.walk.lost[i].phase != lost.phase || w.walk.lost[i].screen != lost.screen { continue }
+        if w.walk.lost[i].losing() < lost.losing() { w.walk.lost[i] = move lost }
+        return .Ok(())
+    }
+    w.walk.lost.push(move lost)
+    .Ok(())
+}
+
+fn LostText.losing(l: LostText) -> u64 {
+    let n = 0u64
+    for k in 0u64..3u64 { if l.dropped[k] > 0u64 { n += 1u64 } }
+    n
+}
+
+/// Looks at the screen that is open, if it shows anything new. Answers with it when its controls are worth a press.
+priv fn Walker.visit(mut w: Walker, phase: str, model: std.json.Value, at: f32, way: [str]) -> Result<Option<OpenedScreen>, str> {
+    if !w.texts.insert(w.text_of_screen()) { return .Ok(.None) }
+    w.walk.screens += 1u64
+    w.look_at_controls(phase)
+    let opened = OpenedScreen { save: w.surf.snapshot(), way: way.to_vec(), shows: w.shows() }
+    w.measure_text(phase, model, at, way)?
+    .Ok(.Some(move opened))
+}
+
+/// What came of a press: it did something, it did nothing, or the code failed.
+priv enum Pressed { Works, Nothing, Fails(str), NotThere }
+
+priv fn Walker.press(mut w: Walker, from: OpenedScreen, model: std.json.Value, id: str) -> Pressed {
+    let dense = WALKED_RATIOS[WALKED_RATIOS.len() - 1u64]
+    let at = (interface.j_get_f64(from.save, "timeMs") ?? 0.0).to_f32()
+    if w.back_to(from.save) is .Err(_) || w.frame(model, dense, at) is .Err(_) { return .NotThere }
+    let .Some(place) = w.surf.tree.find_index(id) else { return .NotThere }
+    if !w.surf.tree.nodes[place].visible || w.surf.tree.nodes[place].disabled || !w.surf.tree.in_scope(place) { return .NotThere }
+    let waits = waits_for_a_press(w.surf.tree.nodes[place])
+    let before = w.shows()
+    let event = std.json.object()
+    event.push("type", interface.j_str("activate"))
+    event.push("node", interface.j_str(id))
+    event.push("source", interface.j_str("direct experiment"))
+    let _ = w.surf.event(event.finish()) catch { e => return .Fails(e.message()) }
+    let given = match w.frame(model, dense, at + ONE_FRAME) { .Ok(n) => n, .Err(why) => return .Fails(why) }
+    if given > 0u64 || !waits || w.shows() != before { .Works } else { .Nothing }
+}
+
+/// All screens of one phase
+priv fn Walker.phase(mut w: Walker, trial: Trial, phase: str, fresh: std.json.Value) -> Result<(), str> {
+    let dense = WALKED_RATIOS[WALKED_RATIOS.len() - 1u64]
+    let model = trial.bind(trial.opening_model(phase))?
+    w.texts = std.Set.new<str>()
+    w.back_to(fresh)?
+    if w.frame(model, dense, SETTLED_AFTER) is .Err(why) {
+        // A game can start in these two. In the others only a played game has what the view reads, so a view that fails
+        // there says nothing about the game.
+        if phase == "menu" || phase == "playing" {
+            w.tell("error", "ui_runtime_error", "ui/phase/${phase}", "The interface fails on the first screen of phase '${phase}': ${why}", "Look for what view(ui) reads before it is there, with ui.test and this phase in its model.")
+        }
+        return .Ok(())
+    }
+    let open = Vec.new<OpenedScreen>()
+    if w.visit(phase, model, SETTLED_AFTER, [])? is .Some(first) { open.push(move first) }
+    w.sets = std.Set.new<str>()
+    let _ = if !open.is_empty() { w.sets.insert(std.text.join(w.controls(), "\n")) } else { false }
+    let silent = Vec.new<(str, u64)>()
+    let works = std.Set.new<str>()
+    let presses = 0u64
+    let next = 0u64
+    while next < open.len() {
+        let from = open[next].clone()
+        let nth = next
+        next += 1u64
+        if from.way.len() >= WALKED_DEPTH { continue }
+        w.back_to(from.save)?
+        if w.frame(model, dense, (interface.j_get_f64(from.save, "timeMs") ?? 0.0).to_f32()) is .Err(_) { continue }
+        // The same controls lead to the same screens
+        if nth > 0u64 && !w.sets.insert(std.text.join(w.controls(), "\n")) { continue }
+        for id in w.controls() {
+            if presses == WALKED_PRESSES { break }
+            presses += 1u64
+            match w.press(from, model, id) {
+                .Works => { works.insert(id.clone()); w.fine.insert("dead_ui_control ui/${id}") }
+                .Nothing => silent.push((id.clone(), nth))
+                .NotThere => continue
+                .Fails(why) => {
+                    works.insert(id.clone())
+                    w.tell("error", "ui_runtime_error", "ui/${id}", "Pressing '${id}' in phase '${phase}' fails: ${why}", "Repair what handle() or view() does then, in ui/game.jsx.")
+                    continue
+                }
+            }
+            let at = w.surf.last_ms - ONE_FRAME + SETTLED_AFTER
+            if w.frame(model, dense, at) is .Err(_) { continue }
+            let way = from.way.clone()
+            way.push(id.clone())
+            if w.visit(phase, model, at, way.view_of())? is .Some(screen) && open.len() < KEPT_STATES { open.push(move screen) }
+        }
+    }
+    // The choice that is on does nothing until another one is
+    for i in 0u64..silent.len() {
+        let (id, nth) = silent[i].clone()
+        let tries = 0u64
+        for k in 0u64..open.len() {
+            if k == nth || tries == SECOND_CHANCES || works.contains(id) { continue }
+            match w.press(open[k], model, id) {
+                .Works | .Fails(_) => { works.insert(id.clone()); break }
+                .Nothing => tries += 1u64
+                .NotThere => {}
+            }
+        }
+        w.judge(!works.contains(id), "error", "dead_ui_control", "ui/${id}", "Pressing '${id}' in phase '${phase}' gives no command and changes nothing on the screen", "Answer its action in handle(event, state, ui) with emit(), send(), command() or a new state.")
+    }
+    .Ok(())
+}
+
+/// Opens the screens of `pkg`. An error says why its code cannot run at all.
+pub fn Trial.walk_screens(trial: Trial, pkg: interface.Package) -> Result<ScreenWalk, str> {
+    let program = UiScriptRuntime.from_package(pkg)
+    if !program.error.is_empty() { return .Err(program.error.clone()) }
+    if !program.active { return .Err("The UI package has no program") }
+    let surf = interface.Surface.new(pkg.clone())
+    if surf.package.config.plane is .Some(_) { let _ = trial.layer(mut surf, interface.Viewport.default())? }
+    let fresh = surf.snapshot()
+    let atlases = Vec.with_capacity<interface.Atlas>(WALKED_RATIOS.len())
+    for _k in 0u64..WALKED_RATIOS.len() { atlases.push(interface.Atlas.from_package(surf.package) catch { e => return .Err(e.message()) }) }
+    let w = Walker {
+        surf: move surf, program: move program, atlases: move atlases
+        sets: std.Set.new<str>(), texts: std.Set.new<str>(), told: std.Set.new<str>()
+        maybe: Vec.new<ScreenFault>(), fine: std.Set.new<str>()
+        walk: ScreenWalk { faults: Vec.new<ScreenFault>(), lost: Vec.new<LostText>(), controls: 0u64, screens: 0u64, seen: std.Set.new<str>() }
+    }
+    for phase in WALKED_PHASES { w.phase(trial, phase, fresh)? }
+    let Walker { walk, maybe, fine, .. } = move w
+    for one in move maybe { if !fine.contains("${one.kind} ${one.target}") { walk.faults.push(move one) } }
+    walk.lost.sort_by({ a, b => (b.losing(), b.dropped[2u64]).cmp((a.losing(), a.dropped[2u64])) })
+    .Ok(move walk)
+}

@@ -487,7 +487,7 @@ def main():
                                 rel = f"tests/{bname}"
                                 if (
                                     f"\u2716 {rel}" in everything
-                                    or f"not ok " in everything and rel in everything
+                                    or re.search(rf"^not ok \d+ - .*{re.escape(rel)}$", everything, re.MULTILINE)
                                     or f"test at {rel}" in everything
                                 ):
                                     failed_in_batch.append(bname)

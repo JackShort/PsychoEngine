@@ -1,0 +1,155 @@
+/// The second that `qa.check` plays. It goes the way of `run.start` and `run.step`: with the world plugins of this
+/// host, and with the compiled rules where they can be loaded. What it does not get to see, it says.
+namespace engine
+
+priv const NOT_SEEN: str = "Nobody has looked at what shows only in a run."
+
+/// The project as far as it can be read, and the fields of `game.json` that had to be left out because nobody
+/// knows them. Such a field stops every run, but it need not hide what comes after it.
+fn Project.without_unknown_fields(p: Project) -> (PlayedProject, Vec<world.Issue>) {
+    let played = PlayedProject.of_playable(p)
+    let left_out = Vec.new<world.Issue>()
+    let rest = p.clone_project()
+    loop {
+        let .Ok(game) = file_value(rest.files, "game.json") else { break }
+        let before = left_out.len()
+        for issue in played.reading.issues {
+            if issue.message != "unknown field" || !issue.path.starts_with("game.") { continue }
+            if drop_below(mut game, issue.path[5u64..issue.path.len()].clone()) { left_out.push(issue.clone()) }
+        }
+        // A field can hide others, so read until there is nothing more to leave out
+        if left_out.len() == before || rest.files.set_json("game.json", game) is .Err(_) { break }
+        played = PlayedProject.of_playable(rest)
+    }
+    (move played, move left_out)
+}
+
+/// Takes away the member at a place such as `play.physics.joints[1].stiff`.
+priv fn drop_below(mut v: std.json.Value, place: str) -> bool {
+    if place.starts_with("[") {
+        let parts = place.split("]")
+        let index: Option<u64> = try std.text.parse_u64(parts[0u64][1u64..parts[0u64].len()])
+        let .Some(at) = index else { return false }
+        let rest = place[parts[0u64].len() + 1u64..place.len()].clone()
+        let all = std.mem.replace(mut v, std.json.Value.Null)
+        let gone = false
+        match move all {
+            .List { items } => {
+                if at < items.len() { gone = drop_below(mut items[at], without_dot(rest)) }
+                v = std.json.Value.List { items: move items }
+            }
+            other => { v = move other }
+        }
+        return gone
+    }
+    let .Object { keys, .. } = v else { return false }
+    // A name can have dots of its own, so the longest that fits is meant
+    let name = ""
+    for i in 0u64..keys.len() {
+        let fits = place == keys[i] || place.starts_with("${keys[i]}.") || place.starts_with("${keys[i]}[")
+        if fits && keys[i].len() > name.len() { name = keys[i].clone() }
+    }
+    if name.is_empty() { return false }
+    if place == name { return drop_member(mut v, name) }
+    let .Some(inner) = take_member(mut v, name) else { return false }
+    let gone = drop_below(mut inner, without_dot(place[name.len()..place.len()].clone()))
+    set_member(mut v, name, move inner)
+    gone
+}
+
+priv fn without_dot(place: str) -> str { if place.starts_with(".") { place[1u64..place.len()].clone() } else { place } }
+
+/// Why the second is played without the rules, or nothing if it is played with them or `script_unchecked` says it.
+fn PlayedProject.why_without_rules(played: PlayedProject, compiled: std.Set<str>, without: bool) -> Option<str> {
+    let project = played.reading.project
+    if !without || !project_uses_compiled_pe_frame(project) || !compiled.contains(project.game.rules) { return .None }
+    .Some("The second was played without the rules of the game, since this check has not loaded them.")
+}
+
+/// Starts the (optionally level-scoped) project, looks at its floor and plays it for a second.
+fn EngineService.play_to_check_project(
+    svc: EngineService, p: Project, game: std.json.Value, host: HostChecks, mut f: GameFaults,
+) -> (std.json.Value, std.json.Value) {
+    let ticks = 0u32
+    let digest = ""
+    let navigation = std.json.Value.Null
+    let (played, left_out) = p.without_unknown_fields()
+    let unplayed = played.why_without_rules(host.compiled, host.program.is_empty())
+    for stop in left_out { f.error(stop_kind(stop), stop.path, stop.message, "Take the field out or write its name right. Until then no run starts. This check has gone on without it.") }
+    match played.start(.None) {
+        .Ok(started) => {
+            let run = move started
+            navigation = check_floor(game, run, mut f)
+            match svc.second_of(move run, host.program.view_of()) {
+                .Ok(opened) => {
+                    let second = move opened
+                    while second.run.state.tick < CHECKED_TICKS && second.run.state.result is .None {
+                        if second.step() is .Err(why) {
+                            let tick = second.run.state.tick + 1u32
+                            f.error("script_fault", "tick ${tick}", why, "Repair what this tick does. Every run stops here.")
+                            f.not_played("The check stopped in tick ${tick} of ${CHECKED_TICKS}. Nobody has looked at what comes later.", "Repair the error at `tick ${tick}`, then check again.")
+                            break
+                        }
+                    }
+                    ticks = second.run.state.tick
+                    digest = second.run.digest()
+                    second.close()
+                    if unplayed is .Some(why) { f.not_played("${why} ${NOT_SEEN}", "Repair the errors of the scripts, or ask a service that can load them, then check again.") }
+                }
+                .Err(why) => {
+                    f.error("not_playable", "game", why.message, "Repair what it names. No run starts.")
+                    f.not_played("No second was played, since no run starts. ${NOT_SEEN}", "Repair the error at `game`, then check again.")
+                }
+            }
+        }
+        .Err(stops) => {
+            if is_scene_alone(p, stops) {
+                f.error("no_game", "game", "This project is a scene and no game: it has no rules, no time limit and no scripts. What the scene names has been looked at.", "To make it a game, set game.rules and game.tickLimit and add the script of the rules.")
+            } else {
+                for stop in stops { tell_stop(stop, mut f) }
+                f.not_played("No second was played, since no run starts with these errors. ${NOT_SEEN}", "Repair the errors, then check again.")
+            }
+            navigation = navigation_unmade(game, mut f)
+        }
+    }
+    let out = empty_object()
+    set_member(mut out, "ticks", std.json.Value.from_u64(ticks.to_u64()))
+    set_member(mut out, "digest", text_value(digest))
+    (move out, move navigation)
+}
+
+/// What the check did not get to. A warning, like everything that nobody has looked at.
+priv fn GameFaults.not_played(mut f: GameFaults, message: str, hint: str) { f.warning("not_played", "game", message, hint) }
+
+priv fn is_scene_alone(p: Project, stops: [world.Issue]) -> bool {
+    if !p.scripts.is_empty() || stops.len() != 2u64 { return false }
+    for stop in stops { if stop.message != "is missing" || (stop.path != "game.rules" && stop.path != "game.tickLimit") { return false } }
+    true
+}
+
+priv fn tell_stop(stop: world.Issue, mut f: GameFaults) {
+    if stop.is_later() {
+        f.error("not_playable_yet", stop.path, stop.message, "The project may be right. This version cannot play it until that is supported.")
+    } else if stop.path.starts_with("scripts/") && stop.message.starts_with("Line ") {
+        f.error("script_compile_error", stop.path.replace("scripts/", "script/"), stop.message, "Repair the script with script.set.")
+    } else {
+        f.error(stop_kind(stop), stop.path, stop.message, "Repair the value.")
+    }
+}
+
+priv fn stop_kind(stop: world.Issue) -> str {
+    if stop.path.starts_with("game.play.controls") { return control_fault_kind(stop) }
+    if stop.path.starts_with("game.play.navigation") || stop.message.starts_with("game.play.navigation") { return "navigation_bake_failed" }
+    if stop.path == "game.rules" { "broken_script_reference" } else { "schema_validation" }
+}
+
+/// A started run with the world plugins in it, and the rules from `program`.
+priv fn EngineService.second_of(
+    svc: EngineService, move run: world.Run<world.StillModule, world.NoPlugins>, program: [EngineCompiledSession],
+) -> Result<PlaytestRun, EngineFault> {
+    svc.join_world(mut run)?
+    // Without its rules the world still moves
+    if program.is_empty() { return .Ok(PlaytestRun { run: move run, guests: [], hooks: svc.plugins.world_hooks }) }
+    let seed = run.state.seed
+    svc.playtest_of(move run, program, seed)
+}

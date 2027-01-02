@@ -38,8 +38,17 @@ struct ServiceJobs {
     save_at: u64
     /// When it was last looked at what another service does with the jobs.
     looked_at: u64
-    /// When old logs are cleared away next.
+    /// When old logs and forgotten work folders are cleared away next.
     sweep_at: u64
+}
+
+/// The jobs whose work folders somebody still needs.
+priv fn jobs_at_work(q: engine.JobQueue) -> Vec<str> {
+    let ids = Vec.new<str>()
+    for i in 0u64..q.order.len() {
+        if q.jobs.get_view(q.order[i]) is .Some(j) && !j.has_ended() { ids.push(q.order[i].clone()) }
+    }
+    ids
 }
 
 /// Tells the jobs the time. Everything that happens until the next call happens at that time.
@@ -61,18 +70,11 @@ fn ServiceJobs.new(root: str, mut svc: engine.EngineService, wanted: Option<JobW
     }
     svc.jobs.has_worker = worker is .Some(_)
     if root.len() > 0u64 && svc.jobs.hold.ours {
+        let open = jobs_at_work(svc.jobs)
         let unfinished = Vec.new<str>()
-        for i in 0u64..svc.jobs.order.len() {
-            let jid = svc.jobs.order[i].clone()
-            let active = match svc.jobs.jobs.get_view(jid) {
-                .Some(j) => !j.has_ended()
-                .None => false
-            }
-            if !active { continue }
-            if svc.jobs.reconcile_crashed_worker_log(root, jid) is .Ok(true) {
-                continue
-            }
-            unfinished.push(jid)
+        for i in 0u64..open.len() {
+            if svc.jobs.reconcile_crashed_worker_log(root, open[i]) is .Ok(true) { continue }
+            unfinished.push(open[i].clone())
         }
         // What cannot be cleared away now can be next time.
         let _ = engine.sweep_forgotten_work_dirs(root, unfinished.view_of(), svc.jobs.now)
@@ -110,6 +112,8 @@ needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.sqlite.Sql
     if w.root.len() > 0u64 && svc.jobs.now >= w.sweep_at {
         w.sweep_at = svc.jobs.now + LOG_SWEEP_S
         let _ = engine.sweep_old_job_logs(w.root, svc.jobs.now)
+        // A service may run for weeks. What was left behind meanwhile need not wait for the next start.
+        let _ = engine.sweep_forgotten_work_dirs(w.root, jobs_at_work(svc.jobs).view_of(), svc.jobs.now)
     }
     let done = w.runner.look(mut svc.jobs)
     for i in 0u64..done.len() {

@@ -137,7 +137,6 @@ LEGACY_LARGE_COPY_104_BY_PKG: dict[str, int] = {
     "plugins/destruction": 5,
     "plugins/fluid-studio": 4,
     "plugins/fluids": 5,
-    "plugins/importers": 1,
     "plugins/light-baker": 2,
     "plugins/ocean": 6,
     "plugins/pcg": 3,
@@ -154,7 +153,7 @@ SWALLOWED_ERROR_RULES: tuple[str, ...] = ("silent_catch", "empty_catch_swallow",
 SWALLOWED_ERRORS_BY_PKG: dict[str, int] = {
     "packages/art": 2,
     "packages/art-cook": 1,
-    "packages/engine": 224,
+    "packages/engine": 221,
     "packages/interface": 16,
     "packages/kernel": 3,
     "packages/pe-codec": 8,
@@ -836,7 +835,7 @@ def _on_added_lines(
 
 
 def show_new_swallowed_errors(root: Path, lint_json_path: str) -> None:
-    """Name the swallowed errors on added lines. Only a lint of the whole workspace can hold them to the cap."""
+    """Name the swallowed errors on added lines, also those below the cap of their package."""
     data = json.loads(Path(lint_json_path).read_text(encoding="utf-8"))
     for fp, line, f in _on_added_lines(_swallowed_errors(data.get("findings") or []), _added_lines(root)):
         print(f"{fp}:{line}: note [{f.get('rule')}]: {f.get('message', '')} (counts toward the cap of {_pkg_of(fp)})")
@@ -850,8 +849,12 @@ def guard_venom_lint(
     lint_data: dict[str, Any] | None = None,
     strict_workspace: bool = False,
     enforce_clean_dirs: list[str] | tuple[str, ...] | None = None,
+    packages: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
-    """Enforce Venom lint performance ratchets from JSON lint output."""
+    """Enforce Venom lint performance ratchets from JSON lint output.
+
+    `packages` names the only ones that the report covers. The caps are per package, so each of them is held to its own.
+    """
     violations: list[dict[str, Any]] = []
     notes: list[str] = []
     clean_dirs: tuple[str, ...] = tuple(
@@ -1021,7 +1024,7 @@ def guard_venom_lint(
                     ),
                 })
         legacy_rfl_cap = sum(LEGACY_REMOVE_FRONT_IN_LOOP.values())
-        if len(rfl_findings) < legacy_rfl_cap and not violations:
+        if len(rfl_findings) < legacy_rfl_cap and not violations and packages is None:
             notes.append(
                 f"remove_front_in_loop improved: {len(rfl_findings)}/{legacy_rfl_cap} "
                 f"(tighten LEGACY_REMOVE_FRONT_IN_LOOP in scripts/check-perf-guards.py)"
@@ -1109,7 +1112,7 @@ def guard_venom_lint(
                         f"got {count} > baseline {cap} (largest: {sample})"
                     ),
                 })
-        legacy_lcs_cap = sum(LEGACY_LARGE_COPY_104_BY_PKG.values())
+        legacy_lcs_cap = sum(n for p, n in LEGACY_LARGE_COPY_104_BY_PKG.items() if packages is None or p in packages)
         if len(lcs_ge_104) > legacy_lcs_cap and not any(v["rule"] == "large_copy_struct" for v in violations):
             violations.append({
                 "rule": "large_copy_struct",
@@ -1159,11 +1162,19 @@ def guard_venom_lint(
                 f"Pass the error on with `?`, report it, or name the failures that are expected in the `catch`"
             ),
         })
-    under = {p: n for p, n in SWALLOWED_ERRORS_BY_PKG.items() if swallowed_by_pkg[p] < n}
+    under = {
+        p: n for p, n in SWALLOWED_ERRORS_BY_PKG.items()
+        if swallowed_by_pkg[p] < n and (packages is None or p in packages)
+    }
     if swallowed and under and not violations:
         notes.append(
             f"swallowed errors went down in {', '.join(f'{p} ({swallowed_by_pkg[p]} < {n})' for p, n in sorted(under.items()))}: "
             f"lower SWALLOWED_ERRORS_BY_PKG in scripts/check-perf-guards.py"
+        )
+    if packages is not None:
+        notes.append(
+            f"looked at {', '.join(packages) or 'no package'} only, because a lint of everything takes about a minute. "
+            f"`./scripts/check.sh --fast` holds the other packages to their caps"
         )
 
     return {
@@ -3388,6 +3399,18 @@ def run_self_tests(as_json: bool = False) -> int:
         in_tests = guard_venom_lint(clean_dir, lint_data=swallowed_lint("plugins/brand-new/src/a_tests.blood", 5))
         check("g1_allows_swallowed_errors_in_tests", in_tests["ok"], str(in_tests["violations"]))
 
+        # 1g. A report of the changed packages alone holds them to their caps, and says what it left out
+        cap = LEGACY_LARGE_COPY_104_BY_PKG.get("plugins/importers", 0)
+        copies = {"errors": 0, "warnings": 0, "findings": [{
+            "rule": "large_copy_struct", "severity": "advice", "def_name": "pe_importers.Frame",
+            "span": {"file": "plugins/importers/src/a.blood", "line": 8},
+            "message": "`@derive(Copy)` struct `pe_importers.Frame` is 104 bytes (limit 64 bytes)",
+        }] * (cap + 1)}
+        part = guard_venom_lint(clean_dir, lint_data=copies, packages=["plugins/importers"])
+        check("g1_catches_a_large_copy_in_a_changed_package", [v["rule"] for v in part["violations"]] == ["large_copy_struct"], str(part["violations"]))
+        none = guard_venom_lint(clean_dir, lint_data={"findings": []}, packages=["packages/math"])
+        check("g1_says_what_a_report_of_some_packages_leaves_out", none["ok"] and len(none["notes"]) == 1 and "packages/math only" in none["notes"][0], str(none))
+
         # 1a. Guard 1 catches lint error
         lint_err = {
             "schema_version": 1, "count": 1, "errors": 1, "warnings": 0, "advice": 0,
@@ -4151,6 +4174,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lint-json", default=None, help="Pre-generated `venom lint --format=json` file")
     parser.add_argument("--skip-lint", action="store_true", help="Skip Guard 1 (venom lint)")
     parser.add_argument(
+        "--packages",
+        metavar="PKG",
+        nargs="+",
+        default=None,
+        help="Guard 1: the only packages that --lint-json covers, such as plugins/importers",
+    )
+    parser.add_argument(
         "--show-swallowed-errors",
         metavar="LINT_JSON",
         default=None,
@@ -4214,6 +4244,7 @@ def main(argv: list[str] | None = None) -> int:
                 lint_json_path=args.lint_json,
                 strict_workspace=args.strict_workspace_lint,
                 enforce_clean_dirs=args.enforce_clean_dirs,
+                packages=args.packages,
             )
         )
     results.append(guard_box_value_copy(root, file_cache=file_cache))
@@ -4254,7 +4285,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         _print_human_report(results)
         passed = sum(1 for r in results if r["ok"])
-        print(f"perf-guards: {passed}/{len(results)} guards passed")
+        skipped = ", without 1_venom_lint_ratchets, which needs a lint (--skip-lint)" if args.skip_lint else ""
+        print(f"perf-guards: {passed}/{len(results)} guards passed{skipped}")
     return 0 if all_ok else 1
 
 

@@ -22,7 +22,8 @@ priv fn append_cinema_replay_tick_row(
     mut prev_cam: world.Lens,
     mut prev_ui_json: str,
     mut prev_tension: f64,
-    mut prev_frame: [f64; 3],
+    mut prev_frame: [f32; 3],
+    mut prev_origin: [f32; 3],
     mut prev_poses: pe_codec.SortedMap<world.Presentation>,
     mut rows_jb: engine.JsonOut,
     mut row_count: u64,
@@ -37,11 +38,10 @@ priv fn append_cinema_replay_tick_row(
         prev_tension
     }
     let tension_changed = (t == 0u32 && tension != 0.0) || tension != prev_tension
-    let fshift: [f64; 3] = match run.state.play.runtime.levels {
-        .Some(lv) => lv.frame_shift
-        .None => [0.0, 0.0, 0.0]
-    }
-    let frame_changed = fshift[0u64] != prev_frame[0u64] || fshift[1u64] != prev_frame[1u64] || fshift[2u64] != prev_frame[2u64]
+    let frame = cinema_row_frame(run.state.play)
+    let frame_changed = frame != prev_frame
+    let origin = run.state.play.runtime.effect_origin
+    let origin_changed = origin != prev_origin
 
     let actors_jb = engine.JsonOut.with_capacity(128u64)
     let actor_count: u64 = 0u64
@@ -96,7 +96,7 @@ priv fn append_cinema_replay_tick_row(
         }
     }
 
-    if !cam_changed && !tension_changed && !frame_changed && actor_count == 0u64 {
+    if !cam_changed && !tension_changed && !frame_changed && !origin_changed && actor_count == 0u64 {
         return
     }
     if row_count > 0u64 { rows_jb.push_byte(44u8) }
@@ -118,14 +118,14 @@ priv fn append_cinema_replay_tick_row(
         prev_tension = tension
     }
     if frame_changed {
-        rows_jb.push_raw(",\"frame\":[")
-        rows_jb.push_f64(fshift[0u64])
-        rows_jb.push_byte(44u8)
-        rows_jb.push_f64(fshift[1u64])
-        rows_jb.push_byte(44u8)
-        rows_jb.push_f64(fshift[2u64])
-        rows_jb.push_byte(93u8)
-        prev_frame = fshift
+        rows_jb.push_raw(",\"frame\":")
+        rows_jb.push_f32_3(frame)
+        prev_frame = frame
+    }
+    if origin_changed {
+        rows_jb.push_raw(",\"effectOrigin\":")
+        rows_jb.push_f32_3(origin)
+        prev_origin = origin
     }
     if actor_count > 0u64 {
         rows_jb.push_raw(",\"actors\":{")
@@ -134,6 +134,14 @@ priv fn append_cinema_replay_tick_row(
     }
     rows_jb.push_byte(125u8)
     row_count += 1u64
+}
+
+/// Where the opening of the level lies now, after the origin has moved. Add it to a place that an
+/// author wrote to get the place in the game at this tick.
+priv fn cinema_row_frame(play: world.Arcade) -> [f32; 3] {
+    let .Some(levels) = play.runtime.levels else { return [0.0f32; 3] }
+    let by = levels.frame_shift
+    [(0.0 - by[0u64]).to_f32(), (0.0 - by[1u64]).to_f32(), (0.0 - by[2u64]).to_f32()]
 }
 
 priv fn cinema_route_number(route: std.json.Value, field: str, max: u64) -> Result<Option<u32>, engine.EngineFault> {
@@ -365,7 +373,8 @@ priv fn enrich_cinema_recording_payload(
     let prev_cam = world.Lens.default()
     let prev_ui_json = ""
     let prev_tension: f64 = 0.0
-    let prev_frame: [f64; 3] = [0.0, 0.0, 0.0]
+    let prev_frame = [0.0f32; 3]
+    let prev_origin = [0.0f32; 3]
     let prev_poses = pe_codec.SortedMap.new<world.Presentation>()
     let cur_level: str = match run.state.play.runtime.levels {
         .Some(lv) => lv.active_level.clone()
@@ -398,7 +407,7 @@ priv fn enrich_cinema_recording_payload(
     prev_ev_len = run.events.len()
     append_cinema_replay_tick_row(
         0u32, run, mut has_prev_cam, mut prev_cam, mut prev_ui_json, mut prev_tension,
-        mut prev_frame, mut prev_poses, mut rows_jb, mut row_count,
+        mut prev_frame, mut prev_origin, mut prev_poses, mut rows_jb, mut row_count,
     )
 
     // Replay ticks 1..=ticks deterministically via the exact game runner
@@ -441,7 +450,7 @@ priv fn enrich_cinema_recording_payload(
         }
         append_cinema_replay_tick_row(
             t, run, mut has_prev_cam, mut prev_cam, mut prev_ui_json, mut prev_tension,
-            mut prev_frame, mut prev_poses, mut rows_jb, mut row_count,
+            mut prev_frame, mut prev_origin, mut prev_poses, mut rows_jb, mut row_count,
         )
     }
 

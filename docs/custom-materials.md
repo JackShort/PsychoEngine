@@ -8,7 +8,7 @@ The [code of the scene](scene-recipes.md) makes them, each with one call. Run `p
 
 | Concept | Project table | Compiled WGSL? | Purpose |
 | --- | --- | --- | --- |
-| **`Material`** (Master Material) | `materials` | Only if `surface`, `mask`, or `vertex` is set (per-Master cached) | Defines blending (`opaque`, `masked`, `translucent`), base PBR properties, optional `shading` slabs, up to 16 typed named `params`, imported `functions`, optional WGSL `surface` / `mask` / `vertex` (WPO) hooks, and `maxDisplacementMeters`. |
+| **`Material`** (Master Material) | `materials` | Only if `surface`, `mask`, or `vertex` is set (per-Master cached) | Defines blending (`opaque`, `masked`, `translucent`), base PBR properties, optional `shading` slabs, up to 64 typed named `params`, imported `functions`, optional WGSL `surface` / `mask` / `vertex` (WPO) hooks, and `maxDisplacementMeters`. |
 | **`MaterialInstance`** (child variant) | `materialInstances` | **No (zero compile)** | Lightweight data-only child inheriting its `parent` Master Material's shader and parameter schema while overriding parameter values, `maxDisplacementMeters`, or PBR/blend properties. |
 | **`MaterialFunction`** (WGSL helper) | `materialFunctions` | Linked on import | Pure typed WGSL helper function imported by one or more Master Materials via `functions`. Supports transitive helper calls with cycle detection; helpers free of fragment-only sampling/derivatives are marked `vertexSafe: true` and work in `vertex` hooks too. |
 
@@ -86,7 +86,7 @@ The first call defines a reusable WGSL helper, the second the Master Material wi
 | `emission` | `f32` in `[0, 100000]` | none | Base emissive strength multiplier. |
 | `wetness` | `f32` in `[0, 1]` | none | Rain wetness response multiplier (`0` stays dry in rain). |
 | `repeat` | `f32` in `[0.001, 65536]` | none | UV tiling multiplier. |
-| `params` | map of `ParamSpec` (up to 16) | `{}` | Declared typed parameters exposed as `params.<name>` in WGSL and overridable on instances or at 60 Hz. |
+| `params` | map of `ParamSpec` (up to 64, in 16 rows) | `{}` | Declared typed parameters exposed as `params.<name>` in WGSL and overridable on instances or at 60 Hz. |
 | `functions` | `string[]` | `[]` | `MaterialFunction` IDs imported into this material's WGSL scope (transitive dependencies resolve automatically). |
 | `surface` | ASCII WGSL (`<= 262,144` B) | none | Fragment surface body `(p: MaterialInput, params: OEParams) -> MaterialOutput`. |
 | `maskSpace` | `"world"` &#124; `"bind"` &#124; `"fitted"` | `"world"` | Coordinate space of `p.position` in both `mask` and `surface`. Local spaces require a masked master with an explicit mask. Bind uses the original model vertex. Fitted includes shape changes before skinning. Both keep the texture's own alpha test and the master's cutoff. Instances inherit the master's blend and cutoff. |
@@ -589,7 +589,7 @@ Programmable materials compile through a decoupled material/lighting pipeline an
 | Programmable Master Materials | **No hard 64-master cap** | Each programmable Master (`surface`, `mask`, or `vertex`) compiles independently into the BLAKE3 pipeline cache; active instances share one parameter table. Pure-data PBR `Material`s compile zero WGSL. |
 | `MaterialInstance`s | Zero compile cost | The materials and instances of a project may take `2,048` rows (`vec4f`) of the parameter table together. Values that actors change at run time come on top. |
 | `MaterialFunction`s | **1,024** per project | Up to `16` params per function; topologically ordered at link time; pure helpers automatically marked `vertexSafe: true`. |
-| Parameters per `Material` | **16** | Also applies per actor override slot (`actors.<id>.materials.<slot>.params`). |
+| Parameters per `Material` | **64**, in **16** rows of four numbers | They fill the rows in the order of their names and none spans two rows: 64 scalars fit, or 16 colors with a scalar each. An actor's slot (`actors.<id>.materials.<slot>.params`) takes 64 as well. |
 | `maxDisplacementMeters` | `0.0..=1000.0` m | Optional on `Material` and `MaterialInstance`; clamps GPU WPO displacement length and inflates CPU frustum/shadow culling bounds. |
 | Parameter table | **None in practice** (a storage buffer of `vec4f` rows, 128 MiB in a browser) | Bound at `@group(0) @binding(16)` (`OEMaterialParamTable`), shared across masters, instances and 60 Hz updates. It starts at 32 KiB and doubles when a frame needs more, so any number of actors can have `materials.<slot>.params` of their own. Only the rows in use are uploaded. |
 | Thin G-buffer (opaque custom) | **32 B/sample** (`2 × Rgba32Uint`) | Lazy 0 B VRAM when unused; reused by `Program::Plain` opaque/masked first-person viewmodels after `Pass::Compose` (0 extra VRAM); fits core WebGPU `max_color_attachment_bytes_per_sample = 32`; `custom_resolve` reuses `@binding(50)` / `@binding(51)` with 0 new binding slots. |

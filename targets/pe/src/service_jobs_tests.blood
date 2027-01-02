@@ -48,6 +48,14 @@ priv fn told_text(answer: str, key: str) -> str {
     match engine.j_opt_str(result, key) { .Some(t) => t, .None => "" }
 }
 
+/// The same where the answer must have it. Without it the test fails with the answer, which says what is missing, such
+/// as a player that nobody has built.
+priv fn given_text(answer: str, key: str) -> str needs { std.test.Asserts } {
+    let text = told_text(answer, key)
+    if text.is_empty() { std.test.assert_eq("no '${key}' in ${answer}", text, key) }
+    text
+}
+
 test "a queued build outlives the service that took it" {
     provide {
         std.os.Libc, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw,
@@ -246,6 +254,31 @@ test "a service without a worker or without a project says that nobody works" {
         let other = ServiceJobs.new("/tmp/pe-test-no-such-project", mut svc, without.job_worker)
         assert !svc.jobs.has_worker
         other.end(mut svc)
+    }
+}
+
+test "a service that keeps running clears away what a killed process left" {
+    provide { std.os.Libc, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
+        let root = test_folder.fresh("jobs-sweep")
+        let (mine, theirs) = ("${root}/.engine/work/mine", "${root}/.engine/work/theirs")
+        let begun = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+        let svc = engine.EngineService.local(root, engine.Project.blank("jobs", "Jobs"))
+        svc.jobs.now = begun
+        let jobs = ServiceJobs.new(root, mut svc, .None)
+        jobs.turn(mut svc, .None, engine.MAX_RUNNING_JOBS)
+        let .Ok(hold) = engine.WorkHold.take(mine) else { assert false; return }
+        // It has the file, and nobody the lock
+        assert (try std.sys.Fs.make_dir_all(theirs)).is_ok()
+        assert (try std.sys.Fs.write("${theirs}/.held", std.bytes.of_str(""))).is_ok()
+        let there = |path: str| -> bool { std.sys.Fs.exists(path) catch { _ => false } }
+        svc.jobs.now = begun + 3600u64
+        jobs.turn(mut svc, .None, engine.MAX_RUNNING_JOBS)
+        assert there(mine) && there(theirs)
+        svc.jobs.now = begun + LOG_SWEEP_S + 60u64
+        jobs.turn(mut svc, .None, engine.MAX_RUNNING_JOBS)
+        assert there(mine) && !there(theirs)
+        assert hold.end()
+        jobs.end(mut svc)
     }
 }
 

@@ -339,3 +339,37 @@ test('bare() comment-stripped splice and tree-shaken multi-entry sub-modules pre
   assert.ok(presentApplied.code.includes('clamp(c*2.0'))
   assert.ok(presentApplied.code.includes('struct Frame { grade: vec4f }'))
 })
+
+test('a changed function finds its place in a shader without line breaks, and brings along what the pass left out', () => {
+  const source = [
+    '@group(0) @binding(0) var<uniform> f: Frame;',
+    'const WIDE: f32 = 2.; // how far a ray goes',
+    'fn noise(p: vec2f) -> f32 {',
+    '    return fract(p.x * 7.);',
+    '}',
+    'fn ray(p: vec2f) -> f32 {',
+    '    // starts beside the surface',
+    '    return p.x + .5;',
+    '}',
+    '@fragment fn show(@location(0) at: vec2f) -> @location(0) vec4f { return vec4f(ray(at)); }',
+  ].join('\n')
+  const shipped = '@group(0) @binding(0) var<uniform>f:Frame;\nfn ray(p:vec2f)->f32{return p.x+.5;}\n@fragment fn show(@location(0) at:vec2f)->@location(0) vec4f{return vec4f(ray(at));}'
+  const changed = source.replace('p.x + .5;', 'p.x + noise(p) * WIDE;')
+  const override = { name: 'screen', targets: ['screen'], originalCode: source, code: changed }
+
+  const seen = []
+  const res = applyShaderOverrides('image formation', shipped, [override], (i, label, mode) => seen.push([i, label, mode]))
+  assert.equal(res.changed, true)
+  assert.deepEqual(seen, [[0, 'image formation', 'declaration-splice']])
+  assert.match(res.code, /p\.x \+ noise\(p\) \* WIDE;/)
+  assert.doesNotMatch(res.code, /p\.x\+\.5/)
+  assert.equal(res.code.match(/fn noise\(/g).length, 1)
+  assert.equal(res.code.match(/const WIDE/g).length, 1)
+  assert.equal(res.code.match(/fn show\(/g).length, 1)
+
+  // A pass without the function stays as it is, and so does one that was built from another source.
+  const without = '@fragment fn dark()->@location(0) vec4f{return vec4f(0.);}'
+  assert.equal(applyShaderOverrides('sky', without, [override]).changed, false)
+  const other = shipped.replace('p.x+.5', 'p.x+.25')
+  assert.equal(applyShaderOverrides('sky', other, [override]).changed, false)
+})

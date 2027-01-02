@@ -345,13 +345,10 @@ priv fn stage_native_view_diagnose(
     mut svc: EngineService,
     plan: ViewDiagnosePlan,
 ) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if (try std.sys.Fs.make_dir_all(plan.work_base)).is_err() {
-        return .Err(EngineFault.new("io_error", "failed creating diagnostic work directory '${plan.work_base}'"))
-    }
     let stage_dir = "${plan.work_base}/project"
     let _ = write_project_dir(stage_dir, plan.proj)?
     if plan.in_project {
-        stage_project_blobs_if_present(plan.proj_root, stage_dir)?
+        stage_project_files(plan.proj_root, stage_dir)?
         stage_exchange_models(plan.proj_root, stage_dir, plan.proj, svc.plugins.model_reader)?
     }
     svc.stage_packages(svc.packages_of(plan.proj)?, stage_dir)?
@@ -445,7 +442,8 @@ pub fn execute_view_diagnose_with_hosts(
     match prepare_view_diagnose(mut svc, local_player_bin, browser_rt_opt, env_backend, args_json)? {
         .Done { json } => .Ok(move json)
         .Native { plan } => {
-            defer { let _ = try std.sys.Fs.remove_tree(plan.work_base) }
+            let hold = WorkHold.take(plan.work_base)?
+            defer { let _ = WorkHold.end(move hold) }
             let njb_json = stage_native_view_diagnose(mut svc, plan)?
             let (resp_opt, _) = run_authoring_preview_worker(
                 plan.player_bin, plan.work_base, plan.req.width, plan.req.height, .None, njb_json, PreviewWorkerPatience.once(),

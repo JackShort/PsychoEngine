@@ -214,6 +214,10 @@ fn cook_scene_to_model_file_with<E: ImpExec + Copy>(
     for _ in 0u64..scene.materials.len() { cooked_mats.push(.None) }
     let relief_reports = Vec.new<(str, std.json.Value)>()
     let default_cooked: Option<CookedMaterialEntry> = .None
+    let layer_reports = Vec.new<(str, std.json.Value)>()
+    let stage: Option<LayerStage> = if for m in scene.materials { if m.layer is .Some(_) || !m.layers.is_empty() { break true } } else { false } {
+        .Some(LayerStage.of(scene, rig, old_to_new.view_of(), settings)?)
+    } else { .None }
 
     for mi in 0u64..scene.meshes.len() {
         let m = scene.meshes[mi]
@@ -221,9 +225,12 @@ fn cook_scene_to_model_file_with<E: ImpExec + Copy>(
         if m.material_index is .Some(mti) && mti.to_u64() < scene.materials.len() {
             let idx = mti.to_u64()
             if cooked_mats[idx] is .None {
-                let entry = cook_scene_pbr_material(
-                    scene.materials[idx], scene.images.view_of(), mut img_cache, mut map_pool, settings, .Some(scene),
+                let standing: Option<view LayerStage> = match stage { .Some(s) => .Some(s), .None => .None }
+                let entry = cook_scene_pbr_material<E>(
+                    exec, scene.materials[idx], scene.images.view_of(), mut img_cache, mut map_pool, settings, .Some(scene), standing, idx.to_u32(),
                 )?
+                for what in entry.warnings { scene.add_warning(what) }
+                if entry.layer_report is .Some((ln, lv)) { layer_reports.push((ln.clone(), lv.clone())) }
                 if entry.relief_report is .Some((rn, rv)) {
                     relief_reports.push((rn.clone(), rv.clone()))
                 }
@@ -428,7 +435,7 @@ fn cook_scene_to_model_file_with<E: ImpExec + Copy>(
         if has_stage_basis { draft.correction = .Some(stage_basis) }
         let raw = art.ModelFile { model: move draft, stream: move base_stream, detail: art.VisualStream.new(), maps: move map_pool.maps }
         let groom: Option<GroomSummary> = if any_groom { .Some(move groom_total) } else { .None }
-        return finish_prepared_import_with<E>(exec, move source, move raw, settings, scene, relief_reports.view_of(), groom, move lightmaps)?
+        return finish_prepared_import_with<E>(exec, move source, move raw, settings, scene, relief_reports.view_of(), groom, move lightmaps, layer_reports.view_of())?
     }
     let fitted = if merge_static {
         mo_resolve_fit(settings, basis, source_lo, source_hi) catch {
@@ -469,7 +476,7 @@ fn cook_scene_to_model_file_with<E: ImpExec + Copy>(
     let base_report = enrich_import_report(move summary, scene, verified.model, levels,
         welded, coarse_error, source_nodes, motion, locomotion, lo, hi)
     let groom_opt_rep: Option<GroomSummary> = if any_groom { .Some(groom_total) } else { .None }
-    let report = mo_attach_report_extras(spatial.attach(move base_report), relief_reports.view_of(), groom_opt_rep, move lightmaps)
+    let report = mo_attach_report_extras(spatial.attach(move base_report), relief_reports.view_of(), groom_opt_rep, move lightmaps, layer_reports.view_of())
     CookedModelOutput {
         vmd1_bytes: move vmd1
         digest
