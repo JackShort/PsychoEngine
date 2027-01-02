@@ -111,10 +111,10 @@ priv fn PictureShelf.taken(mut shelf: PictureShelf, path: str, archive: Option<v
     .None
 }
 
-/// The picture that is called like a material, in the ZIP of the model or else near it in the project.
-priv fn PictureShelf.guessed(mut shelf: PictureShelf, archive: Option<view ArchiveMap>, materials: [PbrMaterial], at: u64, slot: str) -> Option<str> {
-    if archive is .Some(zip) { return named_picture(zip, materials, at, slot) }
-    let .Some(all) = shelf.project else { if shelf.asks { want_companion(mut shelf.wants, PICTURES_WANTED) }; return .None }
+/// The picture that is called like a material, in the ZIP of the model or else near it in the project. Several fit as well.
+priv fn PictureShelf.guessed(mut shelf: PictureShelf, archive: Option<view ArchiveMap>, materials: [PbrMaterial], at: u64, slot: str) -> Vec<str> {
+    if archive is .Some(zip) { return match named_picture(zip, materials, at, slot) { .Some(one) => [one], .None => [] } }
+    let .Some(all) = shelf.project else { if shelf.asks { want_companion(mut shelf.wants, PICTURES_WANTED) }; return [] }
     all.called(materials[at].name, slot)
 }
 
@@ -230,7 +230,7 @@ fn PictureShelf.follow_links(
         let slot = if l.slot == "bump" { "normal" } else { l.slot }
         if slot_is_given(settings, name, slot) { continue }
         let .Some(image) = shelf.linked(l, file, archive, brought) else {
-            if shelf.guessed(archive, materials.view_of(), at, slot) is .None && shelf.wants.is_empty() {
+            if shelf.guessed(archive, materials.view_of(), at, slot).len() != 1u64 && shelf.wants.is_empty() {
                 scene.add_warning("${name} names the $slot picture ${if l.names.is_empty() { "without a name" } else { l.names[0u64] }}, ${shelf.lost(if l.names.is_empty() { "" } else { l.names[0u64] })} in settings.materials.${name}.$slot")
             }
             continue
@@ -246,7 +246,7 @@ fn PictureShelf.follow_links(
         else if plain && slot == "metallic" && l.channel == 0u32 { turns.push((at, image, .Smooth)) }
         else if plain && slot == "color" { turns.push((at, image, .Holes)) }
     }
-    let named = Vec.new<str>()
+    let (named, twice) = (Vec.new<str>(), Vec.new<str>())
     for at32 in scene.guess_pictures {
         let at = at32.to_u64()
         if !worn[at] { continue }
@@ -256,7 +256,10 @@ fn PictureShelf.follow_links(
             if archive is .None && given_in(settings, name) is .Some(own) && own.get_view(slot) is .Some(_) { continue }
             if slot_is_given(settings, name, slot) || for (who, what) in filled { if who == at && (what == slot || (slot == "orm" && (what == "roughness" || what == "metallic"))) { break true } } else { false } { continue }
             if (slot == "roughness" || slot == "metallic" || slot == "occlusion") && materials[at].metallic_roughness_tex is .Some(_) { continue }
-            let .Some(found) = shelf.guessed(archive, materials.view_of(), at, slot) else { continue }
+            let like = shelf.guessed(archive, materials.view_of(), at, slot)
+            if like.len() > 1u64 { twice.push("settings.materials.$name.$slot for ${std.text.join(like, " or ")}") }
+            if like.len() != 1u64 { continue }
+            let found = like[0u64].clone()
             let .Some(image) = shelf.taken(found, archive, brought) else { continue }
             if archive is .None { named.push("$name $slot ${file_basename(found)}") }
             materials[at].show(PictureLink { material: at32, slot: slot.clone(), names: [], level: if slot == "alpha" { 0.5f32 } else { 1.0f32 } }, image)
@@ -266,6 +269,7 @@ fn PictureShelf.follow_links(
         }
     }
     if !named.is_empty() && shelf.wants.is_empty() { scene.add_warning("These pictures were taken because they are called like the material: ${said_names(named.view_of())}") }
+    if !twice.is_empty() && shelf.wants.is_empty() { scene.add_warning("Several pictures are called like a material and fit equally well, so none was taken. Name the right one: ${said_names(twice.view_of())}") }
     for at in 0u64..lies.len() { if lies[at] is .Some(lie) && lie.moves() { lay_pictures(mut scene, at.to_u32(), lie) } }
     // The rest needs the texels, which are worth reading only once everything is there
     if !shelf.wants.is_empty() { return }
