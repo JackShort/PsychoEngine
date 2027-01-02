@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 sys.dont_write_bytecode = True
@@ -136,6 +137,50 @@ def run(cmd, env, timeout, cwd=ROOT):
     return code, err or out, out + "\n" + err
 
 
+def side_by_side(items, workers, start, report):
+    """Runs end-to-end tests next to each other, the longest first. A test that keeps the graphics chip or
+    the processor busy by itself names it as `heavy` in the manifest, and no two such tests meet on one of
+    them. Gives back the items that failed in company."""
+    waiting = sorted(items, key=lambda item: (not item[1].get("heavy"), -item[1].get("seconds", 0), item[0]))
+    turn = threading.Condition()
+    busy = set()
+    again = []
+
+    def work():
+        while True:
+            with turn:
+                while True:
+                    item = next((i for i in waiting if i[1].get("heavy") not in busy), None)
+                    if item is not None or not waiting:
+                        break
+                    turn.wait()
+                if item is None:
+                    return
+                waiting.remove(item)
+                name, meta, cmd = item
+                busy.update([meta["heavy"]] if "heavy" in meta else [])
+            try:
+                result = start(name, cmd, meta.get("seconds", 0), company=True)
+            finally:
+                with turn:
+                    busy.discard(meta.get("heavy"))
+                    turn.notify_all()
+            with turn:
+                if result[0] == 0:
+                    report(name, meta, *result)
+                else:
+                    again.append(item)
+                    print(f"AGAIN [{meta['tier']}] tests/{name} failed in company ({result[3]:.2f}s)")
+                    for line in result[1].strip().splitlines()[-15:]:
+                        print(f"  | {line}")
+                    sys.stdout.flush()
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for future in [pool.submit(work) for _ in range(workers)]:
+            future.result()
+    return sorted(again)
+
+
 def run_venom_tier(args, base_env):
     env = dict(base_env)
     if args.dev and sys.platform == "darwin":
@@ -241,10 +286,19 @@ def main():
         default=min(8, os.cpu_count() or 4),
         help="Parallel workers for unit-node/unit-py tests (1 = strictly serial).",
     )
+    parser.add_argument(
+        "--e2e-jobs",
+        type=int,
+        default=min(4, max(1, (os.cpu_count() or 4) // 3)),
+        help="End-to-end tests to run side by side (1 = one after another). One that fails in company "
+        "runs again alone, and only that result counts.",
+    )
     parser.add_argument("--prepare-player", action="store_true", help="Ensure the browser test player is built, then exit.")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be >= 1")
+    if args.e2e_jobs < 1:
+        parser.error("--e2e-jobs must be >= 1")
     if args.prepare_player:
         return prepare_player(os.environ)
 
@@ -352,8 +406,8 @@ def main():
         ) as tmp:
             tmp_path = Path(tmp)
 
-            def _run_one(name, cmd, seconds=0):
-                state_dir = tmp_path / (name.replace("/", "_").replace(".", "_") + "-state")
+            def _run_one(name, cmd, seconds=0, company=False):
+                state_dir = tmp_path / (name.replace("/", "_").replace(".", "_") + "-state" + "-company" * company)
                 state_dir.mkdir(parents=True, exist_ok=True)
                 env = {
                     **base_env,
@@ -362,7 +416,8 @@ def main():
                 }
                 t0 = time.monotonic()
                 # `seconds` in the manifest is for a test that takes longer than most.
-                code, out, everything = run(cmd, env, max(args.timeout, seconds))
+                limit = max(args.timeout, seconds)
+                code, out, everything = run(cmd, env, 3 * limit if company else limit)
                 return code, out, everything, time.monotonic() - t0
 
             def _run_node_batch(batch):
@@ -390,7 +445,7 @@ def main():
                     passed += 1
                     left_out = SKIPPED.findall(everything)
                     partly += bool(left_out)
-                    print(f"PASS [{meta['tier']}] tests/{name} ({dt:.2f}s)")
+                    print(f"PASS [{meta['tier']}] tests/{name} ({dt:.2f}s)", flush=True)
                     for line in left_out:
                         print(f"  | {line}")
                     return True
@@ -452,6 +507,11 @@ def main():
                         code, out, everything, dt = fut.result()
                         _report_single(name, meta, code, out, everything, dt)
 
+            # A test that is heavy on "everything" checks that a game keeps pace, so it gets no company at all.
+            company = [item for item in serial_items if item[1]["tier"] == "e2e" and item[1].get("heavy") != "everything"]
+            if args.e2e_jobs > 1 and len(company) > 1 and not args.fail_fast:
+                again = side_by_side(company, args.e2e_jobs, _run_one, _report_single)
+                serial_items = [item for item in serial_items if item not in company] + again
             for name, meta, cmd in serial_items:
                 code, out, everything, dt = _run_one(name, cmd, meta.get("seconds", 0))
                 if not _report_single(name, meta, code, out, everything, dt) and args.fail_fast:

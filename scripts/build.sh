@@ -248,6 +248,11 @@ build_cli_now() {
   rm -f "$raw_bin.publish.lock" "$tmp_bin.publish.lock" "$out_bin.publish.lock"
 }
 
+# A Windows program loads OpenSSL from its own folder.
+libraries_beside_cli() {
+  if [ "$is_win" -eq 1 ]; then python3 -B "$ROOT/scripts/native_libraries.py" --beside "$out_bin"; fi
+}
+
 # When BOTH CLI (`--slot pe`) and Wasm (`--slot wasm`) need rebuilding on POSIX with
 # isolated slots (no explicit VENOM_DB/PE_WASM_DB/PE_LINK_GAME), run them concurrently
 # via Blood's built-in jobserver (`BLOOD_JOBSERVER=1`).
@@ -277,6 +282,7 @@ else
   fi
 fi
 
+libraries_beside_cli
 echo "==> [build] Verifying ./pe --version and ./pe doctor..."
 "$ROOT/pe" --version
 doctor_json=$("$ROOT/pe" doctor)

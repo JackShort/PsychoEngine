@@ -173,3 +173,35 @@ test "Windows verified player stages imported VC++ runtime DLLs transitively and
         assert merged.contains("<longPathAware>true</longPathAware>")
     }
 }
+
+test "an exported Windows game brings OpenSSL if its player opens rooms, and only then" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let root = test_folder.fresh("win-tls")
+        let target = DesktopTarget { os: .Windows, arm64: false }
+        let (player_dir, vendor_dir) = ("${root}/target/native/windows-x64", "${root}/ffi/net-tls/vendor/windows-x64/lib")
+        let player = "${player_dir}/psychoengine-player.exe"
+        assert (try std.sys.Fs.make_dir_all(player_dir)).is_ok()
+        assert (try std.sys.Fs.make_dir_all(vendor_dir)).is_ok()
+        let notices = std.bytes.of_str("PsychoEngine desktop player for x86_64-pc-windows-msvc\n")
+        assert (try std.sys.Fs.write("${player_dir}/${NATIVE_NOTICES_FILENAME}", notices)).is_ok()
+        let put = |imports: [str]| {
+            let exe = test_pe32plus_with_imports(false, false, imports)
+            let receipt = "{\"schema\":1,\"target\":\"windows-x64\",\"version\":\"${ENGINE_VERSION}\",\"sha256\":\"${pe_codec.sha256(exe.view_of())}\",\"noticesSha256\":\"${pe_codec.sha256(notices.view_of())}\"}\n"
+            assert (try std.sys.Fs.write(player, exe)).is_ok()
+            assert (try std.sys.Fs.write("${player_dir}/psychoengine-player.json", std.bytes.of_str(receipt))).is_ok()
+        }
+        let names = || -> Vec<str> {
+            match find_verified_desktop_player(root.clone(), .Some(target), .Some(player.clone())) {
+                .Ok(found) => [name.clone() for (name, _) in found.extras]
+                .Err(f) => [f.message.clone()]
+            }
+        }
+        put(["KERNEL32.dll", "libssl-3.dll", "libcrypto-3.dll"])
+        std.test.assert_eq("missing", std.text.join(names(), " "), "'${player}' requires 'libcrypto-3.dll', which is missing beside the player")
+        assert (try std.sys.Fs.write("${vendor_dir}/libcrypto-3.dll", test_minimal_pe32plus(true, false))).is_ok()
+        assert (try std.sys.Fs.write("${player_dir}/libssl-3.dll", test_minimal_pe32plus(true, false))).is_ok()
+        std.test.assert_eq("with rooms", std.text.join(names(), " "), "libcrypto-3.dll libssl-3.dll")
+        put(["KERNEL32.dll"])
+        std.test.assert_eq("without rooms", std.text.join(names(), " "), "")
+    }
+}

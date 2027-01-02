@@ -138,6 +138,7 @@ dist/native/
   lantern-road                  the player, renamed
   THIRD-PARTY-NOTICES.txt       notices for the player's libraries
   SDL3.dll                      on Windows, the library for windows and input
+  libcrypto-3.dll  libssl-3.dll   on Windows, OpenSSL, if the player has multiplayer
   msvcp140.dll  vcruntime140.dll  ...   on Windows, Microsoft's C++ runtime
   dxcompiler.dll                on Windows, the Direct3D 12 shader compiler
   content/

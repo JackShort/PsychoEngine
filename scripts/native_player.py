@@ -27,6 +27,7 @@ sys.dont_write_bytecode = True
 import crash_symbols
 import release_env
 import link_game
+import native_libraries
 import player_sources
 import shader_compiler
 
@@ -531,12 +532,7 @@ def build(target, jobs=None, self_test=False, game_only=False, force=False, *, d
 
         if target.startswith("windows-"):
             arch = target.split("-")[1]
-            sdl_dll = ROOT / "ffi/sdl3/vendor" / target / "lib/SDL3.dll"
-            if sdl_dll.is_file():
-                dst_sdl = out / "SDL3.dll"
-                if os.name == "nt":
-                    shader_compiler.make_way(dst_sdl)
-                shutil.copy2(sdl_dll, dst_sdl)
+            native_libraries.put_beside(binary, out, target)
             vc_proc = subprocess.run(
                 [
                     sys.executable,
@@ -599,17 +595,11 @@ def build(target, jobs=None, self_test=False, game_only=False, force=False, *, d
             authoring_libraries = existing.get("authoringDylibs") or {}
             print("==> [native] Reusing up-to-date authoring/psychoengine-player (pass --force or PE_FORCE_NATIVE=1 to rebuild)", file=sys.stderr)
         else:
-            if target.startswith("windows-"):
-                sdl_dll = ROOT / "ffi/sdl3/vendor" / target / "lib/SDL3.dll"
-                if sdl_dll.is_file():
-                    dst_sdl = authoring_dir / "SDL3.dll"
-                    if os.name == "nt":
-                        shader_compiler.make_way(dst_sdl)
-                    shutil.copy2(sdl_dll, dst_sdl)
             authoring_extra = {k: v for k, v in native_extra.items() if k != "symbols"}
             authoring_libraries = native(authoring_binary, jobs, entry=AUTHORING_ENTRY, **authoring_extra)
             release_env.verify(authoring_binary)
             if target.startswith("windows-"):
+                native_libraries.put_beside(authoring_binary, authoring_dir, target)
                 subprocess.run(
                     [
                         sys.executable,

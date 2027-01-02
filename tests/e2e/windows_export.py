@@ -114,6 +114,9 @@ def expected_runtime_dlls(player_dir=CROSS):
             src = ROOT / "ffi/sdl3/vendor/windows-x64/lib/SDL3.dll"
         assert src.is_file(), "SDL3.dll must be staged beside the Windows player or in ffi/sdl3/vendor"
         expected["SDL3.dll"] = sha(src.read_bytes())
+    for name in ("libcrypto-3.dll", "libssl-3.dll"):
+        if name in imports:
+            expected[name] = sha((player_dir / name).read_bytes())
     vc_needed = sorted(dll for dll in imports if dll in vc_runtime.ALLOWED_DLLS)
     receipt_vc = receipt.get("runtimeDlls") or {}
     if not MAC:
@@ -217,7 +220,7 @@ def session(p):
     (home / RECEIPT).unlink()
     refuse("has no build receipt", target="windows-x64")
     runtime_dlls = expected_runtime_dlls(CROSS)
-    vc_dlls = sorted(n for n in runtime_dlls if n != "SDL3.dll")
+    vc_dlls = sorted(n for n in runtime_dlls if n in vc_runtime.ALLOWED_DLLS)
     if vc_dlls:
         shutil.rmtree(home)
         shutil.copytree(CROSS, home)
