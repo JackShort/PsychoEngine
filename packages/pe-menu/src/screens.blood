@@ -3,7 +3,8 @@
 /// In every phase of a game it starts with the state that the project opens with, presses each control that it finds,
 /// and goes on from the screens that come up. So it sees what the code only makes when it runs: a button from a loop,
 /// one that another element covers, a handler that fails, and text for which a dense display has no room.
-/// It plays no game. A screen that needs progress stays unseen.
+/// It plays no game itself. What the rules show after a moment of play can be given to it (`played` of
+/// `walk_screens_with`). A screen that needs more progress than that stays unseen.
 namespace pe_menu
 
 priv const WALKED_PHASES: [str; 5] = ["menu", "loading", "playing", "paused", "result"]
@@ -41,8 +42,15 @@ pub struct LostText {
     pub unfit: [Option<([u32; 2], [u32; 2])>; 3]
 }
 
+/// A part of an interface that nobody has looked at, and why.
+pub struct Unopened {
+    pub place: str
+    pub why: str
+}
+
 pub struct ScreenWalk {
     pub faults: Vec<ScreenFault>
+    pub unopened: Vec<Unopened>
     /// The worst first
     pub lost: Vec<LostText>
     /// How many controls it looked at
@@ -61,6 +69,9 @@ priv struct OpenedScreen {
 
 priv struct Walker {
     surf: interface.Surface
+    /// Where the code of the interface is, in words, and whether `ui.test` can open it
+    home: str
+    jsx: bool
     program: UiScriptRuntime
     /// One for each of `WALKED_RATIOS`, so letters are drawn once
     atlases: Vec<interface.Atlas>
@@ -84,11 +95,11 @@ priv fn Walker.back_to(mut w: Walker, save: std.json.Value) -> Result<(), str> {
 }
 
 /// One frame. Answers with how many commands the interface gave.
-priv fn Walker.frame(mut w: Walker, model: std.json.Value, ratio: f32, at: f32) -> Result<u64, str> {
+priv fn Walker.frame<H: DynamicMenuHost>(mut w: Walker, model: std.json.Value, ratio: f32, at: f32, menu: Option<view H>) -> Result<u64, str> {
     let view = interface.Viewport.default()
     view.pixel_ratio = ratio
     let events = std.mem.replace(mut w.surf.router.events, Vec.new<std.json.Value>())
-    w.program.render_events(mut w.surf, model, view, at, events.view_of(), false)?
+    w.program.render_events_with(mut w.surf, model, view, at, events.view_of(), false, menu)?
     .Ok(w.surf.take_commands().len())
 }
 
@@ -144,6 +155,8 @@ priv fn Walker.judge(mut w: Walker, wrong: bool, severity: str, kind: str, targe
 /// Under which name an element is told: its own, or its place in the code if it has none.
 priv fn told_as(n: interface.Node) -> (str, str) {
     if interface.j_has(n.props, "id") { return (n.id.clone(), "ui/${n.id}") }
+    // A compiled menu does not say where in its code an element comes from
+    if n.path == "injected" { return (n.id.clone(), "ui/${n.id}") }
     (n.path.clone(), n.path.clone())
 }
 
@@ -162,6 +175,13 @@ priv fn does_something(n: interface.Node) -> bool {
 /// Whether a press is what this one waits for. A pad that hears a finger go down does nothing when it is pressed.
 priv fn waits_for_a_press(n: interface.Node) -> bool { interface.j_has(n.props, "action") || interface.j_has(n.props, "onPress") }
 
+/// A surface behind everything else, with which a player points into the world or closes what lies over it. Keys do that
+/// in another way, so it needs no focus and no name.
+priv fn is_backdrop(n: interface.Node) -> bool {
+    let (b, all) = (n.bounds, interface.Viewport.default().size)
+    !waits_for_a_press(n) && !n.editable() && b.x <= 0.0f32 && b.y <= 0.0f32 && b.x + b.width >= all[0u64] && b.y + b.height >= all[1u64]
+}
+
 /// Looks at every control of the screen that is open.
 priv fn Walker.look_at_controls(mut w: Walker, phase: str) {
     for i in 0u64..w.surf.tree.nodes.len() {
@@ -178,13 +198,13 @@ priv fn Walker.look_at_controls(mut w: Walker, phase: str) {
             w.tell("error", "dead_ui_control", target, "Interactive UI node ${whose} has no action or event handler", "Attach onPress, action, onChange, or another handler prop and handle it in handle(event, state, ui).")
         }
         if !n.disabled && w.surf.tree.in_scope(i) {
-            w.judge(!n.focusable || n.tab < 0i32, "error", "unfocusable_ui_node", target, "Interactive UI node ${whose} is not reachable by keyboard/gamepad focus", "Use a focusable element such as <button>, and remove the negative tabIndex or focusable={false} so keyboard and gamepad players can reach it.")
+            w.judge((!n.focusable || n.tab < 0i32) && !is_backdrop(n), "error", "unfocusable_ui_node", target, "Interactive UI node ${whose} is not reachable by keyboard/gamepad focus", "Use a focusable element such as <button>, and remove the negative tabIndex or focusable={false} so keyboard and gamepad players can reach it.")
             w.judge(no_room, "error", "zero_area_ui_node", target, "Interactive UI node ${whose} takes no room on the screen", "Give it a width and a height, padding or a text, in ui/game.css.")
             if !no_room && n.action() {
-                w.judge(w.surf.tree.hit_point(i) is .None, "error", "occluded_ui_node", target, "Interactive UI node ${whose} cannot be pointed at, because something else lies over it", "Look at what overlaps it and at their z-index with ui.test.")
+                w.judge(w.surf.tree.hit_point(i) is .None, "error", "occluded_ui_node", target, "Interactive UI node ${whose} cannot be pointed at, because something else lies over it", "Look at what overlaps it and at their z-index${w.with_test()}.")
             }
         }
-        w.judge(n.label().trim().is_empty() && !n.editable(), "warning", "ui_missing_label", target, "Interactive UI node ${whose} has no visible text or aria-label", "Provide inner text or an aria-label attribute for accessibility and automation.")
+        w.judge(n.label().trim().is_empty() && !n.editable() && !is_backdrop(n), "warning", "ui_missing_label", target, "Interactive UI node ${whose} has no visible text or aria-label", "Provide inner text or an aria-label attribute for accessibility and automation.")
     }
 }
 
@@ -214,13 +234,15 @@ priv fn Walker.name_of_screen(w: Walker) -> str {
     if last.is_empty() { first } else { last }
 }
 
+priv fn Walker.with_test(w: Walker) -> str { if w.jsx { " with ui.test" } else { "" } }
+
 /// Draws the screen for each pixel ratio, the densest first. What has room there has room on the others.
-priv fn Walker.measure_text(mut w: Walker, phase: str, model: std.json.Value, at: f32, way: [str]) -> Result<(), str> {
+priv fn Walker.measure_text<H: DynamicMenuHost>(mut w: Walker, phase: str, model: std.json.Value, at: f32, way: [str], menu: Option<view H>) -> Result<(), str> {
     let lost = LostText { phase: phase.clone(), screen: w.name_of_screen(), opened: way.to_vec(), draws: 0u64, dropped: [0u64; 3], unfit: [.None, .None, .None] }
     let k = WALKED_RATIOS.len()
     while k > 0u64 {
         k -= 1u64
-        if k + 1u64 < WALKED_RATIOS.len() { let _ = w.frame(model, WALKED_RATIOS[k], at)? }
+        if k + 1u64 < WALKED_RATIOS.len() { let _ = w.frame(model, WALKED_RATIOS[k], at, menu)? }
         w.atlases[k].prepare(w.surf) catch { e => return .Err(e.message()) }
         // Only a renderer needs the pixels
         w.atlases[k].patches.clear()
@@ -249,22 +271,22 @@ fn LostText.losing(l: LostText) -> u64 {
 }
 
 /// Looks at the screen that is open, if it shows anything new. Answers with it when its controls are worth a press.
-priv fn Walker.visit(mut w: Walker, phase: str, model: std.json.Value, at: f32, way: [str]) -> Result<Option<OpenedScreen>, str> {
+priv fn Walker.visit<H: DynamicMenuHost>(mut w: Walker, phase: str, model: std.json.Value, at: f32, way: [str], menu: Option<view H>) -> Result<Option<OpenedScreen>, str> {
     if !w.texts.insert(w.text_of_screen()) { return .Ok(.None) }
     w.walk.screens += 1u64
     w.look_at_controls(phase)
     let opened = OpenedScreen { save: w.surf.snapshot(), way: way.to_vec(), shows: w.shows() }
-    w.measure_text(phase, model, at, way)?
+    w.measure_text(phase, model, at, way, menu)?
     .Ok(.Some(move opened))
 }
 
 /// What came of a press: it did something, it did nothing, or the code failed.
 priv enum Pressed { Works, Nothing, Fails(str), NotThere }
 
-priv fn Walker.press(mut w: Walker, from: OpenedScreen, model: std.json.Value, id: str) -> Pressed {
+priv fn Walker.press<H: DynamicMenuHost>(mut w: Walker, from: OpenedScreen, model: std.json.Value, id: str, menu: Option<view H>) -> Pressed {
     let dense = WALKED_RATIOS[WALKED_RATIOS.len() - 1u64]
     let at = (interface.j_get_f64(from.save, "timeMs") ?? 0.0).to_f32()
-    if w.back_to(from.save) is .Err(_) || w.frame(model, dense, at) is .Err(_) { return .NotThere }
+    if w.back_to(from.save) is .Err(_) || w.frame(model, dense, at, menu) is .Err(_) { return .NotThere }
     let .Some(place) = w.surf.tree.find_index(id) else { return .NotThere }
     if !w.surf.tree.nodes[place].visible || w.surf.tree.nodes[place].disabled || !w.surf.tree.in_scope(place) { return .NotThere }
     let waits = waits_for_a_press(w.surf.tree.nodes[place])
@@ -274,26 +296,30 @@ priv fn Walker.press(mut w: Walker, from: OpenedScreen, model: std.json.Value, i
     event.push("node", interface.j_str(id))
     event.push("source", interface.j_str("direct experiment"))
     let _ = w.surf.event(event.finish()) catch { e => return .Fails(e.message()) }
-    let given = match w.frame(model, dense, at + ONE_FRAME) { .Ok(n) => n, .Err(why) => return .Fails(why) }
+    let given = match w.frame(model, dense, at + ONE_FRAME, menu) { .Ok(n) => n, .Err(why) => return .Fails(why) }
     if given > 0u64 || !waits || w.shows() != before { .Works } else { .Nothing }
 }
 
 /// All screens of one phase
-priv fn Walker.phase(mut w: Walker, trial: Trial, phase: str, fresh: std.json.Value) -> Result<(), str> {
+priv fn Walker.phase<H: DynamicMenuHost>(mut w: Walker, trial: Trial, phase: str, fresh: std.json.Value, menu: Option<view H>) -> Result<(), str> {
     let dense = WALKED_RATIOS[WALKED_RATIOS.len() - 1u64]
     let model = trial.bind(trial.opening_model(phase))?
     w.texts = std.Set.new<str>()
     w.back_to(fresh)?
-    if w.frame(model, dense, SETTLED_AFTER) is .Err(why) {
+    // Its first frame is where a screen begins to fade or slide in, so it is looked at after that
+    let begun: Result<u64, str> = match w.frame(model, dense, 0.0f32, menu) { .Ok(_) => w.frame(model, dense, SETTLED_AFTER, menu), .Err(why) => .Err(why) }
+    if begun is .Err(why) {
         // A game can start in these two. In the others only a played game has what the view reads, so a view that fails
         // there says nothing about the game.
         if phase == "menu" || phase == "playing" {
-            w.tell("error", "ui_runtime_error", "ui/phase/${phase}", "The interface fails on the first screen of phase '${phase}': ${why}", "Look for what view(ui) reads before it is there, with ui.test and this phase in its model.")
+            w.tell("error", "ui_runtime_error", "ui/phase/${phase}", "The interface fails on the first screen of phase '${phase}': ${why}", "Look for what the view in ${w.home} reads before it is there${if w.jsx { ", with ui.test and this phase in its model" } else { "" }}.")
+        } else {
+            w.walk.unopened.push(Unopened { place: "ui/phase/${phase}", why: "The view fails on its first screen. That is no fault yet, since it may read what only a played game has: ${why}" })
         }
         return .Ok(())
     }
     let open = Vec.new<OpenedScreen>()
-    if w.visit(phase, model, SETTLED_AFTER, [])? is .Some(first) { open.push(move first) }
+    if w.visit(phase, model, SETTLED_AFTER, [], menu)? is .Some(first) { open.push(move first) }
     w.sets = std.Set.new<str>()
     let _ = if !open.is_empty() { w.sets.insert(std.text.join(w.controls(), "\n")) } else { false }
     let silent = Vec.new<(str, u64)>()
@@ -306,27 +332,32 @@ priv fn Walker.phase(mut w: Walker, trial: Trial, phase: str, fresh: std.json.Va
         next += 1u64
         if from.way.len() >= WALKED_DEPTH { continue }
         w.back_to(from.save)?
-        if w.frame(model, dense, (interface.j_get_f64(from.save, "timeMs") ?? 0.0).to_f32()) is .Err(_) { continue }
+        if w.frame(model, dense, (interface.j_get_f64(from.save, "timeMs") ?? 0.0).to_f32(), menu) is .Err(_) { continue }
         // The same controls lead to the same screens
         if nth > 0u64 && !w.sets.insert(std.text.join(w.controls(), "\n")) { continue }
         for id in w.controls() {
-            if presses == WALKED_PRESSES { break }
+            if presses == WALKED_PRESSES {
+                if w.told.insert("pressed ${phase}") {
+                    w.walk.unopened.push(Unopened { place: "ui/phase/${phase}", why: "It has more controls than the ${WALKED_PRESSES} that are pressed in one phase" })
+                }
+                break
+            }
             presses += 1u64
-            match w.press(from, model, id) {
+            match w.press(from, model, id, menu) {
                 .Works => { works.insert(id.clone()); w.fine.insert("dead_ui_control ui/${id}") }
                 .Nothing => silent.push((id.clone(), nth))
                 .NotThere => continue
                 .Fails(why) => {
                     works.insert(id.clone())
-                    w.tell("error", "ui_runtime_error", "ui/${id}", "Pressing '${id}' in phase '${phase}' fails: ${why}", "Repair what handle() or view() does then, in ui/game.jsx.")
+                    w.tell("error", "ui_runtime_error", "ui/${id}", "Pressing '${id}' in phase '${phase}' fails: ${why}", "Repair what handle() or view() does then, in ${w.home}.")
                     continue
                 }
             }
             let at = w.surf.last_ms - ONE_FRAME + SETTLED_AFTER
-            if w.frame(model, dense, at) is .Err(_) { continue }
+            if w.frame(model, dense, at, menu) is .Err(_) { continue }
             let way = from.way.clone()
             way.push(id.clone())
-            if w.visit(phase, model, at, way.view_of())? is .Some(screen) && open.len() < KEPT_STATES { open.push(move screen) }
+            if w.visit(phase, model, at, way.view_of(), menu)? is .Some(screen) && open.len() < KEPT_STATES { open.push(move screen) }
         }
     }
     // The choice that is on does nothing until another one is
@@ -335,7 +366,7 @@ priv fn Walker.phase(mut w: Walker, trial: Trial, phase: str, fresh: std.json.Va
         let tries = 0u64
         for k in 0u64..open.len() {
             if k == nth || tries == SECOND_CHANCES || works.contains(id) { continue }
-            match w.press(open[k], model, id) {
+            match w.press(open[k], model, id, menu) {
                 .Works | .Fails(_) => { works.insert(id.clone()); break }
                 .Nothing => tries += 1u64
                 .NotThere => {}
@@ -348,7 +379,15 @@ priv fn Walker.phase(mut w: Walker, trial: Trial, phase: str, fresh: std.json.Va
 
 /// Opens the screens of `pkg`. An error says why its code cannot run at all.
 pub fn Trial.walk_screens(trial: Trial, pkg: interface.Package) -> Result<ScreenWalk, str> {
-    let program = UiScriptRuntime.from_package(pkg)
+    trial.walk_screens_with<NoDynamicMenu>(pkg, .None)
+}
+
+/// The same with the menu that `pkg` names, compiled from its package, and with what the game shows after it was
+/// played for a moment.
+pub fn Trial.walk_screens_with<H: DynamicMenuHost>(
+    trial: Trial, pkg: interface.Package, menu: Option<view H>, played: Option<Trial> = .None,
+) -> Result<ScreenWalk, str> {
+    let program = UiScriptRuntime.from_package_with_menu(pkg, match menu { .Some(m) => .Some(m.menu_entry()), .None => .None })
     if !program.error.is_empty() { return .Err(program.error.clone()) }
     if !program.active { return .Err("The UI package has no program") }
     let surf = interface.Surface.new(pkg.clone())
@@ -358,11 +397,16 @@ pub fn Trial.walk_screens(trial: Trial, pkg: interface.Package) -> Result<Screen
     for _k in 0u64..WALKED_RATIOS.len() { atlases.push(interface.Atlas.from_package(surf.package) catch { e => return .Err(e.message()) }) }
     let w = Walker {
         surf: move surf, program: move program, atlases: move atlases
+        home: if menu is .Some(m) { "the package '${m.menu_entry().replace("venom:", "")}'" } else { "ui/game.jsx" }
+        jsx: menu is .None
         sets: std.Set.new<str>(), texts: std.Set.new<str>(), told: std.Set.new<str>()
         maybe: Vec.new<ScreenFault>(), fine: std.Set.new<str>()
-        walk: ScreenWalk { faults: Vec.new<ScreenFault>(), lost: Vec.new<LostText>(), controls: 0u64, screens: 0u64, seen: std.Set.new<str>() }
+        walk: ScreenWalk { faults: Vec.new<ScreenFault>(), unopened: Vec.new<Unopened>(), lost: Vec.new<LostText>(), controls: 0u64, screens: 0u64, seen: std.Set.new<str>() }
     }
-    for phase in WALKED_PHASES { w.phase(trial, phase, fresh)? }
+    for phase in WALKED_PHASES {
+        let before = phase == "menu" || phase == "loading"
+        if !before && played is .Some(later) { w.phase(later, phase, fresh, menu)? } else { w.phase(trial, phase, fresh, menu)? }
+    }
     let Walker { walk, maybe, fine, .. } = move w
     for one in move maybe { if !fine.contains("${one.kind} ${one.target}") { walk.faults.push(move one) } }
     walk.lost.sort_by({ a, b => (b.losing(), b.dropped[2u64]).cmp((a.losing(), a.dropped[2u64])) })

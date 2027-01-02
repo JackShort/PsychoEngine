@@ -128,7 +128,7 @@ LEGACY_LARGE_COPY_104_BY_PKG: dict[str, int] = {
     "packages/pe-walk": 2,
     "packages/recipe": 4,
     "packages/render": 108,
-    "packages/sound": 6,
+    "packages/sound": 5,
     "packages/world": 46,
     "plugins/atmosphere": 7,
     "plugins/character-animation": 3,

@@ -1,0 +1,70 @@
+/// A film hears what stands between its camera and a sound.
+namespace pe
+
+priv const HEARD_FLOOR: str = r#"{"id":"floor","name":"Floor","components":{"Transform":{"translation":[0,-0.5,0]},"Visual":{"kind":"box","size":[20,1,20]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[10,0.5,10]}}}}"#
+priv const HEARD_WALL: str = r#"{"id":"wall","name":"Wall","components":{"Transform":{"translation":[0,2,2]},"Visual":{"kind":"box","size":[6,4,0.4]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[3,2,0.2]}}}}"#
+priv const HEARD_CAMERA: str = r#"{"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,1.6,5]},"Camera":{"target":[0,1,0],"fov":60}}}"#
+priv const HEARD_AUDIO: str = r#"{"reverb":0,"graphs":{"hum":{"continuous":true,"fade":0,"bus":"effects","nodes":[{"id":"o","type":"oscillator","hz":440}]}},"cues":{"hum":{"graph":"hum"}},"graphMix":{"spatial":{"occlusion":{"diffraction":{"enabled":false}}}}}"#
+
+/// The loudest sample of the second half of a film's `mix.wav`.
+priv fn heard_peak(wav: [u8]) -> i32 {
+    let most = 0i32
+    let samples = wav.len() / 2u64
+    for i in std.num.max(samples / 2u64, 22u64)..samples {
+        let v = (wav[i * 2u64].to_u16() | (wav[i * 2u64 + 1u64].to_u16() << 8u16)).to_i16().to_i32()
+        most = std.num.max(most, if v < 0i32 { -v } else { v })
+    }
+    most
+}
+
+/// Films twelve frames of a hall in which something hums behind the middle. Gives the peak of its
+/// sound, or the fault.
+priv fn heard_film(name: str, wall: bool) -> Result<i32, engine.EngineFault>
+needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let root = test_folder.fresh("heard-${name}")
+    let p = engine.Project.blank("heard-${name}", "Heard")
+    let game = (p.record("game.json") ?? "{}").clone()
+    let .Ok(open) = engine.parse_json_obj(game) else { return .Err(engine.EngineFault.new("test", game)) }
+    let play = "{\"audio\":${HEARD_AUDIO}}"
+    let fields = ""
+    if open is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] != "play" { fields = "${fields}${std.json.encode(keys[i])}:${values[i].encode()}," }
+        }
+    }
+    let _ = p.put_record("game.json", .Some("{${fields}\"play\":${play}}"))?
+    let _ = p.put_record("scenes/main.scene.json", .Some("{\"schema\":1,\"scene\":\"main\",\"entities\":[${HEARD_FLOOR},${if wall { "${HEARD_WALL}," } else { "" }}${HEARD_CAMERA}]}"))?
+    let _ = engine.write_project_dir(root, p)?
+    let svc = engine.EngineService.local(root, p)
+    let filter = PluginFilter.all_compiled()
+    let _ = register_stock_plugins(mut svc.plugins, filter)
+    let bundle = StockPluginBundle.new(filter)
+    let opened = engine.parse_json_obj(svc.call("session.open", "{\"branch\":\"main\"}")?)?
+    let sid = engine.j_req_str(opened, "session")?
+    let line = "{\"version\":1,\"fps\":[24,1],\"shots\":[{\"id\":\"s\",\"range\":[0,12],\"camera\":\"camera\"}],\"cues\":[{\"cue\":\"hum\",\"frame\":0,\"at\":[0,1.6,-1]}]}"
+    let planned = engine.parse_json_obj(execute_plugin_author_loop(mut svc, bundle, "film.plan", "{\"session\":\"${sid}\",\"sequence\":${line},\"preset\":\"review\",\"width\":64,\"height\":64,\"temporal\":1,\"spatial\":1,\"outputs\":[\"png\",\"wav\"],\"requestKey\":\"p\"}")?)?
+    let plan = match planned.get_view("details") {
+        .Some(d) => engine.j_req_str(d, "plan")?
+        .None => engine.j_req_str(planned, "plan")?
+    }
+    let _ = execute_plugin_author_loop(mut svc, bundle, "film.render", "{\"session\":\"${sid}\",\"plan\":\"${plan}\",\"requestKey\":\"r\"}")?
+    let wav = std.sys.Fs.read("${root}/.engine/films/${plan}/mix.wav") catch { _ => return .Err(engine.EngineFault.new("test", "the film has no mix.wav")) }
+    .Ok(heard_peak(wav.view_of()))
+}
+
+test "a film hears a wall between its camera and a sound" {
+    provide {
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live,
+        pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()),
+    } {
+        let peaks = [0i32; 2]
+        for (i, wall) in [(0u64, false), (1u64, true)] {
+            match heard_film(if wall { "wall" } else { "open" }, wall) {
+                .Ok(v) => peaks[i] = v
+                .Err(f) => std.test.assert_eq("${f.code}: ${f.message}", false, true)
+            }
+        }
+        std.test.assert_eq("open ${peaks[0]}, behind a wall ${peaks[1]}", peaks[0] > 300i32 && peaks[1] > 0i32 && peaks[1] < peaks[0] / 3i32, true)
+    }
+}

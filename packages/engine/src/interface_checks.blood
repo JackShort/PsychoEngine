@@ -25,10 +25,17 @@ priv const USE_PROPS: [str; 16] = [
     "onKey", "optionOf", "listOf", "draggable", "dropTarget",
 ]
 
-/// Answers with how many controls and how many screens it looked at. `packed` is the interface with the fonts and
-/// pictures of the project's folder (`HostChecks.screens`). Without them an interface that has files of its own is only read.
-fn check_interface(p: Project, move packed: Result<Option<CookedUiResult>, str>, mut f: GameFaults) -> (u64, u64) {
-    if p.ui_json.trim().is_empty() || p.ui_json == "null" { return (0u64, 0u64) }
+/// What the check of an interface has looked at, and what not.
+struct SeenInterface {
+    controls: u64 = 0u64
+    screens: u64 = 0u64
+    unopened: Vec<pe_menu.Unopened> = []
+}
+
+/// Looks at the interface of `p`. Without the files and the menu that `screens` has
+/// from a host, an interface that needs them is only read.
+fn check_interface(p: Project, mut screens: GameScreens, mut f: GameFaults) -> SeenInterface {
+    if p.ui_json.trim().is_empty() || p.ui_json == "null" { return SeenInterface {} }
     let before = f.len()
     let config = object_value(p.ui_json)
     check_view_settings(p, config, mut f)
@@ -38,8 +45,7 @@ fn check_interface(p: Project, move packed: Result<Option<CookedUiResult>, str>,
         if linked_menu(p,config) is .Err(fault) {
             f.error("ui_compile_error","ui/config.json",fault.message,"Check the menu package in the linked game manifest")
         }
-        f.warning("interface_unchecked", "ui/config.json", "The screens of a menu that is compiled into the player can only be opened in the player", "Open them with `pe play` and look at runtime.ui.")
-        return (0u64, 0u64)
+        return open_menu(p, config, mut screens, before, mut f)
     }
     let source = j_opt_str(config, "jsx") ?? ""
     let code = match move lowered(source) {
@@ -56,34 +62,57 @@ fn check_interface(p: Project, move packed: Result<Option<CookedUiResult>, str>,
     if !names_word(source, "view") {
         f.error("ui_compile_error", "ui/game.jsx", "The code has no function view(ui), so there is nothing to show", "Add function view(ui) that returns a <screen>.")
     }
-    let controls = 0u64
-    let screens = 0u64
+    let out = SeenInterface {}
     let seen = std.Set.new<str>()
     if f.len() == before {
-        match move screens_of(p, config, move packed) {
+        match move screens_of(p, config, mut screens) {
             .Ok(walk) => {
-                controls = walk.controls
-                screens = walk.screens
-                for i in 0u64..walk.faults.len() {
-                    let one = walk.faults[i]
-                    if one.severity == "error" { f.error(one.kind, one.target, one.message, one.hint) } else { f.warning(one.kind, one.target, one.message, one.hint) }
-                }
-                let cause = lost_text_cause(walk.lost.view_of())
-                for i in 0u64..std.num.min(walk.lost.len(), LOST_LISTED) {
-                    f.warning("ui_dropped_draws", "ui/${walk.lost[i].phase}/${walk.lost[i].screen}", "${lost_sentence(walk.lost[i])}. ${cause}", LOST_TEXT_HINT)
-                }
+                f.tell_walk(walk)
                 seen = std.mem.replace(mut walk.seen, std.Set.new<str>())
+                out = SeenInterface { controls: walk.controls, screens: walk.screens, unopened: move walk.unopened }
             }
             .Err(why) => f.warning("interface_unchecked", "ui/game.jsx", "Nobody has opened the screens of the interface. ${why}", "Try them with ui.test.")
         }
     }
-    controls += check_elements(code, source, css, names_word(source, "handle"), seen, mut f)
-    (controls, screens)
+    check_elements(code, source, css, names_word(source, "handle"), seen, mut out, mut f)
+    move out
 }
 
-/// Opens the screens with what the project opens with.
-priv fn screens_of(p: Project, config: std.json.Value, move packed: Result<Option<CookedUiResult>, str>) -> Result<pe_menu.ScreenWalk, str> {
-    let cooked = match move packed {
+priv fn GameFaults.tell_walk(mut f: GameFaults, walk: pe_menu.ScreenWalk) {
+    for i in 0u64..walk.faults.len() {
+        let one = walk.faults[i]
+        if one.severity == "error" { f.error(one.kind, one.target, one.message, one.hint) } else { f.warning(one.kind, one.target, one.message, one.hint) }
+    }
+    let cause = lost_text_cause(walk.lost.view_of())
+    for i in 0u64..std.num.min(walk.lost.len(), LOST_LISTED) {
+        f.warning("ui_dropped_draws", "ui/${walk.lost[i].phase}/${walk.lost[i].screen}", "${lost_sentence(walk.lost[i])}. ${cause}", LOST_TEXT_HINT)
+    }
+}
+
+/// The screens of a menu that is a package of its own. It is opened like any other once a host has built it.
+priv fn open_menu(p: Project, config: std.json.Value, mut screens: GameScreens, before: u64, mut f: GameFaults) -> SeenInterface {
+    let name = (j_opt_str(config, "entry") ?? "").replace("venom:", "")
+    if screens.menu_broken {
+        f.error("ui_compile_error", "ui/config.json", "The menu '${name}' cannot be built and loaded. ${screens.no_menu}", "Repair what it names, then check again.")
+        return SeenInterface {}
+    }
+    if screens.menu.is_empty() {
+        f.warning("interface_unchecked", "ui/config.json", "Nobody has opened the screens of the menu '${name}'. ${screens.no_menu}", "Put the package beside the project or name it in link.json, and check with the engine on this computer.")
+        return SeenInterface {}
+    }
+    if f.len() != before { return SeenInterface {} }
+    match move screens_of(p, config, mut screens) {
+        .Ok(walk) => { f.tell_walk(walk); SeenInterface { controls: walk.controls, screens: walk.screens, unopened: move walk.unopened } }
+        .Err(why) => {
+            f.warning("interface_unchecked", "ui/config.json", "Nobody has opened the screens of the menu '${name}'. ${why}", "Open them with `pe play` and look at runtime.ui.")
+            SeenInterface {}
+        }
+    }
+}
+
+/// Opens the screens with what the project opens with, and with what its rules show after the second of the check.
+priv fn screens_of(p: Project, config: std.json.Value, mut screens: GameScreens) -> Result<pe_menu.ScreenWalk, str> {
+    let cooked = match std.mem.replace(mut screens.packed, Result<Option<CookedUiResult>, str>.Ok(.None)) {
         .Ok(.Some(it)) => move it
         .Err(why) => return .Err("It cannot be packed: ${why}.")
         .Ok(.None) => {
@@ -96,7 +125,25 @@ priv fn screens_of(p: Project, config: std.json.Value, move packed: Result<Optio
         }
     }
     let pkg = interface.Package.open_pui(cooked.pui_bytes.view_of()) catch { e => return .Err(e.message()) }
-    opening_trial(p)?.walk_screens(pkg)
+    let before = opening_trial(p)?
+    let played: Option<pe_menu.Trial> = match screens.played {
+        .Some(now) => .Some(after_play(before, now.0, now.1)?)
+        .None => .None
+    }
+    let menu: Option<view pe_script.MenuLibrary> = if screens.menu.is_empty() { .None } else { .Some(screens.menu[0]) }
+    before.walk_screens_with(pkg, menu, played)
+}
+
+/// The interface of a game that has run, with its state and what its rules show.
+priv fn after_play(before: pe_menu.Trial, state: str, hud: str) -> Result<pe_menu.Trial, str> {
+    let bound = empty_object()
+    set_member(mut bound, "hud", match parse_json_any(hud) { .Ok(it) => move it, .Err(e) => return .Err(e.message.clone()) })
+    .Ok(pe_menu.Trial {
+        revision: "", title: before.title.clone(), description: before.description.clone()
+        initial_state: match parse_json_any(state) { .Ok(it) => move it, .Err(e) => return .Err(e.message.clone()) }
+        bindings: before.bindings.clone()
+        world: move bound
+    })
 }
 
 /// What a build says about text that its interface would lose. A menu that is compiled into the player says nothing.
@@ -205,10 +252,10 @@ priv fn ui_css_hides_id(css: str, id: str) -> bool {
 }
 
 /// Looks at the elements that the code writes down, except for those that `seen` has the place of.
-priv fn check_elements(code: str, source: str, css: str, has_handle: bool, seen: std.Set<str>, mut f: GameFaults) -> u64 {
+priv fn check_elements(code: str, source: str, css: str, has_handle: bool, seen: std.Set<str>, mut out: SeenInterface, mut f: GameFaults) {
     let all = Vec.new<ViewElement>()
     collect_elements(code, mut all, 0u64)
-    let used = 0u64
+    let walked = out.screens > 0u64
     let seen_ids = std.Set.new<str>()
     for i in 0u64..all.len() {
         let e = all[i]
@@ -219,10 +266,13 @@ priv fn check_elements(code: str, source: str, css: str, has_handle: bool, seen:
         if seen.contains(e.place) { continue }
         let does = e.spread || is_one_of(e.tag, OWN_USE) || has_any(e.props, USE_PROPS)
         if !is_one_of(e.tag, USED_TAGS) && !has_any(e.props, ["action", "onPress"]) { continue }
-        used += 1u64
+        out.controls += 1u64
         let whose = if id.is_empty() { e.place.clone() } else { id.clone() }
         // A place begins with the folder already
         let target = if id.is_empty() { e.place.clone() } else { "ui/${id}" }
+        if walked {
+            out.unopened.push(pe_menu.Unopened { place: target.clone(), why: "None of the opened screens shows this control. It was only read in the code." })
+        }
         if !does {
             f.error("dead_ui_control", target, "Interactive UI node '${whose}' (<${e.tag}>) has no action or event handler", "Attach onPress, action, onChange, or another handler prop and handle it in handle(event, state, ui).")
         } else if has_handle && !e.spread {
@@ -253,7 +303,6 @@ priv fn check_elements(code: str, source: str, css: str, has_handle: bool, seen:
             f.warning("ui_missing_label", target, "Interactive UI node '${whose}' (<${e.tag}>) has no visible text or aria-label", "Provide inner text or an aria-label attribute for accessibility and automation.")
         }
     }
-    used
 }
 
 priv fn has_any(props: pe_codec.SortedMap<str>, names: [str]) -> bool {
