@@ -23,8 +23,12 @@ fn kept_state(tick: u32) -> str needs { std.sys.Fs } {
 }
 
 /// A project of a folder as the world reads it: `game.json`, the scene `main` and the script `game`.
-priv fn read_world_project(folder: str) -> Option<world.Reading> needs { std.sys.Fs } {
-    let game = std.sys.Fs.read_text("${folder}/game.json") catch { _ => return .None }
+priv fn read_world_project(folder: str) -> Option<world.Reading> needs { std.sys.Fs } { read_with_play(folder, "") }
+
+/// `more` stands at the beginning of its `play`.
+priv fn read_with_play(folder: str, more: str) -> Option<world.Reading> needs { std.sys.Fs } {
+    let file = std.sys.Fs.read_text("${folder}/game.json") catch { _ => return .None }
+    let game = file.replace("\n  \"play\": {", "\n  \"play\": {${more}")
     let scene = std.sys.Fs.read_text("${folder}/scenes/main.scene.json") catch { _ => return .None }
     let script = std.sys.Fs.read_text("${folder}/scripts/game.venom") catch { _ => return .None }
     let texts = world.ProjectTexts.new(game)
@@ -120,7 +124,7 @@ test "the first game starts with the camera and the state of its files" {
     }
 }
 
-test "nothing is wrong with the play of real projects" {
+test "nothing is wrong with the play of real projects, and a field that nobody knows is named" {
     provide { std.sys.SystemFs } {
         for folder in [
             "tests/fixtures/bell-yard", "examples/periastron", "examples/after-hours",
@@ -131,6 +135,9 @@ test "nothing is wrong with the play of real projects" {
             let wrong = ""
             for i in 0u64..r.issues.len() { if r.issues[i].path.starts_with("game.play") { wrong = "$wrong${r.issues[i].path}: ${r.issues[i].message}\n" } }
             std.test.assert_eq(folder, wrong, "")
+            let .Some(r) = read_with_play(folder, "\"wobble\": 1,") else { assert false; return }
+            let found = ["${i.path}: ${i.message}" for i in r.issues if i.path.starts_with("game.play")]
+            std.test.assert_eq(folder, found, ["game.play.wobble: unknown field"])
         }
     }
 }

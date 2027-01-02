@@ -237,11 +237,24 @@ fn run_lossless_roundtrip_all_projects() -> Result<(), EngineFault> needs { std.
         std.test.assert_eq("${src} id", j_opt_str(disk_game, "id") ?? "", orig_id)
         assert text_on_disk(dst, scene_rel).contains("\"RoundtripEntity\"")
 
+        // A scene that is written in code keeps both changes in its list of changes by hand. The record of what its
+        // code alone made keeps the first thing as it was there, and loses nothing.
+        let built_rel = "recipes/${initial_proj.game.scene}.built.json"
+        if orig_files.files.contains(built_rel) {
+            let by_hand = text_on_disk(dst, "recipes/${initial_proj.game.scene}.edits.json")
+            assert by_hand.contains("\"environment/fog\": 0.37") && by_hand.contains("\"name\": \"RoundtripEntity\"")
+            let record = parse_json_obj(text_on_disk(dst, built_rel))?
+            let kept = match record.get_view("kept") { .Some(k) => k.encode(), .None => "" }
+            assert kept.starts_with("{\"${first_entity_id}\":")
+            let _ = drop_member(mut record, "kept")
+            std.test.assert_eq("${src} record of its code", record.encode(), parse_json_obj(file_text_of(orig_files, built_rel))?.encode())
+        }
+
         // Every untouched file (scripts, UI, routes, docs, materials, assets, other scenes) is byte-identical!
         let orig_paths = orig_files.files.keys_cloned()
         for p_i in 0u64..orig_paths.len() {
             let rel = orig_paths[p_i]
-            if rel == "game.json" || rel == scene_rel || rel == "game.lock" { continue }
+            if rel == "game.json" || rel == scene_rel || rel == "game.lock" || rel == built_rel { continue }
             std.test.assert_eq("${src} untouched ${rel}", text_on_disk(dst, rel), file_text_of(orig_files, rel))
         }
 
