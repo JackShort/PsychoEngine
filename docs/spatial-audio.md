@@ -146,6 +146,8 @@ A sound behind geometry is quieter and duller. Each obstacle between the listene
 
 A body is one obstacle however thick it is. Sensors never block.
 
+Walls and corners are both on in every game that places its sounds in space. A sound that simply stops at a wall seems like a fault to a player, above all in a doorway, and measuring the way around costs little.
+
 #### Around corners
 
 A sound that something blocks is also heard around it: past a pillar, through a door, over a hill. That second path comes from the corner. It is the quieter and duller the longer the detour and the sharper the bend. It applies when no portal connects source and listener, since a portal has a path of its own.
