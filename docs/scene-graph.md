@@ -19,7 +19,7 @@ fn sliding_door(id: str, at: [f64; 3], turn: f64, lamp: str) needs { Scene } {
 }
 
 pub fn scene() needs { Scene } {
-    setting("play.sdk.sceneGraph", "true")
+    scripts_read(family: true)
     module("doorController")
     module("doorPanel")
     camera([0.0, 2.0, 9.0], [0.0, 1.0, 0.0])
@@ -67,7 +67,7 @@ When `sceneGraph` is enabled, root-only restrictions are lifted so child entitie
 `pool` makes copies that wait until a script asks for one. It answers with their IDs, to hang more things on each:
 
 ```venom
-setting("play.sdk.sceneGraph", "true")
+scripts_read(family: true)
 for id in pool("slidingDoor", shape(box([2.2, 0.1, 0.3]), color: "#3b3b3b"), 4) {
     place("$id-panel", shape(box([2.0, 2.0, 0.15]), color: "#556677"), [0.0, 1.0, 0.0], on: "$id", with: [steered(box([2.0, 2.0, 0.15]))])
 }

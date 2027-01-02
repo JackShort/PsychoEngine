@@ -556,7 +556,7 @@ Enable the [`pe-sdf` plugin](../plugins/sdf/) for a game that edits an object's 
 
 ```venom
 setting("pluginConfigs.sdf", "{}")
-setting("budgets.geometry", r#"{"patchMiB":16}"#)
+limits(patch_mib: 16.0)
 ```
 
 `Frame.set_model_patch(actor, recipe)` supplies an interior surface to a model piece. Keep the outside on its original skin, with a [bind-space mask](custom-materials.md) at the mouth of each cut. Use a dedicated skinned carrier for the interior, with one authored piece for each material or atlas. Specify the carrier's piece indices in `pe_sdf.SculptRecipe.pieces`. A registered piece with zero cuts hides its authored marker. Use `Frame.clear_model_patch(actor)` to release all retained edits and restore the model. A hot-reloaded script can use its own serializable types matching the [recipe schema](../plugins/sdf/src/sculpt_wire.blood). Publish the complete object only when it changes.

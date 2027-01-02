@@ -2,6 +2,274 @@
 /// `scripts/recipe_texts.py` writes this file. Change those, then run it.
 namespace pe_modeler
 
+priv const GUIDE_SCENE_FLUIDS: str = r###"# Scene code: fluids
+
+Small fluids that the game reckons out: a fountain, a flooded room, fire, smoke, lava. Then ships, and cloth.
+
+```venom
+fluid("campfire", "gas3d", "fire", [0.0, 1.6, 0.0], [2.2, 3.2, 2.2], [5.0, 6.0, 5.0], every_ticks: 2.0, top_speed: 6.0
+    open: ["-x", "+x", "+y", "-z", "+z"]
+    inflows: [inflow("embers", [0.0, 0.27, 0.0], 0.32, [0.0, 0.9, 0.0], half: [0.3, 0.2, 0.3], heat: 1.0, smoke: 0.2)]
+    detail: fine_fluid(fuel: 1.5, turbulence: 5.0), light: fire_light(9.0))
+place("boat", loose(box([2.0, 0.8, 5.0]), 900.0).with("{\"buoyancy\":0}"), [0.0, 0.0, 0.0], with: [hull(bow_minus_z: true)])
+```
+
+`fluid(id: str, solver: str, material: str, center: [f64; 3], size: [f64; 3], cells: [f64; 3], …)`  
+A box of fluid, by its middle, its size in metres and its cells along each axis, 2 to 24. `gas3d` is smoke and fire, `shallow` water with a surface, `flip3d` water that sprays. `gas2d` and `flip2d` are flat, with one cell along z, and `shallow` has one along y. The materials are `water`, `mud`, `oil`, `slime`, `lava`, `ink`, `moltenMetal`, `smoke`, `fire`, `steam`, `dust`, `mist`, `magicalVapour` and those of `fluid_material`.
+
+```text
+// `visual` is only seen, `gameplay` is only for the script. Without it both.
+mode: str
+turn: f64
+// Sides through which it gets out: `-x`, `+x`, `-y`, `+y`, `-z` and `+z`.
+open: Vec<str>
+// Where it comes in and goes out, what stands in its way, what pushes it, and where the script measures it.
+inflows: Vec<Data>
+outflows: Vec<Data>
+blocks: Vec<Data>
+forces: Vec<Data>
+gauges: Vec<Data>
+// Cubic metres of water that are there at the start, or smoke and heat, 0 to 1.
+volume: f64
+smoke: f64
+heat: f64
+// Water flows over the ground of the land, or over a slope along x, y and z.
+on_ground: bool
+slope: [f64; 3]
+gravity: [f64; 3]
+// Parcels of `flip2d` and `flip3d`, and after how many seconds water that fell comes out again.
+particles: f64
+returns: f64
+// It is reckoned every so many ticks, for up to this speed in metres in a second, in so many steps and rounds.
+every_ticks: f64
+top_speed: f64
+substeps: f64
+iterations: f64
+seed: f64
+// What is different from the material (`liquid`), the finer picture (`fine_fluid`) and the light of hot gas (`fire_light`).
+look: Data
+detail: Data
+light: Data
+// Any other field.
+more: Data
+```
+
+`inflow(id: str, at: [f64; 3], flow: f64, velocity: [f64; 3], …) -> Data`  
+Fluid comes in at a place: cubic metres in a second, and its speed along each axis in metres in a second.
+
+```text
+// `point`, `box`, `floor` or `socket`, and half its size along each axis. With a size it is a box.
+shape: str
+half: [f64; 3]
+turn: f64
+// How hot it is and how much of the gas is smoke, 0 to 1.
+heat: f64
+smoke: f64
+// Seconds of the game at which it begins and ends, and until it flows in full.
+start: f64
+end: f64
+ramp: f64
+// It stops and goes: seconds from one time to the next, and the part of it in which it flows, 0 to 1.
+pulse: f64
+duty: f64
+// It gives out the water that `returns`.
+again: bool
+// The thing that it moves with. Its place is then from the middle of that thing.
+on: str
+// A smaller opening for the finer picture, made with `nozzle`.
+nozzle: Data
+seed: f64
+```
+
+`outflow(id: str, at: [f64; 3], flow: f64, …) -> Data`  
+Fluid goes out at a place, up to so many cubic metres in a second. The script can open and close it.
+The options are those of `inflow`.
+
+`nozzle(center: [f64; 3], half: [f64; 3], velocity: [f64; 3]) -> Data`  
+The opening of an inflow in the finer picture, by its middle, half its size and its speed.
+
+`flow_block(id: str, center: [f64; 3], half: [f64; 3], …) -> Data`  
+Something that the fluid cannot go through, by its middle and half its size along each axis.
+
+```text
+// `box`, `ball` with its radius as the first of `half`, or `body` for the one of the thing that it is on.
+shape: str
+turn: f64
+velocity: [f64; 3]
+on: str
+```
+
+`flow_force(id: str, kind: str, center: [f64; 3], half: [f64; 3], strength: f64, …) -> Data`  
+Something that moves the fluid in a place: `wind`, `radial` (towards the middle with a number below 0), `swirl`, `turbulence`, `push`, `drag`, `heat`, `density` or `spin`.
+
+```text
+axis: [f64; 3]
+// The speed of `wind`, and the metres in a second squared of `push`.
+vector: [f64; 3]
+// How fast it gets weaker away from the middle, 0 to 12.
+falloff: f64
+// Instead of what was there before it, in the order of their priority.
+replaces: bool
+priority: f64
+start: f64
+end: f64
+```
+
+`flow_gauge(id: str, center: [f64; 3], half: [f64; 3], enter: f64, exit: f64) -> Data`  
+Where the script is told that fluid comes and goes: when more than `enter` of the box is in it, and less than `exit`.
+
+`liquid(…) -> Data`  
+What a fluid is like. More fields are `absorption`, `scattering` and `ior`.
+
+```text
+// Kilograms in a cubic metre, and how thick it flows in square metres in a second.
+density: f64
+viscosity: f64
+drag: f64
+// How fast gas thins out and cools in a second, how hard heat lifts it, and how much it curls.
+fades: f64
+cooling: f64
+lift: f64
+curl: f64
+// Red, green and blue, how much light each metre takes, and how much it glows.
+color: [f64; 3]
+extinction: f64
+glow: f64
+roughness: f64
+```
+
+`fluid_material(name: str, d: Data)`  
+A material for `fluid`, or changes to one of the engine.
+
+`fine_fluid(…) -> Data`  
+A much finer fluid on the graphics card, for the picture. DETAIL.md of the plugin has all fields, such as `yieldStress`.
+
+```text
+// How much burns, how fast, how hot it gets, and how much smoke it makes. Without fuel there is smoke and no flame.
+fuel: f64
+burn_rate: f64
+heat: f64
+soot: f64
+// The colour of the hottest flame in kelvin.
+flame: f64
+turbulence: f64
+// How closely it follows the coarse fluid, and times its cooling and lift.
+follow: f64
+cooling: f64
+lift: f64
+// White water, and how lively it splashes, 0 to 1.
+foam: f64
+splash: f64
+// The most cubic metres of liquid that there will be.
+capacity: f64
+```
+
+`fire_light(radius: f64) -> Data`  
+Hot gas lights things up to `radius` metres away, as brightly as the campfire of the presets. `.number("areaPerM3", 0.9)` makes it twice as bright. More fields are `fullHeatK`, `emissivity`, `cutoffLux` and `priority`.
+
+`fluids(…)`  
+What holds for all fluids: forces in each of them, and how bodies and fluids push each other, `coupling: fields().number("dragScale", 2.0)`.
+
+```text
+forces: Vec<Data>
+coupling: Data
+// The room that the finer pictures have together.
+bricks: f64
+particles: f64
+```
+
+## Ships and other things on the water
+
+`hull(…) -> Part`  
+The thing floats like a ship and leaves a wake. Its body needs `.with("{\"buoyancy\":0}")`, or it floats twice.
+
+```text
+// The bow points along -z, as that of a vehicle, instead of +x.
+bow_minus_z: bool
+// Up to 12 parts of the hull, each as x, the height of its keel, z and its area in square metres, and how high each is.
+columns: Vec<[f64; 4]>
+heights: Vec<f64>
+// Lengthwise, upright and sideways, then upright and sideways.
+drag: [f64; 3]
+lift: [f64; 2]
+damping: f64
+friction: f64
+spin: f64
+// How far below the middle the weight is, in metres.
+ballast: f64
+// Times the waves and the spray that it makes.
+wake: f64
+```
+
+`floats(d: Data = NO_DATA) -> Part`  
+The thing floats by its form and leaves no wake: a crate, a barrel or a piece of a wreck. Its body needs `.with("{\"buoyancy\":0}")`, or it floats twice. Fields are `drag`, `damping`, `spin`, `friction` and `density`.
+
+`surf_rock(radius: f64, top: f64) -> Part`  
+Waves break on the thing: its reach at the water and its height above its place, in metres.
+
+`ripple(seconds: f64, point: [f64; 2], height: f64, radius: f64)`  
+A push on the water, `seconds` after the start of the game, such as a stone that falls in: point of x and z, height and reach.
+
+## Cloth that the script can cut and measure. The players do not draw it. A model with `liveCloth` is cloth that shows
+
+`cloth(…)`  
+What holds for all cloth.
+
+```text
+wind: [f64; 3]
+// How much the wind of the weather counts, 0 to 4.
+weather: f64
+// Times that of each cloth.
+stiffness: f64
+damping: f64
+substeps: f64
+iterations: f64
+```
+
+`fabric(width: f64, height: f64, …) -> Data`  
+A cloth by its width and height in metres, for `sheet` and `hangs`.
+
+```text
+// `banner`, `cloak` or `sail`.
+kind: str
+// Sides that are held: `top`, `left`, `right` and `bottom`. Without this the top.
+held: Vec<str>
+// The width of its lower side.
+hem: f64
+// Kilograms in a square metre.
+density: f64
+friction: f64
+// The pull in newtons at which its seam tears, and how much of its pull its thing feels, 0 to 1.
+tears_at: f64
+pulls: f64
+wind: [f64; 3]
+// Red, green and blue, 0 to 1, and those of its edge.
+color: [f64; 3]
+trim: [f64; 3]
+// Up to two things that it lies on.
+on: Vec<str>
+```
+
+`hangs(f: Data) -> Part`  
+The thing holds a cloth, such as a pole its flag.
+
+`feels_cloth() -> Part`  
+The thing is moved by the pull of a cloth.
+
+`sheet(id: str, at: [f64; 3], f: Data, …)`  
+A cloth at a place, or with `on` at a thing.
+
+```text
+on: str
+```
+
+`cloth_block(id: str, from: [f64; 3], to: [f64; 3], radius: f64, …)`  
+Cloth lies on this and does not go through it: a rod between two points, or a ball where both are the same. With `on` the points are from the middle of a thing.
+
+```text
+on: str
+```"###
+
 priv const GUIDE_SCENE_PEOPLE: str = r###"# Scene code: people
 
 The people of a game: what an NPC sees and hears, how it decides what to do, and crowds that walk, fly or swim
@@ -388,155 +656,4 @@ A plan of how NPCs decide, for `npc` and `thinks`. They begin in the first of th
 ```text
 // The mode that they begin in.
 first: str
-```"###
-
-priv const GUIDE_SCENE_WAYS: str = r###"# Scene code: ways
-
-Where NPCs and crowds can go: the ground that they find their way on, who walks, flies or swims there, and the
-doors, lifts, jumps and ladders between. The script sends somebody there with `f.set_field("guard", "navigate", goal)`.
-
-```venom
-navigation([-12.0, -8.0], [12.0, 8.0], cell: 0.35)
-walker("walk", 0.3, 1.8, drops: 2.5)
-place("gate", shape(box([0.1, 2.0, 2.0])), [0.0, 1.0, 0.25], with: [steered(box([0.1, 2.0, 2.0]))])
-doorway("entry", "gate", [-0.75, 0.0, 0.25], [0.75, 0.0, 0.25], width: 2.0)
-climb_up("rungs", [-3.25, 0.0, 2.25], [-3.25, 3.0, 2.75], ladder: true)
-```
-All points are at the feet. What is not solid and still, such as a gate, counts where it is at the moment.
-
-`navigation(from: [f64; 2], to: [f64; 2], …)`  
-NPCs find their way between two corners of the land, `[x, z]` each.
-
-```text
-// Metres between two places where somebody can stand. Else 0.5. Narrow turns and stairs need less.
-cell: f64
-// Only for this `level`, in place of those of the game.
-level: str
-// Steps of the search for ways in a tick, for all together. Else 768.
-searches: f64
-// Columns of the ground made anew in a tick after something solid has moved. Else 32, and 0 never.
-rebakes: f64
-// Those on their way walk through each other.
-no_avoidance: bool
-// How many seconds and metres they look ahead for others, and how many of them they look at.
-ahead: f64
-reach: f64
-neighbors: f64
-```
-
-`blocker(id: str, level: str = "")`  
-A thing that often moves or comes and goes, such as a barrel. Ways are found around it where it is at the moment.
-
-## Who goes there
-
-`walker(name: str, radius: f64, height: f64, …)`  
-Somebody who walks, with the radius and the whole height of the body. The name is the `profile` in the script, `walk` if it gives none. Without any `walker`, `flier` or `swimmer` there is a `walk` of 0.3 and 1.8 metres.
-
-```text
-// The highest step and the steepest slope in degrees. Else 0.3 and 45.
-step: f64
-slope: f64
-// How deep it wades.
-wade: f64
-// Metres of air to walls, and how far around its middle the floor has to reach. 0 lets it walk on a rail.
-padding: f64
-footing: f64
-// Finds jumps, drops and climbs by itself, up to so many metres. Without them it only walks.
-jumps: f64
-jump_height: f64
-drops: f64
-climbs: f64
-// Metres in a second in a jump and on a climb, and how fast it falls.
-jump_speed: f64
-climb_speed: f64
-gravity: f64
-// How many metres of detour it takes instead.
-jump_cost: f64
-drop_cost: f64
-climb_cost: f64
-// Walks only on things and not on the land.
-no_ground: bool
-layer: f64
-mask: f64
-level: str
-```
-
-`flier(name: str, radius: f64, height: f64, …)`  
-Somebody who flies over the land and the water.
-
-```text
-// The lowest and the highest place of its middle. Else 0 and 8.
-low: f64
-high: f64
-// Metres between two places in the air or the water, 0.25 to 8. Else 1.
-cell: f64
-// Metres of air to walls, and to the land.
-padding: f64
-clearance: f64
-layer: f64
-mask: f64
-level: str
-```
-
-`swimmer(name: str, radius: f64, height: f64, …)`  
-Somebody who swims between the bed and the surface.
-The options are those of `flier`.
-
-## Ways that no walk finds
-
-`passage(id: str, from: [f64; 3], to: [f64; 3], …)`  
-A way through an opening that is too narrow for the ground to join.
-
-```text
-// Metres across. Else 1.5. It has to hold the opening and the whole body.
-width: f64
-one_way: bool
-// How many metres of detour somebody takes instead.
-cost: f64
-level: str
-```
-
-`doorway(id: str, gate: str, from: [f64; 3], to: [f64; 3], …)`  
-A way through a door. It is open while the thing `gate` is out of the way or switched off.
-The options are those of `passage`.
-
-`bridge(id: str, deck: str, from: [f64; 3], to: [f64; 3], …)`  
-A way over a thing that lies there as a bridge at the moment, such as a drawbridge.
-The options are those of `passage`.
-
-`ride(id: str, deck: str, from: [f64; 3], to: [f64; 3], board: [f64; 3], exit: [f64; 3], …)`  
-A lift or a ferry. Somebody waits at `from` until one point of its deck is at `board`, rides, and leaves for `to` when this point is at `exit`. The script moves the deck.
-
-```text
-// How exactly it has to stop there, in metres. Else 0.1.
-tolerance: f64
-width: f64
-one_way: bool
-cost: f64
-level: str
-```
-
-`jump_over(id: str, from: [f64; 3], to: [f64; 3], …)`  
-A jump over a gap, both ways unless it is `one_way`.
-
-```text
-one_way: bool
-// How many metres of detour somebody takes instead.
-cost: f64
-level: str
-```
-
-`drop_down(id: str, from: [f64; 3], to: [f64; 3], …)`  
-A drop from a ledge. Nobody comes back up that way.
-The options are those of `jump_over`.
-
-`climb_up(id: str, from: [f64; 3], to: [f64; 3], …)`  
-A climb up a wall or a ladder, and down again unless it is `one_way`.
-
-```text
-// On a ladder that stands there. Shown as the kind of the way.
-ladder: bool
-one_way: bool
-cost: f64
-level: str
 ```"###

@@ -1,0 +1,97 @@
+/// How much a game may use, and what it reads of its own scene.
+///
+/// ```
+/// limits(tier: "high", gpu_mib: 4096.0, changed_things: 24576.0)
+/// scripts_read(family: true, no_joints: true)
+/// cut_open("coat", [0.0, 12.0])
+/// ```
+namespace scene_recipe
+
+pub struct LimitsMore {
+    /// What the game is for: `web`, `native` or `any`.
+    target: str = ""
+    /// What the renderer may take: `low`, `medium`, `high` or `ultra`, and the megabytes of all its pools together.
+    tier: str = ""
+    gpu_mib: f64 = UNSET
+    /// The megabytes of single pools: pictures, shapes, shadows, and the cache of shadows that stand still.
+    textures_mib: f64 = UNSET
+    shapes_mib: f64 = UNSET
+    shadows_mib: f64 = UNSET
+    shadow_cache_mib: f64 = UNSET
+    /// The side of the shadow picture of the sun, and of the one that all lamps share, in pixels.
+    sun_shadow: f64 = UNSET
+    lamp_shadows: f64 = UNSET
+    /// How many corners of finely cut shapes one picture draws.
+    cut_corners: f64 = UNSET
+    /// The megabytes of one patch of an exact shape, up to 1024.
+    patch_mib: f64 = UNSET
+    /// How many things the scene has, how many bodies, and how many pairs of them may touch.
+    things: f64 = UNSET
+    bodies: f64 = UNSET
+    pairs: f64 = UNSET
+    /// How many things the script keeps data for, how many it finds in its list, and how many it changes in a tick.
+    script_things: f64 = UNSET
+    listed_things: f64 = UNSET
+    changed_things: f64 = UNSET
+    /// How many things give off particles, how many particles there are, and how many of one thing.
+    emitters: f64 = UNSET
+    particles: f64 = UNSET
+    particles_each: f64 = UNSET
+    /// The corners and the numbers of corners of all shapes together.
+    corners: f64 = UNSET
+    indices: f64 = UNSET
+    /// How many models, pictures and recordings there are, and the bytes of one and of all.
+    files: f64 = UNSET
+    file_bytes: f64 = UNSET
+    all_bytes: f64 = UNSET
+    /// How many recordings, the bytes of one and of all when they are unpacked, and the longest in seconds.
+    recordings: f64 = UNSET
+    recording_bytes: f64 = UNSET
+    unpacked_bytes: f64 = UNSET
+    recording_seconds: f64 = UNSET
+}
+
+/// How much the game may use at most. What is left out follows from the computer that it runs on.
+pub fn limits(o: LimitsMore, @caller site: std.Site) needs { Scene } {
+    let line = line_of("$site")
+    let (scripts, world, shapes, air) = (Row.new(), Row.new(), Row.new(), Row.new())
+    scripts.count("sdkSlots", o.script_things); scripts.count("receivingActors", o.listed_things); scripts.count("actorChanges", o.changed_things)
+    world.count("entities", o.things); world.count("bodies", o.bodies); world.count("pairs", o.pairs)
+    shapes.count("vertices", o.corners); shapes.count("patchMiB", o.patch_mib); shapes.count("indices", o.indices)
+    air.count("emitters", o.emitters); air.count("slots", o.particles); air.count("perEmitter", o.particles_each)
+    let (files, picture) = (Row.new(), Row.new())
+    files.count("maxFileBytes", o.file_bytes); files.count("totalBytes", o.all_bytes); files.count("maxAssets", o.files)
+    files.count("maxAudioFiles", o.recordings); files.count("maxAudioFileBytes", o.recording_bytes)
+    files.count("maxAudioDecodedBytes", o.unpacked_bytes); files.number("maxAudioSeconds", o.recording_seconds)
+    picture.text("tier", o.tier); picture.count("sunShadow", o.sun_shadow); picture.count("localShadowAtlas", o.lamp_shadows)
+    picture.count("virtualCacheMiB", o.shadow_cache_mib); picture.count("texturePoolMiB", o.textures_mib); picture.count("geometryPoolMiB", o.shapes_mib)
+    picture.count("shadowPoolMiB", o.shadows_mib); picture.count("cutIndices", o.cut_corners); picture.count("gpuBudgetMiB", o.gpu_mib)
+    if !o.target.is_empty() { put_setting("budgets.target", .Str { value: o.target.clone() }, line) }
+    for (name, row) in [("simulation", scripts), ("world", world), ("geometry", shapes), ("particles", air), ("assets", files), ("rendering", picture)] {
+        if row.keys.len() != 0u64 { put_setting("budgets.$name", row.value(), line) }
+    }
+}
+
+@derive(Copy)
+pub struct ScriptsReadMore {
+    /// Things that hang on others move with them in the game too, and a script can walk from one to the other.
+    family: bool = false
+    /// No script asks how a joint stands. Saves a lot with many fighters. Broken joints are still told.
+    no_joints: bool = false
+}
+
+/// What the scripts read of the scene while the game runs.
+pub fn scripts_read(o: ScriptsReadMore, @caller site: std.Site) needs { Scene } {
+    let line = line_of("$site")
+    put_setting("play.sdk.version", std.json.Value.from_u64(1u64), line)
+    put_setting("play.sdk.sceneGraph", .Bool { value: o.family }, line)
+    if o.no_joints { put_setting("play.sdk.jointReadings", .Bool { value: false }, line) }
+}
+
+/// The model `asset` can be cut open by a script, in these of its pieces. It then has the form of its inside ready.
+pub fn cut_open(asset: str, pieces: Vec<f64>, @caller site: std.Site) needs { Scene } {
+    let (row, line) = (Row.new(), line_of("$site"))
+    if pieces.len() == 0u64 { refuse("empty", "`cut_open(\"$asset\")` names no piece.", "cut_open(\"$asset\", [0.0])", line); return }
+    row.text("asset", asset); row.counts("pieces", pieces)
+    Scene.open { (mut b: Book) -> () => b.gather_item("pluginConfigs.sdf", "sources", row.value(), line) }
+}

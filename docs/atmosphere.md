@@ -38,7 +38,7 @@ The answer is worked out by the code that lights the scene in a player. Each dir
 
 One scene irradiance unit represents 25,000 lux. `environment.sunStrength` multiplies a 1.28-unit source before path attenuation. Lunar phase is half of one minus the sun–moon dot product. `nightGain` ramps up from solar elevation sine −0.045 to −0.24. `darkExposureStops` compensates a procedural sky as the sun moves between elevation sines 0.035 and −0.046. The gain at full dusk is `2^darkExposureStops`. This last factor applies at display transfer. Explicit camera exposure, an authored display grade, a panorama, a constant sky and offline rendering retain the specified exposure. Keep `nightGain` and the display factor separate when comparing HDR values.
 
-`.number("dayCycle", 2.0)` after a `weather(...)` rotates both sources around Y in milliradians per second. An optional orbit rotates those directions again around `orbitAxis`. This is a geometric orbit with a phase estimate. It does not require astronomical ephemerides or date and location inputs.
+`weather(turning: 2.0)` rotates both sources around Y in milliradians per second. An optional orbit rotates those directions again around `orbitAxis`. This is a geometric orbit with a phase estimate. It does not require astronomical ephemerides or date and location inputs.
 
 ### Integration and limits
 
@@ -62,11 +62,11 @@ The `fog` scalar is a separate layer near the ground. It multiplies 0.0015 m⁻�
 
 ```venom
 environment(weather(fog: 0.3).sky_clouds(0.68, kind: 0.62, density: 1.1, base: 1200.0, thickness: 2200.0,
-    anvil: 0.35, cirrus: 0.35, cirrus_height: 9200.0, wind: [18.0, 6.0], rim: 0.58, shadows: 0.85, seed: 42.0)
-    .with(r#"{"clouds":{"detail":0.72,"erosion":0.48,"curl":0.42,"multiScatter":0.72,"evolution":0.25,"shadows":{"reach":2400}}}"#))
+    anvil: 0.35, cirrus: 0.35, cirrus_height: 9200.0, wind: [18.0, 6.0], rim: 0.58, shadows: 0.85, seed: 42.0,
+    detail: 0.72, erosion: 0.48, curl: 0.42, inner_light: 0.72, change: 0.25, shadow_reach: 2400.0))
 ```
 
-These are the fields of `environment.clouds`. In the words `kind` is `cloudType`, `base` is `baseAltitude`, `rim` is `silverLining` and `shadows` is `shadows.strength`.
+These are the fields of `environment.atmosphere.clouds`. In the words `kind` is `cloudType`, `base` is `baseAltitude`, `rim` is `silverLining`, `inner_light` is `multiScatter`, `change` is `evolution`, and `shadows` and `shadow_reach` are `shadows.strength` and `shadows.reach`. The first number is `weather.clouds`. Clouds that the code describes are also drawn over the picture of a `sky`.
 
 | Field | Default | Range | Meaning |
 | --- | --- | --- | --- |

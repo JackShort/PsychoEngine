@@ -66,7 +66,7 @@ A script says how wide each number is. An `f32` field of a state, a component or
 
 A script reads the actors in place. `f.pose(who)`, `f.body(who)` and `f.look(who)` look at one row, and nothing is prepared or copied for an actor that the script does not ask for. So there is no view to choose. A project may still have `game.play.sdk.actorView`. The engine accepts it, and it changes nothing.
 
-Set `game.play.sdk.jointReadings` to `false` when no script reads `f.joint` or `f.joints`. The engine then does not measure the named joints. `f.joints()` is empty and `f.joint(id)` is `.None`. Every ragdoll in a scene has 15 of them, awake or not, so this adds up in a battle with many soldiers. Broken joints are still reported, and scripts can still tune, add and remove joints.
+Write `scripts_read(no_joints: true)` when no script reads `f.joint` or `f.joints`. The engine then does not measure the named joints. `f.joints()` is empty and `f.joint(id)` is `.None`. Every ragdoll in a scene has 15 of them, awake or not, so this adds up in a battle with many soldiers. Broken joints are still reported, and scripts can still tune, add and remove joints.
 
 Use `run.profile` to compare `rows[].scriptMs` and `rows[].instructions` of the modules.
 

@@ -92,7 +92,7 @@ Choose `precision`, `bold`, `classic` or `noir` for `ui.style`. Override its HUD
 
 WASD and the left stick generate `moveX` positive right and `moveY` positive forward. Set `move: false` to omit them. With `look: true`, arrows, drag and the right stick generate `lookX` positive right and `lookY` positive up. Otherwise arrows move. Multiply rates by `f.dt`. Input levels are in −1 through 1, with absent channels at zero. Read `f.pressed(name)` and `f.released(name)` for edges. The worker records resolved input changes.
 
-For first-person aiming, set `controls: {cursor: "captured", look: true, lookDelta: true}`. While captured, the mouse sends displacement on `lookDX` (right) and `lookDY` (up) on the next committed tick. Apply the displacement once, independent of `f.dt`. Keep using the rates above for arrows, unlocked drag, touch and the right stick. For example:
+For first-person aiming, write `controls([…], cursor: "captured", look: true, look_steps: true)`. While captured, the mouse sends displacement on `lookDX` (right) and `lookDY` (up) on the next committed tick. Apply the displacement once, independent of `f.dt`. Keep using the rates above for arrows, unlocked drag, touch and the right stick. For example:
 
 ```venom
 @derive(std.Json)
