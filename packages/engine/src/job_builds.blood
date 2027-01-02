@@ -282,9 +282,10 @@ pub fn adaptive_job_wait_ms(elapsed_ms: u64) -> u64 {
 /// How long nothing may have changed in a work folder before it counts as forgotten.
 pub const FORGOTTEN_AFTER_SECONDS: u64 = 86400u64
 
-/// Removes forgotten working folders under `<root>/.engine/work/`, see `is_forgotten_work_folder_name`,
-/// and returns their names. A folder in `active_names` stays, and so does one in which something has changed in
-/// the last day: nothing tells whose it is, and a second service may work in the same project.
+/// Removes forgotten working folders under `<root>/.engine/work/` and returns their names. A folder in
+/// `active_names` stays, and so does one that somebody holds, see `WorkHold`. One that was held goes as soon
+/// as its process has ended. Nothing tells whose any other one is, and a second service may work in the same
+/// project. It goes by its name, see `is_forgotten_work_folder_name`, if nothing in it has changed for a day.
 ///
 /// `now` is in seconds since 1970.
 pub fn sweep_forgotten_work_dirs(root: str, active_names: [str], now: u64) -> Result<Vec<str>, EngineFault> needs { std.sys.Fs } {
@@ -299,14 +300,17 @@ pub fn sweep_forgotten_work_dirs(root: str, active_names: [str], now: u64) -> Re
     for i in 0u64..entries.len() {
         if !(entries[i].kind is .Dir) { continue }
         let name = entries[i].name.clone()
-        if !is_forgotten_work_folder_name(name) { continue }
         let keep = false
         for j in 0u64..active_names.len() {
             if active_names[j] == name { keep = true; break }
         }
         if keep { continue }
         let full = "${work_dir}/${name}"
-        if !unchanged_for_a_day(full, now) { continue }
+        match owner_of_work_folder(full, now) {
+            .Alive => continue
+            .Gone => {}
+            .Unknown => if !is_forgotten_work_folder_name(name) || !unchanged_for_a_day(full, now) { continue }
+        }
         if (try std.sys.Fs.remove_tree(full)).is_ok() {
             removed.push(name)
         }
@@ -336,7 +340,7 @@ priv fn unchanged_for_a_day(folder: str, now: u64) -> bool needs { std.sys.Fs } 
     true
 }
 
-priv fn has_not_changed_for(seconds: u64, path: str, now: u64) -> bool needs { std.sys.Fs } {
+fn has_not_changed_for(seconds: u64, path: str, now: u64) -> bool needs { std.sys.Fs } {
     let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
     // A time before 1970 is as old as can be.
     let changed: u64 = if st.modified.ns > 0i64 { st.modified.ns.to_u64() / 1000000000u64 } else { 0u64 }
