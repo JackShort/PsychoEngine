@@ -154,3 +154,38 @@ pub fn WalkGround.travel_with<O: PluginServices>(
     }
     out
 }
+
+/// What would keep the walking mesh from being made when the game starts: settings that nobody can read, and doors, decks and
+/// obstacles that are not there.
+fn Project.check_walking(project: Project, mut issues: Vec<Issue>) {
+    let .Some(play) = project.game.play else { return }
+    let .Some(text) = play.navigation_json else { return }
+    let path: str = "game.play.navigation"
+    let settings = std.json.Value.parse(text) catch { _ => { issues.push(Issue { path, message: "is no JSON" }); return } }
+    let config = match try pe_walk.WalkConfig.from_json_value(settings) {
+        .Ok(read) => move read
+        .Err(e) => { issues.push(Issue { path, message: e.message }); return }
+    }
+    for id in config.blockers {
+        match project.body_of(id) {
+            .None => issues.push(Issue { path: "$path.blockers", message: "`$id` is no thing with a Body" })
+            .Some(b) => if b.sensor { issues.push(Issue { path: "$path.blockers", message: "`$id` is a sensor, which nobody has to walk around" }) }
+        }
+    }
+    for l in config.links {
+        let .Some(id) = l.body else { continue }
+        match project.body_of(id) {
+            .None => issues.push(Issue { path: "$path.links.${l.id}", message: "needs `$id`, which is no thing with a Body" })
+            .Some(b) => if b.sensor || (l.kind is .Platform && !(b.kind is .Kinematic)) {
+                issues.push(Issue { path: "$path.links.${l.id}", message: "needs a solid gate or a kinematic platform, and `$id` is neither" })
+            }
+        }
+    }
+}
+
+priv fn Project.body_of(project: Project, id: str) -> Option<Body> {
+    for i in 0u64..project.scene.entities.len() {
+        if project.scene.entities[i].id == id { return match project.scene.entities[i].body { .Some(b) => .Some(b.clone_body()), .None => .None } }
+    }
+    .None
+}

@@ -57,3 +57,5 @@ The code and this list are the source of the game. `game.json`, `scenes/<scene>.
 ## rarer fields
 
 `.with(…)` adds fields that have no word of their own, `component("Name", …)` makes any component, and `setting("play.physics.substeps", "4")` sets any field of `game.json`. They take JSON, best as a raw text: `model("lamp").with(r#"{"clip":"swing"}"#)`, or `r##"…"##` when a colour such as `"#ffd493"` is in it. A `setting` inside something that the code already sets, such as `play.controls.axes` next to `controls(…)`, is added to it. `schema.get` describes the fields. `log("…")` puts a line into the answer.
+
+`prefab("camp", { => place(…) })` keeps what its code places as a pattern instead of putting it into the scene. `cells.stream.stamps` of a streamed world puts such patterns into its cells. Everything else can be a function that places its things, called as often as you like.

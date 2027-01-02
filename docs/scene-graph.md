@@ -79,5 +79,5 @@ All pooled roots and their descendant subtrees start inactive (hidden, physics d
 
 ## Streamed worlds, copies and buildings
 
-- **Multi-cell streaming (`levels/stream/`):** `cells.stream.stamps` can stamp nested Scene Graph prefabs directly into streamed cells, and per-cell navigation tiles compose static child collider transforms automatically. See [cells.md](cells.md).
+- **Multi-cell streaming (`levels/stream/`):** `prefab("camp", { => … })` in the code of the scene keeps things and what hangs on them as a pattern, which `cells.stream.stamps` puts into streamed cells, and per-cell navigation tiles compose static child collider transforms automatically. See [cells.md](cells.md).
 - **Copies and buildings:** `scattered`, `in_a_row` and `building` in the code of the scene make ordinary things, each with an ID of its own. See [geometry.md](geometry.md).

@@ -1009,3 +1009,22 @@ test "standard Wreck hold also stops recorded playback after independent camera 
     let .Some(pb) = t.state.game.wrecks.playbacks.get_view("house") else { assert false; return }
     assert pb.tick_f == 13.0f32
 }
+
+test "what the game says about a material counts for the models that break" {
+    let told = |settings: str| -> Matter {
+        let e = ruin_entity("house", [0.0f32, 0.0f32, 0.0f32], "{\"model\":\"house.broken\"}")
+        let project = ruin_project(settings, [move e])
+        let cut = JObj.new()
+        cut.put("breakable", town_blocks([2i32, 2i32, 2i32], 4.0f32))
+        let _ = project.assets.insert("house.broken", ruin_asset(std.json.Value.encode(cut.build())))
+        match BreakableModels.of(project).models.defs.get_view("house") { .Some(def) => def.table.matter.clone(), .None => Matter.preset("none") }
+    }
+    let plain = told("{}")
+    let changed = told("{\"materials\":{\"${plain.name}\":{\"density\":900,\"resistance\":4}}}")
+    std.test.assert_eq("density", changed.density, 900.0f32)
+    std.test.assert_eq("resistance", changed.resistance, 4.0f32)
+    std.test.assert_eq("what it leaves alone", changed.friction, plain.friction)
+    for wrong in ["{\"materials\":{\"jelly\":{\"density\":900}}}", "{\"materials\":{\"wood\":{\"interior\":\"end-grain\"}}}"] {
+        std.test.assert_eq(wrong, (try DestructionConfig.from_json(parse_json_str(wrong)?)).ok() is .Some(c) && (try c.validate()) is .Ok(_), false)
+    }
+}
