@@ -40,14 +40,16 @@ store_flag() {
   fi
 }
 
+. "$ROOT/scripts/disk_room.sh"
+
 run_venom_slot() {
   slot="$1"
   shift
   if [ -n "${VENOM_DB:-}" ]; then
     mkdir -p "$VENOM_DB"
-    (cd "$ROOT" && "$VENOM_BIN" "$@" --db "$VENOM_DB")
+    (cd "$ROOT" && with_disk_room scripts "$VENOM_BIN" "$@" --db "$VENOM_DB")
   else
-    (cd "$ROOT" && "$VENOM_BIN" "$@" --slot "$slot")
+    (cd "$ROOT" && with_disk_room scripts "$VENOM_BIN" "$@" --slot "$slot")
   fi
 }
 

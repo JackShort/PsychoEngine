@@ -39,6 +39,8 @@ pub fn film_layer(p: world.Project, surface: str) -> Option<u32> {
 /// What a game tells about its particles for one picture.
 @derive(Copy, Eq, Show)
 pub struct Airborne {
+    /// The picture is the one behind the start screen, where no game has begun. Its time alone says what is in the air.
+    pub waiting: bool = false
     /// The number of the game that runs, and whether it starts anew
     pub world: u32 = 0u32
     pub fresh: bool = false
@@ -65,6 +67,8 @@ pub struct SceneParticles {
     groups: SpriteGroups
     /// What draws liquid emitters, if the scene has any
     liquid: Vec<SceneLiquid>
+    /// The emitters of the scene without any births, while it waits for its game
+    unplayed: Vec<world.EmitterBook> = Vec.new<world.EmitterBook>()
 }
 
 /// The entry of `from` at one binding, moved to another.
@@ -198,7 +202,21 @@ pub fn Painter.fly_game(mut t: Painter, p: Picture, a: world.Arcade, book: world
     t.particles[0u64].fly_game(ParticleSight.of(p), a, book, roots, now, mut rows)
 }
 
-fn SceneParticles.fly_game(mut s: SceneParticles, sight: ParticleSight, a: world.Arcade, book: world.EmitterBook, roots: [str], now: Airborne, mut rows: ParticleRows) {
+fn SceneParticles.fly_game(mut s: SceneParticles, sight: ParticleSight, a: world.Arcade, book: world.EmitterBook, roots: [str], told: Airborne, mut rows: ParticleRows) {
+    // Whatever burnt behind the start screen stays there, and the other way round.
+    let now = told
+    if now.waiting == s.unplayed.is_empty() { now.fresh = true }
+    if now.waiting {
+        // The book of the game has seen no more than its first tick. Without one, emitters burn by the time of the
+        // picture, as in a scene that nobody plays.
+        let unplayed = std.mem.replace(mut s.unplayed, Vec.new<world.EmitterBook>())
+        if unplayed.is_empty() || !unplayed[0u64].same_sources(book) { unplayed = [world.EmitterBook.new(book.places.get())] }
+        rows.gather(s.sources, s.flights, a, unplayed[0u64], roots, now, sight.lens.seconds)
+        s.prepare(sight, unplayed[0u64], rows.poses, rows.tops, now)
+        s.unplayed = move unplayed
+        return
+    }
+    s.unplayed.clear()
     if a.history is .Some(history) && history.book.same_sources(book) {
         rows.gather(s.sources, s.flights, a, history.book, roots, now, sight.lens.seconds)
         s.prepare(sight, history.book, rows.poses, rows.tops, now)

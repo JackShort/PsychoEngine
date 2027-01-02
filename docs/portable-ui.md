@@ -284,6 +284,8 @@ A game opens in a window unless `presentation` in `ui/config.json` asks for anot
 { "version": 1, "presentation": { "window": { "mode": "borderless" } } }
 ```
 
+The level behind the start screen lives although its game has not begun: plants and water move in the wind, clouds pass, and fires burn. A game that is paused stands still. With `"openingMotion": false` in `presentation`, the level behind the start screen stands still as well. Either way the game begins at its first tick, without a trace of the time before.
+
 The [desktop player](native-player.md#moving-the-window-and-switching-modes) remembers successful changes per game. Browsers offer only windowed and fullscreen when the page has permission. Issue the command from a click, tap or key press. A delayed command can lose user activation. Escape or a browser control can exit fullscreen, and reloading the page starts windowed.
 
 ### Scene resolution, render scale, graphics settings and anti-aliasing

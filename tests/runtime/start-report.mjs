@@ -7,6 +7,7 @@ export function summarizeGpuPassTimings(gpuPasses){
   if(!gpuPasses||typeof gpuPasses!=='object')return null
   const passes=(gpuPasses.passes||[]).map(p=>({
     name:p.name,
+    minMs:p.raw?.min??null,
     p50Ms:p.raw?.p50??null,
     p95Ms:p.raw?.p95??null,
     meanMs:p.meanRawMs??p.meanNormalizedMs??null,

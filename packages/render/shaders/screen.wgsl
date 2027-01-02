@@ -120,49 +120,6 @@ fn ssr_fallback(p:vec3f,r:vec3f,sky:vec3f)->vec3f{
     let combined=mix(probe.rgb,sky,sky_vis*.55);
     return mix(sky,combined,probe.w);
 }
-// Binary-refined screen-space reflection march returning (hitRgb, confidence).
-fn reflected_hit(p:vec3f,dir:vec3f,limit:i32,px_pos:vec2f)->vec4f{
-   let film=f.aux.x<0.;
-   let jitter=select(.5,fract(52.9829189*fract(dot(px_pos,vec2f(.06711056,.00583715)))),any(f.lens.yz!=vec2f(0.)));
-   var prev_off=0.;
-   var offset=select(.12,.06,film)*(.45+.55*jitter);
-   let steps=select(limit,limit*2,film);
-   let near_z=camera_near();let far_z=camera_far();
-   let nf=near_z*far_z;let fmn=far_z-near_z;
-   let min_w=max(.12,near_z);
-   let clip_p=f.clip*vec4f(p,1.);
-   let clip_dir=f.clip*vec4f(dir,0.);
-   let fmax=f.screen.xy-1.;
-   for(var i=0;i<steps;i++){
-       let u=clip_p+clip_dir*offset;
-       let v=uv_for(u);
-       if u.w<=min_w||u.w>far_z||any(abs(v-.5)>vec2f(.499)){break;}
-       let z=textureLoad(depth_map,vec2i(clamp(v*f.screen.xy,vec2f(0.),fmax)),0);
-       if z>0.{
-           let gap=u.w-nf/max(1e-7,near_z+z*fmn);
-           let thick=.145+offset*.21;
-           if gap>=.0&&gap<thick{
-              // 4-step binary refinement pins the exact depth crossing without banding.
-              var lo=prev_off;var hi=offset;var hit_uv=v;var best_gap=gap;
-              for(var b=0;b<4;b++){
-                  let mid=.5*(lo+hi);
-                  let mu=clip_p+clip_dir*mid;
-                  if mu.w<=min_w{lo=mid;continue;}
-                  let mv=uv_for(mu);
-                  let mz=textureLoad(depth_map,vec2i(clamp(mv*f.screen.xy,vec2f(0.),fmax)),0);
-                  let mg=mu.w-nf/max(1e-7,near_z+mz*fmn);
-                  if mz>0.&&mg>=.0{hi=mid;hit_uv=mv;best_gap=mg;}else{lo=mid;}
-              }
-              let edge_fade=sat((.5-max(abs(hit_uv.x-.5),abs(hit_uv.y-.5)))*9.);
-              let thick_fade=1.-smoothstep(thick*.60,thick,best_gap);
-              return vec4f(source(hit_uv),edge_fade*thick_fade*.94);
-           }
-       }
-       prev_off=offset;
-       offset=select(offset*1.26+.115,offset*1.11+.055,film);
-   }
-   return vec4f(0.);
-}
 // Depth-discontinuity-safe geometric normal from four neighbor taps. Each
 // axis keeps the shorter of its two differences, so a silhouette cannot
 // tilt the plane of the nearer surface. Zero means no stable plane.
@@ -550,10 +507,13 @@ fn ssgi_half(@builtin(global_invocation_id) gid:vec3u){
    let min_w=max(.12,near_z);
    let fmax=f.screen.xy-1.;
    let prev_jitter=f.aux.zw*vec2f(.5,-.5);
-   let temporal_phase=select(0.,f32(f.counts.w&63u)*.6180339887,!film&&any(f.lens.yz!=vec2f(0.)));
+   // Three numbers that stay apart from picture to picture (as in probes.wgsl). When two of them move nearly in
+   // step, a pixel keeps to a few directions, and the ones it lacks draw stripes across a wall.
+   let turn=select(vec3f(0.),f32(f.counts.w&63u)*vec3f(.8191725,.6710436,.5497005),!film&&any(f.lens.yz!=vec2f(0.)));
    let p_xy=vec2f(gid.xy);
-   let h0=fract(52.9829189*fract(dot(p_xy,vec2f(.06711056,.00583715)))+temporal_phase);
-   let h1=fract(52.9829189*fract(dot(p_xy+vec2f(31.,19.),vec2f(.00583715,.06711056)))+temporal_phase*1.32471796);
+   let h0=fract(52.9829189*fract(dot(p_xy,vec2f(.06711056,.00583715)))+turn.x);
+   let h1=fract(52.9829189*fract(dot(p_xy+vec2f(31.,19.),vec2f(.00583715,.06711056)))+turn.y);
+   let h2=fract(52.9829189*fract(dot(p_xy+vec2f(17.,71.),vec2f(.06711056,.00583715)))+turn.z);
    let rad_lim=select(12.,24.,film);
    let origin=p+gn*.035;
    let clip_origin=f.clip*vec4f(origin,1.);
@@ -567,7 +527,7 @@ fn ssgi_half(@builtin(global_invocation_id) gid:vec3u){
       let rad_xy=sqrt(u1);
       let wi=normalize(t*(rad_xy*cos(phi))+b*(rad_xy*sin(phi))+gn*sqrt(max(.01,1.-u1)));
       let clip_wi=f.clip*vec4f(wi,0.);
-      let step_jitter=fract(h1+f32(r)*.38196601);
+      let step_jitter=fract(h2+f32(r)*.38196601);
       for(var k=0u;k<steps;k++){
          let s=(f32(k)+.35+.65*step_jitter)*inv_steps;
          let off=reach*(.04+.96*s*s);
@@ -1363,6 +1323,14 @@ fn slip(at:vec2f,d:f32,old:vec2f)->f32{
 }
 // How much of a difference in tone-mapped colour the display shows at this luma.
 fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
+// For how many pictures behind a menu the history of a place is checked after something moved there.
+// The last two bits of the distance that lies beside the history count them down. They change it by a
+// third of a percent at most, less than any reader of that distance asks for.
+const MOVED_WAIT:u32=3u;
+fn waits_after_move(d:f32)->u32{return pack2x16float(vec2f(d,0.))&MOVED_WAIT;}
+fn with_wait(d:f32,left:u32)->f32{
+    return unpack2x16float((pack2x16float(vec2f(clamp(d,-65000.,65000.),0.))&0xfffcu)|left).x;
+}
 // Whether `temporal` makes a finer picture or one as fine as its input, and whether
 // something is held before the eye. Compile-time specialization strips upscaling &
 // viewmodel code in native mode to keep VGPR occupancy high on Apple Silicon/WebGPU.
@@ -1543,15 +1511,23 @@ override holding:bool=true;
         corr_rgb=cur_rgb;
     }
     let old=uv-velocity-f.aux.zw*vec2f(.5,-.5);
+    // Behind a menu the level stands still: a plain average over all places the picture moves to,
+    // which no single one of them may cut down. Where something moves all the same, such as a plant in
+    // the wind, and for a few pictures after it has left, the history is checked as in play. The average
+    // would go on showing it there.
+    if f.motion_ctrl.w<0.{
+        let was=textureLoad(history,vec2i(v.pos.xy),0);
+        let waits=waits_after_move(was.w);
+        let by=max(length((old-v.uv)*f.screen.xy),length((old+velocity-movement_center.xy-v.uv)*f.screen.xy));
+        let rests=reactive<.01&&by<.02;
+        out_w=with_wait(out_w,select(MOVED_WAIT,max(waits,1u)-1u,rests));
+        if rests&&waits==0u&&f.motion_ctrl.w>-1.{
+            let sum=mix(taa_tonemap_g(was.rgb,gain),taa_tonemap_g(corr_rgb,gain),-f.motion_ctrl.w);
+            return vec4f(clamp(taa_untonemap_g(sum,inv_gain),vec3f(0.),vec3f(65504.)),out_w);
+        }
+    }
     if any(abs(old-.5)>vec2f(.5))||cut_history{
         return vec4f(cur_rgb,out_w);
-    }
-    // Behind a menu the level stands still: a plain average over all places the picture moves to,
-    // which no single one of them may cut down.
-    if f.motion_ctrl.w<0.&&reactive<.01&&length((old-v.uv)*f.screen.xy)<.02{
-        let was=textureLoad(history,vec2i(v.pos.xy),0).rgb;
-        let sum=mix(taa_tonemap_g(was,gain),taa_tonemap_g(corr_rgb,gain),-f.motion_ctrl.w);
-        return vec4f(clamp(taa_untonemap_g(sum,inv_gain),vec3f(0.),vec3f(65504.)),out_w);
     }
     let dim=f.screen.zw;
     let inv=1./dim;

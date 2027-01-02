@@ -2,39 +2,7 @@
 /// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
 namespace pe_render_shaders
 
-priv const WGSL_SCREEN_PART_2: str = r#"            let ox=select(-1.,1.,(k&1)!=0);
-            let oy=select(-1.,1.,(k&2)!=0);
-            let cuv=clamp(uv+vec2f(ox,oy)*px,half_in,vec2f(1.)-half_in);
-            let sc=textureSampleLevel(image,interpolate_color,cuv,0.);
-            let y=rgb_to_ycocg(taa_tonemap_g(sc.rgb,gain));
-            m1+=y;m2+=y*y;lo_y=min(lo_y,y);hi_y=max(hi_y,y);
-            if sc.w<min_d{min_d=sc.w;best_uv=cuv;}
-            if sc.w>max_d{max_d=sc.w;far_uv=cuv;}
-        }
-        if holding{
-            for(var oy=-1;oy<=1;oy++){
-                for(var ox=-1;ox<=1;ox++){
-                    let texel=clamp(cur_px+vec2i(ox,oy),vec2i(0),img_max);
-                    let tw=textureLoad(image,texel,0).w;
-                    let held=tw<0.;
-                    let same=held==cur_vm;
-                    let mid_uv=(vec2f(texel)+.5)*px;
-                    has_vm|=held;vm_has_both|=!same;
-                    if held&&-tw<held_d{held_d=-tw;held_uv=mid_uv;}
-                    if same{
-                        let ad=abs(tw);
-                        if ad<vm_min_d{vm_min_d=ad;near_uv=mid_uv;}
-                        vm_max_d=max(vm_max_d,ad);
-                    }
-                }
-            }
-            if has_vm{out_w=textureLoad(image,cur_px,0).w;best_uv=select(near_uv,held_uv,vm_has_both);}
-        }
-    }else{
-        let exact_center=textureLoad(image,cur_px,0);
-        out_w=exact_center.w;
-        cur_vm=holding&&exact_center.w<0.;
-        if holding&&cur_vm{has_vm=true;held_d=-exact_center.w;}
+priv const WGSL_SCREEN_PART_2: str = r#"        if holding&&cur_vm{has_vm=true;held_d=-exact_center.w;}
         let bh_sigma=mix(.85,.62,upscale_t);
         let l2_tight=mix(1.,1.35,upscale_t);
         let c_din=(vec2f(cur_px)+.5)-in_pos;
@@ -107,15 +75,23 @@ priv const WGSL_SCREEN_PART_2: str = r#"            let ox=select(-1.,1.,(k&1)!=
         corr_rgb=cur_rgb;
     }
     let old=uv-velocity-f.aux.zw*vec2f(.5,-.5);
+
+
+
+
+    if f.motion_ctrl.w<0.{
+        let was=textureLoad(history,vec2i(v.pos.xy),0);
+        let waits=waits_after_move(was.w);
+        let by=max(length((old-v.uv)*f.screen.xy),length((old+velocity-movement_center.xy-v.uv)*f.screen.xy));
+        let rests=reactive<.01&&by<.02;
+        out_w=with_wait(out_w,select(MOVED_WAIT,max(waits,1u)-1u,rests));
+        if rests&&waits==0u&&f.motion_ctrl.w>-1.{
+            let sum=mix(taa_tonemap_g(was.rgb,gain),taa_tonemap_g(corr_rgb,gain),-f.motion_ctrl.w);
+            return vec4f(clamp(taa_untonemap_g(sum,inv_gain),vec3f(0.),vec3f(65504.)),out_w);
+        }
+    }
     if any(abs(old-.5)>vec2f(.5))||cut_history{
         return vec4f(cur_rgb,out_w);
-    }
-
-
-    if f.motion_ctrl.w<0.&&reactive<.01&&length((old-v.uv)*f.screen.xy)<.02{
-        let was=textureLoad(history,vec2i(v.pos.xy),0).rgb;
-        let sum=mix(taa_tonemap_g(was,gain),taa_tonemap_g(corr_rgb,gain),-f.motion_ctrl.w);
-        return vec4f(clamp(taa_untonemap_g(sum,inv_gain),vec3f(0.),vec3f(65504.)),out_w);
     }
     let dim=f.screen.zw;
     let inv=1./dim;
@@ -722,4 +698,28 @@ fn hdr_display_rgb(v:vec3f,headroom:f32)->vec3f{
             let room=headroom-.72;
             let cap=headroom-room*room/(peak-(1.44-headroom));
             let over=peak-cap;
+            mapped=mix(v*(cap/peak),vec3f(cap),over/(over+3.));
+        }
+    }else if f.display[0].w==3.{
+        mapped=aces2_tonemap(v,headroom);
+    }else if f.display[0].w==4.||f.display[0].w==5.{
+        let sdr=agx_tonemap(v,f.display[0].w==5.);
+        let e=max(v-vec3f(.48),vec3f(0.));
+        let t=e/(e+.5*headroom);
+        mapped=sdr+(headroom-1.)*t*t;
+    }
+    let contrast=f.display[4].y;
+    if contrast!=1.{mapped=even_contrast(mapped,contrast,headroom);}
+    let tinted=clamp(mix(vec3f(luma(mapped)),mapped,gain.w)*gain.rgb+lift.rgb,vec3f(0.),vec3f(headroom));
+    if lift.w==1.{return tinted;}
+    return select(pow(tinted,vec3f(lift.w)),tinted,tinted>vec3f(1.));
+}
+fn axial_depth(uv:vec2f,ray_distance:f32)->f32{
+    let sensor=(uv*2.-1.)*f.optics.w*vec2f(f.screen.z/f.screen.w,1.);
+    return max(.001,ray_distance*inverseSqrt(1.+dot(sensor,sensor)));
+}
+fn confusion_radius(depth:f32)->f32{
+    return min(f.optics.z,abs(1.-f.optics.x/depth)*f.optics.y);
+}
+
 "#

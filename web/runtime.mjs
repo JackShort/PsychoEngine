@@ -1962,7 +1962,9 @@ async function render(data) {
   configureTarget(data)
   const drawn = now()
   const sample=timeline?.sample
-  const {alpha,seconds}=frameClock.present(data,inputTick,levelHeld,sample)
+  const clock=frameClock.present(data,inputTick,levelHeld,sample),alpha=clock.alpha
+  // A project can have the level behind its start screen stand still.
+  const seconds=data.resting?0:clock.seconds
   const lens=sample?.camera??data.camera??(source.game.play?JSON.parse(g.game_camera(alpha)):null)
   const missed=missedCuts()
   const stereo=headset(data)
@@ -1975,6 +1977,8 @@ async function render(data) {
   // there, so that thin lights do not blink and edges stay smooth. Those behind
   // the curtain lack models and textures and would shine through the first ones.
   if(data.menu&&!data.curtain&&!sample&&!stereo)opts.still=true
+  // No game has begun there, so what burns goes by the time of the picture.
+  if(data.menu&&!sample)opts.waiting=true
   if(hold)opts.tilesOnly=true
   // Light comes to rest behind the curtain, with all the rays the card can take.
   if(data.curtain)opts.hurry=true

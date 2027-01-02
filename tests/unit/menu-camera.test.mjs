@@ -7,7 +7,7 @@ import {InputRules} from '../runtime/display-player.mjs'
 // Exercise the real page commands, worker replies and submitted frame packets
 // with the compiled input rules. Worker messages are processed in send order.
 const host=readFileSync(new URL('../../web/platform.mjs',import.meta.url),'utf8')
-function page(t,phase='menu'){
+function page(t,phase='menu',presentation={}){
   const sent=[],noop=()=>{},lens=z=>({id:'menu',eye:[0,3,z],target:[0,0,z-8]})
   let time=0
   const ctx={
@@ -16,7 +16,7 @@ function page(t,phase='menu'){
     game:{seed:3},hud:{tick:0,seat:0},progress:{start:noop,begun:noop,failed:noop,model:noop},
     loads:{now:null,model:noop},savePlan:()=>({report:true}),leaveSave:noop,
     startupGate:null,firstView:null,cameras:{},menuCamera:null,camera:null,baseCamera:null,
-    presentation:{openingCamera:'menu'},tick:0,sequence:0,previous:0,lastDisplay:0,
+    presentation:{openingCamera:'menu',...presentation},tick:0,sequence:0,previous:0,lastDisplay:0,
     view:{scale:1,width:1280,height:720,viewport:{size:[1280,720]}},speed:1,nextId:1,
     xrDiegeticConfig:{},xrPendingGesture:false,xr:{},pads:null,stereo:null,xrHandActors:[],
     bindingState:{},controls:{},cadence:{selected:60,due:()=>true,callback:noop},
@@ -36,13 +36,15 @@ function page(t,phase='menu'){
     block('function deviceState(','function inGame('),block('function route(','let quietOutput'),
     block('let launchSeed','function pollDevices('),
     block('function feedbackReceived(','function headsetShape('),
-    ';({receive,route,step,feedbackReceived})',
+    ';({receive,route,step,change,feedbackReceived})',
   ].join('\n'),ctx)
   const reply=(type,id='menu')=>api.receive({data:{type,id}})
   const cameras=z=>api.receive({data:{type:'levelCameras',cameras:[lens(z)]}})
   cameras(0)
   return {
-    sent,reply,cameras,route:api.route,step:()=>api.step(time+=34),
+    sent,reply,cameras,route:api.route,change:api.change,step:()=>api.step(time+=34),
+    // The worker has drawn the last frame that was asked for.
+    drawn:()=>{ctx.busy=false},
     preview:(...levels)=>api.feedbackReceived({commands:levels.map(level=>({
       kind:'platform',name:'menu',data:{level}
     }))},[]),
@@ -106,9 +108,27 @@ test('a paused same-level return unlocks on acknowledgement without another came
   assert.equal(frame.interface.events[0].key,'ArrowRight')
 })
 
+test('a pause goes on with the picture as it is, and leaving the game starts it afresh',t=>{
+  const p=page(t,'playing')
+  p.step()
+  for(const phase of ['paused','playing','paused','menu']){p.drawn();p.change(phase);p.step()}
+  const frames=p.frames()
+  assert.deepEqual(frames.map(f=>f.menu),[false,false,false,false,true])
+  assert.deepEqual(frames.slice(1).map(f=>!!f.cut),[false,false,false,true])
+})
+
 test('an ordinary menu frame is immediately available without a pending request',t=>{
   const p=page(t)
   assert.equal(p.step(),1)
   assert.equal(p.step(),0)
   assert.equal(p.frames().length,1)
+})
+
+test('a project can have the level behind its start screen stand still',t=>{
+  const frame=(phase,presentation)=>{const p=page(t,phase,presentation);p.step();return p.frames()[0]}
+  assert.equal(frame('menu',{}).resting,undefined)
+  assert.equal(frame('menu',{openingMotion:true}).resting,undefined)
+  assert.equal(frame('menu',{openingMotion:false}).resting,true)
+  // The game itself moves all the same.
+  assert.equal(frame('playing',{openingMotion:false}).resting,undefined)
 })
