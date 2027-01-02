@@ -120,49 +120,6 @@ fn ssr_fallback(p:vec3f,r:vec3f,sky:vec3f)->vec3f{
     let combined=mix(probe.rgb,sky,sky_vis*.55);
     return mix(sky,combined,probe.w);
 }
-// Binary-refined screen-space reflection march returning (hitRgb, confidence).
-fn reflected_hit(p:vec3f,dir:vec3f,limit:i32,px_pos:vec2f)->vec4f{
-   let film=f.aux.x<0.;
-   let jitter=select(.5,fract(52.9829189*fract(dot(px_pos,vec2f(.06711056,.00583715)))),any(f.lens.yz!=vec2f(0.)));
-   var prev_off=0.;
-   var offset=select(.12,.06,film)*(.45+.55*jitter);
-   let steps=select(limit,limit*2,film);
-   let near_z=camera_near();let far_z=camera_far();
-   let nf=near_z*far_z;let fmn=far_z-near_z;
-   let min_w=max(.12,near_z);
-   let clip_p=f.clip*vec4f(p,1.);
-   let clip_dir=f.clip*vec4f(dir,0.);
-   let fmax=f.screen.xy-1.;
-   for(var i=0;i<steps;i++){
-       let u=clip_p+clip_dir*offset;
-       let v=uv_for(u);
-       if u.w<=min_w||u.w>far_z||any(abs(v-.5)>vec2f(.499)){break;}
-       let z=textureLoad(depth_map,vec2i(clamp(v*f.screen.xy,vec2f(0.),fmax)),0);
-       if z>0.{
-           let gap=u.w-nf/max(1e-7,near_z+z*fmn);
-           let thick=.145+offset*.21;
-           if gap>=.0&&gap<thick{
-              // 4-step binary refinement pins the exact depth crossing without banding.
-              var lo=prev_off;var hi=offset;var hit_uv=v;var best_gap=gap;
-              for(var b=0;b<4;b++){
-                  let mid=.5*(lo+hi);
-                  let mu=clip_p+clip_dir*mid;
-                  if mu.w<=min_w{lo=mid;continue;}
-                  let mv=uv_for(mu);
-                  let mz=textureLoad(depth_map,vec2i(clamp(mv*f.screen.xy,vec2f(0.),fmax)),0);
-                  let mg=mu.w-nf/max(1e-7,near_z+mz*fmn);
-                  if mz>0.&&mg>=.0{hi=mid;hit_uv=mv;best_gap=mg;}else{lo=mid;}
-              }
-              let edge_fade=sat((.5-max(abs(hit_uv.x-.5),abs(hit_uv.y-.5)))*9.);
-              let thick_fade=1.-smoothstep(thick*.60,thick,best_gap);
-              return vec4f(source(hit_uv),edge_fade*thick_fade*.94);
-           }
-       }
-       prev_off=offset;
-       offset=select(offset*1.26+.115,offset*1.11+.055,film);
-   }
-   return vec4f(0.);
-}
 // Depth-discontinuity-safe geometric normal from four neighbor taps. Each
 // axis keeps the shorter of its two differences, so a silhouette cannot
 // tilt the plane of the nearer surface. Zero means no stable plane.

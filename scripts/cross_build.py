@@ -24,6 +24,7 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
+import disk_room
 import player_sources
 import release_env
 
@@ -301,7 +302,8 @@ def build(args):
             if wgpu_script.is_file():
                 subprocess.run([posix_sh(), str(wgpu_script)], cwd=ROOT, env=env, stdout=sys.stderr, check=True)
         sources = None if args.check else player_sources.digests(ROOT, MARKS[p["package"]])
-        subprocess.run(p["command"], cwd=ROOT, env=env, stdout=sys.stderr, check=True)
+        with disk_room.watched():
+            subprocess.run(p["command"], cwd=ROOT, env=env, stdout=sys.stderr, check=True)
         if args.check:
             return p
         deliver(p, args.replace, sources)

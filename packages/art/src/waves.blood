@@ -254,3 +254,53 @@ priv fn wave_dome_tiled(px: f32, py: f32, across: u32, down: u32, seed: u32) -> 
     } }
     dome(near)
 }
+
+/// How far a place is from the next border between plates, as of dried mud, old paint and glaze, in lengths of a plate.
+/// The plates are the cells around scattered points. Also returns which way the border faces: on a surface that it
+/// crosses at a low angle, the border is further away than the straight line to it.
+@deterministic
+pub fn wave_border(px: f64, py: f64, pz: f64, seed: u64) -> (f32, pe_math.Vec3) {
+    let (bx, by, bz) = (std.f64.floor(px), std.f64.floor(py), std.f64.floor(pz))
+    let f = pe_math.Vec3.new((px - bx).to_f32(), (py - by).to_f32(), (pz - bz).to_f32())
+    let (ix, iy, iz) = (bx.to_i32(), by.to_i32(), bz.to_i32())
+    let salt = seed.to_u32().wrapping_mul(0x27d4_eb2fu32)
+    let spots = [pe_math.Vec3.zero(); 27]
+    for k in 0u64..27u64 {
+        let (i, j, l) = ((k % 3u64).to_i32() - 1i32, (k / 3u64 % 3u64).to_i32() - 1i32, (k / 9u64).to_i32() - 1i32)
+        let h = lump_hash((ix + i).to_u32().wrapping_mul(0x9e37_79b1u32) ^ (iy + j).to_u32().wrapping_mul(0x85eb_ca77u32) ^ (iz + l).to_u32().wrapping_mul(0xc2b2_ae3du32) ^ salt)
+        spots[k] = pe_math.Vec3.new(i.to_f32() + lump_spot(h), j.to_f32() + lump_spot(h >> 10u32), l.to_f32() + lump_spot(h >> 20u32)).sub(f)
+    }
+    border_of(27u64, spots)
+}
+/// The same for a picture that repeats.
+@deterministic
+pub fn wave_border_tiled(u: f32, v: f32, cells: [u32; 2], seed: u64) -> (f32, pe_math.Vec3) {
+    let (across, down) = (cells[0u64], cells[1u64])
+    let (px, py) = (u * across.to_f32(), v * down.to_f32())
+    let (bx, by) = (std.f32.floor(px), std.f32.floor(py))
+    let (ix, iy) = (bx.to_i32().to_u32() % across, by.to_i32().to_u32() % down)
+    let salt = seed.to_u32().wrapping_mul(0x27d4_eb2fu32)
+    let spots = [pe_math.Vec3.zero(); 27]
+    for k in 0u64..9u64 {
+        let (i, j) = ((k % 3u64).to_u32(), (k / 3u64).to_u32())
+        let h = lump_hash(((ix + across + i - 1u32) % across).wrapping_mul(0x9e37_79b1u32) ^ ((iy + down + j - 1u32) % down).wrapping_mul(0x85eb_ca77u32) ^ salt)
+        spots[k] = pe_math.Vec3.new(i.to_f32() - 1.0f32 + lump_spot(h) - (px - bx), j.to_f32() - 1.0f32 + lump_spot(h >> 10u32) - (py - by), 0.0f32)
+    }
+    border_of(9u64, spots)
+}
+/// Half way between the nearest point and the one whose border comes next. `spots` has the first `many` points, each
+/// seen from the place.
+@deterministic
+priv fn border_of(many: u64, spots: [pe_math.Vec3; 27]) -> (f32, pe_math.Vec3) {
+    let (near, own) = (9.0f32, pe_math.Vec3.zero())
+    for k in 0..many { let d = spots[k].length_squared(); if d < near { near = d; own = spots[k] } }
+    let (border, faces) = (2.0f32, pe_math.Vec3.unit_y())
+    for k in 0..many {
+        let way = spots[k].sub(own)
+        let long = way.length()
+        if long < 1.0e-4f32 { continue }
+        let d = spots[k].add(own).dot(way) * 0.5f32 / long
+        if d < border { border = d; faces = way.scale(1.0f32 / long) }
+    }
+    (border, faces)
+}

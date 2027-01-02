@@ -125,49 +125,6 @@ fn ssr_fallback(p:vec3f,r:vec3f,sky:vec3f)->vec3f{
     return mix(sky,combined,probe.w);
 }
 
-fn reflected_hit(p:vec3f,dir:vec3f,limit:i32,px_pos:vec2f)->vec4f{
-   let film=f.aux.x<0.;
-   let jitter=select(.5,fract(52.9829189*fract(dot(px_pos,vec2f(.06711056,.00583715)))),any(f.lens.yz!=vec2f(0.)));
-   var prev_off=0.;
-   var offset=select(.12,.06,film)*(.45+.55*jitter);
-   let steps=select(limit,limit*2,film);
-   let near_z=camera_near();let far_z=camera_far();
-   let nf=near_z*far_z;let fmn=far_z-near_z;
-   let min_w=max(.12,near_z);
-   let clip_p=f.clip*vec4f(p,1.);
-   let clip_dir=f.clip*vec4f(dir,0.);
-   let fmax=f.screen.xy-1.;
-   for(var i=0;i<steps;i++){
-       let u=clip_p+clip_dir*offset;
-       let v=uv_for(u);
-       if u.w<=min_w||u.w>far_z||any(abs(v-.5)>vec2f(.499)){break;}
-       let z=textureLoad(depth_map,vec2i(clamp(v*f.screen.xy,vec2f(0.),fmax)),0);
-       if z>0.{
-           let gap=u.w-nf/max(1e-7,near_z+z*fmn);
-           let thick=.145+offset*.21;
-           if gap>=.0&&gap<thick{
-
-              var lo=prev_off;var hi=offset;var hit_uv=v;var best_gap=gap;
-              for(var b=0;b<4;b++){
-                  let mid=.5*(lo+hi);
-                  let mu=clip_p+clip_dir*mid;
-                  if mu.w<=min_w{lo=mid;continue;}
-                  let mv=uv_for(mu);
-                  let mz=textureLoad(depth_map,vec2i(clamp(mv*f.screen.xy,vec2f(0.),fmax)),0);
-                  let mg=mu.w-nf/max(1e-7,near_z+mz*fmn);
-                  if mz>0.&&mg>=.0{hi=mid;hit_uv=mv;best_gap=mg;}else{lo=mid;}
-              }
-              let edge_fade=sat((.5-max(abs(hit_uv.x-.5),abs(hit_uv.y-.5)))*9.);
-              let thick_fade=1.-smoothstep(thick*.60,thick,best_gap);
-              return vec4f(source(hit_uv),edge_fade*thick_fade*.94);
-           }
-       }
-       prev_off=offset;
-       offset=select(offset*1.26+.115,offset*1.11+.055,film);
-   }
-   return vec4f(0.);
-}
-
 
 
 fn depth_normal_fast(ipx:vec2i,cam_ray:vec3f,axial_c:f32)->vec3f{
@@ -722,4 +679,47 @@ fn sample_ssgi_bilateral_with_contact(uv:vec2f,d:f32,cs:ContactSample)->vec4f{
    let sd11=select(far_z,nf/max(1e-7,near_z+z11*fmn),z11>0.);
    let bw00=((1.-frac.x)*(1.-frac.y))/(1.+abs(d-sd00)*inv_d);
    let bw10=(frac.x*(1.-frac.y))/(1.+abs(d-sd10)*inv_d);
+   let bw01=((1.-frac.x)*frac.y)/(1.+abs(d-sd01)*inv_d);
+   let bw11=(frac.x*frac.y)/(1.+abs(d-sd11)*inv_d);
+   let sum=textureLoad(ssgi_map,c00,0)*bw00+textureLoad(ssgi_map,c10,0)*bw10+textureLoad(ssgi_map,c01,0)*bw01+textureLoad(ssgi_map,c11,0)*bw11;
+   return sum/max(1e-5,bw00+bw10+bw01+bw11);
+}
+
+
+fn compose_solid_ind(c_in:vec3f,opaque_a:f32,uv:vec2f,ipx:vec2i,p:vec3f,cam_ray:vec3f,axial:f32,ray:vec3f,d:f32,z:f32,px_pos:vec2f,occ_limit:f32,seen:f32,ind:IndirectSample)->vec3f{
+   if d>=max(72.,occ_limit){return c_in;}
+   var c=c_in;
+   var spec_delta=vec3f(0.);
+   if d<72.{
+      let shine=reflection_strength(textureLoad(vectors,ipx,0).w);
+      if shine>.16{
+         let n=depth_normal_fast(ipx,cam_ray,axial);
+         if dot(n,n)>.5{
+            let r=reflect(ray,n);
+            let dist_fade=1.-smoothstep(50.,72.,d);
+            let hit=reflected_hit(p+n*.048,r,select(22,10,f.settings.x!=0u),px_pos);
+            if ind.valid{
+               if hit.a>0.{
+                  let ssr_spec=ind.spec_weight*hit.rgb;
+                  let swap=hit.a*smoothstep(.16,.30,shine)*dist_fade;
+                  spec_delta=(ssr_spec-ind.env_spec)*swap;
+                  c=max(vec3f(0.),c+spec_delta*seen);
+               }
+            }else{
+               let nv=sat(dot(-ray,n));
+               let fres=.16+.84*pow(1.-nv,4.);
+               var fallback=c;
+               if f.mesh.y==0u||(f.mesh.z&2u)==0u{fallback=ssr_fallback(p+n*.048,r,sky_light(r));}
+               let refl_rgb=mix(fallback,hit.rgb,hit.a);
+               let strength=shine*mix(.34,.68,fres)*dist_fade*mix(.35,1.,hit.a)*seen;
+               c=mix(c,refl_rgb,strength);
+            }
+         }
+      }
+   }
+   var share=min(opaque_a,seen);
+   if ind.valid{
+      let spec_now=max(vec3f(0.),ind.env_spec+spec_delta);
+      share=sat((luma(ind.gi_fwd)+luma(spec_now))*seen/max(1e-6,luma(c)));
+   }
 "#

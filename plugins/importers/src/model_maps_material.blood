@@ -312,7 +312,10 @@ fn cook_scene_pbr_material<E: ImpExec + Copy>(
             if !pm.layers.is_empty() {
                 let factors = BareFactors { color: [fin.color[0u64], fin.color[1u64], fin.color[2u64]], roughness: fin.roughness, metallic: fin.metallic }
                 let file_maps = maps.duplicate()
-                let (painted, touched) = paint_layers<E>(exec, mut maps, as_view(height_img), mut fin, normal_scale, pm.layers.view_of(), images, mut img_cache, places, flip_green)?
+                // Light on the second set belongs to the place and not to the surface.
+                let baked = pm.lightmap is .Some(layout) && layout.emissive
+                if baked { for l in pm.layers { if l.glows() { warnings.push("the layer ${l.name} of $name gives off no light, since the emission of $name holds baked light") } } }
+                let (painted, touched) = paint_layers<E>(exec, mut maps, as_view(height_img), mut fin, normal_scale, pm.layers.view_of(), images, mut img_cache, places, flip_green, !baked)?
                 below = .Some((move file_maps, move touched, factors))
                 painted_scale = 1.0f32
                 let rows: Vec<std.json.Value> = []
@@ -331,7 +334,10 @@ fn cook_scene_pbr_material<E: ImpExec + Copy>(
                     else if !want_relief { "relief is false" } else { "" }
                 if why.is_empty() {
                     second = .Some(second_layer<E>(exec, maps, as_view(height_img), fin, painted_scale, l, images, mut img_cache, places, flip_green)?)
-                    if l.opacity < 1.0f32 { warnings.push("the layer of $name takes no opacity. Put it in layers, which are painted into the pictures") }
+                    for (word, used) in [("opacity", l.opacity < 1.0f32), ("soak", l.soak > 0.0f32), ("ring", l.ring > 0.0f32), ("sink", l.sink > 0.0f32), ("cracks", l.cracks > 0.0f32)] {
+                        if used { warnings.push("the layer of $name takes no $word. Put it in layers, which are painted into the pictures") }
+                    }
+                    if l.glows() { warnings.push("the layer of $name gives off no light. Put it in layers, which are painted into the pictures") }
                 } else { warnings.push("$name draws without its second layer, since $why. Put it in layers, which are painted into the pictures") }
             }
         } else { warnings.push("$name has no texture coordinates, so its layers are left out") }
