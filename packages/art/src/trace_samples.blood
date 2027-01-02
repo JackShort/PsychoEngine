@@ -1,0 +1,221 @@
+/// Made-up models for tests of this package and of `pe_render`. They are not in a file of tests: a run that asks for
+/// one file of `pe_render` loads no tests of other packages, so it would not find them.
+namespace art
+
+priv fn stir(h: u64, w: u32) -> u64 { (h ^ w.to_u64()).wrapping_mul(0x100_0000_01b3u64) }
+
+priv const DIGEST_START: u64 = 0xcbf2_9ce4_8422_2325u64
+
+/// The words of rows, so that a digest tells the first bit that differs from Rust's.
+pub fn test_rows_digest(rows: [RayRow]) -> u64 {
+    let h = DIGEST_START
+    for r in rows { for part in [r.lo, r.hi, r.last] { for x in part { h = stir(h, std.f32.to_bits(x)) } } }
+    h
+}
+
+priv fn digest_of_triangles(all: [RayTriangle]) -> u64 {
+    let h = DIGEST_START
+    for i in 0u64..all.len() {
+        for p in all[i].points { for x in [p.x, p.y, p.z] { h = stir(h, std.f32.to_bits(x)) } }
+        for x in [all[i].albedo.x, all[i].albedo.y, all[i].albedo.z, all[i].emission] { h = stir(h, std.f32.to_bits(x)) }
+        h = stir(h, if all[i].two_sided { 1u32 } else { 0u32 })
+    }
+    h
+}
+
+/// A matrix that is not far from the identity, up to `reach` away.
+pub fn test_stood(mut d: pe_math.Dice, reach: f32) -> pe_math.Mat4 {
+    let c = [0.0f32; 16]
+    for x in 0u64..3u64 { for y in 0u64..3u64 { c[4u64 * x + y] = d.f(-0.4f32, 0.4f32) + (if x == y { 1.0f32 } else { 0.0f32 }) } }
+    for y in 0u64..3u64 { c[12u64 + y] = d.f(-reach, reach) }
+    c[15u64] = 1.0f32
+    pe_math.Mat4.from_cols_array(c)
+}
+
+priv fn test_corner(mut d: pe_math.Dice, mut g: VisualStream, p: [f32; 3]) -> u32 {
+    let v = ModelVertex.new(pe_math.Vec3.from_array(p), pe_math.Vec3.unit_y(), pe_math.Vec2.zero())
+    for i in 0u64..3u64 {
+        let b = (d.next_u32() & 255u32).to_i32()
+        v.normal[i] = (if b > 127 { b - 256 } else { b }).to_i8()
+    }
+    for i in 0u64..4u64 { v.color[i] = (d.next_u32() & 255u32).to_u8() }
+    v.joints = [(d.next_u32() % 6u32).to_u16(), 0u16, 0u16, 0u16]
+    v.uv[0u64] = d.f(-2.0f32, 2.0f32)
+    v.uv[1u64] = d.f(-2.0f32, 2.0f32)
+    g.vertices.push(v)
+    (g.vertices.len() - 1u64).to_u32()
+}
+
+priv const BOX_SIDES: [u32; 36] = [
+    0u32, 4u32, 6u32, 0u32, 6u32, 2u32, 1u32, 3u32, 7u32, 1u32, 7u32, 5u32, 0u32, 1u32, 5u32, 0u32, 5u32, 4u32
+    2u32, 6u32, 7u32, 2u32, 7u32, 3u32, 0u32, 2u32, 3u32, 0u32, 3u32, 1u32, 4u32, 5u32, 7u32, 4u32, 7u32, 6u32
+]
+
+/// The indices of a closed box.
+pub fn test_box(mut d: pe_math.Dice, mut g: VisualStream, reach: f32) -> Vec<u32> {
+    let (lo, size) = ([0.0f32; 3], [0.0f32; 3])
+    for i in 0u64..3u64 { lo[i] = d.f(-reach, reach) }
+    for i in 0u64..3u64 { size[i] = d.f(0.2f32, 1.5f32) }
+    let first = g.vertices.len().to_u32()
+    for k in 0u32..8u32 {
+        let p = [0.0f32; 3]
+        for i in 0u32..3u32 { p[i.to_u64()] = lo[i.to_u64()] + size[i.to_u64()] * ((k >> i) & 1u32).to_f32() }
+        let _ = test_corner(mut d, mut g, p)
+    }
+    [first + i for i in BOX_SIDES]
+}
+
+/// The indices of `n` loose triangles.
+pub fn test_leaves(mut d: pe_math.Dice, mut g: VisualStream, n: u64, reach: f32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for _ in 0u64..n {
+        let p = [0.0f32; 3]
+        for i in 0u64..3u64 { p[i] = d.f(-reach, reach) }
+        for _ in 0u64..3u64 {
+            let q = p
+            for i in 0u64..3u64 { q[i] += d.f(-0.6f32, 0.6f32) }
+            out.push(test_corner(mut d, mut g, q))
+        }
+    }
+    out
+}
+
+priv fn test_piece(mut g: VisualStream, indices: [u32], node: Option<u32>) -> RayPiece {
+    let p = RayPiece.new(g.indices.len().to_u32(), indices.len().to_u32())
+    p.node = node
+    let bounds = RayBox.empty()
+    for i in indices {
+        g.indices.push(i)
+        bounds = bounds.with(pe_math.Vec3.from_array(g.vertices[i.to_u64()].pos))
+    }
+    p.min = [bounds.lo.x, bounds.lo.y, bounds.lo.z]
+    p.max = [bounds.hi.x, bounds.hi.y, bounds.hi.z]
+    p
+}
+
+pub fn test_painted(mut d: pe_math.Dice, texture: Option<u32>, emissive_map: Option<u32>) -> RayFinish {
+    let f = RayFinish.plain()
+    f.texture = texture
+    f.emissive_map = emissive_map
+    for i in 0u64..3u64 { f.color[i] = d.unit() }
+    f.metallic = d.unit()
+    for i in 0u64..3u64 { f.average[i] = d.unit() }
+    if !(emissive_map is .None) {
+        for i in 0u64..3u64 { f.glow[i] = d.f(0.0f32, 3.0f32) }
+        f.emissive_average = .Some([d.unit(), d.unit(), d.unit()])
+    }
+    f.repeat = d.f(0.5f32, 2.0f32)
+    f
+}
+
+priv fn both_lists(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    out.append_copy(a)
+    out.append_copy(b)
+    out
+}
+
+priv fn source(move pieces: Vec<RayPiece>) -> RaySource { RaySource { pieces, rest: [], moved: [], rigged: false, skinned: false } }
+
+/// Five models: a plain shape, a house on nodes, a large one with coarser triangles, one that
+/// breaks into joints and one that no ray can meet.
+pub fn test_ray_models() -> (Vec<RaySource>, VisualStream, RayCooked) {
+    let d = pe_math.Dice.new(77u32)
+    let g = VisualStream.new()
+    let cooked = RayCooked.none()
+    let (a, b) = (test_box(mut d, mut g, 1.0f32), test_leaves(mut d, mut g, 9u64, 1.0f32))
+    let shape = source([test_piece(mut g, both_lists(a, b), .None)])
+
+    let house = source([])
+    house.rigged = true
+    house.moved = [false, false, false, true]
+    for _ in 0u64..4u64 { house.rest.push(test_stood(mut d, 2.0f32)) }
+    let (a, b) = (test_box(mut d, mut g, 1.0f32), test_box(mut d, mut g, 1.0f32))
+    let p = test_piece(mut g, both_lists(a, b), .Some(0u32))
+    p.material = test_painted(mut d, .Some(3u32), .Some(5u32))
+    house.pieces.push(p)
+    let p = test_piece(mut g, test_leaves(mut d, mut g, 14u64, 2.0f32), .Some(1u32))
+    p.material = test_painted(mut d, .Some(5u32), .None)
+    p.coarse = .Some(test_painted(mut d, .Some(3u32), .None))
+    house.pieces.push(p)
+    let p = test_piece(mut g, test_box(mut d, mut g, 1.0f32), .Some(1u32))
+    p.material = test_painted(mut d, .None, .Some(3u32))
+    house.pieces.push(p)
+    let p = test_piece(mut g, test_box(mut d, mut g, 1.0f32), .Some(3u32))
+    p.material = test_painted(mut d, .Some(6u32), .None)
+    house.pieces.push(p)
+    let (a, b) = (test_leaves(mut d, mut g, 6u64, 2.0f32), test_box(mut d, mut g, 2.0f32))
+    let p = test_piece(mut g, both_lists(a, b), .None)
+    p.material = test_painted(mut d, .Some(3u32), .None)
+    let layers = [[0.0f32; 3]; 4]
+    for i in 0u64..4u64 { for k in 0u64..3u64 { layers[i][k] = d.unit() } }
+    p.material.vertex_layers = .Some(layers)
+    house.pieces.push(p)
+    let p = test_piece(mut g, test_box(mut d, mut g, 1.0f32), .Some(2u32))
+    p.material = test_painted(mut d, .Some(5u32), .None)
+    p.material.blend = true
+    house.pieces.push(p)
+
+    let large = source([])
+    let p = test_piece(mut g, test_leaves(mut d, mut g, 300u64, 4.0f32), .None)
+    p.material = test_painted(mut d, .Some(5u32), .None)
+    large.pieces.push(p)
+    let p = test_piece(mut g, test_box(mut d, mut g, 1.0f32), .None)
+    p.material = test_painted(mut d, .Some(3u32), .None)
+    large.pieces.push(p)
+    let leaves = test_leaves(mut d, mut g, 5u64, 1.0f32)
+    g.traced.append_copy(leaves)
+    let sides = test_box(mut d, mut g, 3.0f32)
+    let first = g.traced.len().to_u32()
+    g.traced.append_copy(sides)
+    cooked.coarse.push(RayCoarse { slot: 2u32, error: 0.25f32, pieces: [[first, 36u32, 1u32], [0u32, 0u32, 0u32]] })
+
+    let broken = source([])
+    broken.rigged = true
+    broken.skinned = true
+    broken.rest = [pe_math.Mat4.identity()]
+    broken.moved = [false]
+    let p = test_piece(mut g, test_leaves(mut d, mut g, 1900u64, 3.0f32), .None)
+    p.skinned = true
+    p.material = test_painted(mut d, .Some(3u32), .Some(5u32))
+    broken.pieces.push(p)
+    let p = test_piece(mut g, test_box(mut d, mut g, 1.0f32), .None)
+    p.skinned = true
+    p.material = test_painted(mut d, .None, .None)
+    broken.pieces.push(p)
+
+    let clear = source([])
+    let sides = test_box(mut d, mut g, 1.0f32)
+    for k in 0u64..5u64 {
+        let p = test_piece(mut g, sides, .None)
+        if k == 0u64 { p.material.cutoff = 0.5f32 }
+        if k == 1u64 { p.material.wind = true }
+        if k == 2u64 {
+            let glass = world.Shading.default()
+            glass.family = .Glass
+            p.material.shading = .Some(glass)
+        }
+        if k == 3u64 { p.hair = true }
+        if k == 4u64 { p.material.color[3u64] = 0.5f32 }
+        clear.pieces.push(p)
+    }
+    let plain = model_rays(shape, g, [true], false, .None)
+    if RayModel.plan(plain) is .Some(plan) { cooked.models.push(RayCookedModel { slot: 0u32, imported: false, pieces: [true], plan }) }
+    ([shape, house, large, broken, clear], g, cooked)
+}
+
+/// Blocks on the ground, of which leaves and what has a small number stay with their boxes.
+pub fn test_hills() -> Geometry {
+    let g = Geometry.new()
+    let d = pe_math.Dice.new(9u32)
+    for (id, class) in [(2100u32, MAT_STANDARD), (2101u32, MAT_LEAF), (2102u32, MAT_METAL), (2103u32, MAT_GLOW), (30u32, MAT_STANDARD)] {
+        let m = Mesh.new()
+        let (x, z) = (d.f(-20.0f32, 20.0f32), d.f(-20.0f32, 20.0f32))
+        m.set_xf(pe_math.Mat4.from_translation(pe_math.vec3(x, 1.0f32, z)))
+        let (a, b) = (d.f(0.5f32, 3.0f32), d.f(0.5f32, 3.0f32))
+        m.cuboid(pe_math.Vec3.zero(), pe_math.vec3(a, b, 2.0f32), surface_mat(0xc0_4040u32 + id * 7u32, class))
+        m.cuboid(pe_math.vec3(0.0f32, b, 0.0f32), pe_math.vec3(b, a, 1.0f32), surface_mat(0x40_80c0u32 + id * 11u32, class))
+        g.add(m, id, 0u32, SCENE_CAST, 0u32)
+    }
+    g
+}

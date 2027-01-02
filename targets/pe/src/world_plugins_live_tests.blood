@@ -182,6 +182,12 @@ pub fn step(state: str, input: str) -> Result<str, str> {
     std.test.assert_eq("6-plugin ocean+npc tick 10 digest parity", nat2_d10, direct2.digest())
 }
 
+priv fn row_numbers(v: Option<view std.json.Value>) -> Option<[f64; 3]> {
+    let .Some(.List { items }) = v else { return .None }
+    if items.len() != 3u64 { return .None }
+    .Some([items[0u64].as_f64() ?? 0.0, items[1u64].as_f64() ?? 0.0, items[2u64].as_f64() ?? 0.0])
+}
+
 test "world_plugins: streamed floating-origin rebase + MeshKeeper dynamic repair parity across run.step/snapshot/restore/seek/fork/hydrate/film.plan" {
     let game_json = r##"{"schema":1,"id":"stream-nav-parity","name":"StreamNavParity","scene":"main","seed":1,"tickLimit":20000,"rules":"game","terrain":{"form":"flat","water":"dry"},"environment":{"waterY":-10},"play":{"state":{},"physics":{"gravity":[0,-9.81,0]},"navigation":{"bounds":[-16,-16,16,16],"cell":1,"expansionsPerTick":4096},"levels":{"version":1,"initial":"main","shared":["camera","hero"],"references":["hero"],"scenes":{"main":{}},"cells":{"size":32,"origins":{"main":[0,0,0]},"focus":"hero","stream":{"extent":{"min":[-4,0,-4],"max":[4,0,4]},"assign":true,"budget":{"maxLive":25,"loadsPerTick":4,"maxEntities":256,"maxParked":16}}}}}}"##
     let scene_json = r##"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[-9,7,11]},"Camera":{"target":[0,1,0],"fov":55}}},{"id":"hero","name":"hero","components":{"Transform":{"translation":[0,0.9,0]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}}}},{"id":"well","name":"well","components":{"Transform":{"translation":[6,0.5,-5]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[1,0.5,1]}}}}]}"##
@@ -201,7 +207,7 @@ pub fn step(_state: str, input: str) -> Result<str, str> {
     let ey = py + 6.5f64
     let ez = pz + 11.0f64
     let ty = py + 1.0f64
-    .Ok("{\"camera\":{\"eye\":[${ex},${ey},${ez}],\"target\":[${px},${ty},${pz}],\"fov\":55},\"actors\":{\"hero\":{\"navigate\":{\"to\":[4,0,-3],\"cell\":[3,0,1],\"speed\":14,\"acceptance\":0.4}}},\"state\":{}}")
+    .Ok("{\"camera\":{\"eye\":[${ex},${ey},${ez}],\"target\":[${px},${ty},${pz}],\"fov\":55},\"actors\":{\"hero\":{\"navigate\":{\"to\":[4,0,-3],\"cell\":[3,0,1],\"speed\":16.9,\"acceptance\":0.4}}},\"state\":{}}")
 }
 "##
     let proj = engine.Project.blank("stream-nav-parity", "StreamNavParity")
@@ -313,6 +319,23 @@ pub fn step(_state: str, input: str) -> Result<str, str> {
     std.test.assert_eq("film.plan hashes[0] parity", h_items[0u64].as_str() ?? "", dir_d0)
     std.test.assert_eq("film.plan hashes[222] parity", h_items[222u64].as_str() ?? "", dir_d222)
     std.test.assert_eq("film.plan hashes[235] parity", h_items[235u64].as_str() ?? "", dir_d235)
+    // In the frame in which the level opened the hero walks on evenly while the origin moves
+    let .Some(.List { items: rows }) = rec_v.get_view("rows") else { assert false; return }
+    let frame = [0.0f64; 3]
+    let stood: Option<[f64; 3]> = .None
+    let moved_at = 0u32
+    for i in 0u64..rows.len() {
+        if row_numbers(rows[i].get_view("frame")) is .Some(moved) { frame = moved; moved_at = i.to_u32() }
+        let .Some(actors) = rows[i].get_view("actors") else { continue }
+        let .Some(hero) = actors.get_view("hero") else { continue }
+        let .Some(at) = row_numbers(hero.get_view("translation")) else { continue }
+        let opening = [at[0] - frame[0], at[1] - frame[1], at[2] - frame[2]]
+        if stood is .Some(before) {
+            assert std.f64.abs(opening[0] - before[0]) + std.f64.abs(opening[2] - before[2]) < 1.0
+        }
+        stood = .Some(opening)
+    }
+    std.test.assert_eq("the origin moves at tick ${moved_at}, between the checkpoints", moved_at > 210u32 && moved_at < 215u32, true)
 
     svc.close_all_compiled_runs()
 }

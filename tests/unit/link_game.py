@@ -250,9 +250,10 @@ pub fn step(mut s: State, mut f: pe.Frame) { s.tick = f.tick }
         self.assertEqual(stage, self.root / "target/games/table/build/web")
         (stage / "target/db").mkdir(parents=True)
         (stage / "target/db/object").write_text("compiled")
-        os.utime(stage / "packages/a/one.blood", ns=(5, 5))
+        # Windows keeps file times in steps of 100 ns.
+        os.utime(stage / "packages/a/one.blood", ns=(500, 500))
         self.assertEqual(build({"packages/a/one.blood": "1", "packages/a/two.blood": "new", "pkg/four.blood": "4"}), stage)
-        self.assertEqual((stage / "packages/a/one.blood").stat().st_mtime_ns, 5)
+        self.assertEqual((stage / "packages/a/one.blood").stat().st_mtime_ns, 500)
         self.assertEqual((stage / "packages/a/two.blood").read_text(), "new")
         self.assertEqual((stage / "pkg/four.blood").read_text(), "4")
         self.assertFalse((stage / "packages/b").exists())
@@ -341,13 +342,14 @@ pub fn report(_lv: Level, st: State) -> str { "${st.s}" }
         self.assertTrue((stage / "packages/pe-linked/src/checkpoint.blood").read_text().startswith("/// Generated"))
 
         # Preserve compiler state under stage/target and pin custom mtimes on generated files.
+        # Windows keeps them in steps of 100 ns.
         (stage / "target/linked-player-db").mkdir(parents=True)
         (stage / "target/linked-player-db/cache").write_text("warm")
         eng_file = stage / "packages/engine/src/lib.blood"
         gen_file = stage / "packages/pe-linked/src/source.blood"
         game_file = stage / "packages/scripts/src/game.venom.blood"
-        os.utime(gen_file, ns=(12345, 12345))
-        os.utime(game_file, ns=(23456, 23456))
+        os.utime(gen_file, ns=(12300, 12300))
+        os.utime(game_file, ns=(23400, 23400))
         eng_mtime_before = eng_file.stat().st_mtime_ns
         self.assertEqual(eng_mtime_before, (repo / "packages/engine/src/lib.blood").stat().st_mtime_ns)
 
@@ -362,8 +364,8 @@ pub fn report(_lv: Level, st: State) -> str { "${st.s}" }
         self.assertEqual(second["pruned"], 0)
         self.assertGreater(second["skipped"], 0)
         self.assertEqual(eng_file.stat().st_mtime_ns, eng_mtime_before)
-        self.assertEqual(gen_file.stat().st_mtime_ns, 12345)
-        self.assertEqual(game_file.stat().st_mtime_ns, 23456)
+        self.assertEqual(gen_file.stat().st_mtime_ns, 12300)
+        self.assertEqual(game_file.stat().st_mtime_ns, 23400)
         self.assertEqual((stage / "target/linked-player-db/cache").read_text(), "warm")
 
         # Editing one engine file copies ONLY that one file; removing an entry prunes stale files cleanly.
@@ -379,7 +381,7 @@ pub fn report(_lv: Level, st: State) -> str { "${st.s}" }
         self.assertGreaterEqual(third["pruned"], 1)
         self.assertIn("2i64", eng_file.read_text())
         self.assertFalse((stage / "packages/stale").exists())
-        self.assertEqual(gen_file.stat().st_mtime_ns, 12345)
+        self.assertEqual(gen_file.stat().st_mtime_ns, 12300)
         self.assertEqual((stage / "target/linked-player-db/cache").read_text(), "warm")
 
         # Switching level: True -> False restores stock checkpoint.blood from repo!
