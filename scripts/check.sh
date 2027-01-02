@@ -40,6 +40,8 @@ store_flag() {
   fi
 }
 
+. "$ROOT/scripts/work_folder.sh"
+own_work_folder scripts
 . "$ROOT/scripts/disk_room.sh"
 
 run_venom_slot() {
