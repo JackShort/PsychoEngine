@@ -1,0 +1,216 @@
+/// The way around a corner when everything that stands is one body, and how the rays for it are shared out.
+namespace sound
+
+priv fn add_block(mut vertices: Vec<[f32; 3]>, mut triangles: Vec<[u16; 3]>, center: [f32; 3], half: [f32; 3]) {
+    let first = vertices.len().to_u16()
+    for i in 0u64..8u64 {
+        let side = |bit: u64, a: u64| -> f32 { center[a] + (if i / bit % 2u64 == 1u64 { half[a] } else { -half[a] }) }
+        vertices.push([side(1u64, 0u64), side(2u64, 1u64), side(4u64, 2u64)])
+    }
+    for t in [[0u16,2u16,1u16],[1u16,2u16,3u16],[4u16,5u16,6u16],[5u16,7u16,6u16],[0u16,1u16,4u16],[1u16,5u16,4u16],
+        [2u16,6u16,3u16],[3u16,6u16,7u16],[0u16,4u16,2u16],[2u16,4u16,6u16],[1u16,3u16,5u16],[3u16,7u16,5u16]] {
+        triangles.push([first + t[0u64], first + t[1u64], first + t[2u64]])
+    }
+}
+
+/// A hall of 60 m that is one body: four walls up to the ceiling, a row of pillars along x, and a wall across
+/// with one door of 1.5 m at x = 6.
+priv fn hall() -> world.Arcade {
+    let vertices = Vec.new<[f32; 3]>()
+    let triangles = Vec.new<[u16; 3]>()
+    for side in [-30.0f32, 30.0f32] {
+        add_block(mut vertices, mut triangles, [side, 5.0f32, 0.0f32], [0.5f32, 5.0f32, 30.0f32])
+        add_block(mut vertices, mut triangles, [0.0f32, 5.0f32, side], [30.0f32, 5.0f32, 0.5f32])
+    }
+    for i in 0u32..5u32 { add_block(mut vertices, mut triangles, [i.to_f32() * 10.0f32 - 20.0f32, 5.0f32, 0.0f32], [1.0f32, 5.0f32, 1.0f32]) }
+    add_block(mut vertices, mut triangles, [-12.375f32, 5.0f32, 12.0f32], [17.625f32, 5.0f32, 0.3f32])
+    add_block(mut vertices, mut triangles, [18.375f32, 5.0f32, 12.0f32], [11.625f32, 5.0f32, 0.3f32])
+    let physics = world.Physics.default()
+    let solid = world.Body.default()
+    solid.kind = .Static
+    solid.shape = .Mesh { vertices: move vertices, triangles: move triangles }
+    assert physics.insert("hall", solid, [0.0f32, 0.0f32, 0.0f32], world.IDENTITY_QUAT) is .Ok(())
+    let terrain = world.Terrain.default()
+    terrain.form = .Void
+    world.Arcade.bare(move physics, move terrain, -1000.0f32, world.SdkStore.new("hall"))
+}
+
+priv struct NoHallBank { why: str }
+
+priv fn hall_bank(limits: str) -> GraphBank fails { NoHallBank } {
+    let json = r#"{"graphs":{"hum":{"continuous":true,"gain":0.4,"nodes":[{"id":"n","type":"oscillator","hz":500}]}},
+        "graphMix":{"spatial":{"distance":{"model":"inverse","reference":1,"rolloff":1},"occlusion":{"default":{"transmission":0.1,"lowpass":800}LIMITS}}}}"#
+    match GraphBank.compile(json.replace("LIMITS", limits)) { .Ok(bank) => move bank, .Err(why) => fail NoHallBank { why } }
+}
+
+priv fn hum(mut p: LiveProbe, bank: GraphBank, name: str, at: Bv3, tick: u32) {
+    let raw = "{\"packet\":{\"cue\":\"hum\",\"instance\":\"${name}\",\"range\":80,\"at\":[${at.x},${at.y},${at.z}]}}"
+    if (try std.json.Value.parse(raw)) is .Ok(event) { p.observe(bank, event, tick) }
+}
+
+/// How loud the mix makes both paths of a row, next to the same sound without anything in between.
+priv fn heard_share(row: ProbeRow, ear: Bv3, source: Bv3) -> f32 {
+    let direct = std.f32.max(source.sub(ear).length(), 1.0f32)
+    let around = match row.diffraction { .Some(way) => way.gain * direct / std.f32.max(way.length, 1.0f32), .None => 0.0f32 }
+    row.obstruction[0u64] + (1.0f32 - row.obstruction[0u64]) * around
+}
+
+/// The same after each tick as the mix hears it, which goes after a measurement in 90 ms. `.None` before the first.
+priv fn listen(mut p: LiveProbe, bank: GraphBank, game: world.Arcade, name: str, source: Bv3, ticks: u32, from: u32, ear_at: u32 -> Bv3) -> Vec<f32>
+needs { std.test.Asserts } {
+    let out = Vec.new<f32>()
+    let heard = -1.0f32
+    let goal = -1.0f32
+    for i in 0u32..ticks {
+        let ear = ear_at(i)
+        let .Ok(rows) = p.trace_ordered(bank, game, (from + i).to_u64() * SAMPLES_PER_TICK, ear, bv3_zero(), false) else { assert false; break }
+        for row in rows { if row.voice == name { goal = heard_share(row, ear, source) } }
+        heard = if heard < 0.0f32 { goal } else { heard + (goal - heard) * 0.1691f32 }
+        out.push(heard)
+    }
+    move out
+}
+
+priv fn loudness_step(a: f32, b: f32) -> f32 { 20.0f32 * std.f32.abs(std.f32.log10(std.f32.max(a, 1e-4f32) / std.f32.max(b, 1e-4f32))) }
+
+/// The largest step from one tick to the next, and the quietest moment.
+priv fn steps_of(heard: [f32], from: u64) -> (f32, f32) {
+    let most = 0.0f32
+    let least = 1e9f32
+    for i in from..heard.len() {
+        if i > from { most = std.f32.max(most, loudness_step(heard[i], heard[i - 1u64])) }
+        least = std.f32.min(least, heard[i])
+    }
+    (most, least)
+}
+
+test "behind a pillar of one large body a sound comes around it, and stands still when the listener does" {
+    let game = hall()
+    let bank = hall_bank("")?
+    let .Some(p) = LiveProbe.new(bank) else { assert false; return }
+    let source = bv3(5.0f32, 1.2f32, 0.3f32)
+    hum(mut p, bank, "hum", source, 0u32)
+    let heard = listen(mut p, bank, game, "hum", source, 600u32, 0u32, |_: u32| bv3(-5.0f32, 1.6f32, 0.0f32))
+    let (_, soon) = steps_of(heard.view_of(), 15u64)
+    let (_, least) = steps_of(heard.view_of(), 60u64)
+    let (step, _) = steps_of(heard.view_of(), 30u64)
+    if !(soon > 0.3f32 && least > 0.5f32) { std.test.assert_eq("after 15 ticks ${soon}, after 60 ${least}", 1u32, 2u32) }
+    if step > 0.1f32 { std.test.assert_eq("a step of ${step} dB while nothing moves", 1u32, 2u32) }
+    for i in 120u64..600u64 { if loudness_step(heard[i], heard[120u64]) > 0.2f32 { std.test.assert_eq("tick ${i}: ${heard[i]} after ${heard[120u64]}", 1u32, 2u32); return } }
+}
+
+test "a sound that starts behind a pillar is as loud at once as it stays" {
+    let game = hall()
+    let bank = hall_bank("")?
+    for (x, z) in [(5.0f32, 0.3f32), (4.0f32, -0.5f32), (14.0f32, 1.0f32), (25.0f32, 0.0f32)] {
+        let .Some(p) = LiveProbe.new(bank) else { assert false; return }
+        let source = bv3(x, 1.2f32, z)
+        hum(mut p, bank, "hum", source, 0u32)
+        let heard = listen(mut p, bank, game, "hum", source, 120u32, 0u32, |_: u32| bv3(-5.0f32, 1.6f32, 0.0f32))
+        let step = loudness_step(heard[0u64], heard[119u64])
+        if step > 2.0f32 { std.test.assert_eq("at ${x}, ${z}: ${heard[0u64]} at first and ${heard[119u64]} after 2 s", 1u32, 2u32) }
+    }
+}
+
+test "a listener who walks past a pillar hears no jump" {
+    let game = hall()
+    let bank = hall_bank("")?
+    for speed in [1.5f32, 4.0f32, 8.0f32] {
+        let .Some(p) = LiveProbe.new(bank) else { assert false; return }
+        let source = bv3(4.0f32, 1.2f32, 0.0f32)
+        hum(mut p, bank, "hum", source, 0u32)
+        let ticks = (12.0f32 / speed * 60.0f32).to_u32()
+        let heard = listen(mut p, bank, game, "hum", source, ticks, 0u32, |i: u32| bv3(-5.0f32, 1.6f32, -6.0f32 + i.to_f32() * speed / 60.0f32))
+        let (step, least) = steps_of(heard.view_of(), 1u64)
+        // Without a way around it would fall to a tenth
+        if step > 0.6f32 || least < 0.45f32 { std.test.assert_eq("at ${speed} m a second: a step of ${step} dB, down to ${least}", 1u32, 2u32) }
+    }
+}
+
+test "a sound in the next room comes through the door" {
+    let game = hall()
+    let bank = hall_bank("")?
+    let .Some(p) = LiveProbe.new(bank) else { assert false; return }
+    let source = bv3(1.0f32, 1.2f32, 17.0f32)
+    let ear = bv3(3.0f32, 1.6f32, 6.0f32)
+    hum(mut p, bank, "hum", source, 0u32)
+    let way: Option<BankDiffractionPath> = .None
+    for tick in 0u64..60u64 {
+        let .Ok(rows) = p.trace_ordered(bank, game, tick * SAMPLES_PER_TICK, ear, bv3_zero(), false) else { assert false; return }
+        if rows.len() == 1u64 { way = rows[0u64].diffraction }
+    }
+    let .Some(path) = way else { std.test.assert_eq("no way through the door", 1u32, 2u32); return }
+    // It bends in the doorway or right beside it
+    let at = path.edge
+    if !(at[0u64] > 4.0f32 && at[0u64] < 7.5f32 && at[2u64] > 10.0f32 && at[2u64] < 14.0f32) { std.test.assert_eq("at ${at[0u64]}, ${at[2u64]}", 1u32, 2u32) }
+}
+
+test "with many sounds the ways around corners take turns, and none comes and goes" {
+    let game = hall()
+    let source = bv3(5.0f32, 1.2f32, 0.3f32)
+    let ends: [f32; 2] = [0.0f32; 2]
+    for limits in ["", ",\"rays\":2,\"budget\":16"] {
+        let bank = hall_bank(limits)?
+        for (k, others) in [(0u64, 5u32), (1u64, 100u32)] {
+            let .Some(p) = LiveProbe.new(bank) else { assert false; return }
+            hum(mut p, bank, "hum", source, 0u32)
+            for i in 0u32..others {
+                let a = i.to_f32() * 2.4f32
+                hum(mut p, bank, "other${i}", bv3(5.0f32 + std.f32.cos(a) * 3.5f32, 1.0f32, std.f32.sin(a) * 6.0f32), 0u32)
+            }
+            let found = false
+            for tick in 0u64..900u64 {
+                let .Ok(rows) = p.trace_ordered(bank, game, tick * SAMPLES_PER_TICK, bv3(-5.0f32, 1.6f32, 0.0f32), bv3_zero(), false) else { assert false; return }
+                for row in rows {
+                    if row.voice != "hum" { continue }
+                    if row.diffraction is .Some(_) { found = true } else if found { std.test.assert_eq("${others} others: gone at tick ${tick}", 1u32, 2u32); return }
+                    ends[k] = heard_share(row, bv3(-5.0f32, 1.6f32, 0.0f32), source)
+                }
+            }
+            if !found { std.test.assert_eq("${others} others ${limits}: no way", 1u32, 2u32) }
+        }
+        if loudness_step(ends[0u64], ends[1u64]) > 0.5f32 { std.test.assert_eq("with 5 others ${ends[0u64]}, with 100 ${ends[1u64]}", 1u32, 2u32) }
+    }
+}
+
+test "the ways around corners never take a ray from the straight lines, and keep to their share" {
+    let game = hall()
+    for (limits, most) in [("\"rays\":2,\"budget\":16", 20u32), ("\"rays\":5,\"budget\":96", 120u32), ("\"rays\":5,\"budget\":30", 38u32)] {
+        for (corners, limit) in [("{\"enabled\":false}", most), ("{}", most), ("{\"budget\":0}", most * 4u32 / 5u32), ("{\"budget\":7}", most * 4u32 / 5u32 + 7u32)] {
+            let bank = hall_bank(",${limits},\"diffraction\":${corners}")?
+            let plain = hall_bank(",${limits},\"diffraction\":{\"enabled\":false}")?
+            let .Some(p) = LiveProbe.new(bank) else { assert false; return }
+            let .Some(without) = LiveProbe.new(plain) else { assert false; return }
+            for i in 0u32..60u32 {
+                let a = i.to_f32() * 2.4f32
+                let at = bv3(5.0f32 + std.f32.cos(a) * 3.5f32, 1.0f32, std.f32.sin(a) * 6.0f32)
+                hum(mut p, bank, "v${i}", at, 0u32)
+                hum(mut without, plain, "v${i}", at, 0u32)
+            }
+            for tick in 0u64..40u64 {
+                let ear = bv3(-5.0f32, 1.6f32, tick.to_f32() * 0.1f32 - 2.0f32)
+                let .Ok(a) = p.trace_ordered(bank, game, tick * SAMPLES_PER_TICK, ear, bv3_zero(), true) else { assert false; return }
+                let .Ok(b) = without.trace_ordered(plain, game, tick * SAMPLES_PER_TICK, ear, bv3_zero(), true) else { assert false; return }
+                assert a.len() == b.len()
+                for i in 0u64..a.len() { assert a[i].voice == b[i].voice && a[i].obstruction == b[i].obstruction }
+            }
+            if p.peak > limit { std.test.assert_eq("${limits} ${corners}: ${p.peak} rays in a step", 1u32, limit) }
+        }
+    }
+}
+
+test "a short sound takes over the way of one that came from there before" {
+    let game = hall()
+    let bank = hall_bank(",\"rays\":2,\"budget\":16")?
+    let .Some(p) = LiveProbe.new(bank) else { assert false; return }
+    let ear = bv3(-5.0f32, 1.6f32, 0.0f32)
+    hum(mut p, bank, "first", bv3(5.0f32, 1.2f32, 0.3f32), 0u32)
+    for tick in 0u64..60u64 { assert p.trace_ordered(bank, game, tick * SAMPLES_PER_TICK, ear, bv3_zero(), false) is .Ok(_) }
+    if (try std.json.Value.parse("{\"packet\":{\"stop\":\"first\"}}")) is .Ok(stop) { p.observe(bank, stop, 60u32) }
+    let .Ok(nothing) = (try std.json.Value.parse("[]")) else { assert false; return }
+    assert p.step(bank, game, 199u32, ear.to_arr(), nothing) is .Ok(_)
+    assert p.sources.is_empty() && p.past.len() == 1u64
+    hum(mut p, bank, "next", bv3(5.5f32, 1.0f32, -0.2f32), 200u32)
+    let .Ok(rows) = p.trace_ordered(bank, game, 200u64 * SAMPLES_PER_TICK, ear, bv3_zero(), false) else { assert false; return }
+    assert rows.len() == 1u64 && rows[0u64].diffraction is .Some(way) && way.gain > 0.3f32
+}

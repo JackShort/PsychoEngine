@@ -1,0 +1,312 @@
+/// The way of a sound around what blocks it, when that is too large to go around whole: a pillar of a hall
+/// that is one body, the door in its wall, a hill. Looks go out from both ends into the open, always in the
+/// same order. Where two of them meet, the sound comes around. The way is then pulled tight and checked again.
+namespace sound
+
+/// A look from one end into the open, and how far it is free.
+@derive(Copy)
+struct ProbeSight {
+    from: Bv3
+    dir: Bv3
+    free: f32
+    /// Left, right or above. Looks to different sides do not meet.
+    side: u64
+    ear: bool
+}
+
+/// The most looks that a sound keeps
+priv const SIGHTS: u64 = 16u64
+/// How many looks a sound takes before it rests, without a way and with one that could still be better.
+priv const SEEKING: u32 = 48u32
+priv const IMPROVING: u32 = 24u32
+/// A way that is already tight is moved no more.
+priv const TIGHT: f32 = 0.02f32
+/// How much louder another way has to be before a sound changes over
+priv const BETTER: f32 = 1.2f32
+/// How long a sound takes to go over to another way, in samples
+priv const GLIDE: f32 = 12000.0f32
+/// How near two looks have to come to each other to meet
+priv const MEETING: f32 = 0.35f32
+
+/// How many rays a sound may use in its turn.
+fn ProbeCorner.wants(c: ProbeCorner, blocker: u64) -> u32 {
+    if c.edge is .Some(_) && c.blocker == blocker && c.trust > 0u32 { return 2u32 }
+    let again = c.turn % 8u32 == 0u32
+    if c.at is .Some(_) && !c.lost && c.pull < TIGHT && c.effort >= IMPROVING { return if again { 4u32 } else { 2u32 } }
+    if (c.at is .None || c.lost) && c.effort >= SEEKING { return if again { 4u32 } else { 0u32 } }
+    8u32
+}
+
+/// The sound comes around here from now on. It glides there from how loud it was before.
+fn ProbeCorner.take(mut c: ProbeCorner, at: Bv3, through: ProbeMaterial, loud: f32) {
+    let before = if c.at is .Some(_) { c.rise * c.loud } else { 0.0f32 }
+    c.rise = std.f32.min(before / loud, 4.0f32)
+    c.at = .Some(at)
+    c.through = through
+    c.loud = loud
+    c.lost = false
+}
+
+/// `samples` later.
+fn ProbeCorner.glide(mut c: ProbeCorner, samples: u64) {
+    let step = samples.to_f32() / GLIDE
+    if c.lost {
+        c.rise -= step
+        if c.rise <= 0.0f32 { c.at = .None; c.lost = false }
+    } else if c.rise < 1.0f32 { c.rise = std.f32.min(c.rise + step, 1.0f32) }
+    else { c.rise = std.f32.max(c.rise - step, 1.0f32) }
+}
+
+/// The line is open. Should something come into it, the sound goes on around the place where the ear was last.
+fn ProbeCorner.opened(mut c: ProbeCorner, ear: Bv3, source: Bv3) {
+    c.at = .Some(ear)
+    c.through = ProbeMaterial {}
+    c.edge = .None
+    c.trust = 0u32
+    c.tried = 0u32
+    c.rise = 1.0f32
+    c.lost = false
+    c.loud = 1.0f32 / std.f32.max(source.sub(ear).length(), 1.0f32)
+    c.pull = 0.5f32
+    c.effort = 0u32
+}
+
+/// The way over a point as it is now, with how loud it is. It needs no rays.
+fn way_over(cfg: ProbeSettings, ear: Bv3, source: Bv3, at: Bv3, through: ProbeMaterial) -> Option<(f32, BankDiffractionPath)> {
+    if through.pass <= 0.01f32 { return .None }
+    let a = at.sub(source)
+    let b = ear.sub(at)
+    let length = a.length() + b.length()
+    let extra = std.f32.max(length - source.sub(ear).length(), 0.0f32)
+    if extra > cfg.max_detour { return .None }
+    let bend = match (a.try_norm(), b.try_norm()) {
+        (.Some(incoming), .Some(outgoing)) => std.f32.clamp(1.0f32 - incoming.dot(outgoing), 0.0f32, 2.0f32)
+        // The point is where one of the two is
+        _ => 0.0f32
+    }
+    let gain = (1.0f32 / (1.0f32 + 0.85f32 * std.f32.sqrt(extra) + 0.35f32 * bend)) * through.pass
+    if gain <= 0.005f32 { return .None }
+    let hz = std.f32.clamp(BANK_OPEN_HZ / (1.0f32 + 10.0f32 * extra + 18.0f32 * bend * bend), 180.0f32, BANK_OPEN_HZ)
+    let path = BankDiffractionPath { edge: at.to_arr(), length, gain, lowpass: bank_air_series(hz, through.hz) }
+    .Some((gain / std.f32.max(length, 1.0f32), path))
+}
+
+/// The same for a way through the open. What leads through a wall is none, since the straight line has its share of that.
+priv fn open_way(cfg: ProbeSettings, ear: Bv3, source: Bv3, at: Bv3, through: ProbeMaterial) -> Option<f32> {
+    if through.pass < 0.5f32 { return .None }
+    match way_over(cfg, ear, source, at, through) { .Some((loud, _)) => .Some(loud), .None => .None }
+}
+
+/// What is heard of the way that a sound remembers, from where it and the ear are now.
+fn ProbeCorner.path(c: ProbeCorner, cfg: ProbeSettings, ear: Bv3, source: Bv3) -> Option<BankDiffractionPath> {
+    let .Some(at) = c.at else { return .None }
+    let .Some((_, path)) = way_over(cfg, ear, source, at, c.through) else { return .None }
+    path.gain = std.f32.min(path.gain * c.rise, 1.0f32)
+    if path.gain > 0.0f32 { .Some(path) } else { .None }
+}
+
+/// The next look. The angles fill the room between them more and more finely, and never by chance.
+priv fn next_look(w: world.Physics, cfg: ProbeSettings, ear: Bv3, source: Bv3, n: u32) -> Option<(ProbeSight, Bv3)> {
+    let line = source.sub(ear)
+    let length = line.length()
+    let .Some(dir) = line.try_norm() else { return .None }
+    let round = n / 2u32
+    let side = dir.cross(bv3(0.0f32, 1.0f32, 0.0f32)).try_norm() ?? bv3(1.0f32, 0.0f32, 0.0f32)
+    let (way, which, count) = if w.config.plane is .Some(plane) {
+        let normal = pe_math.DVec3.as_vec3(plane.normal()).to_array()
+        let across = dir.cross(bv3_arr(normal)).try_norm() ?? side
+        (if round % 2u32 == 0u32 { across } else { across.neg() }, (round % 2u32).to_u64(), round / 2u32)
+    } else {
+        // Four looks to the sides for one above
+        let turn = round % 5u32
+        if turn == 4u32 { (side.cross(dir), 2u64, round / 5u32) }
+        else { (if turn % 2u32 == 0u32 { side } else { side.neg() }, (turn % 2u32).to_u64(), round / 5u32 * 2u32 + turn / 2u32) }
+    }
+    let part = 0.5f64 + count.to_f64() * 0.6180339887498949f64
+    let angle = (6.0f64 + 74.0f64 * (part - std.f64.floor(part))) * 0.017453292519943295f64
+    let (cos, sin) = (std.f64.cos(angle).to_f32(), std.f64.sin(angle).to_f32())
+    let at_ear = n % 2u32 == 0u32
+    let out = (if at_ear { dir } else { dir.neg() }).mul(cos).add(way.mul(sin))
+    // As far as a way may lead that still keeps to the longest detour
+    let most = length + cfg.max_detour
+    let reach = (most * most - length * length) / (2.0f32 * (most - length * cos))
+    let from = if at_ear { ear } else { source }
+    .Some((ProbeSight { from, dir: out, free: 0.0f32, side: which, ear: at_ear }, from.add(out.mul(reach))))
+}
+
+/// Where two looks come nearest to each other, if they meet.
+priv fn ProbeSight.meets(a: ProbeSight, b: ProbeSight) -> Option<(f32, f32, Bv3)> {
+    if a.side != b.side || a.ear == b.ear { return .None }
+    let gap = a.from.sub(b.from)
+    let along = a.dir.dot(b.dir)
+    let wide = 1.0f32 - along * along
+    if wide < 1e-4f32 { return .None }
+    let d = a.dir.dot(gap)
+    let e = b.dir.dot(gap)
+    let t = (along * e - d) / wide
+    let s = (e - along * d) / wide
+    if !(t > 0.0f32 && s > 0.0f32 && t <= a.free && s <= b.free) { return .None }
+    let p = a.from.add(a.dir.mul(t))
+    let q = b.from.add(b.dir.mul(s))
+    if p.sub(q).length() > MEETING { return .None }
+    .Some((t, s, p.add(q).mul(0.5f32)))
+}
+
+@derive(Copy)
+priv struct ProbeMeeting {
+    a: u64
+    b: u64
+    t: f32
+    s: f32
+    at: Bv3
+    loud: f32
+}
+
+/// The loudest way over a place where two looks meet, if it is louder than `least`.
+priv fn loudest_meeting(cfg: ProbeSettings, ear: Bv3, source: Bv3, sights: [ProbeSight], least: f32) -> Option<ProbeMeeting> {
+    let best: Option<ProbeMeeting> = .None
+    let most = least
+    for a in 0u64..sights.len() {
+        if !sights[a].ear { continue }
+        for b in 0u64..sights.len() {
+            let .Some((t, s, at)) = sights[a].meets(sights[b]) else { continue }
+            let .Some((loud, _)) = way_over(cfg, ear, source, at, ProbeMaterial {}) else { continue }
+            if loud > most {
+                most = loud
+                best = .Some(ProbeMeeting { a, b, t, s, at, loud })
+            }
+        }
+    }
+    best
+}
+
+/// What both legs of a way let through.
+fn ProbeTrace.legs(mut x: ProbeTrace, q: world.QueryIndex, w: world.Physics, t: world.Terrain,
+    cfg: ProbeSettings, ear: Bv3, source: Bv3, at: Bv3) -> Result<ProbeMaterial, str> {
+    let ray = ProbeRay {}
+    x.cast(q, w, t, cfg, source, at, std.f32.min(cfg.clearance, 0.5f32 * at.sub(source).length()), 0.0f32, mut ray)?
+    x.cast(q, w, t, cfg, at, ear, 0.0f32, std.f32.min(cfg.clearance, 0.5f32 * ear.sub(at).length()), mut ray)?
+    .Ok(ray.result)
+}
+
+/// Moves the way a little towards where it would be louder, and keeps to it if it is free there too.
+priv fn ProbeTrace.tighten(mut x: ProbeTrace, q: world.QueryIndex, w: world.Physics, t: world.Terrain,
+    cfg: ProbeSettings, ear: Bv3, source: Bv3, at: Bv3, mut c: ProbeCorner) -> Result<(), str> {
+    let line = source.sub(ear)
+    let .Some(dir) = line.try_norm() else { return .Ok(()) }
+    let foot = ear.add(dir.mul(std.f32.clamp(at.sub(ear).dot(dir), 0.0f32, line.length())))
+    let aside = foot.sub(at)
+    let step = std.f32.max(aside.length(), 0.2f32) * c.pull
+    let moves = [aside.mul(c.pull), dir.mul(step), dir.mul(-step)]
+    for i in 0u32..3u32 {
+        let next = at.add(moves[((c.turn + i) % 3u32).to_u64()])
+        let .Some((hoped, _)) = way_over(cfg, ear, source, next, c.through) else { continue }
+        if hoped <= c.loud * 1.003f32 { continue }
+        let through = x.legs(q, w, t, cfg, ear, source, next)?
+        if open_way(cfg, ear, source, next, through) is .Some(loud) && loud > c.loud * 1.003f32 {
+            c.take(next, through, loud)
+            return .Ok(())
+        }
+        break
+    }
+    c.pull *= 0.7f32
+    .Ok(())
+}
+
+/// Moves a way that something stands in away from the straight line, as it must go when one walks further behind a
+/// pillar. Says whether it is free there.
+priv fn ProbeTrace.loosen(mut x: ProbeTrace, q: world.QueryIndex, w: world.Physics, t: world.Terrain,
+    cfg: ProbeSettings, ear: Bv3, source: Bv3, at: Bv3, mut c: ProbeCorner, end: u32) -> Result<bool, str> {
+    let line = source.sub(ear)
+    let .Some(dir) = line.try_norm() else { return .Ok(false) }
+    let off = at.sub(ear)
+    let .Some(out) = off.sub(dir.mul(off.dot(dir))).try_norm() else { return .Ok(false) }
+    for step in [0.15f32, 0.5f32, 1.2f32] {
+        if x.rays + 2u32 > end { break }
+        let next = at.add(out.mul(step))
+        let through = x.legs(q, w, t, cfg, ear, source, next)?
+        if open_way(cfg, ear, source, next, through) is .Some(loud) {
+            c.take(next, through, loud)
+            c.pull = std.f32.max(c.pull, 0.25f32)
+            return .Ok(true)
+        }
+    }
+    .Ok(false)
+}
+
+/// A sound's turn when no edge of the blocking body leads around it. Checks the way it knows, pulls it tight
+/// and looks for a better one.
+fn ProbeTrace.seek(mut x: ProbeTrace, q: world.QueryIndex, w: world.Physics, t: world.Terrain, cfg: ProbeSettings,
+    ear: Bv3, source: Bv3, mut c: ProbeCorner, mut sights: Vec<ProbeSight>, rays: u32) -> Result<(), str> {
+    let end = x.rays + rays
+    let kept = 0u64
+    for i in 0u64..sights.len() {
+        let end_now = if sights[i].ear { ear } else { source }
+        if sights[i].from.sub(end_now).length() > 1.0f32 { continue }
+        sights[kept] = sights[i]
+        kept += 1u64
+    }
+    sights.truncate(kept)
+    if c.at is .Some(at) && x.rays + 2u32 <= end {
+        let through = x.legs(q, w, t, cfg, ear, source, at)?
+        if open_way(cfg, ear, source, at, through) is .Some(loud) {
+            c.through = through
+            c.loud = loud
+            if c.pull >= TIGHT && x.rays + 2u32 <= end { x.tighten(q, w, t, cfg, ear, source, at, mut c)? }
+        } else if !x.loosen(q, w, t, cfg, ear, source, at, mut c, end)? {
+            if !c.lost { c.effort = 0u32 }
+            c.lost = true
+        }
+    }
+    let known = c.at is .Some(_) && !c.lost
+    let enough = if known { IMPROVING } else { SEEKING }
+    // One that rests still looks now and then, since a door may have opened
+    let looks = if c.effort < enough { enough - c.effort } else { 2u32 }
+    while x.rays < end {
+        let least = if c.at is .Some(_) && !c.lost { c.loud * BETTER } else { 0.0f32 }
+        if x.rays + 2u32 <= end && loudest_meeting(cfg, ear, source, sights.view_of(), least) is .Some(m) {
+            let through = x.legs(q, w, t, cfg, ear, source, m.at)?
+            if open_way(cfg, ear, source, m.at, through) is .Some(loud) && loud > least {
+                c.take(m.at, through, loud)
+                c.pull = 0.5f32
+                continue
+            }
+            // The looks are from an earlier place or a little beside each other
+            sights[m.a].free = m.t * 0.9f32
+            sights[m.b].free = m.s * 0.9f32
+            continue
+        }
+        if looks == 0u32 { break }
+        looks -= 1u32
+        let .Some((sight, to)) = next_look(w, cfg, ear, source, c.looks) else { break }
+        let ray = ProbeRay {}
+        x.cast(q, w, t, cfg, sight.from, to, std.f32.min(cfg.clearance, 0.5f32 * to.sub(sight.from).length()), 0.0f32, mut ray)?
+        sight.free = std.f32.min(ray.open - 0.02f32, to.sub(sight.from).length())
+        if sights.len() >= SIGHTS {
+            for i in 1u64..sights.len() { sights[i - 1u64] = sights[i] }
+            sights.truncate(SIGHTS - 1u64)
+        }
+        sights.push(sight)
+        c.looks += 1u32
+        c.effort += 1u32
+    }
+    .Ok(())
+}
+
+/// A turn of a sound that is blocked: first the edges of the body in its way, which give the exact way around a
+/// thing that stands alone, then the open.
+fn ProbeTrace.turn(mut x: ProbeTrace, q: world.QueryIndex, w: world.Physics, t: world.Terrain, cfg: ProbeSettings,
+    ear: Bv3, source: Bv3, blocker: str, mut c: ProbeCorner, mut sights: Vec<ProbeSight>, rays: u32) -> Result<(), str> {
+    // Once one of the ends stands somewhere else, another way may be better
+    if ear.sub(c.ear).length() > 0.5f32 || source.sub(c.source).length() > 0.5f32 {
+        c.ear = ear
+        c.source = source
+        c.effort = 0u32
+        c.pull = std.f32.max(c.pull, 0.25f32)
+    }
+    let before = x.rays
+    let found = x.diffract(q, w, t, cfg, ear, source, blocker, mut c, rays)?
+    let used = x.rays - before
+    if !found && used < rays { x.seek(q, w, t, cfg, ear, source, mut c, mut sights, rays - used)? }
+    .Ok(())
+}

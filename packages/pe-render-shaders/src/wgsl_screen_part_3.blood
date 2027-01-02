@@ -2,7 +2,33 @@
 /// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
 namespace pe_render_shaders
 
-priv const WGSL_SCREEN_PART_3: str = r#"    for(var stride=128u;stride>0u;stride>>=1u){
+priv const WGSL_SCREEN_PART_3: str = r#"}
+
+fn signed_confusion(depth:f32)->f32{
+    return clamp((1.-f.optics.x/max(.001,depth))*f.optics.y,-f.optics.z,f.optics.z);
+}
+fn clamp_vel_px(v:vec2f,max_r:f32)->vec2f{
+    let l=length(v);
+    if l<=max_r||l<=1e-5{return v;}
+    return v*(max_r/l);
+}
+
+@compute @workgroup_size(16,16)
+fn vel_tile_max(@builtin(global_invocation_id) gid:vec3u,@builtin(workgroup_id) wid:vec3u,@builtin(local_invocation_index) lid:u32){
+    let out_dims=vec2u(f.screen.zw);
+    var entry=vec4f(0.,0.,0.,1e6);
+    if gid.x<out_dims.x&&gid.y<out_dims.y{
+        let uv=(vec2f(gid.xy)+.5)/f.screen.zw;
+        let v_coord=vec2i(clamp(uv*f.screen.xy,vec2f(0.),f.screen.xy-1.));
+        let raw_v=textureLoad(vectors,v_coord,0).xy;
+
+        let v_px=clamp_vel_px(raw_v*(.5*f.motion_ctrl.x)*f.screen.zw,f.motion_ctrl.y);
+        let d=textureLoad(image,vec2i(gid.xy),0).w;
+        entry=vec4f(v_px,length(v_px),d);
+    }
+    tile_vel[lid]=entry;
+    workgroupBarrier();
+    for(var stride=128u;stride>0u;stride>>=1u){
         if lid<stride{
             let a=tile_vel[lid];
             let b=tile_vel[lid+stride];

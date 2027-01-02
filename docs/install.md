@@ -86,6 +86,8 @@ Open projects with absolute paths. Use unique request keys for writes and reuse 
 
 The project's history is in `.engine/venom.sqlite`. A step of a large project stores only the parts of it that changed. A project that an older engine saved keeps its old revisions as whole copies, which can take gigabytes. Run `pe --session "$SID" workspace.compact --key compact-1` once to shrink it. Every revision stays readable. Both the first new step of a large project and `workspace.compact` change the format of the history, and older engines then refuse to open the project.
 
+Opening a project checks every piece of its history. Whether the pieces of an old revision still make what was saved is checked when somebody reads that revision, so a long history does not slow down every command. `pe --session "$SID" revision.check` reads all of them at once and names every damaged one under `damaged`. A damaged revision cannot be read, compared or gone back to, and the others stay as they are.
+
 A project may also have a `.engine/journal.sqlite`, the history of a much older engine. The engine does not open or change it. It reads the project's files, so changes that were never synchronized to the files are only in that older history.
 
 Each version of the engine compiles a game's scripts in a form of its own, and no other version can run them. So after an update or a rebuild:

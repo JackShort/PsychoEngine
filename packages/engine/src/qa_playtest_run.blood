@@ -29,6 +29,15 @@ fn PlaytestRun.step(mut p: PlaytestRun) -> Result<(), str> {
     step_project_run_one_impl(mut p.run, p.hooks, mut p.handle, mut p.guests)
 }
 
+/// The state of the rules and what they show, as the interface gets it. A game whose rules are not loaded shows nothing.
+fn PlaytestRun.shown(mut p: PlaytestRun) -> Option<(str, str)> {
+    if p.guests.is_empty() { return .None }
+    match p.guests[0u64].script_run.state_of(0u32) {
+        .Ok((state, _)) => .Some((if state.is_empty() { "{}" } else { state }, p.run.state.play.ui_json.clone()))
+        .Err(_) => .None
+    }
+}
+
 fn PlaytestRun.close(mut p: PlaytestRun) {
     if p.handle != 0u64 && p.hooks is .Some(h) { h.call_close_session(p.handle) }
     p.handle = 0u64
@@ -65,8 +74,11 @@ needs { Errands, std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, 
             .Err(why) => return .Err(EngineFault.new("sim_error", "compiled game open failed: ${why}"))
         }
     }
-    let screens = svc.packed_interface(svc.store.read_revision(revision)?)
-    let answer = svc.run_qa_playtest(sid, revision, args, args_json, source.view_of(), move screens)
+    let p = svc.store.read_revision(revision)?
+    let screens = GameScreens { packed: svc.packed_interface(p) }
+    svc.load_menu(p, project, mut screens)
+    let answer = svc.run_qa_playtest(sid, revision, args, args_json, source.view_of(), mut screens)
+    screens.close()
     for i in 0u64..source.len() { source[i].close() }
     move answer
 }

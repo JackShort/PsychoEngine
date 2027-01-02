@@ -2,7 +2,7 @@
 /// and voice state, so even a network clock that rewinds leaves simulation untouched.
 namespace sound
 
-priv struct ProbeVoice {
+struct ProbeVoice {
     name: str
     voice: str
     replaced: bool = false
@@ -14,7 +14,25 @@ priv struct ProbeVoice {
     epoch: u64
     source: BankResolvedSource
     last: Option<u64> = .None
+    /// The turn of the probe in which it was measured last, or 0
+    turn: u64 = 0u64
+    corner: ProbeCorner = ProbeCorner {}
+    /// The looks into the open that found or may find its way around
+    sights: Vec<ProbeSight> = []
 }
+
+/// A way around that an earlier sound had. Fights and steps are many short sounds from nearly the same place.
+@derive(Copy)
+priv struct ProbePast {
+    source: Bv3
+    ear: Bv3
+    at: Bv3
+}
+
+/// The most of them
+priv const PAST_WAYS: u64 = 32u64
+/// How near the ear and the sound have to be to where they were then
+priv const PAST_REACH: f32 = 3.0f32
 
 priv fn ProbeVoice.point(s: ProbeVoice, sample: u64) -> Bv3 {
     s.at.add(s.velocity.mul(sample.saturating_sub(s.epoch).to_f32() / BANK_HZ))
@@ -70,7 +88,10 @@ pub struct LiveProbe {
     scene: Option<BankScene>
     rooms: Option<RoomTracker>
     sources: Vec<ProbeVoice> = []
+    past: Vec<ProbePast> = []
     clock: u32 = 0u32
+    /// Counts the ticks that measured something. A film goes through its samples in any order.
+    turn: u64 = 0u64
     pub rays: u64 = 0u64
     pub measured: u64 = 0u64
     pub deferred: u64 = 0u64
@@ -88,9 +109,11 @@ pub fn LiveProbe.new(bank: GraphBank) -> Option<LiveProbe> {
 
 pub fn LiveProbe.jump(mut p: LiveProbe, bank: GraphBank) {
     p.sources.clear()
+    p.past.clear()
     p.scene = if bank.probe_settings.enabled { BankScene.new(bank.routing) } else { .None }
     p.rooms = RoomTracker.new(bank.routing.zones.view_of())
     p.clock = 0u32
+    p.turn = 0u64
     p.rays = 0u64
     p.measured = 0u64
     p.deferred = 0u64
@@ -98,20 +121,58 @@ pub fn LiveProbe.jump(mut p: LiveProbe, bank: GraphBank) {
     p.followed = 0u64
 }
 
-priv fn LiveProbe.discard(mut p: LiveProbe, sample: u64) {
+fn LiveProbe.discard(mut p: LiveProbe, sample: u64) {
     let i = p.sources.len()
     while i > 0u64 {
         i -= 1u64
-        if p.sources[i].end <= sample { let _ = p.sources.remove(i) catch { _ => return } }
+        if p.sources[i].end <= sample {
+            p.keep_way(i)
+            let _ = p.sources.remove(i) catch { _ => return }
+        }
     }
+}
+
+/// Keeps the way of a sound that ends for those that come after it.
+priv fn LiveProbe.keep_way(mut p: LiveProbe, i: u64) {
+    if p.sources[i].corner.asked == 0u64 { return }
+    let .Some(at) = p.sources[i].corner.at else { return }
+    let past = ProbePast { source: p.sources[i].corner.source, ear: p.sources[i].corner.ear, at }
+    if p.past.len() >= PAST_WAYS {
+        for k in 1u64..p.past.len() { p.past[k - 1u64] = p.past[k] }
+        p.past.truncate(PAST_WAYS - 1u64)
+    }
+    p.past.push(past)
+}
+
+/// The way of the sound that is or was nearest to `source`, for a sound that has none of its own yet.
+priv fn LiveProbe.way_nearby(p: LiveProbe, ear: Bv3, source: Bv3) -> Option<Bv3> {
+    let best: Option<Bv3> = .None
+    let least = PAST_REACH
+    let see = |was: ProbePast| {
+        let away = was.source.sub(source).length()
+        if away < least && was.ear.sub(ear).length() < PAST_REACH {
+            least = away
+            best = .Some(was.at)
+        }
+    }
+    for i in 0u64..p.sources.len() {
+        let c = p.sources[i].corner
+        if c.asked > 0u64 && c.at is .Some(at) { see(ProbePast { source: c.source, ear: c.ear, at }) }
+    }
+    for i in 0u64..p.past.len() { see(p.past[i]) }
+    best
 }
 
 fn LiveProbe.observe(mut p: LiveProbe, bank: GraphBank, row: std.json.Value, tick: u32) {
     let .Some(e) = row.get_view("packet") else { return }
-    if !probe_event(e) { return }
     let event_tick = sound_part(row, "tick").as_u64() ?? tick.to_u64()
     let offset = sound_part(e, "offsetSamples").as_u64() ?? 0u64
-    let sample = event_tick.saturating_mul(SAMPLES_PER_TICK).saturating_add(offset)
+    p.hear(bank, e, sound_text(row, "voice"), event_tick.saturating_mul(SAMPLES_PER_TICK).saturating_add(offset))
+}
+
+/// A sound that starts, moves or stops at `sample`. `one_shot` is the name of one that does not go on.
+fn LiveProbe.hear(mut p: LiveProbe, bank: GraphBank, e: std.json.Value, one_shot: Option<str>, sample: u64) {
+    if !probe_event(e) { return }
     let at = probe_point(e, "at")
     let velocity = probe_point(e, "velocity") ?? bv3_zero()
     if sound_text(e, "move") is .Some(id) {
@@ -139,7 +200,6 @@ fn LiveProbe.observe(mut p: LiveProbe, bank: GraphBank, row: std.json.Value, tic
     let bind = bank.bindings[bi]
     let .Some(pi) = bank.find_plan(bind.graph) else { return }
     let plan = bank.plans[pi]
-    let one_shot = sound_text(row, "voice")
     if !plan.continuous && one_shot is .None { return }
     let name = if plan.continuous { (sound_text(e, "instance") ?? cue).clone() } else { (one_shot ?? "").clone() }
     let voice = (one_shot ?? name).clone()
@@ -191,7 +251,7 @@ priv fn LiveProbe.due(p: LiveProbe, now: u64, ear: Bv3) -> Vec<ProbeDue> {
         if s.start >= next || s.end <= sample { continue }
         let at = s.point(sample)
         if s.source.distance.gain(at.sub(ear).length(), s.source.range) < 0.001f32 { continue }
-        let key = if s.last is .Some(t) { t.saturating_add(1u64) } else { 0u64 }
+        let key = s.turn
         let row = ProbeDue { idx: i, key, sample, at }
         let pos = due.len()
         due.push(row)
@@ -204,56 +264,110 @@ priv fn LiveProbe.due(p: LiveProbe, now: u64, ear: Bv3) -> Vec<ProbeDue> {
     move due
 }
 
-/// Submit enough voices together to amortize the worker handoff, even
-/// with a blocked ray that needs additional diffraction tests.
+/// From this many voices on it pays to hand them to the workers.
 priv const PROBE_GROUP: u64 = 12u64
+/// A way that a sound finds this soon after its first turn is heard in full at once, in samples.
+priv const AT_ONCE: u64 = 4800u64
 
-@derive(Copy)
-priv struct ProbePath {
-    endpoint: Bv3
-    route: Option<BankRoute>
-}
-
-priv fn ProbePath.cost(path: ProbePath, cfg: ProbeSettings) -> u32 {
-    cfg.rays + if path.route is .Some(r) { std.num.max(r.hops.to_u32(), 1u32) + 1u32 } else { 0u32 }
-}
-
-priv fn ProbePath.maximum(path: ProbePath, cfg: ProbeSettings) -> u32 {
-    path.cost(cfg) + if cfg.diffraction && path.route is .None { cfg.max_edges * 2u32 } else { 0u32 }
-}
+priv fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
 
 priv struct ProbeReading {
-    path: ProbePath
+    idx: u64
+    sample: u64
+    endpoint: Bv3
+    route: Option<BankRoute>
     obstruction: [f32; 4] = [0.0f32; 4]
-    diffraction: Option<BankDiffractionPath> = .None
+    blocker: Option<str> = .None
+    /// The rays of its turn around corners
+    turn: u32 = 0u32
+    corner: ProbeCorner = ProbeCorner {}
+    sights: Vec<ProbeSight> = []
     rays: u32 = 0u32
     problem: Option<str> = .None
 }
 
+/// The most rays that the straight line and the way through doors take
+priv fn ProbeReading.cost(r: ProbeReading, cfg: ProbeSettings) -> u32 {
+    cfg.rays + if r.route is .Some(way) { std.num.max(way.hops.to_u32(), 1u32) + 1u32 } else { 0u32 }
+}
+
 priv fn ProbeReading.cast(mut r: ProbeReading, mut x: ProbeTrace, q: world.QueryIndex, w: world.Physics,
     t: world.Terrain, cfg: ProbeSettings, ear: Bv3) -> Result<(), str> {
-    let path = r.path
-    let at = path.endpoint
-    let (direct, blocker) = x.direct(q, w, t, cfg, ear, at)?
-    let bent = if path.route is .Some(door) { x.bent(q, w, t, cfg, ear, at, door)? } else { ProbeMaterial {} }
-    if cfg.diffraction && path.route is .None && direct.pass < 0.999f32 && blocker is .Some(id) {
-        r.diffraction = x.diffract(q, w, t, cfg, ear, at, id)?
+    if r.turn > 0u32 {
+        let .Some(id) = r.blocker else { return .Ok(()) }
+        return x.turn(q, w, t, cfg, ear, r.endpoint, id, mut r.corner, mut r.sights, r.turn)
     }
+    let (direct, blocker) = x.direct(q, w, t, cfg, ear, r.endpoint)?
+    let bent = if r.route is .Some(door) { x.bent(q, w, t, cfg, ear, r.endpoint, door)? } else { ProbeMaterial {} }
     r.obstruction = [direct.pass, direct.hz, bent.pass, bent.hz]
+    if direct.pass < 0.999f32 { r.blocker = blocker }
     .Ok(())
 }
 
-/// One immutable index covers every voice in the tick. A private ray count
-/// is safe only for a group guaranteed to fit even if every edge blocks.
-priv fn probe_group(mut group: [ProbeReading], q: world.QueryIndex, w: world.Physics,
-    t: world.Terrain, cfg: ProbeSettings, ear: Bv3, shift: Bv3) {
-    pe_codec.PreparePool.par_chunks_mut<ProbeReading>(mut group, 2u64, |_: u64, mut part: [ProbeReading]| {
-        for i in 0u64..part.len() {
-            let local = ProbeTrace { shift }
-            if part[i].cast(mut local, q, w, t, cfg, ear) is .Err(why) { part[i].problem = .Some(move why) }
-            part[i].rays = local.rays
+/// Casts the rays of all readings, or only those of the turns around corners. One immutable index covers all of
+/// them, and each has its share of the rays already, so it makes no difference who casts first.
+priv fn probe_all(mut all: Vec<ProbeReading>, turns: bool, q: world.QueryIndex, w: world.Physics, t: world.Terrain,
+    cfg: ProbeSettings, ear: Bv3, shift: Bv3, parallel: bool) -> Result<u32, str> {
+    let one = |mut r: ProbeReading| {
+        r.rays = 0u32
+        if turns && r.turn == 0u32 { return }
+        let local = ProbeTrace { shift }
+        if r.cast(mut local, q, w, t, cfg, ear) is .Err(why) { r.problem = .Some(move why) }
+        r.rays = local.rays
+    }
+    if parallel && all.len() >= PROBE_GROUP && pe_codec.PreparePool.configured_threads() > 1u64 {
+        let n = all.len()
+        pe_codec.PreparePool.par_chunks_mut<ProbeReading>(mut all.slice_mut(0u64, n), 2u64, |_: u64, mut part: [ProbeReading]| {
+            for i in 0u64..part.len() { one(mut part[i]) }
+        })
+    } else {
+        for i in 0u64..all.len() { one(mut all[i]) }
+    }
+    let rays = 0u32
+    for i in 0u64..all.len() {
+        if all[i].problem is .Some(why) { return .Err(why.clone()) }
+        rays += all[i].rays
+    }
+    .Ok(rays)
+}
+
+/// The most rays of a sound's first turn. It starts as loud as the way that it finds then.
+priv const FIRST_TURN: u32 = 40u32
+
+/// Gives out the rays for the ways around corners. Who has waited longest comes first, so that with many blocked
+/// sounds the turns go around. Sounds that start have a larger turn, as far as there are rays for it.
+priv fn LiveProbe.give_turns(mut p: LiveProbe, mut all: Vec<ProbeReading>, cfg: ProbeSettings, ear: Bv3, rays: u32) {
+    let waiting = Vec.new<(u64, u64)>()
+    let starting = 0u32
+    for i in 0u64..all.len() {
+        let .Some(id) = all[i].blocker else { continue }
+        if all[i].route is .Some(_) { continue }
+        let key = blocker_key(id)
+        all[i].corner.turn += 1u32
+        if all[i].corner.wants(key) == 0u32 { continue }
+        let since = all[i].corner.asked
+        if since == 0u64 { starting += 1u32 }
+        let pos = waiting.len()
+        waiting.push((since, i))
+        while pos > 0u64 && waiting[pos - 1u64].0 > since {
+            waiting[pos] = waiting[pos - 1u64]
+            pos -= 1u64
         }
-    })
+        waiting[pos] = (since, i)
+    }
+    let left = rays
+    let first = std.num.min(rays / std.num.max(starting, 1u32), FIRST_TURN)
+    for k in 0u64..waiting.len() {
+        if left < 2u32 { break }
+        let i = waiting[k].1
+        let key = match all[i].blocker { .Some(id) => blocker_key(id), .None => continue }
+        let asks = all[i].corner.wants(key)
+        all[i].turn = std.num.min(if waiting[k].0 == 0u64 { std.num.max(asks, first) } else { asks }, left)
+        left -= all[i].turn
+        if all[i].corner.at is .None && all[i].corner.asked == 0u64 {
+            if p.way_nearby(ear, all[i].endpoint) is .Some(at) { all[i].corner.at = .Some(at); all[i].corner.loud = 0.0f32 }
+        }
+    }
 }
 
 fn LiveProbe.trace_ordered(mut p: LiveProbe, bank: GraphBank, game: world.Arcade, now: u64,
@@ -261,65 +375,57 @@ fn LiveProbe.trace_ordered(mut p: LiveProbe, bank: GraphBank, game: world.Arcade
     let due = p.due(now, ear)
     if due.is_empty() { return .Ok([]) }
     let .Some(scene) = p.scene else { return .Ok([]) }
+    p.turn += 1u64
     let cfg = bank.probe_settings
     let q = game.physics.query_index()
-    let x = ProbeTrace { shift }
-    let rows = Vec.with_capacity<ProbeRow>(due.len())
-    let group = Vec.new<ProbeReading>()
-    let first = 0u64
-    while first < due.len() {
-        let d = due[first]
-        let path = ProbePath { endpoint: d.at, route: scene.route(d.at, ear) }
-        if x.rays > 0u32 && x.rays + path.cost(cfg) > cfg.budget {
+    // The straight lines have the whole budget, as if nobody looked around corners
+    let all = Vec.with_capacity<ProbeReading>(due.len())
+    let planned = 0u32
+    for d in due {
+        let reading = ProbeReading { idx: d.idx, sample: d.sample, endpoint: d.at, route: scene.route(d.at, ear), corner: p.sources[d.idx].corner.clone() }
+        let cost = reading.cost(cfg)
+        if planned > 0u32 && planned + cost > cfg.budget {
             p.deferred += 1u64
-            first += 1u64
             continue
         }
-        let rest = due.len() - first
-        let most = x.rays + path.maximum(cfg)
-        if parallel && rest >= PROBE_GROUP && most.to_u64() + (PROBE_GROUP - 1u64) * cfg.rays.to_u64() <= cfg.budget.to_u64()
-            && pe_codec.PreparePool.configured_threads() > 1u64 {
-            group.clear()
-            group.push(ProbeReading { path })
-            for index in first + 1u64..due.len() {
-                let at = due[index].at
-                let next = ProbePath { endpoint: at, route: scene.route(at, ear) }
-                most += next.maximum(cfg)
-                if most > cfg.budget { break }
-                group.push(ProbeReading { path: next })
-            }
-            if group.len() >= PROBE_GROUP {
-                probe_group(mut group.slice_mut(0u64, group.len()), q, game.physics, game.terrain, cfg, ear, shift)
-                for i in 0u64..group.len() {
-                    if group[i].problem is .Some(why) { return .Err(why.clone()) }
-                    x.rays += group[i].rays
+        planned += cost
+        all.push(move reading)
+    }
+    let rays = probe_all(mut all, false, q, game.physics, game.terrain, cfg, ear, shift, parallel)?
+    if cfg.diffraction {
+        // What they leave, and a share that is only for corners
+        p.give_turns(mut all, cfg, ear, cfg.corner_share() + cfg.budget.saturating_sub(rays))
+        for i in 0u64..all.len() {
+            if all[i].turn > 0u32 { all[i].sights = std.mem.replace(mut p.sources[all[i].idx].sights, Vec.new<ProbeSight>()) }
+        }
+        rays += probe_all(mut all, true, q, game.physics, game.terrain, cfg, ear, shift, parallel)?
+    }
+    let rows = Vec.with_capacity<ProbeRow>(all.len())
+    for i in 0u64..all.len() {
+        let source = all[i].idx
+        let c = std.mem.replace(mut all[i].corner, ProbeCorner {})
+        let way: Option<BankDiffractionPath> = .None
+        if cfg.diffraction && all[i].route is .None {
+            if all[i].blocker is .None { c.opened(ear, all[i].endpoint) }
+            else {
+                if p.sources[source].last is .Some(before) { c.glide(apart(now, before)) }
+                if all[i].turn > 0u32 {
+                    c.asked = p.turn
+                    if c.first is .None { c.first = .Some(now) }
+                    p.sources[source].sights = std.mem.replace(mut all[i].sights, Vec.new<ProbeSight>())
                 }
-                for i in 0u64..group.len() {
-                    let row = due[first + i]
-                    p.sources[row.idx].last = .Some(now)
-                    rows.push(ProbeRow {
-                        voice: p.sources[row.idx].voice.clone(), sample: row.sample
-                        obstruction: group[i].obstruction, diffraction: group[i].diffraction
-                    })
-                }
-                first += group.len()
-                continue
+                if c.first is .Some(first) && apart(now, first) < AT_ONCE && !c.lost { c.rise = 1.0f32 }
+                way = c.path(cfg, ear, all[i].endpoint)
             }
         }
-        // The last few voices share the exact remaining budget, including
-        // the first audible voice's allowance to test a single corner.
-        let reading = ProbeReading { path }
-        reading.cast(mut x, q, game.physics, game.terrain, cfg, ear)?
-        p.sources[d.idx].last = .Some(now)
-        rows.push(ProbeRow {
-            voice: p.sources[d.idx].voice.clone(), sample: d.sample
-            obstruction: reading.obstruction, diffraction: reading.diffraction
-        })
-        first += 1u64
+        p.sources[source].corner = move c
+        p.sources[source].last = .Some(now)
+        p.sources[source].turn = p.turn
+        rows.push(ProbeRow { voice: p.sources[source].voice.clone(), sample: all[i].sample, obstruction: all[i].obstruction, diffraction: way })
     }
     p.measured += rows.len()
-    p.rays += x.rays.to_u64()
-    p.peak = std.num.max(p.peak, x.rays)
+    p.rays += rays.to_u64()
+    p.peak = std.num.max(p.peak, rays)
     .Ok(move rows)
 }
 
@@ -329,6 +435,7 @@ fn LiveProbe.step(mut p: LiveProbe, bank: GraphBank, game: world.Arcade, tick: u
     events: std.json.Value) -> Result<(bool, Vec<ProbeRow>), str> {
     if tick < p.clock {
         p.sources.clear()
+        p.past.clear()
         p.scene = if bank.probe_settings.enabled { BankScene.new(bank.routing) } else { .None }
     }
     p.clock = tick
@@ -338,11 +445,7 @@ fn LiveProbe.step(mut p: LiveProbe, bank: GraphBank, game: world.Arcade, tick: u
     if has_rooms {
         let .Some(rooms) = std.mem.replace(mut p.rooms, Option<RoomTracker>.None) else { return .Err("missing room tracker") }
         rooms.tick(game, tick)
-        if p.scene is .Some(_) {
-            let .Some(scene) = std.mem.replace(mut p.scene, Option<BankScene>.None) else { return .Err("missing acoustic scene") }
-            scene.places.set(scene.zones.view_of(), rooms.rooms(), 0u64)
-            p.scene = .Some(move scene)
-        }
+        p.place(rooms.rooms())
         p.rooms = .Some(move rooms)
     }
     if p.scene is .None { return .Ok((has_rooms, [])) }
@@ -352,6 +455,32 @@ fn LiveProbe.step(mut p: LiveProbe, bank: GraphBank, game: world.Arcade, tick: u
     let rows = p.trace_ordered(bank, game, now, ear, shift, true)?
     p.discard(now)
     .Ok((has_rooms, move rows))
+}
+
+/// Puts the rooms that follow an entity where a tracker outside of the probe has them.
+fn LiveProbe.place(mut p: LiveProbe, rooms: [BankRoomPose]) {
+    let .Some(scene) = std.mem.replace(mut p.scene, Option<BankScene>.None) else { return }
+    scene.places.set(scene.zones.view_of(), rooms, 0u64)
+    p.scene = .Some(move scene)
+}
+
+/// Goes back to the sounds of an earlier time. Returns those of now.
+fn LiveProbe.restart(mut p: LiveProbe, sources: Vec<ProbeVoice>) -> Vec<ProbeVoice> {
+    std.mem.replace(mut p.sources, sources.clone())
+}
+
+/// Takes over when and how the sounds of `before` were measured.
+fn LiveProbe.remember(mut p: LiveProbe, move before: Vec<ProbeVoice>) {
+    for i in 0u64..p.sources.len() {
+        for k in 0u64..before.len() {
+            if before[k].voice != p.sources[i].voice { continue }
+            p.sources[i].last = before[k].last
+            p.sources[i].turn = before[k].turn
+            p.sources[i].corner = std.mem.replace(mut before[k].corner, ProbeCorner {})
+            p.sources[i].sights = std.mem.replace(mut before[k].sights, Vec.new<ProbeSight>())
+            break
+        }
+    }
 }
 
 fn LiveProbe.has_rooms(p: LiveProbe) -> bool { p.rooms is .Some(_) }
@@ -370,7 +499,7 @@ fn LiveProbe.drop_voice(mut p: LiveProbe, voice: str) {
 /// Where the rooms stand now, as a JSON list. True when the listener jumps with them.
 fn LiveProbe.write_poses(p: LiveProbe, mut out: world.JsonBuf) -> bool {
     let .Some(rooms) = p.rooms else { out.push_raw("[]"); return false }
-    rooms.write_poses(mut out)
+    rooms.write_poses(mut out, 1.0f32)
     rooms.shifted
 }
 
@@ -395,6 +524,7 @@ pub fn LiveProbe.measure(mut p: LiveProbe, bank: GraphBank, game: world.Arcade, 
         out.push_str(rows[i].voice)
         out.push_raw(",\"obstruction\":")
         probe_numbers(mut out, rows[i].obstruction)
+        write_diffraction(mut out, rows[i].diffraction)
         out.push_byte(125u8)
     }
     out.push_byte(93u8)

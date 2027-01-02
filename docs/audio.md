@@ -162,7 +162,7 @@ Give a zone the ID of an actor in `entity` when the room streams in with a cell,
 
 Only an actor has a pose to follow: an entity with a `Driver`, a `Body` or a behavior, or part of a scene graph. Give a building without one an empty `Driver`. `project.validate` names a zone that is tied to anything else. A zone without `entity` stays where it is, counted from where the level opened, also after a streamed world has [shifted its frame](streaming.md#floating-frame). Tie the rooms of a streamed world to entities, so that they load and leave with their cells.
 
-Live play and `audio.render` with a `run` read the rooms from the game. A film leaves them out. For a mix without a run, place them by hand with `mix.rooms`, for example `[{"tick":0,"rooms":[{"zone":"clinic","at":[40,0,8],"rotation":[0,0,0,1],"level":1}]},{"tick":90,"rooms":[]}]`. Each report holds until the next, and a tied zone it leaves out is gone. `velocity` in metres per second carries a room on between reports. Where such a mix moves to another frame, set `cut` on the listener key of the same tick.
+Live play, `audio.render` with a `run` and [films](spatial-audio.md#film) read the rooms from the game. For a mix without a run, place them by hand with `mix.rooms`, for example `[{"tick":0,"rooms":[{"zone":"clinic","at":[40,0,8],"rotation":[0,0,0,1],"level":1}]},{"tick":90,"rooms":[]}]`. Each report holds until the next, and a tied zone it leaves out is gone. `velocity` in metres per second carries a room on between reports. Where such a mix moves to another frame, set `cut` on the listener key of the same tick.
 
 ### Files and playback
 

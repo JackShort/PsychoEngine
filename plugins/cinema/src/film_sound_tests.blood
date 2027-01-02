@@ -116,3 +116,65 @@ test "a film listens from the frame in which the level opened, whatever moved it
     }
     assert bell == [5.0, 0.0, 0.0]
 }
+
+/// Films ten frames in which a generator at the hero hums. `mix` is the spatial mix of the game and
+/// `pass` what the host measures of each sound. Gives the peak of the sound and what the film asked to measure.
+priv fn hum_film(mix: str, pass: str) -> (i32, Vec<str>) needs { std.test.Asserts } {
+    let plugin = CinemaAuthorPlugin {}
+    let reg = pe_plugin.CommandRegistry.new()
+    let host = TestCinemaHost.with_sample_project()
+    host.hears = pass.clone()
+    let audio = "{\"reverb\":0,\"graphs\":{\"hum\":{\"continuous\":true,\"fade\":0,\"bus\":\"effects\",\"nodes\":[{\"id\":\"o\",\"type\":\"oscillator\",\"hz\":440}]}},\"cues\":{\"hum\":{\"graph\":\"hum\"}},\"graphMix\":${mix}}"
+    let _ = host.records.insert("game.json", "{\"name\":\"hum\",\"scene\":\"main\",\"seed\":7,\"play\":{\"audio\":${audio}}}")
+    let line = "{\"version\":1,\"fps\":[30,1],\"shots\":[{\"id\":\"wide\",\"range\":[0,10],\"camera\":\"camera\",\"lookAt\":\"hero\",\"tracks\":{\"eye\":{\"keys\":[{\"frame\":0,\"value\":[0,2,8]}]}}}],\"cues\":[{\"cue\":\"hum\",\"frame\":0,\"at\":[0,1,0]}]}"
+    let id = hum_plan(mut host, plugin, mut reg, line) catch { e => { std.test.assert_eq("$e", false, true); return (0i32, []) } }
+    (film_peak(mut host, plugin, reg, id, "master"), host.asked_to_hear.clone())
+}
+
+priv fn hum_plan(mut host: TestCinemaHost, plugin: CinemaAuthorPlugin, mut reg: pe_plugin.CommandRegistry, line: str) -> str fails { pe_plugin.PluginError } {
+    pe_plugin.AuthorPlugin.register_commands(plugin, mut reg)?
+    let plan = host.call(plugin, reg, "film.plan", "{\"sequence\":${line},\"preset\":\"review\",\"width\":64,\"height\":64,\"temporal\":1,\"spatial\":1,\"outputs\":[\"png\",\"wav\"]}")?
+    let said = parse_json_str(plan) catch { e => fail to_plugin_err(e) }
+    let id = jread_str(said, "id", "", "plan") catch { e => fail to_plugin_err(e) }
+    let done = host.call(plugin, reg, "film.render", "{\"plan\":\"${id}\",\"requestKey\":\"r\"}")?
+    if !done.contains("succeeded") { fail pe_plugin.PluginError.ValidationFailed { reason: done } }
+    id
+}
+
+/// Answers the same obstruction for each sound of the film.
+fn film_behind(film: str, pass: str) -> str {
+    let asked = parse_json_str(film) catch { _ => jnull() }
+    let rows = ""
+    let n = 0u32
+    if jget(asked, "events") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let .Some(id) = jget(items[i], "id") else { continue }
+            rows = "${rows}${if n > 0u32 { "," } else { "" }}{\"voice\":${jencode_canonical(id)},\"sample\":0,\"obstruction\":[${pass},20000,1,20000]}"
+            n += 1u32
+        }
+    }
+    "{\"rooms\":null,\"acoustics\":[${rows}],\"occlusion\":{\"voices\":${n}}}"
+}
+
+test "what the host measures of a film reaches its sound" {
+    let (open, asked) = hum_film("{\"spatial\":{}}", "1")
+    let (shut, _) = hum_film("{\"spatial\":{}}", "0.1")
+    std.test.assert_eq("open ${open}, behind a wall ${shut}", open > 300i32 && shut > 0i32 && shut < open / 5i32, true)
+    // Ten frames of 1/30 s are 20 ticks. The film shows a take that runs as fast as it does.
+    assert asked.len() == 1u64
+    let what = parse_json_str(asked[0u64]) catch { _ => jnull() }
+    let .Some(.List { items: shots }) = jget(what, "shots") else { assert false; return }
+    let .Some(.List { items: ears }) = jget(shots[0u64], "ears") else { assert false; return }
+    let ear = jencode_canonical(ears[ears.len() - 1u64])
+    std.test.assert_eq("the last ear ${ear}", ear, "[19,15200,1.0,0.0,2.0,8.0]")
+    assert shots.len() == 1u64 && ears.len() == 20u64
+    assert jget(what, "last").unwrap_or(jnull()).as_u64() == .Some(19u64)
+    assert jget(what, "audio") is .Some(_) && jget(what, "seed").unwrap_or(jnull()).as_u64() == .Some(7u64)
+}
+
+test "a film of a game without walls to hear asks the host for nothing" {
+    for mix in ["{}", "{\"spatial\":{\"occlusion\":{\"enabled\":false}}}"] {
+        let (peak, asked) = hum_film(mix, "0.1")
+        std.test.assert_eq(mix, peak > 300i32 && asked.is_empty(), true)
+    }
+}

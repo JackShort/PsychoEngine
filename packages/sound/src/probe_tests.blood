@@ -1,6 +1,6 @@
 namespace sound
 
-priv fn acoustic_fixture() -> world.Arcade {
+fn acoustic_fixture() -> world.Arcade {
     let physics = world.Physics.default()
     let wall = world.Body.default()
     wall.kind = .Static
@@ -27,7 +27,11 @@ test "acoustic probes: direct, portal, layer and terrain rays share an immutable
     let tracer = ProbeTrace { shift: bv3_zero() }
     let .Ok((wall, blocker)) = tracer.direct(q, game.physics, game.terrain, cfg, ear, target) else { assert false; return }
     assert wall.pass == 0.2f32 && wall.hz == 710.0f32 && blocker == .Some("blocker") && tracer.rays == 5u32
-    let .Ok(.Some(path)) = tracer.diffract(q, game.physics, game.terrain, cfg, ear, target, "blocker") else { assert false; return }
+    let corner = ProbeCorner {}
+    assert tracer.diffract(q, game.physics, game.terrain, cfg, ear, target, "blocker", mut corner, 8u32) == .Ok(true)
+    // `LiveProbe` lets a way that is found late come in gently. Here it is heard in full.
+    corner.rise = 1.0f32
+    let .Some(path) = corner.path(cfg, ear, target) else { assert false; return }
     assert path.length > 6.0f32 && path.gain > 0.0f32 && path.lowpass < 20000.0f32
     let door = bv3(5.0f32, 2.0f32, 4.0f32)
     let door2 = bv3(1.0f32, 2.0f32, 4.0f32)
@@ -93,6 +97,13 @@ test "acoustic probes: listener, wall and room use the same frame through an ori
     let q = game.physics.query_index()
     let .Ok((_, hit)) = tracer.direct(q,game.physics,game.terrain,ProbeSettings {},ear,voice) else { assert false; return }
     assert hit == .Some("blocker")
+}
+
+test "acoustic probes: a game looks for ways around corners unless it says no" {
+    for (walls, looks) in [("{}", true), (r#"{"diffraction":{"margin":0.5}}"#, true), (r#"{"diffraction":{"enabled":false}}"#, false)] {
+        let .Ok(bank) = GraphBank.compile("{\"graphMix\":{\"spatial\":{\"occlusion\":${walls}}}}") else { assert false; return }
+        std.test.assert_eq(walls, bank.probe_settings.diffraction, looks)
+    }
 }
 
 test "acoustic probes: malformed layers, surfaces and ray budgets are refused by the bank" {
@@ -166,6 +177,33 @@ test "acoustic probes: forty simultaneous voices agree with ordered single queri
     }
 }
 
+test "acoustic probes: a voice checks the edge it came around, and looks for another when that closes" {
+    let game = acoustic_fixture()
+    let .Ok(bank) = voice_bank(96u32, true) else { assert false; return }
+    let .Some(p) = LiveProbe.new(bank) else { assert false; return }
+    let .Ok(event) = (try std.json.Value.parse(r#"{"packet":{"cue":"hum","at":[6,2,0]}}"#)) else { assert false; return }
+    p.observe(bank, event, 0u32)
+    let ear = bv3(0.0f32, 2.0f32, 0.0f32)
+    let first: Option<BankDiffractionPath> = .None
+    // 3 rays to the sound and 8 around four edges, then 2 around the one that was best, and all again after 7 times
+    for (tick, rays) in [(0u64, 11u64), (1u64, 16u64), (2u64, 21u64), (7u64, 26u64), (8u64, 31u64), (9u64, 36u64), (10u64, 41u64), (11u64, 46u64), (12u64, 57u64)] {
+        let .Ok(rows) = p.trace_ordered(bank, game, tick * SAMPLES_PER_TICK, ear, bv3_zero(), false) else { assert false; return }
+        assert rows.len() == 1u64 && rows[0u64].diffraction is .Some(_)
+        if tick == 0u64 { first = rows[0u64].diffraction }
+        assert rows[0u64].diffraction == first
+        std.test.assert_eq("rays after tick ${tick}", p.rays, rays)
+    }
+    // A plate lies in that way now
+    let .Some(way) = first else { assert false; return }
+    let plate = world.Body.default()
+    plate.kind = .Static
+    plate.shape = .Box { half_extents: [0.05f32, 0.4f32, 0.4f32] }
+    let between = [(way.edge[0u64] + 6.0f32) * 0.5f32, (way.edge[1u64] + 2.0f32) * 0.5f32, way.edge[2u64] * 0.5f32]
+    assert game.physics.insert("plate", plate, between, world.IDENTITY_QUAT) is .Ok(())
+    let .Ok(rows) = p.trace_ordered(bank, game, 13u64 * SAMPLES_PER_TICK, ear, bv3_zero(), false) else { assert false; return }
+    assert rows[0u64].diffraction is .Some(_) && rows[0u64].diffraction != first
+}
+
 test "a take has the corner, the rooms that moved and no rows of a voice that ended" {
     let game = acoustic_fixture()
     let .Ok(bank) = GraphBank.compile(r#"{"graphs":{"hum":{"continuous":true,"nodes":[{"id":"n","type":"oscillator","hz":330}]},"tap":{"duration":0.5,"nodes":[{"id":"n","type":"oscillator","hz":700}]}},"cues":{"hum":{"graph":"hum"},"tap":{"graph":"tap"}},
@@ -198,6 +236,15 @@ test "a take has the corner, the rooms that moved and no rows of a voice that en
         assert std.f64.abs(heard_through - 0.12) < 1.0e-6 && sound_number(rows[i], "portalTransmission") == .Some(1.0)
     }
     assert heard.contains("\"voice\":\"tap-2\",\"obstruction\":[0.1")
+    // Live play hears the same way around the corner as the replay
+    let .Ok(.List { items: live_rows }) = (try std.json.Value.parse(heard)) else { assert false; return }
+    let corners = 0u64
+    for i in 0u64..live_rows.len() {
+        if sound_part(live_rows[i], "voice") is .Null { continue }
+        assert sound_part(live_rows[i], "diffraction").encode() == sound_part(rows[0u64], "diffraction").encode()
+        corners += 1u64
+    }
+    assert corners == 3u64
     let .Ok(.List { items: rooms }) = (try std.json.Value.parse(measures.rooms)) else { assert false; return }
     assert rooms.len() == 2u64 && sound_number(rooms[1u64], "tick") == .Some(2.0)
     let .Some(report) = measures.report else { assert false; return }

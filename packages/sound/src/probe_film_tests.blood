@@ -1,0 +1,126 @@
+/// What a film hears of walls and of rooms that move along.
+namespace sound
+
+priv const FILM_AUDIO: str = r#"{"graphs":{"hum":{"continuous":true,"nodes":[{"id":"n","type":"oscillator","hz":330}]},"tap":{"duration":0.5,"nodes":[{"id":"n","type":"oscillator","hz":700}]}},
+    "cues":{"hum":{"graph":"hum"},"tap":{"graph":"tap"}},"graphMix":{"spatial":{"occlusion":{LIMITS}},"zones":[ZONES]}}"#
+priv const CAB: str = r#"{"id":"cab","entity":"blocker","center":[0,0,0],"halfExtents":[1,1,1],"send":0.5}"#
+
+/// The listener of a shot, as the film plugin writes it.
+priv fn film_shot(from: u64, ticks: [u32], pace: f32, ear: u32 -> Bv3) -> str {
+    let rows = ""
+    for i in 0u64..ticks.len() {
+        let at = ear(ticks[i])
+        rows = "${rows}${if i > 0u64 { "," } else { "" }}[${ticks[i]},${from + i * SAMPLES_PER_TICK},${pace},${at.x},${at.y},${at.z}]"
+    }
+    "{\"end\":${from + ticks.len() * SAMPLES_PER_TICK},\"ears\":[${rows}]}"
+}
+
+priv fn film_told(text: str, key: str) -> Vec<std.json.Value> {
+    let .Ok(said) = (try std.json.Value.parse(text)) else { return [] }
+    let out = Vec.new<std.json.Value>()
+    if sound_part(said, key) is .List { items } { for i in 0u64..items.len() { out.push(items[i].clone()) } }
+    move out
+}
+
+test "a film hears a wall as the game does" {
+    let game = acoustic_fixture()
+    let audio = FILM_AUDIO.replace("LIMITS", "").replace("ZONES", "")
+    let walk = |tick: u32| -> Bv3 { bv3(0.0f32, 2.0f32, -4.0f32 + tick.to_f32() * 0.1f32) }
+    let ticks = Vec.new<u32>()
+    for t in 0u32..80u32 { ticks.push(t) }
+    let events = r#"[{"id":"a","sample":0,"cue":"hum","instance":"hum","at":[6,2,0]},{"id":"b","sample":16000,"tick":20,"cue":"tap","at":[6,2,0.5]}]"#
+    let .Ok(.Some(film)) = move FilmProbe.open("{\"audio\":${audio},\"events\":${events},\"shots\":[${film_shot(0u64, ticks.view_of(), 1.0f32, walk)}]}", .None) else { assert false; return }
+    assert film.last_tick() == 79u32
+    for t in 0u32..80u32 { assert film.visit(game, t) is .Ok(()) }
+    let told = film.finish()
+
+    let .Ok(bank) = GraphBank.compile(audio) else { assert false; return }
+    let .Some(live) = LiveProbe.new(bank) else { assert false; return }
+    let heard = Vec.new<(str, u32, str)>()
+    for t in 0u32..80u32 {
+        let news = if t == 0u32 { r#"[{"voice":"a","packet":{"cue":"hum","instance":"hum","at":[6,2,0]}}]"# }
+            else if t == 20u32 { r#"[{"voice":"b","packet":{"cue":"tap","at":[6,2,0.5]}}]"# } else { "[]" }
+        let .Ok(rows) = live.measure(bank, game, t, walk(t).to_arr(), news) else { assert false; return }
+        let .Ok(.List { items }) = (try std.json.Value.parse(rows)) else { assert false; return }
+        for i in 0u64..items.len() {
+            heard.push(((sound_text(items[i], "voice") ?? "").clone(), t, "${sound_part(items[i], "obstruction").encode()} ${sound_part(items[i], "diffraction").encode()}"))
+        }
+    }
+    let rows = film_told(told, "acoustics")
+    let blocked = 0u64
+    for voice in ["a", "b"] {
+        // Between two of its rows the film goes on as in the last one
+        let now = ""
+        for (name, t, said) in heard {
+            if name != voice { continue }
+            for i in 0u64..rows.len() {
+                if sound_text(rows[i], "voice") == .Some(voice.clone()) && sound_part(rows[i], "sample").as_u64() == .Some(t.to_u64() * SAMPLES_PER_TICK) {
+                    now = "${sound_part(rows[i], "obstruction").encode()} ${sound_part(rows[i], "diffraction").encode()}"
+                }
+            }
+            if now != said { std.test.assert_eq("${voice} at tick ${t}", now, said); return }
+            if said.starts_with("[0.1") { blocked += 1u64 }
+        }
+    }
+    assert blocked > 20u64 && rows.len() > 20u64
+    assert told.contains("\"occlusion\":{\"voices\":2,")
+}
+
+test "a shot that runs backwards measures every sound as often as the others, and begins with its first" {
+    let game = acoustic_fixture()
+    let audio = FILM_AUDIO.replace("LIMITS", "\"rays\":1,\"budget\":10,\"diffraction\":{\"enabled\":false}").replace("ZONES", "")
+    let events = ""
+    for i in 0u32..30u32 { events = "${events}${if i > 0u32 { "," } else { "" }}{\"id\":\"s${i}\",\"sample\":8000,\"cue\":\"hum\",\"instance\":\"h${i}\",\"at\":[6,2,${i.to_f32() * 0.1f32 - 1.5f32}]}" }
+    let back = Vec.new<u32>()
+    for t in 0u32..60u32 { back.push(100u32 - t) }
+    let first: [u32; 10] = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32]
+    let still = |_: u32| -> Bv3 { bv3(0.0f32, 2.0f32, 0.0f32) }
+    let shots = "${film_shot(0u64, first, 1.0f32, still)},${film_shot(8000u64, back.view_of(), -1.0f32, still)}"
+    let .Ok(.Some(film)) = move FilmProbe.open("{\"audio\":${audio},\"events\":[${events}],\"shots\":[${shots}]}", .None) else { assert false; return }
+    assert film.last_tick() == 100u32
+    let times = [0u64; 30]
+    for t in 0u32..=100u32 {
+        assert film.visit(game, t) is .Ok(())
+    }
+    for i in 0u64..film.sounds.len() {
+        times[i] = film.sounds[i].paths.len()
+        for p in film.sounds[i].paths { assert p.sample >= 8000u64 && p.sample < 56000u64 }
+    }
+    for n in times { if n < 19u64 || n > 21u64 { std.test.assert_eq("measured ${n} times of 20", 1u32, 2u32); return } }
+    let rows = film_told(film.finish(), "acoustics")
+    let begun = 0u64
+    for i in 0u64..rows.len() { if sound_part(rows[i], "sample").as_u64() == .Some(8000u64) { begun += 1u64 } }
+    assert begun == 30u64
+}
+
+test "the rooms of a film move with their entity, as fast as the film goes" {
+    let game = acoustic_fixture()
+    let audio = FILM_AUDIO.replace("LIMITS", "\"enabled\":false").replace("ZONES", CAB)
+    assert film_hears(audio, .None) == .Ok(true)
+    assert film_hears(FILM_AUDIO.replace("LIMITS", "\"enabled\":false").replace("ZONES", ""), .None) == .Ok(false)
+    assert film_hears("{\"preset\":\"hall\"}", .None) == .Ok(false)
+    let inside = |_: u32| -> Bv3 { bv3(3.0f32, 2.0f32, 0.0f32) }
+    let slow: [u32; 6] = [0u32, 0u32, 1u32, 1u32, 2u32, 2u32]
+    let fast: [u32; 2] = [1u32, 2u32]
+    let .Ok(.Some(film)) = move FilmProbe.open("{\"audio\":${audio},\"events\":[],\"shots\":[${film_shot(0u64, slow, 0.5f32, inside)},${film_shot(4800u64, fast, 1.0f32, inside)}]}", .None) else { assert false; return }
+    for t in 0u32..=2u32 {
+        let pose = world.ActorPose.new(world.Presentation.default())
+        pose.at.translation = [3.0f32 + t.to_f32() * 0.1f32, 2.0f32, 0.0f32]
+        game.poses.set("blocker", move pose)
+        assert film.visit(game, t) is .Ok(())
+    }
+    let told = film.finish()
+    assert told.contains("\"acoustics\":null")
+    let rows = film_told(told, "rooms")
+    let speeds = Vec.new<str>()
+    for i in 0u64..rows.len() {
+        let .List { items: rooms } = sound_part(rows[i], "rooms") else { assert false; return }
+        let speed = match vec3_of(rooms[0u64], "velocity") { .Some(v) => v[0u64].to_f32(), .None => 0.0f32 }
+        let .Some(at) = vec3_of(rooms[0u64], "at") else { assert false; return }
+        speeds.push("${sound_part(rows[i], "sample").encode()}: ${std.f32.round(at[0u64].to_f32() * 10.0f32)} ${std.f32.round(speed)} ${sound_says(rows[i], "cut")} ${sound_text(sound_part(rows[i], "room"), "zone") ?? "none"}")
+    }
+    // Where the room is in 10 cm, how fast it moves past the listener, and whether it jumps there
+    let wanted: [str; 6] = ["0: 30.0 0.0 true cab", "800: 30.0 0.0 false cab", "1600: 31.0 3.0 false cab", "3200: 32.0 3.0 false cab", "4800: 31.0 6.0 true cab", "5600: 32.0 6.0 false cab"]
+    for i in 0u64..speeds.len() { if speeds[i] != wanted[i] { std.test.assert_eq("${speeds[i]} instead of ${wanted[i]}", 1u32, 2u32) } }
+    assert speeds.len() == 6u64
+}
