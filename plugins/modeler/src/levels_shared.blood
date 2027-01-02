@@ -345,8 +345,9 @@ priv fn shared_wanted(file:art.ModelFile,pieces:[SharedPiece],judges:[SharedJudg
     out
 }
 
-/// Replaces the levels of a model by ones that share its vertices, and says what each is good for.
-priv fn shared_levels(mut file:art.ModelFile,wants:[LevelWant],fitted:bool)->Vec<LodRow> fails {pe_plugin.PluginError} {
+/// Replaces the levels of a model by ones that share its vertices, and says what each is good for. The
+/// pieces in `bound` get no wider strands.
+priv fn shared_levels(mut file:art.ModelFile,wants:[LevelWant],bound:[u64])->Vec<LodRow> fails {pe_plugin.PluginError} {
     if file.model.detail is .Some(_) {
         fail pe_plugin.refused("levels_shared","These levels need the finest mesh to be the one that is always in memory. Make the model without levels first.","{\"fix\":\"levels: []\"}")
     }
@@ -370,10 +371,10 @@ priv fn shared_levels(mut file:art.ModelFile,wants:[LevelWant],fitted:bool)->Vec
     }
     let poses=[[shared_pose(file.model.rig,skin,k) for k in 0..SHARED_POSES] for skin in 0..file.model.rig.skins.len()]
     let none:Vec<Vec<pe_math.Mat4>> = []
-    // Fitted cloth counts on the vertices as they are.
-    let owner:Option<Vec<u32>> = if fitted {.None} else {strands_rows(file)}
+    let owner=strands_rows(file)
     let strands=kernel.check.each(count,1,|i:u64|->Option<SharedStrands> {
-        if owner is .None || !wants.is_empty() {.None} else {shared_strands(file,i,size,stand[i],SHARED_LADDER)}
+        let kept=for k in bound {if k==i {break true}} else {false}
+        if owner is .None || !wants.is_empty() || kept {.None} else {shared_strands(file,i,size,stand[i],SHARED_LADDER)}
     })
     let pieces=kernel.check.each(count,1,|i:u64|->SharedPiece {
         let p: view art.Piece=file.model.pieces[i]
@@ -464,12 +465,13 @@ priv fn shared_levels(mut file:art.ModelFile,wants:[LevelWant],fitted:bool)->Vec
     made
 }
 
-/// Writes the levels into a cooked model and names it anew. A `fitted` garment counts on its vertices, so
-/// none come and none move.
-priv fn shared_cook(move cooked:CookedModel,wants:[LevelWant],fitted:bool)->CookedModel fails {pe_plugin.PluginError} {
+/// Writes the levels into a cooked model and names it anew. The vertices come into another order, and `cloth`
+/// follows them if the model has any that is fitted.
+priv fn shared_cook(move cooked:CookedModel,wants:[LevelWant],move cloth:Option<AnchorHold>=.None)->CookedModel fails {pe_plugin.PluginError} {
     let start=std.perf.now_ns()
     let CookedModel{file,notices,..}=move cooked
-    let rows=shared_levels(mut file,wants,fitted)?
+    let none:Vec<u64> = []
+    let rows=shared_levels(mut file,wants,if cloth is .Some(h) {h.pieces.view_of()} else {none.view_of()})?
     let (mesh_id,_)=art.model_mesh_ids(file)
     file.model.mesh_id=move mesh_id
     let bytes=file.write()
@@ -477,5 +479,6 @@ priv fn shared_cook(move cooked:CookedModel,wants:[LevelWant],fitted:bool)->Cook
         e=>fail pe_plugin.refused("cook_failed","Cooked VMD1 failed validation: ${e}","{}")
     }
     let digest=pe_codec.digest(bytes)
-    CookedModel{file:move file,bytes:move bytes,digest,levels:move rows,notices:move notices,levels_ns:std.perf.now_ns()-start}
+    let record:Option<AnchorRecord> = match move cloth {.Some(h)=>.Some(anchor_follow(move h,file,digest)?),.None=>.None}
+    CookedModel{file:move file,bytes:move bytes,digest,levels:move rows,notices:move notices,levels_ns:std.perf.now_ns()-start,cloth:move record}
 }
