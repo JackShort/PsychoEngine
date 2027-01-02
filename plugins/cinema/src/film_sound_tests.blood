@@ -80,3 +80,39 @@ test "a film plays the recordings of the project, and its gain tracks reach them
         std.test.assert_eq(name, soft > mix / 8i32 && soft < mix / 2i32, true)
     }
 }
+
+/// Films a take whose level moved its origin by 32 m at tick 10 and whose game moved its own bodies
+/// back by 5 m at tick 20. Gives each place where `camera` listens, and where a cue at the origin
+/// of the scene sounds in the last frame.
+priv fn heard_after_moves(camera: str) -> (Vec<[f64; 3]>, [f64; 3]) fails { CinemaError } {
+    let scene = CinemaScene.from_project_json(parse_json_str(r#"{"id":"m","name":"Moves","scene":"main","seed":1,"play":{}}"#)?,
+        parse_json_str(r#"{"id":"main","entities":[{"id":"camera","components":{"Transform":{"translation":[0,2,6]},"Camera":{"target":[0,1,0],"fov":50}}}]}"#)?)?
+    let seq = Sequence.from_json(parse_json_str("{\"version\":1,\"fps\":[60,1],\"shots\":[{\"id\":\"s\",\"range\":[0,30],\"camera\":\"${camera}\"}],\"cues\":[{\"cue\":\"bell\",\"frame\":29,\"at\":[0,0,0]}]}")?)?
+    let take = Take.from_recording(scene.clone_scene(), seq.clone_seq(), parse_json_str(r#"{"version":1,"seed":1,"ticks":30,"rows":[
+        {"tick":0,"camera":{"eye":[0,2,6],"target":[0,1,0],"fov":50}},
+        {"tick":10,"frame":[-32,0,0],"camera":{"eye":[-32,2,6],"target":[-32,1,0],"fov":50}},
+        {"tick":20,"effectOrigin":[5,0,0],"camera":{"eye":[-37,2,6],"target":[-37,1,0],"fov":50}}]}"#)?, 1u32)?
+    let settings = PlanSettings.from_args(jobj_empty(), seq, false)?
+    let d = Director { scene: move scene, seq: move seq, take: move take, width: 128u32, height: 72u32 }
+    let heard = d.audio_full(settings)?
+    let eyes = Vec.new<[f64; 3]>()
+    if jget(heard, "listeners") is .Some(.List { items }) {
+        for i in 0u64..items.len() { eyes.push(jread_vec3_f64(items[i], "eye", [9.0, 9.0, 9.0], "listener")?) }
+    }
+    let .Some(.List { items: cues }) = jget(heard, "events") else { fail cin_err("no cue") }
+    (move eyes, jread_vec3_f64(cues[0u64], "at", [9.0, 9.0, 9.0], "cue")?)
+}
+
+test "a film listens from the frame in which the level opened, whatever moved its origin" {
+    let (walking, _) = match try heard_after_moves("game") { .Ok(v) => move v, .Err(e) => { std.test.assert_eq(e.message, false, true); return } }
+    assert walking.len() == 30u64
+    for eye in walking { assert std.f64.abs(eye[0]) < 1e-4 && std.f64.abs(eye[1] - 2.0) < 1e-4 && std.f64.abs(eye[2] - 6.0) < 1e-4 }
+    // The scene does not move with the bodies, so its camera and its cues stand 5 m further on there.
+    // The picture of frame 19 shows tick 20.
+    let (fixed, bell) = match try heard_after_moves("camera") { .Ok(v) => move v, .Err(e) => { std.test.assert_eq(e.message, false, true); return } }
+    for frame in 0u64..fixed.len() {
+        let wanted = if frame >= 19u64 { 5.0 } else { 0.0 }
+        assert std.f64.abs(fixed[frame][0] - wanted) < 1e-4
+    }
+    assert bell == [5.0, 0.0, 0.0]
+}
