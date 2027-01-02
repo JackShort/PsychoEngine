@@ -1,0 +1,249 @@
+/// The pictures and layers that the settings of an import give to a material: `maps` for every one, and
+/// `materials.<name>` for one. They lie in the ZIP of the model or beside its file.
+namespace pe_importers
+
+/// How a setting asks for a stored surface of the project, among the names of files.
+pub const SURFACE_WANTED: str = "surface:"
+priv const PICTURE_SETTINGS: [str; 9] = ["color", "normal", "orm", "occlusion", "roughness", "metallic", "alpha", "emissive", "height"]
+
+/// What the import has found so far. Each file is read once.
+priv struct PictureShelf {
+    images: Vec<EmbeddedImage>
+    /// How many of them are the model's own
+    own: u64
+    at: pe_codec.SortedMap<u32>
+    wants: Vec<str>
+}
+
+priv fn whole_picture(image: u32) -> TextureRef { TextureRef { image_index: image, tex_coord: 0u32, scale: 1.0f32, transform: .None } }
+
+/// The bytes of a file in the ZIP or among those that the host brought.
+fn companion_view(file: str, name: str, archive: Option<view ArchiveMap>, brought: Option<view pe_codec.SortedMap<Vec<u8>>>) -> Option<view Vec<u8>> {
+    if archive is .Some(zip) { if zip.lookup_view(file, name) is .Some(found) { return .Some(found) } }
+    if brought is .Some(more) { return more.get_view(name) }
+    .None
+}
+/// Notes a file for the host to bring. Once it has looked, a name that is still missing stays so.
+fn want_companion(mut wants: Vec<str>, name: str) {
+    for known in wants { if known == name { return } }
+    wants.push(name.clone())
+}
+
+/// Finds a picture by the name that `what` gives it.
+priv fn PictureShelf.picture(
+    mut shelf: PictureShelf, v: std.json.Value, what: str, file: str,
+    archive: Option<view ArchiveMap>, brought: Option<view pe_codec.SortedMap<Vec<u8>>>,
+) -> Result<Option<TextureRef>, ImportError> {
+    if v is .Null { return .Ok(.None) }
+    let .Some(name) = v.as_str() else { return .Err(.ValidationFailed { reason: "settings.$what must be the name of a picture, or null for none" }) }
+    if name.is_empty() || name.contains("://") || name.starts_with("data:") {
+        return .Err(.ValidationFailed { reason: "settings.$what must be the name of a picture, or null for none" })
+    }
+    if shelf.at.get_cloned(name) is .Some(known) { return .Ok(.Some(whole_picture(known))) }
+    let .Some(raw) = companion_view(file, name, archive, brought) else {
+        if brought is .None { want_companion(mut shelf.wants, name); return .Ok(.None) }
+        for i in 0u64..shelf.own { if shelf.images[i].name == name { return .Ok(.Some(whole_picture(i.to_u32()))) } }
+        return .Err(.ValidationFailed { reason: "settings.$what names ${name}, which is neither beside the model nor in it" })
+    }
+    let id = shelf.images.len().to_u32()
+    shelf.images.push(EmbeddedImage.from_raw(name, "", raw.view_of()))
+    let _ = shelf.at.insert(name.clone(), id)
+    .Ok(.Some(whole_picture(id)))
+}
+
+/// The three pictures of a stored surface: color, normal, and roughness with metal.
+priv fn PictureShelf.surface(
+    mut shelf: PictureShelf, id: str, brought: Option<view pe_codec.SortedMap<Vec<u8>>>,
+) -> Result<Option<[TextureRef; 3]>, ImportError> {
+    let key = "${SURFACE_WANTED}$id"
+    let first = match shelf.at.get_cloned(key) {
+        .Some(known) => known
+        .None => {
+            let .Some(raw) = companion_view("", key, .None, brought) else {
+                if brought is .None { want_companion(mut shelf.wants, key); return .Ok(.None) }
+                return .Err(.ValidationFailed { reason: "the project has no surface `$id`. Import its pictures with settings.kind surface first" })
+            }
+            let tile = match try surface_tile(raw.view_of(), id) { .Ok(t) => move t, .Err(e) => return .Err(move e) }
+            let many = tile.color.len() / 4u64
+            let (normal, orm) = (Vec.filled<u8>(many * 4u64, 255u8), Vec.filled<u8>(many * 4u64, 255u8))
+            for i in 0u64..many {
+                normal[4u64 * i] = tile.response[4u64 * i]
+                normal[4u64 * i + 1u64] = tile.response[4u64 * i + 1u64]
+                orm[4u64 * i + 1u64] = tile.response[4u64 * i + 2u64]
+                orm[4u64 * i + 2u64] = tile.response[4u64 * i + 3u64]
+            }
+            let at = shelf.images.len().to_u32()
+            shelf.images.push(EmbeddedImage { name: "$id color", mime: "", width: tile.edge, height: tile.edge, encoded_bytes: [], rgba_pixels: move tile.color })
+            shelf.images.push(EmbeddedImage { name: "$id normal", mime: "", width: tile.edge, height: tile.edge, encoded_bytes: [], rgba_pixels: move normal })
+            shelf.images.push(EmbeddedImage { name: "$id response", mime: "", width: tile.edge, height: tile.edge, encoded_bytes: [], rgba_pixels: move orm })
+            let _ = shelf.at.insert(key, at)
+            at
+        }
+    }
+    .Ok(.Some([whole_picture(first), whole_picture(first + 1u32), whole_picture(first + 2u32)]))
+}
+
+priv fn PictureShelf.of_layer(
+    mut shelf: PictureShelf, v: std.json.Value, at: str, surface: bool, file: str,
+    archive: Option<view ArchiveMap>, brought: Option<view pe_codec.SortedMap<Vec<u8>>>,
+) -> Result<Vec<TextureRef>, ImportError> {
+    if !surface { return .Ok(match shelf.picture(v, at.replace("settings.", ""), file, archive, brought)? { .Some(one) => [one], .None => [] }) }
+    let .Some(id) = v.as_str() else { return .Err(.ValidationFailed { reason: "$at must be the name of a surface of this project" }) }
+    .Ok(match shelf.surface(id, brought)? { .Some(three) => [three[0u64], three[1u64], three[2u64]], .None => [] })
+}
+
+/// The sharpest copy of a surface that lies in one piece.
+priv fn surface_tile(raw: [u8], id: str) -> art.MaterialTile fails { ImportError } {
+    let spans = art.parse_material_stream(raw) catch { _ => fail .InvalidData { reason: "`$id` is no surface" } }
+    if spans.is_empty() { fail .InvalidData { reason: "`$id` is no surface" } }
+    let best = 0u64
+    for i in 1u64..spans.len() { if spans[i].edge > spans[best].edge { best = i } }
+    art.decode_material_tile(raw, spans[best]) catch { _ => fail .InvalidData { reason: "the picture of the surface `$id` is damaged" } }
+}
+
+priv fn given_in(settings: std.json.Value, name: str) -> Option<std.json.Value> {
+    if settings.get_view("materials") is .Some(all) && all.get_view(name) is .Some(own) { return .Some(own.to_owned()) }
+    .None
+}
+
+/// Whether the settings give any picture or layer of their own.
+fn has_own_pictures(settings: std.json.Value) -> bool {
+    if settings.get_view("maps") is .Some(v) && !(v is .Null) { return true }
+    let .Some(.Object { values, .. }) = settings.get_view("materials") else { return false }
+    for i in 0u64..values.len() {
+        let own = values[i]
+        for key in PICTURE_SETTINGS { if own.get_view(key) is .Some(v) && !(mo_json_f64_opt(v) is .Some(_)) { return true } }
+        for key in ["anisotropy", "layer", "layers", "uvTile"] { if own.get_view(key) is .Some(_) { return true } }
+    }
+    false
+}
+
+/// Gives the materials of `scene` the pictures and layers of the settings. Before the host has `brought` anything,
+/// `scene.wants` names the files that are not in the ZIP.
+fn apply_own_pictures(
+    mut scene: ImportedScene, file: str, settings: std.json.Value,
+    archive: Option<view ArchiveMap>, brought: Option<view pe_codec.SortedMap<Vec<u8>>>,
+) fails { ImportError } {
+    if !has_own_pictures(settings) { return }
+    let every: Option<std.json.Value> = match settings.get_view("maps") { .Some(v) => if v is .Null { .None } else { .Some(v.to_owned()) }, .None => .None }
+    if every is .Some(v) {
+        let .Object { keys, .. } = v else { fail .ValidationFailed { reason: "settings.maps must be an object" } }
+        for k in 0u64..keys.len() {
+            let key = keys[k]
+            if key == "anisotropy" || key == "layer" || key == "layers" || key == "uvTile" { continue }
+            if for known in PICTURE_SETTINGS { if known == key { break true } } else { false } { continue }
+            fail .ValidationFailed { reason: "settings.maps has no picture `$key`. There is color, normal, orm, occlusion, roughness, metallic, alpha, emissive, height, anisotropy, layer, layers and uvTile" }
+        }
+    }
+    let shelf = PictureShelf {
+        own: scene.images.len(), images: std.mem.replace(mut scene.images, Vec.new<EmbeddedImage>()), at: pe_codec.SortedMap.new<u32>(), wants: []
+    }
+    let materials = std.mem.replace(mut scene.materials, Vec.new<PbrMaterial>())
+    for i in 0u64..materials.len() {
+        let own = given_in(settings, materials[i].name)
+        own_pictures_of(mut materials[i], own, every, mut shelf, file, archive, brought)?
+        let tile = uv_repeat(own, every, materials[i].name)?
+        if tile != [1.0f32; 2] { repeat_coordinates(mut scene, i.to_u32(), tile) }
+    }
+    scene.materials = move materials
+    scene.images = move shelf.images
+    for name in shelf.wants { want_companion(mut scene.wants, name) }
+}
+
+/// What the material itself or else every material gets under `key`, and where the settings say so.
+priv fn chosen(own: Option<std.json.Value>, every: Option<std.json.Value>, name: str, key: str) -> Option<(std.json.Value, str)> {
+    if own is .Some(o) && o.get_view(key) is .Some(v) { return .Some((v.to_owned(), "materials.${name}.$key")) }
+    if every is .Some(e) && e.get_view(key) is .Some(v) { return .Some((v.to_owned(), "maps.$key")) }
+    .None
+}
+
+priv fn own_pictures_of(
+    mut m: PbrMaterial, own: Option<std.json.Value>, every: Option<std.json.Value>, mut shelf: PictureShelf, file: str,
+    archive: Option<view ArchiveMap>, brought: Option<view pe_codec.SortedMap<Vec<u8>>>,
+) fails { ImportError } {
+    let name = m.name.clone()
+    for key in PICTURE_SETTINGS {
+        let .Some((v, what)) = chosen(own, every, name, key) else { continue }
+        // A number is the factor of the whole surface, which the cook reads
+        if (key == "roughness" || key == "metallic") && mo_json_f64_opt(v) is .Some(_) { continue }
+        let found = shelf.picture(v, what, file, archive, brought)?
+        let given = !(v is .Null)
+        // A picture that somebody names shows as it is, without the factors that the file had for another one.
+        if key == "color" {
+            m.base_color_tex = found
+            if given { m.base_color = [1.0f32, 1.0f32, 1.0f32, m.base_color[3u64]] }
+        } else if key == "normal" { m.normal_tex = found; m.normal_scale = 1.0f32 }
+        else if key == "orm" {
+            m.metallic_roughness_tex = found
+            m.occlusion_tex = found
+            m.occlusion_strength = 1.0f32
+            if given { m.roughness = 1.0f32; m.metallic = 1.0f32 }
+        } else if key == "occlusion" { m.occlusion_tex = found; m.occlusion_strength = 1.0f32 }
+        else if key == "roughness" { m.roughness_tex = found; if given { m.roughness = 1.0f32 } }
+        else if key == "metallic" { m.metallic_tex = found; if given { m.metallic = 1.0f32 } }
+        else if key == "alpha" {
+            m.alpha_tex = found
+            if given && m.alpha_mode == .Opaque { m.alpha_mode = .Mask; m.alpha_cutoff = 0.5f32 }
+        } else if key == "emissive" {
+            m.emissive_tex = found
+            if given && m.emissive == [0.0f32; 3] { m.emissive = [1.0f32; 3] }
+        } else { m.height_tex = found }
+    }
+    if chosen(own, every, name, "anisotropy") is .Some((v, what)) {
+        m.anisotropy_strength = 0.0f32
+        m.anisotropy_rotation = 0.0f32
+        m.anisotropy_tex = .None
+        if !(v is .Null) {
+            let .Object { keys, values } = v else { fail .ValidationFailed { reason: "settings.$what must be an object with strength, rotation and map, or null" } }
+            m.anisotropy_strength = 1.0f32
+            for k in 0u64..keys.len() {
+                if keys[k] == "map" { m.anisotropy_tex = shelf.picture(values[k], "${what}.map", file, archive, brought)?; continue }
+                let .Some(x) = mo_json_f64_opt(values[k]) else { fail .ValidationFailed { reason: "settings.${what}.${keys[k]} must be a number" } }
+                if keys[k] == "strength" && x >= 0.0 && x <= 1.0 { m.anisotropy_strength = x.to_f32() }
+                else if keys[k] == "rotation" && std.f64.abs(x) <= 100.0 { m.anisotropy_rotation = x.to_f32() }
+                else { fail .ValidationFailed { reason: "settings.$what takes strength from 0 to 1, rotation in radians and map" } }
+            }
+        }
+    }
+    if chosen(own, every, name, "layer") is .Some((v, what)) {
+        m.layer = .None
+        if !(v is .Null) {
+            m.layer = .Some(LayerSource.read(v, "settings.$what", "layer",
+                |v: std.json.Value, at: str, surface: bool| -> Result<Vec<TextureRef>, ImportError> { shelf.of_layer(v, at, surface, file, archive, brought) })?)
+        }
+    }
+    if chosen(own, every, name, "layers") is .Some((v, what)) {
+        m.layers = []
+        if !(v is .Null) {
+            let .List { items } = v else { fail .ValidationFailed { reason: "settings.$what must be a list of layers, from the bottom up" } }
+            if items.len() > MOST_LAYERS { fail .ValidationFailed { reason: "settings.$what has ${items.len()} layers. The limit is $MOST_LAYERS" } }
+            for k in 0u64..items.len() {
+                m.layers.push(LayerSource.read(items[k], "settings.${what}[$k]", "layer ${k + 1u64}",
+                    |v: std.json.Value, at: str, surface: bool| -> Result<Vec<TextureRef>, ImportError> { shelf.of_layer(v, at, surface, file, archive, brought) })?)
+            }
+        }
+    }
+}
+
+/// `uvTile`: how many times the pictures repeat where they lay once.
+priv fn uv_repeat(own: Option<std.json.Value>, every: Option<std.json.Value>, name: str) -> [f32; 2] fails { ImportError } {
+    let .Some((v, what)) = chosen(own, every, name, "uvTile") else { return [1.0f32; 2] }
+    let out = [1.0f32; 2]
+    if v is .Null { return out }
+    for k in 0u64..2u64 {
+        let one: Option<f64> = if v is .List { items } { if items.len() == 2u64 { mo_json_f64_opt(items[k]) } else { .None } } else { mo_json_f64_opt(v) }
+        let .Some(x) = one else { fail .ValidationFailed { reason: "settings.$what must be a number from 0.001 to 1000, or one for each way" } }
+        if x < 0.001 || x > 1000.0 { fail .ValidationFailed { reason: "settings.$what must be a number from 0.001 to 1000, or one for each way" } }
+        out[k] = x.to_f32()
+    }
+    out
+}
+priv fn repeat_coordinates(mut scene: ImportedScene, material: u32, tile: [f32; 2]) {
+    for i in 0u64..scene.meshes.len() {
+        if scene.meshes[i].material_index != .Some(material) { continue }
+        for k in 0u64..scene.meshes[i].uv0.len() {
+            let uv = scene.meshes[i].uv0[k]
+            scene.meshes[i].uv0[k] = [uv[0u64] * tile[0u64], uv[1u64] * tile[1u64]]
+        }
+    }
+}
