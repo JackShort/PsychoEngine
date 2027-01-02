@@ -31,6 +31,9 @@ pub struct SculptedMore {
     piece: f64 = UNSET
     /// `draft` while you try things, `author`, or `final`.
     detail: str = ""
+    /// Or exactly, and then this counts: the shortest and the longest edge of its triangles, the grid of its heights and
+    /// that of its caves, in metres.
+    edges: [f64; 4] = [std.f64.NAN, 0.0, 0.0, 0.0]
     materials: Vec<Data> = []
     /// Named places that shapes and layers can be limited to.
     areas: Vec<Data> = []
@@ -49,7 +52,12 @@ pub fn sculpted(id: str, from: [f64; 2], to: [f64; 2], steps: Vec<Data>, o: Scul
     }
     let (row, bounds) = (Row.new(), Row.new())
     bounds.numbers("min", from); bounds.numbers("max", to); bounds.number("minY", o.low); bounds.number("maxY", o.high)
-    row.text("id", id); row.count("seed", o.seed); row.put("bounds", bounds.value()); row.number("partitionSize", o.piece); row.text("resolution", o.detail)
+    row.text("id", id); row.count("seed", o.seed); row.put("bounds", bounds.value()); row.number("partitionSize", o.piece)
+    if std.f64.is_nan(o.edges[0]) { row.text("resolution", o.detail) } else {
+        let exact = Row.new()
+        exact.number("minEdge", o.edges[0]); exact.number("maxEdge", o.edges[1]); exact.number("gridStep", o.edges[2]); exact.number("voxelSize", o.edges[3])
+        row.put("resolution", exact.value())
+    }
     row.list("materials", o.materials); row.list("regions", o.areas); row.list("modifiers", steps)
     if o.tags.len() != 0u64 { row.put("tags", own_texts(o.tags)) }
     if o.no_body { row.flag("collision", false) }
@@ -156,8 +164,15 @@ pub struct LandformMore {
     only_in: str = ""
 }
 
-/// `flat`, `fbm`, `ridged`, `billow`, `valley`, `island`, `plateau`, `crater` or `terrace`, so many metres high and wide.
-pub fn landform(shape: str, height: f64, width: f64, o: LandformMore = LandformMore {}) -> Data {
+priv const own_LANDFORMS: [str; 9] = ["fbm", "ridged", "voronoiCrags", "mesa", "island", "valley", "dune", "terrace", "flat"]
+
+/// Hills (`fbm`), sharp ridges (`ridged`), torn rocks (`voronoiCrags`), table mountains (`mesa`), an `island`, a `valley`,
+/// `dune`, `terrace` or `flat` ground, so many metres high and wide. Heights of a real place are
+/// `sculpt("landform", …)` with a `heightmap`, as in docs/terrain.md.
+pub fn landform(shape: str, height: f64, width: f64, o: LandformMore = LandformMore {}, @caller site: std.Site) -> Data needs { Scene } {
+    let known = false
+    for n in own_LANDFORMS { if n == shape { known = true } }
+    if !known { own_refuse("unknown_landform", "There is no landform `$shape`.", "They are ${std.text.join([n.clone() for n in own_LANDFORMS], ", ")}.", own_line_of("$site")) }
     let row = Row.new()
     row.text("kind", "landform"); row.text("primitive", shape); row.text("blend", o.blend); row.number("amplitude", height); row.number("wavelength", width)
     row.count("octaves", o.octaves); row.number("lacunarity", o.finer); row.number("gain", o.lower); row.number("offsetY", o.lift)

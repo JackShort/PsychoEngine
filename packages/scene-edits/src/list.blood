@@ -85,9 +85,11 @@ pub struct Built {
     pub settings: Row
     /// The models of which the scene has bodies and joints, so they are old once one of these changes.
     pub models: Vec<str> = []
+    /// What the scene file has beside its things: the prefabs.
+    pub scene: Row
 }
 
-pub fn Built.none() -> Built { Built { things: Map.new<str, std.json.Value>(), settings: Row.new() } }
+pub fn Built.none() -> Built { Built { things: Map.new<str, std.json.Value>(), settings: Row.new(), scene: Row.new() } }
 
 /// None if another version of the engine wrote it.
 pub fn Built.of_text(text: str) -> Option<Built> {
@@ -104,6 +106,7 @@ pub fn Built.of_text(text: str) -> Option<Built> {
     }
     let .Some(tree) = tree_of(Row.of(v.get("settings") ?? std.json.Value.Null)) else { return .None }
     out.settings = tree
+    if v.get_view("scene") is .Some(s) { out.scene = Row.of(s.to_owned()) }
     if v.get_view("models") is .Some(.List { items }) { for i in 0u64..items.len() { if items[i].as_str() is .Some(id) { out.models.push(id) } } }
     .Some(out)
 }
@@ -115,6 +118,7 @@ pub fn Built.text(b: Built) -> str {
     let out = Row.new()
     out.put("version", std.json.Value.from_u64(2u64)); out.put("source", json_text(b.source))
     if !b.models.is_empty() { out.put("models", json_list([json_text(id) for id in b.models])) }
+    if !b.scene.keys.is_empty() { out.put("scene", b.scene.value()) }
     out.put("things", things.value()); out.put("settings", lines_of(b.settings).value())
     std.json.encode(out.value())
 }
@@ -156,8 +160,9 @@ pub fn hand_edits(built: Built, scene: std.json.Value, tree: Row) -> HandEdits {
         if now.things.lookup(id) is .Some(it) { out.own.push(it.clone()) }
     }
     out.settings = edits_between(built.settings.value(), tree.value())
-    let blank = json_object(blank_scene(text_in(scene, "scene"))) ?? std.json.Value.Null
-    out.scene = edits_between(rest_of(blank), rest_of(scene))
+    let made = Row.of(rest_of(json_object(blank_scene(text_in(scene, "scene"))) ?? std.json.Value.Null))
+    for i in 0u64..built.scene.keys.len() { made.put(built.scene.keys[i], built.scene.values[i].clone()) }
+    out.scene = edits_between(made.value(), rest_of(scene))
     out
 }
 

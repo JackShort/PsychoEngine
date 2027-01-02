@@ -65,12 +65,41 @@ priv fn create_step(t: scene_recipe.Thing) -> std.json.Value {
     step("create", op)
 }
 
+/// What a thing of a prefab is, with the things that hang on it.
+priv fn prefab_node(t: scene_recipe.Thing, all: [scene_recipe.Thing], root: bool) -> std.json.Value {
+    let (row, parts, children) = (scene_edits.Row.new(), scene_edits.Row.new(), scene_edits.Row.new())
+    for c in t.components { parts.put(c.name, c.value.clone()) }
+    for other in all { if other.of == t.of && other.parent is .Some(p) && p == t.id { children.put(other.id, prefab_node(other, all, false)) } }
+    if !root { row.put("name", scene_edits.json_text(t.name)) }
+    row.put("at", numbers(t.at)); row.put("rotation", numbers(t.rotation)); row.put("scale", numbers(t.scale))
+    if !t.tags.is_empty() { row.put("tags", scene_edits.json_list([scene_edits.json_text(tag) for tag in t.tags])) }
+    if !parts.keys.is_empty() { row.put("components", parts.value()) }
+    if !children.keys.is_empty() { row.put("children", children.value()) }
+    row.value()
+}
+
+/// The prefabs, from the things that the code has placed in them.
+priv fn prefab_steps(all: [scene_recipe.Thing]) -> Vec<(Option<u32>, std.json.Value)> fails { pe_plugin.PluginError } {
+    let out: Vec<(Option<u32>, std.json.Value)> = []
+    for t in all {
+        if standing_of(t) is .Some(s) {
+            let place = match t.line { .Some(l) => "Line $l: ", .None => "" }
+            fail pe_plugin.refused("bad_prefab", "${place}`${t.id}` in the prefab `${t.of}` is built from the parts of `${s.asset}`, which only a scene can have.", "{\"fix\":\"Show it with model(…), and give it a body with solid(fitted(…)).\"}")
+        }
+    }
+    for t in all {
+        if t.parent is .Some(_) { continue }
+        out.push((t.line, step("prefab.define", [("prefab", scene_edits.json_text(t.of)), ("tree", prefab_node(t, all, true))])))
+    }
+    out
+}
+
 /// Operations, and the line of each.
 priv struct Steps { ops: Vec<std.json.Value> = [], lines: Vec<Option<u32>> = [] }
 
 /// The operations that make what the recipe says. The second ones come after the bodies of the built models `all`,
 /// because a thing can hang on a part of one.
-priv fn steps_of(r: scene_recipe.Report, all: [Standing]) -> (Steps, Steps) {
+priv fn steps_of(r: scene_recipe.Report, patterns: [scene_recipe.Thing], all: [Standing]) -> (Steps, Steps) fails { pe_plugin.PluginError } {
     let late = Steps {}
     let (ops, lines): (Vec<std.json.Value>, Vec<Option<u32>>) = ([], [])
     // A material can have functions, and an instance has a material.
@@ -87,6 +116,7 @@ priv fn steps_of(r: scene_recipe.Report, all: [Standing]) -> (Steps, Steps) {
         ops.push(if s.field == "terrain" { step("terrain.configure", [("value", s.value.clone())]) }
             else { step("game.set", [("field", scene_edits.json_text(s.field)), ("value", s.value.clone())]) })
     }
+    for (line, op) in prefab_steps(patterns)? { lines.push(line); ops.push(op.clone()) }
     // A thing can hang on one that comes later in the recipe.
     let placed = Set.new<str>()
     let known = Set.new<str>()
@@ -149,9 +179,11 @@ priv fn make(mut cache: kernel.eval.Cache, mut ctx: pe_plugin.AuthorCtx, source:
     let out = scene_edits.Built.none()
     out.source = pe_codec.digest_str(source)
     let r = with_forms(mut cache, mut ctx, said, files, game)?
+    let patterns: Vec<scene_recipe.Thing> = [t.clone() for t in r.things if !t.of.is_empty()]
+    r.things = [t.clone() for t in r.things if t.of.is_empty()]
     let standing: Vec<Standing> = []
     for t in r.things { if standing_of(t) is .Some(s) { standing.push(s) } }
-    let (first, late) = steps_of(r, standing)
+    let (first, late) = steps_of(r, patterns, standing)?
     let records = scene_edits.Row.new()
     for path in before { records.put(path, .Null) }
     records.put(files.scene, scene_edits.json_text(scene_edits.blank_scene(text_arg(game, "scene") ?? "main")))
@@ -184,6 +216,7 @@ priv fn make(mut cache: kernel.eval.Cache, mut ctx: pe_plugin.AuthorCtx, source:
     }
     let (g, s) = game_and_scene(got, files)?
     let scene = parsed_json(s, files.scene)?
+    if !patterns.is_empty() { if scene.get_view("prefabs") is .Some(all) { out.scene.put("prefabs", all.to_owned()) } }
     let next = scene_edits.living(scene)
     let ids: Vec<str> = ["camera"]
     for t in r.things { ids.push(t.id.clone()) }
@@ -526,6 +559,9 @@ priv fn build(mut cache: kernel.eval.Cache, mut ctx: pe_plugin.AuthorCtx, args: 
     forget(mut hand, args)?
     if old.built is .Some(was) { all_known(hand, was, new, old.files.edits)? }
     let before = old.built ?? new
+    let rest_before = scene_edits.Row.of(made.scene)
+    rest_before.drop("prefabs")
+    for i in 0u64..before.scene.keys.len() { rest_before.put(before.scene.keys[i], before.scene.values[i].clone()) }
 
     let told = scene_edits.EditsTold { both: [], dropped: [] }
     let entities: Vec<std.json.Value> = []
@@ -572,7 +608,7 @@ priv fn build(mut cache: kernel.eval.Cache, mut ctx: pe_plugin.AuthorCtx, args: 
     }
     for path in was_made.keys { if materials.at(path) is .None && ctx.record(path)? is .Some(_) { ctx.remove(path); settings.push("$path (removed)") } }
 
-    let scene = scene_edits.json_with(scene_edits.with_edits(made.scene, made.scene, hand.scene, "scene", mut told), ["entities"], .Some(scene_edits.json_list(entities)))
+    let scene = scene_edits.json_with(scene_edits.with_edits(made.scene, rest_before.value(), hand.scene, "scene", mut told), ["entities"], .Some(scene_edits.json_list(entities)))
     check_result(mut ctx, report, old.files.scene, scene, game, materials, made.scripts, was_made.keys)?
     if !scene_edits.alike(scene, old.scene) { ctx.write(old.files.scene, std.json.encode(scene)) }
     if !scene_edits.alike(game, old.game) { ctx.write("game.json", std.json.encode(game)) }

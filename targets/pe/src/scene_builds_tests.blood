@@ -186,7 +186,7 @@ test "copies and a road lie on the ground that the same code makes" {
         let root = test_folder.fresh("scene-builds-on-ground")
         put_file(root, "game.json", engine.Project.blank("woods", "Woods").record("game.json") ?? "")
         put_file(root, RECIPE, LAMP.replace("\n}\n", r#"
-    sculpted("mesa", [-16.0, -16.0], [16.0, 16.0], [landform("plateau", 6.0, 200.0)])
+    sculpted("mesa", [-16.0, -16.0], [16.0, 16.0], [landform("flat", 1.0, 10.0, blend: "replace", lift: 6.0)])
     scattered("pebble", shape(box([0.2, 0.2, 0.2])), 4u64, [-8.0, -8.0, 8.0, 8.0], lift: 0.1)
     let road = swept(spline([[-6.0, 0.1, 0.0], [6.0, 0.1, 0.0]], on_ground: true), [[-1.0, 0.0], [1.0, 0.0]], segments: 8.0)
     place("road", shape(road), [0.0, 0.0, 0.0])
@@ -209,5 +209,24 @@ test "copies and a road lie on the ground that the same code makes" {
         take_away(root, [SCENE])
         same("the scene is gone", look(root), "")
         same("the scene", file_of(root, SCENE), scene)
+    }
+}
+
+test "a streamed world puts a prefab of the code into its cells" {
+    provide { std.sys.Threads.Workers.sized(4u32), ModelProgress.Silent, AuthorCache.fresh(), engine.Errands.None } {
+        let l = SceneLab.open("target/pe-scene-prefabs")
+        let camp = "    prefab(\"camp\", { =>\n        place(\"tent\", shape(ball(1.0), color: \"#806040\"), [0.0, 0.5, 0.0], turn: 90.0, tags: [\"shelter\"], with: [solid(ball(1.0))])\n        place(\"lamp\", light(\"#ffc080\", 300.0, 5.0), [0.0, 2.0, 0.5], on: \"tent\")\n    })\n"
+        let world = "    terrain(\"flat\", water: \"dry\")\n    place(\"lamp\", light(\"#ffffff\", 900.0, 9.0), [0.0, 3.0, 0.0])\n    levels(\"start\", shared: [\"camera\"], cells: fields().count(\"size\", 32.0)\n        .with(r#\"{\"origins\":{\"start\":[0,0,0]},\"stream\":{\"extent\":{\"min\":[-3,0,-3],\"max\":[2,0,2]},\"assign\":true,\"stamps\":[{\"id\":\"camps\",\"prefab\":\"camp\",\"count\":1,\"yaw\":true}]}}\"#))\n    level(\"start\")"
+        has(l.build("$camp$world"), ["\"things\":1", "\"edits\":0"])
+        let scene = std.json.Value.parse(saved(l, "scenes/main.scene.json")) ?? std.json.Value.Null
+        same("the root", value_told(scene, ["prefabs", "camp", "tree", "tags"]), "[\"shelter\"]")
+        same("what hangs on it", value_told(scene, ["prefabs", "camp", "tree", "children", "lamp", "at"]), "[0,2,0.5]")
+        has(l.run("level.inspect", "{}"), ["\"stamps\"", "camps"])
+        same("again", text_of_answer(l.build("$camp$world"), "edits"), "")
+        has(l.build("$camp$camp$world"), ["name_taken", "There already is a prefab `camp`."])
+        has(l.build("    prefab(\"two\", { =>\n        place(\"a\", shape(ball(1.0)), [0.0, 0.0, 0.0])\n        place(\"b\", shape(ball(1.0)), [0.0, 0.0, 0.0])\n    })"), ["bad_prefab", "2 things that hang on nothing: a, b"])
+        has(l.build("    terrain(\"flat\", water: \"dry\")"), ["\"removed\""])
+        let left = std.json.Value.parse(saved(l, "scenes/main.scene.json")) ?? std.json.Value.Null
+        same("without its code", value_told(left, ["prefabs", "camp"]), "none")
     }
 }

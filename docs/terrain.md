@@ -82,7 +82,7 @@ The engine keeps the plan that the code makes in `documents/terrain.plan.<id>.js
 Modifiers execute strictly in array order. Each prefix stage is hashed with BLAKE3 (`PrefixDigests`): editing a downstream `road`, `cave`, or `weights` rule reuses cached upstream `landform` and `erosion` fields in sub-milliseconds without re-running hydraulic simulation.
 
 ### 1. Landforms (`kind: "landform"`)
-Deterministic primitives (`flat`, `fbm`, `ridged`, `billow`, `valley`, `island`, `plateau`, `crater`, `terrace`, `heightmap`) with `blend` (`add`, `replace`, `max`, `min`, `multiply`), `amplitude`, `wavelength`, `octaves`, `offsetY`, `seedOffset`, and optional semantic `region` masking (`circle`, `rect`, `polygon` with smooth `falloff`).
+Deterministic primitives (`flat`, `fbm`, `ridged`, `voronoiCrags`, `mesa`, `island`, `valley`, `dune`, `terrace`, `heightmap`) with `blend` (`add`, `replace`, `max`, `min`, `multiply`), `amplitude`, `wavelength`, `octaves`, `offsetY`, `seedOffset`, and optional semantic `region` masking (`circle`, `rect`, `polygon` with smooth `falloff`).
 
 ### 2. GPU / CPU Erosion & Physical Masks (`kind: "erosion"`)
 GeoGen-class Mei/Decaudin/Hu virtual-pipe hydraulic erosion with bedrock depth & horizontal strata resistance plus double-buffered 8-neighbor thermal/talus erosion and rock crumble:

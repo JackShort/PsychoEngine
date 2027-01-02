@@ -1,0 +1,56 @@
+/// The text of `packages/scene-recipe/src/prefabs.blood`.
+/// `scripts/recipe_texts.py` writes this file. Change the file it names, then run it.
+namespace pe
+
+const SCENE_RECIPE_PREFABS: str = r##"/// What the game makes many copies of by itself: the trees of an endless forest, or what the script puts there while it runs.
+///
+/// ```
+/// prefab("camp", { =>
+///     place("tent", model("tent"), [0.0, 0.0, 0.0], tags: ["shelter"], with: [solid(fitted("tent"))])
+///     place("lamp", light("#ffc56a", 420.0, 7.0), [0.0, 2.1, 0.4], on: "tent")
+/// })
+/// levels("day", shared: ["camera", "hero"], cells: fields().count("size", 64.0).text("focus", "hero")
+///     .with(r#"{"stream":{"extent":{"min":[-32,0,-32],"max":[31,0,31]},"stamps":[{"id":"camps","prefab":"camp","count":1,"chance":0.2}]}}"#))
+/// ```
+namespace scene_recipe
+
+/// Keeps what `make` places as a pattern, and puts none of it into the scene. One thing in it is the root, and all others hang
+/// `on` it or on each other. A function that places the same things in the scene can make one too.
+pub fn prefab(name: str, make: () -> (), @caller site: std.Site) needs { Scene } {
+    let line = own_line_of("$site")
+    if !own_label(name, "A prefab", line) { return }
+    Scene.open { (mut b: Book) -> () => b.open_prefab() }
+    make()
+    Scene.open { (mut b: Book) -> () => b.close_prefab(name, line) }
+}
+
+/// What the book had before a [[prefab]] began.
+struct Aside { things: u64, spreads: u64, camera: bool, named: Map<str, u64> }
+
+fn Book.open_prefab(mut b: Book) {
+    b.aside.push(Aside { things: b.things.len(), spreads: b.spreads.len(), camera: b.camera is .Some(_), named: b.named.clone() })
+    b.named = Map.new<str, u64>()
+}
+
+fn Book.close_prefab(mut b: Book, name: str, line: Option<u32>) {
+    let .Some(was) = (try b.aside.pop()).ok() else { return }
+    b.named = was.named.clone()
+    if !b.aside.is_empty() { b.refuse(Mistake { code: "nested_prefab", message: "`$name` is a prefab inside of another one.", fix: "Write them one after the other.", line }); return }
+    let roots: Vec<str> = []
+    for i in was.things..b.things.len() {
+        let it = b.things[i].clone()
+        if !it.of.is_empty() { continue }
+        it.of = name.clone()
+        if it.parent is .None { roots.push(it.id.clone()) }
+        b.things[i] = it
+    }
+    if b.prefabs.contains(name) { b.refuse(Mistake { code: "name_taken", message: "There already is a prefab `$name`.", fix: "", line }) }
+    b.prefabs.push(name.clone())
+    if roots.len() != 1u64 {
+        let what = if roots.is_empty() { "nothing in it" } else { "${roots.len()} things that hang on nothing: ${std.text.join(roots, ", ")}" }
+        b.refuse(Mistake { code: "bad_prefab", message: "The prefab `$name` has $what.", fix: "It needs one root, and the others hang on it with on: \"…\".", line })
+    }
+    if b.spreads.len() != was.spreads { b.refuse(Mistake { code: "bad_prefab", message: "The prefab `$name` scatters copies, which only a scene can.", fix: "Place them one by one.", line }) }
+    if b.camera is .Some(_) && !was.camera { b.refuse(Mistake { code: "bad_prefab", message: "The prefab `$name` sets the camera, which only a scene can.", fix: "Write camera(…) outside of it.", line }) }
+}
+"##
