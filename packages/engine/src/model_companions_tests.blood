@@ -1,0 +1,40 @@
+/// Tests for the files that a model needs beside its own.
+namespace engine
+
+test "the names that a model has for its files lead only into assets" {
+    for (name, at) in [
+        ("moss.png", "assets/in/castle/moss.png"), ("maps\\moss.png", "assets/in/castle/maps/moss.png"), ("./maps//moss.png", "assets/in/castle/maps/moss.png"),
+        ("../moss.png", "assets/in/moss.png"), ("assets/shared/moss.png", "assets/shared/moss.png"),
+        ("../../../game.json", ""), ("../../../../moss.png", ""), ("assets/../game.json", ""), ("assets/data/ab.png", ""),
+    ] { std.test.assert_eq(name, companion_path("assets/in/castle", name) ?? "", at) }
+}
+
+test "an import brings the pictures and surfaces that its settings name" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, ShaderCompiler.Unavailable, Errands.Folder(words()) } {
+        ended_well(brings_the_files())
+    }
+}
+
+fn brings_the_files() -> Result<(), EngineFault> needs { std.sys.Env, Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, sid) = service_with_folder("companions")?
+    assert (try std.sys.Fs.make_dir_all("${db.root}/assets/in/maps")).is_ok()
+    let png = art.png_encode_rgba(Vec.filled<u8>(64u64, 90u8).view_of(), 4u32, 4u32) catch { _ => Vec.new<u8>() }
+    assert (try std.sys.Fs.write("${db.root}/assets/in/maps/moss.png", png)).is_ok()
+    write_text(db.root, "assets/in/wall.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")
+    let rights = "\"author\":\"Art\",\"license\":\"CC0-1.0\",\"distribute\":true"
+    let damp = folder_asks(mut svc, "asset.import", "\"session\":\"$sid\",\"base\":\"${head_of(svc)}\",\"id\":\"damp\",\"path\":\"assets/in/maps/moss.png\",$rights,\"settings\":{\"kind\":\"surface\"},\"requestKey\":\"s\"")
+    assert damp.contains("\"kind\":\"surface\"")
+    let calls = 0u64
+    let ask = "{\"session\":\"$sid\",\"base\":\"${head_of(svc)}\",\"id\":\"wall\",\"path\":\"assets/in/wall.obj\",$rights,\"settings\":{\"maps\":{\"color\":\"maps/moss.png\"}},\"requestKey\":\"w\"}"
+    let made = svc.import_asset_with(ask, |file: str, _raw: [u8], _settings: str, brought: Option<view pe_codec.SortedMap<Vec<u8>>>| -> Result<CookedModelAsset, EngineFault> {
+        calls += 1u64
+        let .Some(files) = brought else { return .Ok(CookedModelAsset { vmd1_bytes: [], digest: "", report_json: "", wants: ["maps/moss.png", "surface:damp", "surface:dry", "gone.png"] }) }
+        assert files.len() == 2u64 && files.get_view("maps/moss.png") is .Some(moss) && moss.len() == png.len()
+        // The surface comes as it is stored
+        assert files.get_view("surface:damp") is .Some(tile) && (try art.parse_material_stream(tile.view_of())).is_ok()
+        let cooked = make_test_vmd1_quad(file)
+        .Ok(CookedModelAsset { digest: pe_codec.digest(cooked.view_of()), vmd1_bytes: move cooked, report_json: "{\"triangles\":2}" })
+    })?
+    assert calls == 2u64 && made.contains("\"files\":{\"maps/moss.png\":\"${pe_codec.digest(png.view_of())}\",\"surface:damp\":\"")
+    end_service(mut svc, db)
+}

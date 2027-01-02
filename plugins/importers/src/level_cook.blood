@@ -53,6 +53,8 @@ priv trait ImpExec {
     fn rig_score(e: Self, mut items: [Result<RigMix, ImportError>], chunk_sz: u64, n_bones: u64, pts: [pe_math.Vec3], ptz: [u64], pre: [RigBonePrecomp], jids: [u16], za: [Vec<bool>], two_soft_sq: f32)
     fn rig_smooth(e: Self, mut items: [Result<RigMix, ImportError>], chunk_sz: u64, n_bones: u64, pts: [pe_math.Vec3], edges: [Vec<u64>], skin: [RigMix], jids: [u16], scale: f32)
     fn seal_jobs(e: Self, mut items: [SealJob], mf: art.ModelFile)
+    fn layer_rows(e: Self, mut out: [f32], many: u64, pass: LayerPass)
+    fn paint_rows(e: Self, mut out: [PaintPair], many: u64, work: PaintWork)
     fn simplify_mesh(e: Self, indices: [u32], pos: [f32], attr: [f32], weights: [f32], locks: [u8], spec: art.MeshoptSimplifySpec) -> (Vec<u32>, art.MeshoptSimplifyResult)
 }
 
@@ -89,6 +91,12 @@ impl ImpExec for SeqExec {
     }
     fn seal_jobs(_e: SeqExec, mut items: [SealJob], mf: art.ModelFile) {
         for i in 0u64..items.len() { run_seal_job(i, mut items[i], mf) }
+    }
+    fn layer_rows(_e: SeqExec, mut out: [f32], many: u64, pass: LayerPass) {
+        imp_seq_chunks_mut<f32>(mut out, many, |row: u64, mut dst: [f32]| { pass.fill(row * many, mut dst) })
+    }
+    fn paint_rows(_e: SeqExec, mut out: [PaintPair], many: u64, work: PaintWork) {
+        imp_seq_chunks_mut<PaintPair>(mut out, many, |row: u64, mut dst: [PaintPair]| { work.fill(row * many, mut dst) })
     }
     fn simplify_mesh(_e: SeqExec, indices: [u32], pos: [f32], attr: [f32], weights: [f32], locks: [u8], spec: art.MeshoptSimplifySpec) -> (Vec<u32>, art.MeshoptSimplifyResult) {
         art.MeshoptSeam.simplify_with_attributes(art.PureQemMeshopt {}, indices, pos, attr, weights, locks, spec)
@@ -142,6 +150,12 @@ impl ImpExec for ParExec {
         pe_codec.PreparePool.par_chunks_mut<SealJob>(mut items, 1u64, |ji: u64, mut dst: [SealJob]| {
             run_seal_job(ji, mut dst[0u64], mf)
         })
+    }
+    fn layer_rows(_e: ParExec, mut out: [f32], many: u64, pass: LayerPass) {
+        pe_codec.PreparePool.par_chunks_mut<f32>(mut out, many, |row: u64, mut dst: [f32]| { pass.fill(row * many, mut dst) })
+    }
+    fn paint_rows(_e: ParExec, mut out: [PaintPair], many: u64, work: PaintWork) {
+        pe_codec.PreparePool.par_chunks_mut<PaintPair>(mut out, many, |row: u64, mut dst: [PaintPair]| { work.fill(row * many, mut dst) })
     }
     fn simplify_mesh(_e: ParExec, indices: [u32], pos: [f32], attr: [f32], weights: [f32], locks: [u8], spec: art.MeshoptSimplifySpec) -> (Vec<u32>, art.MeshoptSimplifyResult) {
         art.mesh_simplify_parallel(indices, pos, attr, weights, locks, spec)

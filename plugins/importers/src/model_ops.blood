@@ -41,16 +41,48 @@ pub fn import_model_asset_with_limits(
 pub fn import_model_asset_with_limits_parallel(
     file: str, bytes: [u8], settings_json: str, limits: ImportLimits,
 ) -> CookedModelOutput fails { ImportError } {
-    let scene = import_selected_scene(file, bytes, settings_json, limits)?
-    cook_scene_to_model_file_with<ParExec>(ParExec {}, move scene, settings_json)?
+    import_model_with_files_parallel(file, bytes, settings_json, limits, .None)?.finished()?
 }
 
 /// Imports the file of a ZIP, the scene, the meshes and the clips that `settings` selects.
 pub fn import_selected_model(
     file: str, bytes: [u8], settings_json: str, limits: ImportLimits,
 ) -> CookedModelOutput fails { ImportError } {
-    let scene = import_selected_scene(file, bytes, settings_json, limits)?
-    cook_scene_to_model_file_with<SeqExec>(SeqExec {}, move scene, settings_json)?
+    import_model_with_files(file, bytes, settings_json, limits, .None)?.finished()?
+}
+
+/// A model, or the files that it needs first.
+pub enum ModelStep {
+    Cooked(CookedModelOutput)
+    /// By the names that the model or its settings have for them. `surface:` starts the name of a surface of the project.
+    Wants(Vec<str>)
+}
+priv fn ModelStep.finished(move step: ModelStep) -> CookedModelOutput fails { ImportError } {
+    match move step {
+        .Cooked(model) => move model
+        .Wants(names) => fail .InvalidData { reason: "this import needs files beside the model: ${std.text.join(names, ", ")}" }
+    }
+}
+
+/// Like `import_selected_model`, for a host that can bring the files which a model needs beside its own. It calls
+/// this with what it has `brought` once it knows the names.
+pub fn import_model_with_files(
+    file: str, bytes: [u8], settings_json: str, limits: ImportLimits, brought: Option<view pe_codec.SortedMap<Vec<u8>>>,
+) -> ModelStep fails { ImportError } {
+    model_step<SeqExec>(SeqExec {}, file, bytes, settings_json, limits, brought)?
+}
+/// The same on every core. A layer may start no threads and takes the one above.
+pub fn import_model_with_files_parallel(
+    file: str, bytes: [u8], settings_json: str, limits: ImportLimits, brought: Option<view pe_codec.SortedMap<Vec<u8>>>,
+) -> ModelStep fails { ImportError } {
+    model_step<ParExec>(ParExec {}, file, bytes, settings_json, limits, brought)?
+}
+priv fn model_step<E: ImpExec + Copy>(
+    exec: E, file: str, bytes: [u8], settings_json: str, limits: ImportLimits, brought: Option<view pe_codec.SortedMap<Vec<u8>>>,
+) -> ModelStep fails { ImportError } {
+    let scene = import_selected_scene(file, bytes, settings_json, limits, brought)?
+    if !scene.wants.is_empty() { return .Wants(move scene.wants) }
+    .Cooked(cook_scene_to_model_file_with<E>(exec, move scene, settings_json)?)
 }
 
 // ============================================================================

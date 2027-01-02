@@ -34,8 +34,11 @@ priv fn zip_models(archive: ArchiveMap) -> Vec<str> {
     move names
 }
 
-/// The scene of an import, of which `settings` may select a part.
-fn import_selected_scene(file: str, bytes: [u8], settings_json: str, limits: ImportLimits) -> ImportedScene fails { ImportError } {
+/// The scene of an import, of which `settings` may select a part. When it needs files beside its own that the host
+/// has not `brought`, `wants` of the scene names them.
+fn import_selected_scene(
+    file: str, bytes: [u8], settings_json: str, limits: ImportLimits, brought: Option<view pe_codec.SortedMap<Vec<u8>>>,
+) -> ImportedScene fails { ImportError } {
     let settings = std.json.Value.parse(if settings_json.is_empty() { "{}" } else { settings_json }) catch {
         _ => fail .InvalidData { reason: "settings must be an object" }
     }
@@ -56,12 +59,16 @@ fn import_selected_scene(file: str, bytes: [u8], settings_json: str, limits: Imp
             fail .InvalidData { reason: "settings.file ${chosen} is not in the ZIP. It holds ${std.text.join(models, ", ")}" }
         }
         if zip_model_rank(member) is .None { fail .InvalidData { reason: "settings.file ${chosen} is no model" } }
-        selected_scene(member, data.view_of(), .Some(archive), settings, limits)?
+        let inside = selected_scene(member, data.view_of(), .Some(archive), settings, limits)?
+        apply_own_pictures(mut inside, member, settings, .Some(archive), brought)?
+        move inside
     } else {
         if !chosen.is_empty() && file_basename(chosen) != file_basename(file) {
             fail .InvalidData { reason: "settings.file ${chosen} selects a file in a ZIP, and ${file} is none" }
         }
-        selected_scene(file, bytes, .None, settings, limits)?
+        let whole = selected_scene(file, bytes, .None, settings, limits)?
+        apply_own_pictures(mut whole, file, settings, .None, brought)?
+        move whole
     }
     if !import_preparation(settings) { select_import_clips(mut scene, settings)? }
     move scene

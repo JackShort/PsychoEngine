@@ -10,6 +10,9 @@ pub struct CookedMaterialEntry {
     pub groom: Option<GroomSetting>
     pub pigment: Option<GroomPigment>
     pub relief_report: Option<(str, std.json.Value)>
+    /// How much of the surface each painted layer covers
+    pub layer_report: Option<(str, std.json.Value)> = .None
+    pub warnings: Vec<str> = []
 }
 
 /// What the heights of a material do to its surface: nothing, or move it by as much as `displacement`
@@ -56,18 +59,23 @@ pub fn cook_pbr_material(
     mut pool: ModelMapPool,
     settings: std.json.Value,
 ) -> CookedMaterialEntry fails { ImportError } {
-    cook_scene_pbr_material(pm, images, mut img_cache, mut pool, settings, .None)?
+    cook_scene_pbr_material<SeqExec>(SeqExec {}, pm, images, mut img_cache, mut pool, settings, .None, .None, 0u32)?
 }
 
-fn cook_scene_pbr_material(
+/// `stage` has where the meshes stand, for the layers of the material with this `index` in the scene.
+fn cook_scene_pbr_material<E: ImpExec + Copy>(
+    exec: E,
     pm: PbrMaterial,
     images: [EmbeddedImage],
     mut img_cache: ModelImageCache,
     mut pool: ModelMapPool,
     settings: std.json.Value,
     scene: Option<view ImportedScene>,
+    stage: Option<view LayerStage>,
+    index: u32,
 ) -> CookedMaterialEntry fails { ImportError } {
     let name = pm.name.clone()
+    let warnings: Vec<str> = []
     let fin = art.Finish {}
     fin.color = [
         pe_math.f32_clamp(pm.base_color[0u64], 0.0f32, 1.0f32),
@@ -120,6 +128,13 @@ fn cook_scene_pbr_material(
         if mo_json_f64_opt(mv.to_owned()) is .Some(mf) {
             fin.metallic = pe_math.f32_clamp(mf.to_f32(), 0.0f32, 1.0f32)
         }
+    }
+    for key in ["roughness", "metallic"] {
+        if !mo_has_explicit_mat_option(settings, name, key) { continue }
+        let .Some(v) = mo_mat_option(settings, name, key) else { continue }
+        let .Some(x) = mo_json_f64_opt(v) else { continue }
+        if x < 0.0 || x > 1.0 { fail .ValidationFailed { reason: "materials.${name}.$key must be a picture or a number from 0 to 1" } }
+        if key == "roughness" { fin.roughness = x.to_f32() } else { fin.metallic = x.to_f32() }
     }
     if settings.get_view("emission") is .Some(ev) {
         if mo_json_f64_opt(ev.to_owned()) is .Some(ef) {
@@ -266,6 +281,8 @@ fn cook_scene_pbr_material(
         occlusion: img_cache.get_or_decode(images, pm.occlusion_tex)?
         emissive: img_cache.get_or_decode(images, pm.emissive_tex)?
     }
+    maps.color = with_alpha(move maps.color, img_cache.get_or_decode(images, pm.alpha_tex)?)
+    maps.orm = with_channels(move maps.orm, img_cache.get_or_decode(images, pm.roughness_tex)?, img_cache.get_or_decode(images, pm.metallic_tex)?)
     let normal_scale = pm.normal_scale
     if pm.lightmap is .Some(layout) && scene is .Some(source) {
         // A normal is scaled before it is turned into the atlas.
@@ -282,13 +299,51 @@ fn cook_scene_pbr_material(
         fail .ValidationFailed { reason: "materials.${name}.displacement needs a height map: give the material a height image, and no lightmap" }
     }
 
+    // 5b. Layers over the surface: those that are painted in, and the one that the game keeps apart
+    let layer_report: Option<(str, std.json.Value)> = .None
+    let second: Option<SecondLayer> = .None
+    let below: Option<(SurfaceImages, DecodedModelImage, BareFactors)> = .None
+    let painted_scale = normal_scale
+    if (!pm.layers.is_empty() || pm.layer is .Some(_)) && scene is .Some(source) && stage is .Some(standing) {
+        let is_hair_or_skin = living
+        let sites = standing.sites(source, index, cap)
+        if sites is .Some(places) {
+            check_layer_places(pm, name, places)?
+            if !pm.layers.is_empty() {
+                let factors = BareFactors { color: [fin.color[0u64], fin.color[1u64], fin.color[2u64]], roughness: fin.roughness, metallic: fin.metallic }
+                let file_maps = maps.duplicate()
+                let (painted, touched) = paint_layers<E>(exec, mut maps, as_view(height_img), mut fin, normal_scale, pm.layers.view_of(), images, mut img_cache, places, flip_green)?
+                below = .Some((move file_maps, move touched, factors))
+                painted_scale = 1.0f32
+                let rows: Vec<std.json.Value> = []
+                for p in painted {
+                    if p.share < 0.0005f32 { warnings.push("the layer ${p.name} shows nowhere on $name") }
+                    let row = std.json.object()
+                    row.push("name", text_json(p.name))
+                    row.push("covers", mo_f32_json(std.f32.round(p.share * 1000.0f32) / 1000.0f32))
+                    rows.push(row.finish())
+                }
+                layer_report = .Some((name.clone(), j_list(move rows)))
+            }
+            if pm.layer is .Some(l) {
+                let why = if is_hair_or_skin { "skin and hair have no room for one" }
+                    else if pm.lightmap is .Some(_) { "its pictures lie in a lightmap" }
+                    else if !want_relief { "relief is false" } else { "" }
+                if why.is_empty() {
+                    second = .Some(second_layer<E>(exec, maps, as_view(height_img), fin, painted_scale, l, images, mut img_cache, places, flip_green)?)
+                    if l.opacity < 1.0f32 { warnings.push("the layer of $name takes no opacity. Put it in layers, which are painted into the pictures") }
+                } else { warnings.push("$name draws without its second layer, since $why. Put it in layers, which are painted into the pictures") }
+            }
+        } else { warnings.push("$name has no texture coordinates, so its layers are left out") }
+    }
+
     let has_aniso = pm.anisotropy_strength > 0.0f32 || aniso_img is .Some(_)
     let mapped = maps.color is .Some(_) || maps.normal is .Some(_) || maps.orm is .Some(_) || maps.occlusion is .Some(_)
     let use_relief = (mapped || height_img is .Some(_) || has_aniso)
         && want_relief
         && !living
         && pm.lightmap is .None
-        && (maps.occlusion is .Some(_) || height_img is .Some(_) || has_aniso)
+        && (maps.occlusion is .Some(_) || height_img is .Some(_) || has_aniso || second is .Some(_))
 
     // 6. Encode primary colour + response texture stream into `pool`
     let colour_virtual_edge: Option<u32> = .None
@@ -315,9 +370,16 @@ fn cook_scene_pbr_material(
             && scene is .Some(source) && pm.base_color_tex is .Some(tex) {
             CutoutUsage.for_image(source, tex.image_index)
         } else { CutoutUsage {} }
+        let bare: Option<BareSurface> = .None
+        if move below is .Some(kept) {
+            let (file_maps, touched, factors) = move kept
+            // The relief map has it
+            if use_relief { file_maps.occlusion = .None }
+            bare = .Some(BareSurface.new(file_maps, move touched, factors, usage, normal_scale, pm.occlusion_strength, cap))
+        }
         let (raw_stream, v_edge) = mo_encode_pbr_stream(
             color_v, normal_v, orm_v, color_ao_v, flags, cap, force_virtual, flip_green, gain, false,
-            usage, normal_scale, pm.occlusion_strength,
+            usage, painted_scale, pm.occlusion_strength, match bare { .Some(b) => .Some(b), .None => .None },
         )?
         // Use the texels the player sees, including the colour codec.
         let tiers = art.parse_material_stream(raw_stream.view_of()) catch {
@@ -348,8 +410,10 @@ fn cook_scene_pbr_material(
             let r_ao_v: Option<view DecodedModelImage> = match maps.occlusion { .Some(a) => .Some(a), .None => .None }
             let r_h_v: Option<view DecodedModelImage> = match height_img { .Some(h) => .Some(h), .None => .None }
             let r_an_v: Option<view DecodedModelImage> = match aniso_img { .Some(a) => .Some(a), .None => .None }
+            let r_mask_v: Option<view DecodedModelImage> = match second { .Some(s) => .Some(s.mask), .None => .None }
+            if r_h_v is .None && second is .Some(s) && s.heights is .Some(h) { r_h_v = .Some(h) }
             let relief_stream = mo_encode_relief_stream(
-                r_ao_v, r_h_v, pm.anisotropy_strength, pm.anisotropy_rotation, r_an_v, colour_virtual_edge, pm.occlusion_strength,
+                r_ao_v, r_h_v, pm.anisotropy_strength, pm.anisotropy_rotation, r_an_v, colour_virtual_edge, pm.occlusion_strength, r_mask_v,
             )?
             let r_idx = pool.insert(move relief_stream)?
             fin.relief_map = .Some(r_idx)
@@ -379,6 +443,16 @@ fn cook_scene_pbr_material(
                 ro.push("anisotropy", ao_j.finish())
             } else {
                 ro.push("anisotropy", .Null)
+            }
+            if second is .Some(s) && pm.layer is .Some(l) {
+                let none_v: Option<view DecodedModelImage> = .None
+                let (stream, _) = mo_encode_pbr_stream(
+                    as_view(s.maps.color), as_view(s.maps.normal), as_view(s.maps.orm), none_v, art.MAT_FLAG_MODEL, cap,
+                    colour_virtual_edge is .Some(_), flip_green, 1.0f32, false, CutoutUsage {}, 1.0f32, 1.0f32,
+                )?
+                fin.layer_map = .Some(pool.insert(move stream)?)
+                fin.layer_edge = [l.height, l.sharpness]
+                ro.push("layer", l.report())
             }
             relief_report = .Some((name.clone(), ro.finish()))
         }
@@ -410,5 +484,7 @@ fn cook_scene_pbr_material(
         groom: groom_opt
         pigment: pigment_opt
         relief_report
+        layer_report
+        warnings: move warnings
     }
 }
