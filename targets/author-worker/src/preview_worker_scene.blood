@@ -76,8 +76,9 @@ fn pwe_prepare_scene(
     match PweRun.open(proj, seed, req, commands_opt, if has_v1_seqs { 0u32 } else { tick }, root) {
         .Ok(run) => {
             defer { run.close() }
-            let trig_seq_id: Option<str> = .None
-            let trig_start_tick: u32 = 0u32
+            // The cutscene that played last, as the game itself counts its time
+            let last_shown: Option<world.ShownSequence> = .None
+            let last_tick: u32 = 0u32
             let saved_game_cam = run.state().play.camera
             if run.state().tick < tick {
                 if has_v1_seqs {
@@ -89,11 +90,9 @@ fn pwe_prepare_scene(
                         if !is_playing && st_v.play.camera.is_valid() {
                             saved_game_cam = st_v.play.camera
                         }
-                        if trig_seq_id is .None {
-                            if st_v.play.runtime.sequences.playing_id is .Some(pid) {
-                                trig_seq_id = .Some(pid.clone())
-                                trig_start_tick = st_v.play.runtime.sequences.began_tick
-                            }
+                        if st_v.play.runtime.sequences.shown() is .Some(now) {
+                            last_shown = .Some(move now)
+                            last_tick = st_v.tick
                         }
                     }
                 } else {
@@ -137,14 +136,12 @@ fn pwe_prepare_scene(
                     }
                 }
             }
-            let applied_v1_cutscene = false
+            let state = run.state().to_owned()
             if v1_seqs_opt is .Some(seqs_v) {
-                if trig_seq_id is .Some(sid) {
-                    let (blend_in, blend_out, skip_ctrl) = pwe_extract_script_seq_meta(script_src)
-                    let skipped = match pwe_commands_skip_at(commands_opt, skip_ctrl, tick) {
-                        .Some(sk_t) => sk_t >= trig_start_tick
-                        .None => false
-                    }
+                if last_shown is .Some(seen) {
+                    let (blend_in, blend_out) = pwe_extract_script_seq_meta(script_src)
+                    // It ends by itself after its last frame, and before only if somebody skips or stops it.
+                    let skipped = last_tick < tick && seen.next < seen.end
                     let g_eye = if saved_game_cam.is_valid() { pe_math.Vec3.from_array(saved_game_cam.eye) } else { pe_math.Vec3.new(0.0f32, 5.0f32, 14.0f32) }
                     let g_tgt = if saved_game_cam.is_valid() { pe_math.Vec3.from_array(saved_game_cam.target) } else { pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32) }
                     let g_fov = if saved_game_cam.is_valid() { saved_game_cam.fov } else { 45.0f32 }
@@ -152,17 +149,20 @@ fn pwe_prepare_scene(
                         else { world.Lens.opening(g_eye.to_array(), g_tgt.to_array(), g_fov) }
                     camera = .Some(pe_render.OpeningCamera { lens: game_lens })
                     if !skipped {
+                        let moved = Vec.new<PweShotActor>()
                         let shot = pwe_apply_v1_cutscene(
-                            mut proj, seqs_v, sid, trig_start_tick, tick, blend_in, blend_out,
-                            g_eye, g_tgt, g_fov, width, height,
+                            mut proj, seqs_v, seen, tick - last_tick, blend_in, blend_out,
+                            g_eye, g_tgt, g_fov, width, height, mut moved,
                         )
                         if shot is .Some(view) {
+                            let twice = Vec.new<PweShotActor>()
                             let _ = pwe_apply_v1_cutscene(
-                                mut proj_stage, seqs_v, sid, trig_start_tick, tick, blend_in, blend_out,
-                                g_eye, g_tgt, g_fov, width, height,
+                                mut proj_stage, seqs_v, seen, tick - last_tick, blend_in, blend_out,
+                                g_eye, g_tgt, g_fov, width, height, mut twice,
                             )
                             camera = .Some(view)
-                            applied_v1_cutscene = true
+                            // After its last frame the actors are the game's again
+                            if last_tick == tick { pwe_put_shot_actors(mut state, moved) }
                         }
                     }
                 }
@@ -174,9 +174,7 @@ fn pwe_prepare_scene(
             debris = run.debris_frame()
             if run.effects_ref() is .Some(fx) { effects.push(fx.to_owned()) }
             placed = run.placed_things()
-            if !applied_v1_cutscene {
-                sim_state_opt = .Some(run.state().to_owned())
-            }
+            sim_state_opt = .Some(move state)
             {
                 let st_v = run.state()
                 let parsed_raw_debug = false
