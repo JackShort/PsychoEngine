@@ -48,12 +48,21 @@ priv fn with_dropped_value(source: str, entry: str) -> str {
     source.clone()
 }
 
+/// The package of a library. The script is a package of its own with the same namespace, so the library's words need no
+/// name before them there either. One change in a script then leaves the machine code of the library as it is.
+priv const WORDS: str = "pe-script-words"
+priv const WORDS_PACKAGE: str = "Package {\n    name: \"pe-script-words\"\n    caps: []\n    deps: []\n}\n"
+
 /// The library's own files, once.
 priv fn write_library(root: str, library: ScriptLibrary) -> Result<(), CompileError> needs { std.sys.Fs } {
     let done = "$root/written"
     if std.sys.Fs.exists(done) catch { _ => false } { return .Ok(()) }
-    for (file, text) in library.files {
-        if (try std.sys.Fs.write("$root/script/src/$file", std.bytes.of_str(text))).is_err() { return .Err(.Io { msg: "'$root/script/src/$file' cannot be written" }) }
+    let at = "$root/packages/$WORDS"
+    if (try std.sys.Fs.make_dir_all("$at/src")).is_err() { return .Err(.Io { msg: "'$at/src' cannot be made" }) }
+    let files: Vec<(str, str)> = [("package.blood", WORDS_PACKAGE.clone())]
+    for (file, text) in library.files { files.push(("src/$file", text.clone())) }
+    for (file, text) in files {
+        if (try std.sys.Fs.write("$at/$file", std.bytes.of_str(text))).is_err() { return .Err(.Io { msg: "'$at/$file' cannot be written" }) }
     }
     if (try std.sys.Fs.write(done, std.bytes.of_str("ok"))).is_err() { return .Err(.Io { msg: "'$done' cannot be written" }) }
     .Ok(())
@@ -143,7 +152,7 @@ priv fn call_library_script(
         .Err(_) => return .Err(.Host { message: "The compiled script `${art.path}` cannot be loaded." })
     }
     defer sess.close()
-    match sess.invoke(input) {
+    match sess.invoke_whole(input) {
         .Ok(o) => .Ok(o.next_state.clone())
         .Err(.ScriptError { status: _, message }) => .Err(.Failed { message: message.clone() })
         .Err(_) => .Err(.Failed { message: "The script ended without an answer." })

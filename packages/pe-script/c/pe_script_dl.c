@@ -176,6 +176,32 @@ int32_t pe_script_dl_invoke(
     return 0;
 }
 
+int32_t pe_script_dl_invoke_whole(
+    uint64_t handle,
+    const uint8_t* rt_prefix_ptr, size_t rt_prefix_len,
+    const uint8_t* state_in_ptr, size_t state_in_len,
+    const uint8_t* input_ptr, size_t input_len,
+    uint64_t most,
+    uint64_t* out_room,
+    PeScriptCallResult* out_res
+) {
+    if (!out_room) return -1;
+    *out_room = 0;
+    /* The system gives a page of it when something is written there. */
+    uint8_t* room = calloc(1, (size_t)most);
+    if (!room) return -4;
+    *out_room = (uint64_t)(uintptr_t)room;
+    return pe_script_dl_invoke(handle, rt_prefix_ptr, rt_prefix_len, state_in_ptr, state_in_len, input_ptr, input_len, room, (size_t)most, out_res);
+}
+
+int32_t pe_script_dl_take(uint64_t room, uint8_t* out_ptr, size_t len) {
+    uint8_t* from = (uint8_t*)(uintptr_t)room;
+    if (!from) return 0;
+    if (out_ptr && len > 0) memcpy(out_ptr, from, len);
+    free(from);
+    return 0;
+}
+
 int32_t pe_script_dl_close(uint64_t handle) {
     if (handle == 0) return 0;
 #if defined(_WIN32)

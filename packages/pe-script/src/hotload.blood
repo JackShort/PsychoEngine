@@ -33,6 +33,16 @@ pub extern service ScriptDlRaw {
         mut state_out: [u8],
         mut out_res: PeScriptCallResult,
     ) -> i32 = "pe_script_dl_invoke"
+    fn invoke_whole(
+        handle: u64,
+        rt_prefix: [u8],
+        state_in: [u8],
+        input: [u8],
+        most: u64,
+        mut out_room: u64,
+        mut out_res: PeScriptCallResult,
+    ) -> i32 = "pe_script_dl_invoke_whole"
+    fn take(room: u64, mut out: [u8]) -> i32 = "pe_script_dl_take"
     fn close(handle: u64) -> i32 = "pe_script_dl_close"
 }
 
@@ -166,15 +176,33 @@ pub fn ScriptSession.invoke(mut s: ScriptSession, input: str) -> Result<CallOutc
         out_buf = Vec.filled<u8>(out_cap, 0u8)
         rc = ScriptDlRaw.invoke(s.handle, prefix_b, state_b, input_b, mut out_buf.items.slice_mut(0u64, out_cap), mut res)
     }
+    let n = res.out_len.to_u64()
+    s.settle(rc, res, std.text.from_utf8_lossy(out_buf.items.slice(0u64, if n <= out_cap { n } else { out_cap })))
+}
+
+/// The same for a script that makes one long text, such as a scene. It runs once, however long that gets: [[ScriptSession.invoke]]
+/// would run it a second time to have the room.
+pub fn ScriptSession.invoke_whole(mut s: ScriptSession, input: str) -> Result<CallOutcome, HotLoadError> needs { ScriptDlRaw } {
+    if s.handle == 0u64 { return .Err(.Closed) }
+    s.checkpoint()
+    let state_b: [u8] = s.canonical_state
+    let input_b: [u8] = input
+    let res = PeScriptCallResult { status: -1i32, out_len: 0u32, fuel_used: 0u64, reserved: 0u64 }
+    let prefix = artifact_rt_prefix(s.loaded_path)
+    let prefix_b: [u8] = prefix
+    let room = 0u64
+    let rc = ScriptDlRaw.invoke_whole(s.handle, prefix_b, state_b, input_b, MAX_OUTPUT, mut room, mut res)
+    let n = if room != 0u64 && res.status != STATUS_TOO_LONG { res.out_len.to_u64() } else { 0u64 }
+    let out = Vec.filled<u8>(n, 0u8)
+    let _ = ScriptDlRaw.take(room, mut out.items.slice_mut(0u64, n))
+    s.settle(rc, res, std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn ScriptSession.settle(mut s: ScriptSession, rc: i32, res: PeScriptCallResult, move text: str) -> Result<CallOutcome, HotLoadError> {
     if rc != 0i32 {
         s.rollback()
         return .Err(.InvokeFailed { code: rc })
     }
-
-    let n = res.out_len.to_u64()
-    let clamped = if n <= out_cap { n } else { out_cap }
-    let text = std.text.from_utf8_lossy(out_buf.items.slice(0u64, clamped))
-
     if res.status != 0i32 {
         s.rollback()
         return .Err(.ScriptError { status: res.status, message: text })

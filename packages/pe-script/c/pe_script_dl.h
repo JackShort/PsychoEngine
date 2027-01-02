@@ -65,6 +65,20 @@ int32_t pe_script_dl_invoke(
     PeScriptCallResult* out_res
 );
 
+/* The same with room for `most` bytes, which costs only what the script writes. The answer stays in `*out_room` until
+   `pe_script_dl_take` copies its first `len` bytes and frees it. */
+int32_t pe_script_dl_invoke_whole(
+    uint64_t handle,
+    const uint8_t* rt_prefix_ptr, size_t rt_prefix_len,
+    const uint8_t* state_in_ptr, size_t state_in_len,
+    const uint8_t* input_ptr, size_t input_len,
+    uint64_t most,
+    uint64_t* out_room,
+    PeScriptCallResult* out_res
+);
+
+int32_t pe_script_dl_take(uint64_t room, uint8_t* out_ptr, size_t len);
+
 int32_t pe_script_dl_close(uint64_t handle);
 
 /* Take a library that `pe_script_dl_open` opened as the scripts of a game. `shape` tells whether both sides

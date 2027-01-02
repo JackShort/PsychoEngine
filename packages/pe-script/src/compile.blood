@@ -307,7 +307,7 @@ priv fn venom_build_command(
 }
 
 /// Raise it when the wrapper or the flags of the compiler change, so that no older artifact is used.
-priv const WRAPPER_VERSION: u64 = 4u64
+priv const WRAPPER_VERSION: u64 = 5u64
 
 priv fn kits_files_digest() -> str {
     let all = std.bytes.Bytes.new()
@@ -507,7 +507,7 @@ pub fn compile_script(
     let plan = plan_compile(opts, script_source)?
     if plan.found()? is .Some(a) { return .Ok(a) }
     let (root, db) = match opts.library {
-        .Some(l) => { let at = "${opts.cache_dir}/library/${short_hex(l.digest(), 12u64)}"; (at, "$at/db/${VENOM_TOOLCHAIN}") }
+        .Some(l) => { let at = "${opts.cache_dir}/library/$WRAPPER_VERSION-${short_hex(l.digest(), 12u64)}"; (at, "$at/db/${VENOM_TOOLCHAIN}") }
         .None => { let at = "${opts.cache_dir}/standalone/${VENOM_TOOLCHAIN}"; (at, "$at/db") }
     }
     for folder in ["${opts.cache_dir}/artifacts", "$root/script/src", db.clone()] {
@@ -543,8 +543,9 @@ priv fn CompilePlan.build(
     }
     // The script runs as `caps: []`, without FFI and with only pure-Venom `pe-kits`.
     let pkg_src_dir = "${build_root}/script/src"
-    let ws_manifest = "Workspace {\n    members: [\"packages/pe-kits\", \"script\"]\n}\n"
-    let pkg_manifest = "Package {\n    name: \"pe-user-script\"\n    caps: []\n    deps: [\n        Dep { name: \"pe-kits\", caps: [] }\n    ]\n    ffi: Ffi {\n        symbols: [\"pe_script_abi_tag\", \"pe_script_run\"]\n    }\n}\n"
+    let words = opts.library is .Some(_)
+    let ws_manifest = "Workspace {\n    members: [\"packages/pe-kits\", ${if words { "\"packages/$WORDS\", " } else { "" }}\"script\"]\n}\n"
+    let pkg_manifest = "Package {\n    name: \"pe-user-script\"\n    caps: []\n    deps: [\n        Dep { name: \"pe-kits\", caps: [] }\n${if words { "        Dep { name: \"$WORDS\", caps: [] }\n" } else { "" }}    ]\n    ffi: Ffi {\n        symbols: [\"pe_script_abi_tag\", \"pe_script_run\"]\n    }\n}\n"
     let wrapper_src = generate_wrapper_source(opts, script_source, plan.entry_kind, plan.abi_tag)
 
     if (try put_text("${build_root}/workspace.blood", ws_manifest)).is_err()
@@ -567,7 +568,10 @@ priv fn CompilePlan.build(
     std.sys.arg(mut cmd, "--emit")
     std.sys.arg(mut cmd, "cdylib")
     std.sys.arg(mut cmd, "--opt")
-    std.sys.arg(mut cmd, "2")
+    // A script only says what to make, and every change of it is compiled. The work is in the words of its library, which
+    // are compiled once.
+    std.sys.arg(mut cmd, if words { "0" } else { "2" })
+    if words { std.sys.arg(mut cmd, "--pkg-opt"); std.sys.arg(mut cmd, "$WORDS=2") }
     std.sys.arg(mut cmd, "--lto")
     std.sys.arg(mut cmd, "off")
     std.sys.arg(mut cmd, "--fp-strict")
