@@ -26,7 +26,7 @@ priv const SHARES: [Share; 3] = [
 
 /// The sixteen texels of a block, two registers for each channel.
 @derive(Copy)
-priv struct Texels { v: [simd<f32, 8>; 8] }
+struct Texels { v: [simd<f32, 8>; 8] }
 
 priv struct Split {
     from: [u32; 4]
@@ -63,6 +63,54 @@ priv fn main_line(c: [[f32; 4]; 4], ch: [u64; 3]) -> ([f32; 3], f32) {
     }
     let long = std.f32.sqrt(axis[0u64] * axis[0u64] + axis[1u64] * axis[1u64] + axis[2u64] * axis[2u64])
     ([axis[0u64] / long, axis[1u64] / long, axis[2u64] / long], std.num.max(xx + yy + zz - along, 0.0f32))
+}
+
+/// How the four channels of a block vary, and how they go along with each other.
+struct Spread {
+    mean: [f32; 4]
+    low: [f32; 4]
+    high: [f32; 4]
+    cov: [[f32; 4]; 4]
+}
+
+@inline(always)
+fn Texels.from_pixels(pixels: [[u8; 4]; 16]) -> Texels {
+    let soa = BlockSoa8.from_pixels(pixels)
+    Texels { v: [soa.r0, soa.r1, soa.g0, soa.g1, soa.b0, soa.b1, soa.a0, soa.a1] }
+}
+
+@inline(always)
+fn Texels.spread(q: Texels) -> Spread {
+    let (mean, low, high) = ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4])
+    for c in 0u64..4u64 {
+        let (a, b) = (q.v[2u64 * c], q.v[2u64 * c + 1u64])
+        mean[c] = std.simd.f32x8.reduce_add(a + b) / 16.0f32
+        low[c] = std.simd.f32x8.reduce_min(std.simd.f32x8.min(a, b))
+        high[c] = std.simd.f32x8.reduce_max(std.simd.f32x8.max(a, b))
+    }
+    let cov: [[f32; 4]; 4] = [[0.0f32; 4]; 4]
+    for a in 0u64..4u64 {
+        let (a0, a1) = (q.v[2u64 * a] - all8(mean[a]), q.v[2u64 * a + 1u64] - all8(mean[a]))
+        for b in a..4u64 {
+            let sum = std.simd.f32x8.reduce_add(a0 * (q.v[2u64 * b] - all8(mean[b])) + a1 * (q.v[2u64 * b + 1u64] - all8(mean[b])))
+            cov[a][b] = sum
+            cov[b][a] = sum
+        }
+    }
+    Spread { mean, low, high, cov }
+}
+
+/// Whether neither slope varies.
+@inline(always)
+fn Spread.flat(s: Spread) -> bool { s.low[0u64] == s.high[0u64] && s.low[1u64] == s.high[1u64] }
+
+/// The slope without which the rest lies closer to a line, and the direction of that line with the fourth
+/// channel in the place of the slope.
+@inline(always)
+fn Spread.lone_slope(s: Spread) -> (u64, [f32; 3]) {
+    let (axis0, off0) = main_line(s.cov, [3u64, 1u64, 2u64])
+    let (axis1, off1) = main_line(s.cov, [0u64, 3u64, 2u64])
+    if off0 <= off1 { (0u64, axis0) } else { (1u64, axis1) }
 }
 
 /// Whole numbers below `v`, which is not negative.
@@ -210,30 +258,12 @@ priv fn pack(s: Split, share: Share, alone: u64) -> [u8; 16] {
 @overflow(wrap)
 @deterministic
 pub fn bc7_encode_relief_block(pixels: [[u8; 4]; 16]) -> [u8; 16] {
-    let soa = BlockSoa8.from_pixels(pixels)
-    let q = Texels { v: [soa.r0, soa.r1, soa.g0, soa.g1, soa.b0, soa.b1, soa.a0, soa.a1] }
-    let (mean, low, high) = ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4])
-    for c in 0u64..4u64 {
-        let (a, b) = (q.v[2u64 * c], q.v[2u64 * c + 1u64])
-        mean[c] = std.simd.f32x8.reduce_add(a + b) / 16.0f32
-        low[c] = std.simd.f32x8.reduce_min(std.simd.f32x8.min(a, b))
-        high[c] = std.simd.f32x8.reduce_max(std.simd.f32x8.max(a, b))
-    }
+    let q = Texels.from_pixels(pixels)
+    let sp = q.spread()
+    let (mean, low, high, cov) = (sp.mean, sp.low, sp.high, sp.cov)
     // Where no slope varies, a single line has more levels for the rest.
-    if low[0u64] == high[0u64] && low[1u64] == high[1u64] { return bc7_encode_block(pixels) }
-    let cov: [[f32; 4]; 4] = [[0.0f32; 4]; 4]
-    for a in 0u64..4u64 {
-        let (a0, a1) = (q.v[2u64 * a] - all8(mean[a]), q.v[2u64 * a + 1u64] - all8(mean[a]))
-        for b in a..4u64 {
-            let sum = std.simd.f32x8.reduce_add(a0 * (q.v[2u64 * b] - all8(mean[b])) + a1 * (q.v[2u64 * b + 1u64] - all8(mean[b])))
-            cov[a][b] = sum
-            cov[b][a] = sum
-        }
-    }
-    // The slope without which the rest lies closer to a line stands alone. It changes places with the fourth channel.
-    let (axis0, off0) = main_line(cov, [3u64, 1u64, 2u64])
-    let (axis1, off1) = main_line(cov, [0u64, 3u64, 2u64])
-    let (alone, axis) = if off0 <= off1 { (0u64, axis0) } else { (1u64, axis1) }
+    if sp.flat() { return bc7_encode_block(pixels) }
+    let (alone, axis) = sp.lone_slope()
     let (s0, s1) = (q.v[2u64 * alone], q.v[2u64 * alone + 1u64])
     q.v[2u64 * alone] = q.v[6u64]
     q.v[2u64 * alone + 1u64] = q.v[7u64]
@@ -276,8 +306,13 @@ pub fn bc7_encode_relief_block(pixels: [[u8; 4]; 16]) -> [u8; 16] {
 
 @overflow(wrap)
 @deterministic
-priv fn relief_error(block: [u8; 16], pixels: [[u8; 4]; 16]) -> f32 {
-    let (got, sum) = (bc7_decode_block(block), 0i32)
+priv fn relief_error(block: [u8; 16], pixels: [[u8; 4]; 16]) -> f32 { off_from(bc7_decode_block(block), pixels) }
+
+@inline(always)
+@overflow(wrap)
+@deterministic
+fn off_from(got: [[u8; 4]; 16], pixels: [[u8; 4]; 16]) -> f32 {
+    let sum = 0i32
     for k in 0u64..16u64 {
         for c in 0u64..4u64 {
             let off = got[k][c].to_i32() - pixels[k][c].to_i32()

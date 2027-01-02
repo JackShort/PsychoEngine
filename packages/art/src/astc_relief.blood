@@ -1,0 +1,63 @@
+/// The map of a surface's relief in the format of phones and tablets. As in `bc7_relief.blood` one of the two slopes
+/// gets levels of its own. Here the format offers it directly: its second plane of weights may belong to any channel.
+namespace art
+
+/// Encodes a block whose first two channels are slopes, which vary on their own.
+@overflow(wrap)
+@deterministic
+pub fn astc_encode_relief_block(pixels: [[u8; 4]; 16], tables: AstcTables) -> [u8; 16] {
+    let spread = Texels.from_pixels(pixels).spread()
+    if spread.flat() { return astc_encode_block_with(pixels, tables) }
+    let (alone, axis) = spread.lone_slope()
+    // The slope changes places with the fourth channel, and back in the block.
+    let px = pixels
+    for k in 0u64..16u64 {
+        px[k][alone] = pixels[k][3u64]
+        px[k][3u64] = pixels[k][alone]
+    }
+    let (mean, low, high) = (spread.mean, [0u8; 4], [0u8; 4])
+    for c in 0u64..4u64 {
+        let from = if c == alone { 3u64 } else if c == 3u64 { alone } else { c }
+        mean[c] = spread.mean[from]
+        low[c] = spread.low[from].to_u8()
+        high[c] = spread.high[from].to_u8()
+    }
+    let soa = AstcSoa8.from_pixels(px)
+    let line = astc_fit_line(px, soa, low, high, mean, 0u64, 3u64, ASTC_WEIGHTS2, tables.range48)
+    let own = astc_fit_line(px, soa, low, high, mean, 3u64, 1u64, ASTC_WEIGHTS2, tables.range48)
+    let error = (line.err + own.err).to_f32()
+    // A common line has twice as many levels and ends four times as fine, which helps where the slope goes along
+    // with the rest after all. It can come no closer than what the two vary across their best line.
+    if spread.across(alone, axis) < error {
+        let common = astc_encode_block_with(pixels, tables)
+        if off_from(astc_decode_block(common), pixels) <= error { return common }
+    }
+    astc_two_planes(line, own, alone, tables)
+}
+
+/// How far the slope `alone` and the line of the others lie off a single line through both, at the least.
+@inline(always)
+fn Spread.across(s: Spread, alone: u64, axis: [f32; 3]) -> f32 {
+    let (along, both) = (0.0f32, 0.0f32)
+    for a in 0u64..3u64 {
+        let x = if a == alone { 3u64 } else { a }
+        both += axis[a] * s.cov[alone][x]
+        for b in 0u64..3u64 { along += axis[a] * axis[b] * s.cov[x][if b == alone { 3u64 } else { b }] }
+    }
+    let (half, apart) = (0.5f32 * (along + s.cov[alone][alone]), 0.5f32 * (along - s.cov[alone][alone]))
+    half - std.f32.sqrt(apart * apart + both * both)
+}
+
+/// `astc_encode_rgba_into` for the map that holds slopes, roughness and metal.
+@overflow(wrap)
+@deterministic
+pub fn astc_encode_relief_into(rgba: [u8], width: u32, height: u32, mut dst: [u8]) {
+    let (tables, w, h) = (AstcTables.new(), width.to_u64(), height.to_u64())
+    let off = 0u64
+    for ty in 0u64..div_ceil_u64(h, 4u64) {
+        for tx in 0u64..div_ceil_u64(w, 4u64) {
+            write_block_16(mut dst, off, astc_encode_relief_block(extract_block_4x4(rgba, w, h, tx, ty), tables))
+            off += 16u64
+        }
+    }
+}
