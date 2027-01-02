@@ -1,0 +1,39 @@
+/// Files that several engines store in one project at the same moment.
+namespace pe
+
+/// One of several that store what came of the same import at the same moment. Says what went wrong.
+priv fn stores_beside(root: str) -> str needs { std.sys.Fs } {
+    let model = Vec.filled<u8>(3000000u64, 90u8)
+    let digest = pe_codec.digest(model.view_of())
+    let shelf = engine.CookPartsShelf.of(root)
+    if engine.shelf_put("$root/.engine/cook-parts", "m", model.view_of()) is .Err(e) { return e.message }
+    if !(shelf.find("m") is .Some(part) && part.len() == model.len()) { return "the part is damaged" }
+    if engine.keep_stored(root, pe_plugin.KeptFile { digest: digest.clone(), format: "model", bytes: move model }) is .Err(e) { return e.message }
+    if engine.place_stored(root, digest, "model") is .Err(e) { return e.message }
+    match engine.read_stored(root, digest, "model") { .Ok(.Some(_)) => "", .Ok(.None) => "the model is missing", .Err(e) => e.message.clone() }
+}
+
+priv fn beside(root: str) -> Result<std.sys.Thread<str>, std.sys.Thread.SpawnError<str>> needs { std.sys.Threads, std.sys.Fs } {
+    std.sys.Thread.spawn(root.clone(), { move root => stores_beside(root) })
+}
+priv fn joined(move thread: Result<std.sys.Thread<str>, std.sys.Thread.SpawnError<str>>) -> str {
+    match move thread { .Ok(t) => std.sys.Thread.join(move t), .Err(_) => "no thread" }
+}
+
+test "imports at the same moment do not disturb each other" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Threads.Live } {
+        let wrong: Vec<str> = []
+        for round in 0u64..20u64 {
+            let root = test_folder.fresh("beside-$round")
+            assert (try std.sys.Fs.make_dir_all("$root/.engine")).is_ok()
+            let (a, b, c, d) = (beside(root), beside(root), beside(root), beside(root))
+            for said in [joined(move a), joined(move b), joined(move c), joined(move d)] { if !said.is_empty() { wrong.push(said.clone()) } }
+            // Nothing half done stays behind
+            for folder in [".engine/blobs", ".engine/cook-parts", "assets/data"] {
+                std.test.assert_eq("$folder: ${if wrong.is_empty() { "" } else { wrong[0u64].clone() }}", (std.sys.Fs.list("$root/$folder") catch { std.sys.IoError { .. } => [] }).len(), 1u64)
+            }
+            let _ = try std.sys.Fs.remove_tree(root)
+        }
+        std.test.assert_eq("${wrong.len()} of 80 went wrong: ${if wrong.is_empty() { "" } else { wrong[0u64].clone() }}", wrong.len(), 0u64)
+    }
+}
