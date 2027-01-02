@@ -755,6 +755,72 @@ test('installStudio Shadow DOM Activity Feed renders revisions, structured/visua
   }
 })
 
+// The page, the host and the engine are the real ones. Only the running game behind them is not there.
+test('a change by hand after a look at Diff is not taken for somebody else\'s', async () => {
+  const names = ['window', 'document', 'innerWidth', 'innerHeight', '__liveEdit', '__peStudioInstalled', '__peStudioAction', '__studioHistoryApi', '__studioUndo', '__studioRedo']
+  const before = names.map(k => [k, globalThis[k]])
+  const engineBin = resolveEngineBin()
+  const work = await fs.mkdtemp(path.join(os.tmpdir(), 'pe-studio-shown-'))
+  const stateDir = path.join(work, 'state')
+  let sid = null
+  const pe = (op, args) => runRealPe(engineBin, stateDir, [op, JSON.stringify(args)], sid)
+  const at = translation => ({ translation, rotation: [0, 0, 0, 1], scale: [1, 1, 1] })
+  try {
+    await pe('project.create', { path: path.join(work, 'demo'), template: 'blank', id: 'shown', name: 'Shown', requestKey: 'k-create' })
+    const session = await pe('session.open', { project: path.join(work, 'demo'), branch: 'main', requestKey: 'k-open' })
+    sid = session.session
+    const box = (id, place) => ({ op: 'create', id, name: id, components: { Transform: at(place), Prop: { kind: 'box', size: [1, 1, 1] } } })
+    const first = await pe('scene.patch', { base: session.revision, message: 'A shelf and a crate', requestKey: 'k-1', ops: [box('shelf', [3, 1, 0]), box('crate', [0, 1, 0])] })
+    const second = await pe('scene.patch', { base: first.revision, message: 'The crate hangs on the shelf', requestKey: 'k-2', ops: [{ op: 'reparent', entity: 'crate', parent: 'shelf' }] })
+
+    let shown = { build: 'b_1', revision: second.revision }
+    const broker = createStudioBroker({
+      config: { session: sid, ...shown },
+      getLiveState: () => ({ ...shown }),
+      setLiveState: next => { shown = { ...shown, ...next } },
+      ensureAttachment: async () => 'watch_1',
+      runPe: async (op, args) => {
+        if (op === 'build.create') return { id: 'job_1', revision: args.revision }
+        if (op === 'job.wait') return { state: 'succeeded', result: { build: 'b_2' } }
+        if (op === 'runtime.preflight') return { compatible: true, restartRequired: false, steps: [{ kind: 'sceneSwap' }] }
+        if (op === 'runtime.apply') return { compatible: true, applied: [{ index: 0, kind: 'sceneSwap' }] }
+        return pe(op, args)
+      },
+    })
+    const dom = createDomHarness()
+    Object.assign(globalThis, { window: dom.window, document: dom.document, innerWidth: 1280, innerHeight: 720 })
+    for (const k of ['__liveEdit', '__peStudioInstalled', '__studioHistoryApi']) delete globalThis[k]
+    globalThis.__peStudioAction = req => broker.handleAction(req)
+    installLiveEdit(shown)
+    installStudio()
+    globalThis.__liveEdit.toggle(true)
+    const shadow = dom.document.getElementById('__pe-studio-root').shadowRoot
+    const button = (action, revision) => shadow.find(el => el.getAttribute('data-action') === action && (!revision || el.getAttribute('data-revision') === revision))
+    const until = async (there, what) => {
+      for (let i = 0; i < 600; i++) { if (there()) return; await new Promise(r => setTimeout(r, 50)) }
+      assert.fail(what)
+    }
+    button('toggle-history').click()
+    await until(() => button('diff', first.revision), 'the history did not open')
+    await button('diff', first.revision).click()
+    await until(() => shadow.find(el => el.getAttribute('data-diff-panel') === first.revision)?.textContent.includes('crate'), 'the comparison did not open')
+    assert.equal(globalThis.__liveEdit.state().revision, second.revision, 'the picture still shows the newest revision')
+
+    // The hand moves the crate. It sends along which revision its author saw, as the handles do.
+    const moved = await globalThis.__peStudioAction({
+      op: 'patch', message: 'Moved crate', seen: globalThis.__liveEdit.state().revision, was: { crate: { name: 'crate', ...at([0, 1, 0]) } },
+      ops: [{ op: 'set', entity: 'crate', component: 'Transform', field: 'translation', value: [0.5, 1, 0] }],
+    })
+    assert.equal(moved.error, undefined)
+    assert.deepEqual((await pe('scene.query', { id: 'crate' })).rows[0].components.Transform.translation, [0.5, 1, 0])
+    assert.equal((await pe('revision.list', { limit: 1 })).rows[0].message, 'Moved crate')
+  } finally {
+    if (sid) await pe('session.close', { requestKey: 'k-close' }).catch(() => {})
+    await fs.rm(work, { recursive: true, force: true }).catch(() => {})
+    for (const [k, v] of before) { if (v === undefined) delete globalThis[k]; else globalThis[k] = v }
+  }
+})
+
 test('studio Activity Feed symbols remain strictly dev-only and never appear in standalone web/ runtime files', async () => {
   const webDir = path.join(ROOT, 'web')
   const forbidden = [
