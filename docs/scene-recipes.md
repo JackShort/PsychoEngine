@@ -60,6 +60,9 @@ Changes count value by value. A moved lamp keeps its place and still gets a new 
 | The recipe begins to place a thing that was added by hand | It stays as it is, and what differs from the recipe counts as changed by hand. The answer names it under `taken`. |
 | The recipe no longer places a thing | It goes, and changes to it are named under `dropped`. |
 | The recipe no longer names a setting, a sound or a material | It goes, and a setting is as in an empty game again. |
+| Another program wrote the scene file, and nobody changed a value | Nothing counts as changed: not the order of the members, spaces, line ends, `5` for `5.0`, `-0.0`, `1e-5` for `0.00001`, or a number that only went through single precision. |
+| The scene file was changed outside, and the history of the project is not there, as after a clone | The build compares it with what the recipe makes. Only the values that differ count as changed by hand. |
+| The same, and the recipe was changed too | Nobody can tell the two apart. The thing is as the recipe says, the answer names it under `unsure`, and the notice `scene_built_anew` names the revision with everything as it was. |
 
 `reset` forgets changes by hand, for single things and settings or for all. You can also take them out of the list in an editor:
 

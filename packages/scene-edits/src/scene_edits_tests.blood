@@ -47,8 +47,8 @@ test "a list that no longer fits goes or changes, and one that fits is left alon
     let after = texts(SCENE.replace("300", "450"), GAME, .Some(list.clone()))
     let (_, kept) = list_now(after, || -> Option<str> { .Some(SCENE.clone()) })
     assert kept is .Some(_)
-    assert !differs_from_scene(RecipeTexts { built: kept, ..after })
-    assert differs_from_scene(texts(SCENE, GAME, .Some(list.clone()))) && differs_from_scene(texts(SCENE.replace("300", "450"), GAME))
+    assert !files_now(RecipeTexts { built: kept, ..after }).list_differs
+    assert files_now(texts(SCENE, GAME, .Some(list.clone()))).list_differs && files_now(texts(SCENE, GAME.replace("0.5", "0.9"))).list_differs
     same("read and written", std.json.encode(HandEdits.of(json_object(list) ?? std.json.Value.Null).value()), "{\"things\":{\"lamp\":{\"set\":{\"components/Light/lumens\":450.0}}}}")
 }
 
@@ -155,15 +155,61 @@ test "things are found in the text of a scene, however it is laid out" {
     assert SceneText.of("[]") is .None && SceneText.of("{\"scene\":1}") is .None && SceneText.of("{\"entities\":[") is .None && SceneText.of("") is .None
 }
 
-test "what the recipe made of a changed thing is kept, and without it every value counts" {
+test "what the recipe made of a changed thing is kept, and without it the next build has to compare" {
     let changed = texts(SCENE.replace("300", "450"), GAME)
     let (_, text) = list_now(changed, || -> Option<str> { .Some(SCENE.clone()) })
     // From then on nobody needs the scene before
-    let again = RecipeTexts { built: text, scene: SCENE.replace("300", "500"), ..texts(SCENE, GAME) }
+    let again = RecipeTexts { built: text.clone(), scene: SCENE.replace("300", "500"), ..texts(SCENE, GAME) }
     let (list, more) = list_now(again, || -> Option<str> { .None })
     assert list == .Becomes("{\"things\":{\"lamp\":{\"set\":{\"components/Light/lumens\":500}}}}") && more is .None
     let (back, less) = list_now(RecipeTexts { built: again.built.clone(), ..texts(SCENE, GAME) }, || -> Option<str> { .None })
     assert back == .Stays && less == .Some(made().text())
-    let (whole, _) = list_now(changed, || -> Option<str> { .None })
-    assert whole == .Becomes("{\"things\":{\"lamp\":{\"set\":{\"id\":\"lamp\",\"components\":{\"Light\":{\"lumens\":450,\"radius\":6}}}}}}")
+    // Nobody knows what it was: nothing is noted as an edit, and what the list says of it stays
+    let said = "{\"things\":{\"lamp\":{\"set\":{\"components/Light/radius\":9}}}}"
+    for edits in [Option<str>.None, .Some(said)] {
+        let t = texts(SCENE.replace("300", "450"), GAME, edits.clone())
+        let (whole, open) = list_now(t, || -> Option<str> { .None })
+        assert whole == .Stays && !files_now(t).list_differs && open is .Some(_) && files_now(t).unsure == open
+        std.test.assert_eq("unsure", std.text.join(unsure_in(open ?? ""), " "), "lamp")
+        assert !has_to_build(t) && has_to_build(RecipeTexts { built: open, ..t })
+    }
+    // A merge may leave what another build made of it
+    let old = (text ?? "").replace("\\\"lumens\\\":300", "\\\"lumens\\\":200")
+    assert old != (text ?? "") && files_now(RecipeTexts { built: .Some(old), ..changed }).unsure is .Some(_)
+}
+
+/// A thing with every kind of value, as the engine writes it.
+priv const MIXED: str = r#"{"id":"a","name":"Café \"B\"","tags":[],"components":{"Transform":{"translation":[0.0,-1.5,100.0],"rotation":[0.0,0.38268343236508984,0.0,0.9238795325112867],"scale":[1.0,1.0,1.0]},"Light":{"seed":18446744073709551615,"fine":0.00001,"large":120000.0,"on":true,"none":null}}}"#
+
+test "a thing has the same print however a program writes it, and another for any other value" {
+    let turned = r#"{ "components": {"Light": {"none": null, "on": true, "large": 1.2e5, "fine": 1E-05, "seed": 18446744073709551615},
+        "Transform": {"scale": [1, 1, 1.000], "rotation": [-0.0, 3.8268343236508984e-1, 0e0, 0.92387953251128670], "translation": [-0, -1.50, 1e+2]}},
+        "tags": [ ], "name": "Caf\u00e9 \"B\"", "id": "a" }"#
+    for (what, text) in [("turned", turned.clone()), ("with the line ends of Windows", turned.replace("\n", "\r\n")), ("with tabs", turned.replace(": ", "\t:\t"))] {
+        std.test.assert_eq("$what", print_of_thing(text), print_of_thing(MIXED))
+    }
+    for (from, to) in [
+        ("100.0", "100.00000000000001"), ("-1.5", "1.5"), ("551615", "551614"), ("0.00001", "0.00002"), ("120000.0", "12000.0"), ("true", "false"), ("null", "0")
+        ("null", "\"null\""), ("\"tags\":[]", "\"tags\":[[]]"), ("\"tags\":[]", "\"tags\":{}"), ("[1.0,1.0,1.0]", "[1.0,1.0]"), ("Café", "Cafe"), ("\"fine\"", "\"fin\"")
+        ("0.38268343236508984,0.0", "0.0,0.38268343236508984"), ("\\\"B\\\"", "B"),
+    ] {
+        assert MIXED.contains(from)
+        std.test.assert_eq("$from as $to", print_of_thing(MIXED.replace(from, to)) != print_of_thing(MIXED), true)
+    }
+}
+
+test "numbers count by what they are, and single precision on the way changes none" {
+    for (x, y) in [("5", "5.0"), ("0.0", "-0.0"), ("-0", "0"), ("1e-5", "0.00001"), ("0.1", "0.10000000149011612"), ("0.7071067690849304", "0.7071067811865476"), ("18446744073709551615", "18446744073709551615")] {
+        std.test.assert_eq("$x is $y", same_number(x, y) && same_number(y, x), true)
+    }
+    // The last ones are a tenth of a millimetre far from the origin, where single precision tells no two such places apart
+    for (x, y) in [("5", "5.05"), ("0.1", "0.1000001"), ("0.1", "0.10000001"), ("0.1", "0.10000000149011613"), ("18446744073709551615", "18446744073709551614"), ("100000.0031", "100000.0032"), ("100000.0031", "100000.0")] {
+        std.test.assert_eq("$x is not $y", same_number(x, y) || same_number(y, x), false)
+    }
+}
+
+test "a program says the same with the line ends of Windows" {
+    let others: Vec<(str, str)> = [("recipes/b.venom", "one\r\ntwo\r\n")]
+    assert whole_program("a\r\nb\r\n", others) == whole_program("a\nb\n", [("recipes/b.venom", "one\ntwo\n")])
+    assert place_in_program("a\r\nb\r\n", others, 5u32) == ("recipes/b.venom", 2u32)
 }

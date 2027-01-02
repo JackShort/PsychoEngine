@@ -175,6 +175,21 @@ priv fn forget(mut h: scene_edits.HandEdits, args: std.json.Value) -> Result<(),
 /// `environment` has `environment/fog`, and `play` has `play.levels`.
 priv fn is_under(path: str, name: str) -> bool { path == name || path.starts_with("$name/") || path.starts_with("$name.") }
 
+/// Compares the things of [[scene_edits.Built.unsure]] with what the code makes now. If that is what the last build made, the
+/// difference is what somebody has changed. Otherwise the code has changed too and nobody can tell the two apart, so it
+/// counts and the thing is one of those that are given back.
+priv fn SceneBuild.compare_unsure(w: SceneBuild, mut hand: scene_edits.HandEdits) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in w.was.unsure {
+        if hand.things.contains(id) || hand.removed.contains(id) { continue }
+        let (.Some(p), .Some(it), .Some(there)) = (w.pieces.lookup(id), w.value_of(id), w.scene.thing(id)) else { continue }
+        let edits = scene_edits.edits_between(it, there)
+        if edits.is_empty() { continue }
+        if w.was.prints.lookup(id) is .Some(before) && before.made == p.print { hand.ids.push(id.clone()); hand.things.insert(id.clone(), edits) } else { out.push(id.clone()) }
+    }
+    out
+}
+
 /// The code now places things that somebody had put there by hand. They stay as they are: where the two differ, the change
 /// by hand counts as for any other thing. The same goes for materials that were files of their own until now.
 priv fn SceneBuild.take_over(w: SceneBuild, mut hand: scene_edits.HandEdits) -> Vec<str> {
@@ -235,11 +250,14 @@ priv fn SceneBuild.edited(w: SceneBuild, hand: scene_edits.HandEdits) -> Result<
         if !here.contains(id) { out.told.dropped.push(id.clone()); continue }
         if out.removed.contains(id) { continue }
         let .Some(it) = either(w.value_of(id), w.scene.thing(id)) else { continue }
-        let v = scene_edits.with_edits(it, original_of(id, w.was, w.scene) ?? it, hand.things.lookup(id) ?? scene_edits.Edits.new(), id, mut out.told)
-        out.pieces.insert(id.clone(), piece_of(v))
         if !w.fresh.known.contains(id) { out.on_new = true }
+        let v = scene_edits.with_edits(it, original_of(id, w.was, w.scene) ?? it, hand.things.lookup(id) ?? scene_edits.Edits.new(), id, mut out.told)
         let still = scene_edits.edits_between(it, v)
-        if !still.is_empty() { out.kept.insert(id.clone(), it); out.left += still.count() }
+        // An edit that the code says by now is none
+        if still.is_empty() { continue }
+        out.pieces.insert(id.clone(), piece_of(v))
+        out.kept.insert(id.clone(), it)
+        out.left += still.count()
     }
     out.order = [id.clone() for id in w.ids if !out.removed.contains(id)]
     for it in hand.own { let id = engine.j_opt_str(it, "id") ?? ""; out.pieces.insert(id.clone(), piece_of(it)); out.order.push(id) }
@@ -342,6 +360,7 @@ priv fn SceneBuild.put_built(w: SceneBuild, mut next: engine.Project, move noted
 }
 
 fn SceneBuild.finish(w: SceneBuild, svc: engine.EngineService, args: std.json.Value, code: SceneProgram, move hand: scene_edits.HandEdits, source: str, open_settings: bool) -> Result<SceneDone, engine.EngineFault> needs { engine.Errands } {
+    let unsure = w.compare_unsure(mut hand)
     let taken = w.take_over(mut hand)
     let had_edits = hand.count() != 0u64
     forget(mut hand, args)?
@@ -381,7 +400,8 @@ fn SceneBuild.finish(w: SceneBuild, svc: engine.EngineService, args: std.json.Va
     for (path, text) in code.changed { if text is .Some(_) || next.files.files.contains(path) { next.put_record(path, text)? } }
     let game = if w.made.tree is .None && !open_settings { w.game } else { json_of(next, "game.json")? }
     let noted = w.noted(e, source, next, game)
-    let (list, _) = scene_edits.list_of(mut noted, scene, scene_edits.lines_now(game, texts_made(next, noted), noted), source_text(next, w.files.edits), || -> Option<str> { .None })
+    let alone = || -> Option<str> { match w.alone() { .Ok(p) => source_text(p, w.files.scene), .Err(_) => .None } }
+    let list = scene_edits.list_of(mut noted, scene, scene_edits.lines_now(game, texts_made(next, noted), noted), source_text(next, w.files.edits), alone)
     next.put_list(w.files, list)?
     w.put_built(mut next, noted)?
 
@@ -401,7 +421,7 @@ fn SceneBuild.finish(w: SceneBuild, svc: engine.EngineService, args: std.json.Va
     put_names(mut reply, "settings", settings)
     reply.put("edits", e.left)
     put_names(mut reply, "both", e.told.both); put_names(mut reply, "dropped", e.told.dropped)
-    put_names(mut reply, "taken", taken)
+    put_names(mut reply, "unsure", unsure); put_names(mut reply, "taken", taken)
     if !hand.own.is_empty() { reply.put("own", hand.own.len()) }
     let models = pe_modeler.Fields.new()
     for (id, about) in w.made.told { if changes.added.contains(id) || changes.changed.contains(id) { models.raw(id, about.text()) } }

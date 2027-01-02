@@ -7,7 +7,7 @@ pub struct Spot {
     pub id: str
     pub from: u64
     pub to: u64
-    /// Says the same for the same values, however they are laid out.
+    /// Says the same for the same values, however they are written ([[print_of_thing]]).
     pub print: str
     /// The plan that the engine made it from, such as a piece of sculpted ground ([[plan_of]]). Empty for what the code or
     /// a hand has placed.
@@ -56,17 +56,17 @@ priv fn SceneText.take_things(mut s: SceneText) -> Option<u64> {
     let text = s.text.clone()
     let b: [u8] = text
     let i = s.from
-    let close = std.bytes.Bytes.with_capacity(4096u64)
+    let w = Walk.new()
     while i < b.len() {
         i = past_space(b, i)
         if i >= b.len() { return .None }
         if b[i] == ']' { return .Some(i + 1u64) }
         if b[i] == ',' { i += 1u64; continue }
         if b[i] != '{' { return .None }
-        let to = close_up(b, i, mut close)
-        let (id, plan) = name_and_plan(close.view_of())
+        let to = w.thing(b, i)
+        let (id, plan) = name_and_plan(text, i, to, w.has_plan)
         if plan.is_empty() { s.places.insert(id.clone(), s.spots.len()) }
-        s.spots.push(Spot { id, from: i, to, print: print_of_bytes(close.view_of()), plan })
+        s.spots.push(Spot { id, from: i, to, print: w.print(), plan })
         i = to
     }
     .None
@@ -103,74 +103,18 @@ fn member_text(text: str, name: str) -> Option<str> {
     .None
 }
 
-// Prints.
-
-/// The print of a text.
-pub fn print_of(text: str) -> str {
+/// The ID of the thing at `from`, and the plan that it was made from.
+priv fn name_and_plan(text: str, from: u64, to: u64, has_plan: bool) -> (str, str) {
     let b: [u8] = text
-    print_of_bytes(b)
-}
-
-/// The print of a thing. It is the one that [[SceneText]] finds for it, however its numbers and spaces are written there.
-pub fn print_of_thing(json: str) -> str {
-    let b: [u8] = json
-    let close = std.bytes.Bytes.with_capacity(b.len())
-    let _ = close_up(b, 0u64, mut close)
-    print_of_bytes(close.view_of())
-}
-
-/// Half of a digest is enough to tell things apart.
-priv fn print_of_bytes(b: [u8]) -> str { pe_codec.digest(b)[..32u64].clone() }
-
-/// Where a number ends whose part after the point at `i` is nothing but zeros.
-priv fn whole_to(b: [u8], i: u64) -> Option<u64> {
-    let k = i + 1u64
-    while k < b.len() && b[k] == '0' { k += 1u64 }
-    if k == i + 1u64 || (k < b.len() && ((b[k] >= '1' && b[k] <= '9') || b[k] == 'e' || b[k] == 'E')) { .None } else { .Some(k) }
-}
-
-/// Puts the value at `from` into `out` without the spaces between its parts, and with whole numbers as `5`, since another
-/// program writes `5.0` so. Gives the place after it.
-priv fn close_up(b: [u8], from: u64, mut out: std.bytes.Bytes) -> u64 {
-    out.clear()
-    let (i, start, depth) = (from, from, 0u64)
-    while i < b.len() {
-        let c = b[i]
-        if c == '"' { i = text_end(b, i); continue }
-        if is_space(c) {
-            out.push_bytes(b[start..i])
-            i = past_space(b, i)
-            start = i
-            continue
-        }
-        if c == '.' && whole_to(b, i) is .Some(to) {
-            out.push_bytes(b[start..i])
-            i = to
-            start = i
-            continue
-        }
-        i += 1u64
-        if c == '{' || c == '[' { depth += 1u64 }
-        else if c == '}' || c == ']' {
-            depth -= 1u64
-            if depth == 0u64 { break }
+    let at = past_space(b, from + 1u64)
+    if !has_plan && at + 4u64 < to && b[at] == '"' && b[at + 1u64] == 'i' && b[at + 2u64] == 'd' && b[at + 3u64] == '"' {
+        let start = past_space(b, past_space(b, at + 4u64) + 1u64)
+        if start < to && b[start] == '"' {
+            let id = text[start + 1u64..text_end(b, start) - 1u64]
+            if !id.contains("\\") { return (id.clone(), "") }
         }
     }
-    out.push_bytes(b[start..i])
-    i
-}
-
-/// The ID of a thing, and the plan that it was made from.
-priv fn name_and_plan(b: [u8]) -> (str, str) {
-    let text = std.text.from_utf8_lossy(b)
-    let made = text.contains("\"$MADE_TAG")
-    let start: u64 = 7u64
-    if !made && text.starts_with("{\"id\":\"") {
-        let end = text_end(b, start - 1u64)
-        let id = text[start..end - 1u64]
-        if !id.contains("\\") { return (id.clone(), "") }
-    }
-    let it = json_object(text) ?? std.json.Value.Null
+    let it = json_object(text[from..to]) ?? std.json.Value.Null
     (text_in(it, "id"), plan_of(it) ?? "")
 }
 

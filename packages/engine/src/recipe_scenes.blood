@@ -49,23 +49,31 @@ fn Project.refuse_lost_edit(p: Project, before: Project) -> Result<(), EngineFau
 }
 
 /// What somebody may have changed by hand and nobody noted, after a scene was built that another version of the engine had
-/// built before. None if everything came out as it was.
+/// built before, or of which the engine no longer knows what the code had made. None if everything came out as it was.
 pub fn told_built_anew(was: Project, now: Project, revision: str) -> Option<str> {
     let at = scene_edits.recipe_files(was.game.scene)
-    let .Some(built) = text_of_file(was.files, at.built) else { return .None }
-    if !scene_edits.is_from_another_engine(built) { return .None }
-    let (.Some(a), .Some(b)) = (scene_edits.SceneText.of(text_of_file(was.files, at.scene) ?? ""), scene_edits.SceneText.of(text_of_file(now.files, at.scene) ?? "")) else { return .None }
+    let had = text_of_file(was.files, at.scene) ?? ""
+    let (built, gone) = (text_of_file(was.files, at.built) ?? "", !was.files.files.contains(at.built))
+    // A scene that only the code knows yet has a camera and nothing else
+    if gone && had == scene_edits.blank_scene(was.game.scene) { return .None }
+    // Or those of which nobody knew what the code had made, if it was changed as well
+    let (all, unsure) = (gone || scene_edits.is_from_another_engine(built), scene_edits.unsure_in(built))
+    if !all && unsure.is_empty() { return .None }
+    let (.Some(a), .Some(b)) = (scene_edits.SceneText.of(had), scene_edits.SceneText.of(text_of_file(now.files, at.scene) ?? "")) else { return .None }
     let other: Vec<str> = []
     for spot in a.spots {
+        if !all && !unsure.contains(spot.id) { continue }
         if b.spot(spot.id) is .Some(s) && s.print == spot.print { continue }
         let same = match (a.thing(spot.id), b.thing(spot.id)) { (.Some(x), .Some(y)) => scene_edits.alike(x, y), _ => false }
         if !same { other.push(spot.id.clone()) }
     }
     let game = |p: Project| -> scene_edits.Row { scene_edits.tree_made(scene_edits.json_object(text_of_file(p.files, "game.json") ?? "") ?? empty_object(), scene_edits.Row.new(), true) }
-    for name in scene_edits.fields_changed(game(was), game(now)) { other.push(name.clone()) }
+    if all { for name in scene_edits.fields_changed(game(was), game(now)) { other.push(name.clone()) } }
     if other.is_empty() { return .None }
     let first = if other.len() > 12u64 { "${std.text.join(other[..12].to_vec(), ", ")} and ${other.len() - 12u64} more" } else { std.text.join(other, ", ") }
-    .Some("The scene was built anew, because another version of the engine had built it last. These came out otherwise than before: $first. If somebody had changed one of them by hand, put it into ${at.edits}. Everything as it was is in revision $revision.")
+    if !all { return .Some("${at.scene} was changed without the engine, and the code of the scene as well. Nobody can say which of the two changed these, so they are as the code says: $first. If somebody had changed one of them by hand, put it into ${at.edits}. Everything as it was is in revision $revision.") }
+    let why = if gone { "${at.built}, which the last build had written, is gone" } else { "another version of the engine had built it last" }
+    .Some("The scene was built anew, because $why. These came out otherwise than before: $first. If somebody had changed one of them by hand, put it into ${at.edits}. Everything as it was is in revision $revision.")
 }
 
 /// Writes the list of hand edits, or takes it away.
@@ -116,11 +124,14 @@ fn Project.settle_recipe(mut p: Project, before: Option<Project>, changed: Optio
         }
     }
     let by_hand = p.files.files.contains(at.edits) && (match changed { .Some(paths) => paths.contains(at.edits), .None => true })
-    if !by_hand { return .Ok(()) }
+    if !by_hand && before is .Some(_) { return .Ok(()) }
     let .Some(t) = recipe_texts(p) else { return .Ok(()) }
-    let _ = list_written(t.edits ?? "", at.edits)?
-    if !scene_edits.differs_from_scene(t) { return .Ok(()) }
-    if scene_edits.built_before(t.built ?? "") is .Some(text) { p.put_record(at.built, .Some(text))? }
+    if by_hand { let _ = list_written(t.edits ?? "", at.edits)? }
+    let now = scene_edits.files_now(t)
+    // With a history [[Project.with_hand_edits]] knows more
+    let built = if before is .None { now.unsure } else { Option<str>.None }
+    if by_hand && now.list_differs { built = scene_edits.built_before(built ?? t.built ?? "") }
+    if built is .Some(text) { p.put_record(at.built, .Some(text))? }
     .Ok(())
 }
 
@@ -232,7 +243,9 @@ pub fn scene_waits_in(root: str) -> bool needs { std.sys.Fs } {
         source, files: made_materials_in_folder(root, built), built, edits: text_at("$root/${at.edits}")
         scene, game: text_at("$root/game.json") ?? ""
     }
-    scene_edits.has_to_build(t) || scene_edits.differs_from_scene(t)
+    if scene_edits.has_to_build(t) { return true }
+    let now = scene_edits.files_now(t)
+    now.list_differs || now.unsure is .Some(_)
 }
 
 /// What somebody has saved in the folder of an open project.

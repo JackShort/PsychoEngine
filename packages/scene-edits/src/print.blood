@@ -1,0 +1,206 @@
+/// Prints of things, by which a scene is compared with what its code made.
+///
+/// Another program may write a scene in its own way: with other spaces and line ends, the members in another order, `5` for
+/// `5.0`, `-0.0` for `0.0`, `1e-5` for `0.00001` or `\u00e9` for `é`. Nobody has changed anything then. So a print is taken of
+/// the values and not of the text, and is the same for all of these.
+namespace scene_edits
+
+/// The print of a text as it is.
+pub fn print_of(text: str) -> str {
+    let b: [u8] = text
+    short_digest(b)
+}
+
+/// The print of a thing. It is the one that [[SceneText]] finds for it.
+pub fn print_of_thing(json: str) -> str {
+    let b: [u8] = json
+    let w = Walk.new()
+    let _ = w.thing(b, 0u64)
+    w.print()
+}
+
+/// Half of a digest is enough to tell things apart.
+priv fn short_digest(b: [u8]) -> str { pe_codec.digest(b)[..32u64].clone() }
+
+/// A member of an object: where its name is in the text, and where the whole of it is in the values.
+priv struct Member { key: u64, key_to: u64, from: u64, to: u64 }
+
+/// Takes the values out of the text of a thing. One serves for all things of a scene.
+struct Walk {
+    /// Each value behind a letter for its kind: `n` and the eight bytes of a number, `s`, the length and the bytes of a
+    /// text, `r` in the same way for what stays as it is written. The members of an object are in order of their names.
+    values: std.bytes.Bytes
+    /// The members of the objects that are open
+    members: Vec<Member>
+    spare: std.bytes.Bytes
+    /// Whether one of its texts starts as the tag of a plan does
+    has_plan: bool
+}
+
+/// An object in an object, this often. What is deeper counts as it is written.
+priv const DEEPEST: u64 = 200u64
+
+fn Walk.new() -> Walk { Walk { values: std.bytes.Bytes.with_capacity(4096u64), members: [], spare: std.bytes.Bytes.with_capacity(4096u64), has_plan: false } }
+
+fn Walk.print(w: Walk) -> str { short_digest(w.values.view_of()) }
+
+/// Reads the thing at `from`, and gives the place after it.
+fn Walk.thing(mut w: Walk, b: [u8], from: u64) -> u64 {
+    w.values.clear()
+    w.members.clear()
+    w.has_plan = false
+    w.value(b, from, 0u64)
+}
+
+priv fn Walk.value(mut w: Walk, b: [u8], from: u64, deep: u64) -> u64 {
+    if from >= b.len() { return from }
+    let c = b[from]
+    if c == '"' { return w.text(b, from) }
+    if c == '-' || is_digit(c) { return w.number(b, from) }
+    if (c != '{' && c != '[') || deep >= DEEPEST {
+        let to = std.num.max(value_end(b, from), from + 1u64)
+        w.as_written('r', b[from..to])
+        return to
+    }
+    w.values.push_byte(c)
+    let i = from + 1u64
+    if c == '[' {
+        while i < b.len() {
+            if b[i] == ',' || is_space(b[i]) { i += 1u64; continue }
+            if b[i] == ']' { i += 1u64; break }
+            i = w.value(b, i, deep + 1u64)
+        }
+        w.values.push_byte(']')
+        return i
+    }
+    let (first, begin, in_order) = (w.members.len(), w.values.len(), true)
+    while i < b.len() {
+        if b[i] == '}' { i += 1u64; break }
+        if b[i] != '"' { i += 1u64; continue }
+        let (key, from) = (i, w.values.len())
+        let key_to = w.text(b, i)
+        i = w.value(b, past_space(b, past_space(b, key_to) + 1u64), deep + 1u64)
+        let m = Member { key, key_to, from, to: w.values.len() }
+        if w.members.len() > first && comes_before(b, m, w.members[w.members.len() - 1u64]) { in_order = false }
+        w.members.push(m)
+    }
+    if !in_order { w.put_in_order(b, first, begin) }
+    while w.members.len() > first { let _ = (try w.members.pop()).ok() }
+    w.values.push_byte('}')
+    i
+}
+
+/// Puts the members of the object that began last into the order of their names.
+priv fn Walk.put_in_order(mut w: Walk, b: [u8], first: u64, begin: u64) {
+    for i in first + 1u64..w.members.len() {
+        let (k, m) = (i, w.members[i])
+        while k > first && comes_before(b, m, w.members[k - 1u64]) { w.members[k] = w.members[k - 1u64]; k -= 1u64 }
+        w.members[k] = m
+    }
+    w.spare.clear()
+    w.spare.push_bytes(w.values.view_of()[begin..])
+    let at = begin
+    for i in first..w.members.len() {
+        let (from, to) = (w.members[i].from - begin, w.members[i].to - begin)
+        let _ = std.slice.copy_bytes(mut w.values.slice_mut(at, at + to - from), w.spare.view_of()[from..to])
+        at += to - from
+    }
+}
+
+priv fn comes_before(b: [u8], x: Member, y: Member) -> bool {
+    let (i, k) = (x.key, y.key)
+    while i < x.key_to && k < y.key_to {
+        if b[i] != b[k] { return b[i] < b[k] }
+        i += 1u64; k += 1u64
+    }
+    false
+}
+
+priv fn Walk.as_written(mut w: Walk, kind: u8, b: [u8]) {
+    w.values.push_byte(kind)
+    w.values.push_u32_le(b.len().to_u32())
+    w.values.push_bytes(b)
+}
+
+priv fn Walk.text(mut w: Walk, b: [u8], from: u64) -> u64 {
+    let to = text_end(b, from)
+    let (start, end) = (from + 1u64, std.num.max(to - 1u64, from + 1u64))
+    let plain = true
+    for i in start..end { if b[i] == '\\' { plain = false; break } }
+    if plain {
+        w.as_written('s', b[start..end])
+        if end - start > 5u64 && b[start] == 'm' && b[start + 4u64] == '.' { w.has_plan = true }
+        return to
+    }
+    match try std.json.Value.parse(std.text.from_utf8_lossy(b[from..to])) {
+        .Ok(.Str { value }) => { let t: [u8] = value; w.as_written('s', t); if value.starts_with(MADE_TAG) { w.has_plan = true } }
+        _ => w.as_written('r', b[from..to])
+    }
+    to
+}
+
+@inline priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// The powers of ten that a number holds exactly
+priv const TENS: [f64; 23] = [
+    1.0e0f64, 1.0e1f64, 1.0e2f64, 1.0e3f64, 1.0e4f64, 1.0e5f64, 1.0e6f64, 1.0e7f64, 1.0e8f64, 1.0e9f64, 1.0e10f64, 1.0e11f64,
+    1.0e12f64, 1.0e13f64, 1.0e14f64, 1.0e15f64, 1.0e16f64, 1.0e17f64, 1.0e18f64, 1.0e19f64, 1.0e20f64, 1.0e21f64, 1.0e22f64,
+]
+
+/// Most numbers have few digits and need no search for the nearest value: the digits and the power of ten are both exact.
+priv fn Walk.number(mut w: Walk, b: [u8], from: u64) -> u64 {
+    let (i, digits, all, behind, point) = (if b[from] == '-' { from + 1u64 } else { from }, 0u64, 0u64, 0u64, false)
+    while i < b.len() {
+        let c = b[i]
+        if is_digit(c) {
+            if all != 0u64 || c != '0' { all += 1u64 }
+            if all <= 15u64 { digits = digits * 10u64 + (c - '0').to_u64() }
+            if point { behind += 1u64 }
+        } else if c == '.' && !point { point = true } else { break }
+        i += 1u64
+    }
+    let power = i < b.len() && (b[i] == 'e' || b[i] == 'E')
+    if !power && all <= 15u64 && behind <= 22u64 {
+        let v = digits.to_f64() / TENS[behind]
+        w.take_number(if b[from] == '-' { -v } else { v })
+        return i
+    }
+    if power {
+        i += 1u64
+        while i < b.len() && (is_digit(b[i]) || b[i] == '+' || b[i] == '-') { i += 1u64 }
+    }
+    // A long whole number, such as a seed, may be one that only its digits tell from the next
+    if !power && !point { w.as_written('r', b[from..i]); return i }
+    match try std.num.parse_f64(std.text.from_utf8_lossy(b[from..i])) { .Ok(v) => w.take_number(v), .Err(_) => w.as_written('r', b[from..i]) }
+    i
+}
+
+priv fn Walk.take_number(mut w: Walk, v: f64) {
+    w.values.push_byte('n')
+    w.values.push_u64_le(std.f64.to_bits(if v == 0.0 { 0.0 } else { v }))
+}
+
+/// Whether two numbers are the same, by what they are: 38 is 38.0. One that only went through single precision on its way is
+/// the same as well. It is the nearest such value to the other, with more digits than anybody types, as 0.10000000149011612
+/// is for 0.1. So a small change that somebody makes on purpose counts, also far from the origin.
+fn same_number(x: str, y: str) -> bool {
+    if x == y { return true }
+    if is_long_whole(x) && is_long_whole(y) { return false }
+    let (.Ok(m), .Ok(n)) = (try std.num.parse_f64(x), try std.num.parse_f64(y)) else { return false }
+    m == n || is_rounded(m, n, y) || is_rounded(n, m, x)
+}
+
+priv fn is_rounded(exact: f64, v: f64, text: str) -> bool { v == exact.to_f32().to_f64() && digits_of(text) > 9u64 }
+
+priv fn digits_of(text: str) -> u64 {
+    let b: [u8] = text
+    let n = 0u64
+    for c in b { if c == 'e' || c == 'E' { break }; if is_digit(c) && (n != 0u64 || c != '0') { n += 1u64 } }
+    n
+}
+
+priv fn is_long_whole(text: str) -> bool {
+    let b: [u8] = text
+    for c in b { if !is_digit(c) && c != '-' { return false } }
+    digits_of(text) > 15u64
+}

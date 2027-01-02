@@ -111,26 +111,82 @@ test "a scene file that somebody deletes comes back the same from the recipe and
     }
 }
 
-test "a scene whose numbers another program wrote in its own way has no changes by hand" {
+/// The same values as another program may write them: the members the other way round, whole numbers without a point, -0.0,
+/// other line ends, and the rest through single precision if `single`.
+priv fn in_another_way(v: std.json.Value, single: bool) -> str {
+    match v {
+        .Object { keys, values } => {
+            let all: Vec<str> = []
+            for i in 0u64..keys.len() { let k = keys.len() - 1u64 - i; all.push("${std.json.encode(keys[k])} : ${in_another_way(values[k], single)}") }
+            "{\r\n${std.text.join(all, ",\r\n")}}"
+        }
+        .List { items } => "[ ${std.text.join([in_another_way(items[i], single) for i in 0u64..items.len()], " , ")} ]"
+        .Number { value } => {
+            let n = v.as_f64() ?? 0.0
+            if n == 0.0 { return "-0.0" }
+            if n == std.f64.round(n) { return std.json.encode<std.json.Value>(v).replace(".0", "") }
+            if single { std.json.encode(n.to_f32().to_f64()) } else { value.text.clone() }
+        }
+        _ => std.json.encode<std.json.Value>(v)
+    }
+}
+
+test "only what somebody has changed counts as changed by hand, whoever wrote the scene and with or without a history" {
     provide { std.os.Libc, std.sys.Random.Live, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()) } {
-        let root = test_folder.fresh("scene-builds-numbers")
-        put_file(root, "game.json", engine.Project.blank("woods", "Woods").record("game.json") ?? "")
-        put_file(root, RECIPE, LAMP)
-        same("the first build", look(root), "")
-        let whole = file_of(root, SCENE).replace(".0", "")
-        assert whole != file_of(root, SCENE)
-        // With and without what the last build has noted, and without any history
-        for gone in [Vec.new<str>(), [BUILT], [BUILT, ".engine/"]] {
-            take_away(root, [path.clone() for path in gone if !path.ends_with("/")])
-            if gone.len() == 2u64 { std.sys.Fs.remove_tree("$root/.engine") catch { _ => assert false } }
-            put_file(root, SCENE, whole)
-            same("nothing to tell", look(root), "")
+        let code = LAMP.replace("[1.0, 2.0, 0.0]", "[1.1, 2.3, 0.0], rotation: [0.0, 0.38268343236508984, 0.0, 0.9238795325112867]")
+        assert code != LAMP
+        let forget = |root: str| { std.sys.Fs.remove_tree("$root/.engine") catch { _ => assert false } }
+        for (name, single, history) in [("as-it-was", false, true), ("as-it-was", false, false), ("single", true, true), ("single", true, false)] {
+            let root = test_folder.fresh("scene-builds-other-$name-$history")
+            put_file(root, "game.json", engine.Project.blank("woods", "Woods").record("game.json") ?? "")
+            put_file(root, RECIPE, code)
+            same("the first build", look(root), "")
+            let wrote = |from: str, to: str| {
+                let text = match try std.json.Value.parse(file_of(root, SCENE)) { .Ok(v) => in_another_way(v, single), .Err(_) => "" }
+                assert text.contains(from)
+                put_file(root, SCENE, text.replace(from, to))
+                if !history { forget(root) }
+            }
+            // Nobody has changed anything, so there is nothing to note, and the code goes on to decide
+            wrote("300", "300")
+            if single { has(file_of(root, SCENE), ["1.100000023841858", "0.3826834261417389"]) }
+            same("$name $history: nothing to tell", look(root), "")
             assert !engine.scene_waits_in(root)
-            same("an edit", edit(root, "[{\"op\":\"create\",\"id\":\"mine\",\"components\":{\"Driver\":{}}}]"), "")
-            has(flat(root, LIST), ["{\"own\":[{\"id\":\"mine\""])
-            assert !flat(root, LIST).contains("things")
-            same("the edit taken back", edit(root, "[{\"op\":\"remove\",\"entity\":\"mine\"}]"), "")
-            same("no list", file_of(root, LIST), "none")
+            same("$name $history: no list", file_of(root, LIST), "none")
+            let next = code.replace("300.0", "450.0")
+            put_file(root, RECIPE, next.replace("\n", "\r\n"))
+            same("$name $history: the code has another lamp", look(root), "")
+            has(flat(root, SCENE), ["450"])
+            same("$name $history: still no list", file_of(root, LIST), "none")
+            put_file(root, RECIPE, next)
+            assert !engine.scene_waits_in(root)
+
+            // Somebody changes one value in the file. It alone stays, and everything else of the lamp follows the code
+            wrote("450", "451")
+            same("$name $history: one value", look(root), "")
+            let one = "{\"things\":{\"lamp\":{\"set\":{\"components/Light/lumens\":451}}}}"
+            same("$name $history: the list", flat(root, LIST), one)
+            put_file(root, RECIPE, next.replace("#ffd493", "#ffaa00").replace("6.0)", "7.0)").replace("1.1, 2.3", "1.1, 2.9"))
+            same("$name $history: the code changes the rest of it", look(root), "")
+            has(flat(root, SCENE), ["451", "#ffaa00", "7.0", "[1.1,2.9,0.0]"])
+            same("$name $history: the same list", flat(root, LIST), one)
+            if history { continue }
+
+            // The file and the code both have another stone, and nobody knows from what: the code counts, and it is told once
+            let moved = |x: str| -> str { next.replace("[3.0, 0.5, 0.0]", "[$x, 0.5, 0.0]") }
+            wrote("[ 3 , 0.5", "[ 4 , 0.5")
+            put_file(root, RECIPE, moved("5.0"))
+            has(look(root), ["scene_built_anew", "Nobody can say", ": stone.", LIST, "revision r_"])
+            has(flat(root, SCENE), ["[5.0,0.5,0.0]", "451"])
+            same("$name: the list of the lamp", flat(root, LIST), one)
+            same("$name: is told once", look(root), "")
+
+            // The same without what the last build has noted
+            take_away(root, [BUILT, LIST])
+            wrote("[ 5 , 0.5", "[ 4 , 0.5")
+            has(look(root), ["scene_built_anew", "recipes/main.built.json", "is gone", ": lamp, stone.", "revision r_"])
+            has(flat(root, SCENE), ["[5.0,0.5,0.0]", "450"])
+            same("$name: is told once", look(root), "")
         }
     }
 }
