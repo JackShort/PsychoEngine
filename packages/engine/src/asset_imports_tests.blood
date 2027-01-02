@@ -489,7 +489,7 @@ test "a recording needs a cue, and only a recording has one" {
 /// directories (matching `Errands.Folder`) and refuses regular files.
 priv layer MockVarSymlinkErrands: Errands {
     fn compile_shader(_source: str) -> Result<Option<str>, EngineFault> { .Ok(.None) }
-    fn run(_root: str, ask: pe_plugin.Ask) -> pe_plugin.Answer { if ask is .Fbx { bytes } { .Bytes { bytes: std.bytes.of_str("PFBX of ${bytes.len()}") } } else { .Nothing } }
+    fn run(_root: str, ask: pe_plugin.Ask) -> pe_plugin.Answer { if ask is .Fbx { files, room } { .Bytes { bytes: pe_plugin.pack_fbx_scenes([std.bytes.of_str("PFBX of ${f.len()} in ${room.memory_gib} GiB") for f in files].view_of()) } } else { .Nothing } }
     fn try_script(_source: str) -> pe_plugin.Answer { .Nothing }
     fn try_game(_game: str, _scripts: pe_script.GameScripts) -> pe_plugin.Answer { .Nothing }
     fn measure(mut _svc: EngineService, _op: str, _args_json: str) -> Result<str, EngineFault> { .Err(no_folder()) }
@@ -649,6 +649,9 @@ test "an import refuses a setting that nothing reads" {
         ("glb", "{\"clustered\":{\"nearSupportKiB\":4}}", "settings.clustered.nearSupportKiB: this engine adds no extra faces"),
         ("zip", "{\"maps\":{\"color\":\"a.png\"}}", ""),
         ("fbx", "{\"materials\":{\"Wall\":{\"normal\":\"a.png\",\"layers\":[],\"uvTile\":2}}}", ""),
+        ("fbx", "{\"readLimits\":{\"memoryGiB\":32,\"minutes\":20}}", ""),
+        ("fbx", "{\"readLimits\":{\"memoryGiB\":0.5}}", "settings.readLimits takes memoryGiB from 1 to 1024"),
+        ("fbx", "{\"readLimits\":{\"hours\":1}}", "settings.readLimits takes memoryGiB from 1 to 1024"),
         ("glb", "{\"color\":\"a.png\"}", "settings.color: name it in settings.maps"),
         ("glb", "{\"heightMap\":\"a.png\"}", "settings.heightMap: the height map is settings.maps.height"),
         ("glb", "{\"materials\":{\"Wall\":{\"heightMap\":\"a.png\"}}}", "settings.materials.Wall.heightMap: the height map is"),
@@ -711,14 +714,14 @@ fn pins_a_model() -> Result<(), EngineFault> needs { std.sys.Env, Errands, std.s
 test "an import has the FBX files that it meets read by the host, and then goes on with the files beside them" {
     provide { MockVarSymlinkErrands } {
         let steps: Vec<str> = []
-        let made = cook_model_with_files("", Project.blank("wall", "Wall"), "assets/in/kit.zip", "a ZIP", "digest", "{}", |_file: str, _raw: [u8], _settings: str, brought: Option<view pe_codec.SortedMap<Vec<u8>>>| -> Result<CookedModelAsset, EngineFault> {
+        let made = cook_model_with_files("", Project.blank("wall", "Wall"), "assets/in/kit.zip", "a ZIP", "digest", "{\"readLimits\":{\"memoryGiB\":9}}", |_file: str, _raw: [u8], _settings: str, brought: Option<view pe_codec.SortedMap<Vec<u8>>>| -> Result<CookedModelAsset, EngineFault> {
             let inside = std.bytes.of_str("an FBX file in it")
             let read: Option<view Vec<u8>> = match brought { .Some(files) => files.get_view(pe_plugin.fbx_scene_name(inside.view_of())), .None => .None }
             let .Some(scene) = read else {
                 steps.push("fbx")
                 return .Ok(CookedModelAsset { vmd1_bytes: [], digest: "", report_json: "", fbx: .Some(move inside) })
             }
-            assert std.text.from_utf8_lossy(scene.view_of()) == "PFBX of 17"
+            assert std.text.from_utf8_lossy(scene.view_of()) == "PFBX of 17 in 9 GiB"
             // It leads out of the folder, so it comes empty
             if brought is .Some(files) && !files.contains("../../../wall.png") {
                 steps.push("picture")

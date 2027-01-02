@@ -305,13 +305,14 @@ priv const CODEC_FBX: [u8] = b"; FBX 7.4.0 project file\nFBXHeaderExtension:  {\
 
 test "ufbx reads a scene with a mesh, a shape and a clip, and says what is wrong with a file" {
     provide { CodecsRaw } {
-        let block = read_fbx(CODEC_FBX)
+        let read = |file: [u8]| -> Vec<u8> { read_fbx(file, 1u64 << 30u64, 60u32) }
+        let block = read(CODEC_FBX)
         // The form of the block, 2, which `plugins/importers/src/fbx_block.blood` reads
         assert block.len() > 600u64 && block[0u64..8u64] == b"PFBX\x02\0\0\0"
         let text = std.text.from_utf8_lossy(block.view_of())
         for name in ["PanelNode", "Metal", "Lift", "Take1"] { assert text.contains(name) }
         // The same again, byte for byte
-        assert read_fbx(CODEC_FBX) == block
+        assert read(CODEC_FBX) == block
 
         let whole: [u8] = CODEC_FBX
         let wrong: Vec<(Vec<u8>, str)> = [
@@ -319,10 +320,15 @@ test "ufbx reads a scene with a mesh, a shape and a clip, and says what is wrong
             (whole[0u64..whole.len() / 2u64].to_vec(), "is damaged"), (b"Kaydara FBX Binary  \0\x1a\0\xe8\x1c\0\0\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff".to_vec(), ""),
         ]
         for (file, why) in wrong {
-            let said = std.text.from_utf8_lossy(read_fbx(file.view_of()).view_of())
+            let said = std.text.from_utf8_lossy(read(file.view_of()).view_of())
             if !said.contains(why) { std.test.assert_eq("a file of ${file.len()} bytes $said", "", why) }
             assert !said.is_empty() && !said.starts_with("PFBX")
         }
+        // A limit is no damage: both numbers are said, and what allows more
+        let small = std.text.from_utf8_lossy(read_fbx(CODEC_FBX, 2000u64, 60u32).view_of())
+        std.test.assert_eq("too large: $small", small.starts_with("needs more than 0.0019 MB of memory to be read, and is 0.00") && small.ends_with("MB itself. settings.readLimits.memoryGiB allows more"), true)
+        let slow = std.text.from_utf8_lossy(read_fbx(CODEC_FBX, 1u64 << 30u64, 0u32).view_of())
+        std.test.assert_eq("too slow: $slow", slow.starts_with("takes longer than 0 seconds to be read, and is 0.00") && slow.ends_with("settings.readLimits.minutes allows more"), true)
     }
 }
 

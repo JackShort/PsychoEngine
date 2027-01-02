@@ -44,7 +44,7 @@ A normal map whose name ends in `dx`, `normaldx` or `directx` has its green poin
 
 Binary and text files are both read. What a file holds and the import leaves out is named in a warning: lamps, cameras, curves, NURBS, point caches, constraints, a third UV set, a second set of vertex colors, and the smooth surface of a mesh whose file holds only the coarse cage. Hidden parts come in, and a warning names them.
 
-Only `pe` reads FBX files, with [ufbx](https://github.com/ufbx/ufbx) in a process of its own, so a damaged file ends with a sentence and not with the session. It may take 3 GB of memory and two minutes. A game never holds the reader: its models are finished when it is built.
+Only `pe` reads FBX files, with [ufbx](https://github.com/ufbx/ufbx) in a process of its own, so a damaged file ends with a sentence and not with the session. A file may take 3 GiB of memory and two minutes, and a large one more: twelve times its own size, and a minute for each 256 MB. When that is not enough, the import says which of the two it was, and `settings.readLimits` allows more, such as `{"memoryGiB":32,"minutes":20}`. A game never holds the reader: its models are finished when it is built.
 
 A color picture with clear and solid texels cuts holes, also when nothing links its alpha. A material without values is plain grey, half rough and no metal. A picture that is linked to something else, such as `SpecularColor`, is named in a warning.
 

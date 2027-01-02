@@ -3,27 +3,38 @@
 namespace engine
 
 priv const DECODER_SECONDS: u64 = 1_000_000_000u64
-/// The largest FBX block is 2 GB. See `ffi/codecs/fbx.blood`, whose own limit of time is shorter than this one.
-priv const FBX_REPLY_LIMIT: u64 = (2u64 << 30u64) + 4096u64
-priv const FBX_SECONDS: u64 = 300u64
+/// What an FBX file may take when the import says nothing else. The largest that we know, whole armies of 125 MB, need
+/// 850 MB and are read in three seconds.
+priv const FBX_MEMORY_GIB: u64 = 3u64
+priv const FBX_MEMORY_PER_FILE: u64 = 12u64
+priv const FBX_MINUTES: u64 = 2u64
+/// A copy of this program reads each file. So many run side by side, and so many bytes of files at once.
+priv const FBX_SIDE_BY_SIDE: u64 = 8u64
+priv const FBX_BYTES_AT_ONCE: u64 = 256u64 << 20u64
 
-/// How a decoder ended: with its whole answer, or before it.
+/// How a decoder ended: with its whole answer, before it, or not in time.
 enum DecoderEnd {
     Whole(Vec<u8>)
     Died { status: std.sys.Exit, stderr: str }
+    Late
 }
 
-/// A copy of this program that does `work` and may take so many `seconds`.
-fn decoder_command(work: str, seconds: u64) -> Result<std.sys.Command, EngineFault> needs { std.sys.Process } {
+/// A copy of this program that does what `words` say and may take so many `seconds`.
+fn decoder_command(words: [str], seconds: u64) -> Result<std.sys.Command, EngineFault> needs { std.sys.Process } {
     let program = std.sys.Process.self_path() catch { _ => return .Err(EngineFault.new("worker_start", "the program that decodes this file was not found")) }
     let cmd = std.sys.command(program)
-    std.sys.arg(mut cmd, work)
+    for word in words { std.sys.arg(mut cmd, word) }
     std.sys.timeout(mut cmd, seconds * DECODER_SECONDS)
     .Ok(move cmd)
 }
 
 /// Gives `cmd` the bytes of `header` and `bytes`, and takes its answer of no more than `most` bytes.
 fn decoder_reply(cmd: std.sys.Command, header: [u8], bytes: [u8], most: u64) -> Result<DecoderEnd, EngineFault> needs { std.sys.Process } {
+    decoder_end(decoder_start(cmd, header, bytes)?, most)
+}
+
+/// Starts `cmd` and gives it its work.
+priv fn decoder_start(cmd: std.sys.Command, header: [u8], bytes: [u8]) -> Result<std.sys.IoChild, EngineFault> needs { std.sys.Process } {
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Pipe, stdout: .Capture, stderr: .Capture,
         own_group: true, reset_sigpipe: true, detached: false
@@ -32,11 +43,16 @@ fn decoder_reply(cmd: std.sys.Command, header: [u8], bytes: [u8], most: u64) -> 
     // before interpreting a partial frame so its exit and stderr survive.
     if (try child.write_all(header)).is_ok() { let _ = try child.write_all(bytes) }
     child.close_stdin()
+    .Ok(move child)
+}
+
+/// Waits for the answer of a decoder.
+priv fn decoder_end(move child: std.sys.IoChild, most: u64) -> Result<DecoderEnd, EngineFault> needs { std.sys.Process } {
     let reply = Vec.new<u8>()
     let buf = std.bytes.Bytes.with_capacity(65536u64)
     loop {
         buf.clear()
-        let got = child.read_stdout_some(mut buf) catch { _ => break }
+        let got = child.read_stdout_some(mut buf) catch { e => if e.kind is .TimedOut { child.abort(); return .Ok(.Late) } else { break } }
         if got == 0u64 { break }
         if got > most - reply.len() {
             child.abort()
@@ -44,7 +60,7 @@ fn decoder_reply(cmd: std.sys.Command, header: [u8], bytes: [u8], most: u64) -> 
         }
         reply.push_bytes(buf.view_of())
     }
-    let result = child.close() catch { _ => return .Err(EngineFault.new("worker_stopped", "the decoder could not finish")) }
+    let result = child.close() catch { e => return if e.kind is .TimedOut { .Ok(.Late) } else { .Err(EngineFault.new("worker_stopped", "the decoder could not finish")) } }
     if result.status is .Code { code: 0u8 } { .Ok(.Whole(move reply)) } else { .Ok(.Died { status: result.status, stderr: result.stderr }) }
 }
 
@@ -61,23 +77,57 @@ fn decoder_work(most: u64) -> Result<Vec<u8>, EngineFault> needs { std.sys.Stdio
     }
 }
 
-/// What is in an FBX file, for the importers: a block that begins with `PFBX`, or the rest of a sentence that says what
-/// is wrong with the file.
-fn isolated_fbx(file: [u8]) -> Result<Vec<u8>, EngineFault> needs { std.sys.Process, std.sys.Env } {
-    match decoder_reply(decoder_command("__fbx", FBX_SECONDS)?, [], file, FBX_REPLY_LIMIT)? {
-        .Whole(read) => .Ok(move read)
-        .Died { status, stderr } => .Ok(std.bytes.of_str(fbx_death(status, stderr, worker_hidden())))
+/// What a file of `size` bytes may take: GiB of memory, and minutes.
+priv fn fbx_room(size: u64, asked: pe_plugin.FbxRoom) -> (u64, u64) {
+    let memory = std.num.max(FBX_MEMORY_GIB, (size * FBX_MEMORY_PER_FILE >> 30u64) + 1u64)
+    let minutes = FBX_MINUTES + size / FBX_BYTES_AT_ONCE
+    (if asked.memory_gib > 0u32 { asked.memory_gib.to_u64() } else { memory }, if asked.minutes > 0u32 { asked.minutes.to_u64() } else { minutes })
+}
+
+/// What is in each FBX file, for the importers: a block that begins with `PFBX`, or the rest of a sentence that says
+/// what is wrong with the file.
+fn isolated_fbx(files: [Vec<u8>], room: pe_plugin.FbxRoom) -> Result<Vec<Vec<u8>>, EngineFault> needs { std.sys.Process, std.sys.Env } {
+    let out = Vec.with_capacity<Vec<u8>>(files.len())
+    let from = 0u64
+    while from < files.len() {
+        let (until, bytes) = (from + 1u64, files[from].len())
+        while until < files.len() && until - from < FBX_SIDE_BY_SIDE && bytes + files[until].len() <= FBX_BYTES_AT_ONCE { bytes += files[until].len(); until += 1u64 }
+        fbx_side_by_side(files[from..until], room, mut out)?
+        from = until
     }
+    .Ok(move out)
+}
+/// Each copy has all of its file before the next one starts, and their answers are taken in the same order.
+priv fn fbx_side_by_side(files: [Vec<u8>], room: pe_plugin.FbxRoom, mut out: Vec<Vec<u8>>) -> Result<(), EngineFault> needs { std.sys.Process, std.sys.Env } {
+    if files.is_empty() { return .Ok(()) }
+    let (memory, minutes) = fbx_room(files[0u64].len(), room)
+    // It stops by itself. This one is for a library that hangs.
+    let child = decoder_start(decoder_command(["__fbx", "$memory", "$minutes"], minutes * 60u64 + 60u64)?, [], files[0u64].view_of())?
+    let others = Vec.new<Vec<u8>>()
+    let went = fbx_side_by_side(files[1u64..files.len()], room, mut others)
+    let read = match decoder_end(move child, (memory << 30u64) + 4096u64)? {
+        .Whole(read) => move read
+        .Died { status, stderr } => std.bytes.of_str(fbx_death(status, stderr, worker_hidden()))
+        .Late => std.bytes.of_str("was not read within $minutes minutes. settings.readLimits.minutes allows more")
+    }
+    went?
+    out.push(move read)
+    for other in move others { out.push(move other) }
+    .Ok(())
 }
 
 priv fn fbx_death(status: std.sys.Exit, stderr: str, hidden: world.Hidden) -> str {
     "stopped the program that read it, so it is damaged. Save it again as FBX 2014 or newer, or as GLB.${quote_worker(stderr, .Some(status), hidden)}"
 }
 
-/// In the copy: reads the FBX file that it is given.
-pub fn serve_fbx() -> u8 needs { std.sys.Stdio, pe.ffi.codecs.CodecsRaw } {
-    let .Ok(file) = decoder_work(FBX_REPLY_LIMIT) else { return 2u8 }
-    if (try std.sys.Stdio.write_out(pe.ffi.codecs.read_fbx(file.view_of()).view_of())).is_ok() { 0u8 } else { 2u8 }
+/// In the copy: reads the FBX file that it is given, with so many GiB of memory and so many minutes.
+pub fn serve_fbx(memory_gib: str, minutes: str) -> u8 needs { std.sys.Stdio, pe.ffi.codecs.CodecsRaw } {
+    let asked: Option<u64> = try std.text.parse_u64(memory_gib)
+    let within: Option<u64> = try std.text.parse_u64(minutes)
+    let (memory, time) = (asked ?? 0u64, within ?? 0u64)
+    if memory == 0u64 || memory > 1024u64 || time == 0u64 || time > 1440u64 { return 2u8 }
+    let .Ok(file) = decoder_work(world.SAFE_MAX_BYTES) else { return 2u8 }
+    if (try std.sys.Stdio.write_out(pe.ffi.codecs.read_fbx(file.view_of(), memory << 30u64, (time * 60u64).to_u32()).view_of())).is_ok() { 0u8 } else { 2u8 }
 }
 
 test "a decoder that exits during a request is reaped and its error kept" {
@@ -112,4 +162,21 @@ test "a decoder gets all that it is given and may not answer with more than is a
         let .Err(e) = decoder_reply(cmd, b"header", data.view_of(), 200_000u64) else { assert false; return }
         assert e.code == "oversized_response"
     }
+}
+
+test "a decoder that hangs is stopped, and is not taken for one that broke" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemProcess } {
+        let cmd = std.sys.command("/bin/sleep")
+        std.sys.arg(mut cmd, "20")
+        std.sys.timeout(mut cmd, DECODER_SECONDS / 5u64)
+        assert decoder_reply(cmd, [], [], 4096u64) is .Ok(.Late)
+    }
+}
+
+test "a large FBX file may take more, and the import has the last word" {
+    let usual = pe_plugin.FbxRoom {}
+    assert fbx_room(30_000u64, usual) == (3u64, 2u64) && fbx_room(125u64 << 20u64, usual) == (3u64, 2u64)
+    assert fbx_room(2u64 << 30u64, usual) == (25u64, 10u64)
+    assert fbx_room(2u64 << 30u64, pe_plugin.FbxRoom { memory_gib: 4u32, minutes: 1u32 }) == (4u64, 1u64)
 }

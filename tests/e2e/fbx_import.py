@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
@@ -88,7 +89,7 @@ Connections: {
 
 def read(engine, file):
     """What the program answers that reads the file."""
-    proc = subprocess.run([engine, '__fbx'], input=file, capture_output=True, timeout=60)
+    proc = subprocess.run([engine, '__fbx', '3', '2'], input=file, capture_output=True, timeout=60)
     assert proc.returncode == 0, (proc.returncode, proc.stderr[:512])
     return proc.stdout
 
@@ -132,7 +133,14 @@ def run(engine, work):
         assert [c['name'] for c in report['clips']] == ['Slide'], report['clips']
         print(name, asset['bytes'], 'bytes')
 
+    asset = bring('plate.fbx', 'roomy', {'readLimits': {'memoryGiB': 5, 'minutes': 3}})
+    assert asset['settings']['report']['triangles'] == 2, asset
     unchanged = head()
+    try:
+        bring('plate.fbx', 'greedy', {'readLimits': {'memoryGiB': 5000}})
+        raise AssertionError('accepted 5000 GiB')
+    except RuntimeError as exc:
+        assert 'memoryGiB from 1 to 1024' in str(exc), str(exc)
     (project/'assets/broken.fbx').write_bytes(PLATE[:1500])
     try:
         bring('broken.fbx', 'broken')
@@ -141,6 +149,13 @@ def run(engine, work):
         assert 'is damaged' in str(exc), str(exc)
     assert unchanged == head()
     print('Half a file is refused and changes nothing')
+
+    # Many small files, each a little different, so that none is read for another
+    files = [PLATE.replace(b'200,0,0,200', b'%d,0,0,%d' % (200 + i, 200 + i)) for i in range(40)]
+    began = time.monotonic()
+    batch = client('import.batch', items=[dict(file=f'{i}.fbx', text=f.decode()) for i, f in enumerate(files)])
+    assert batch['succeeded'] == 40 and len({r['digest'] for r in batch['rows']}) == 40, batch
+    print(f'40 files in one batch: {time.monotonic() - began:.2f} s')
 
 
 if __name__ == '__main__':

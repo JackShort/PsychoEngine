@@ -18,8 +18,15 @@ pub enum Ask {
     Stored { digest: str, format: str }
     /// What a script gives back for `input`. It is written in the words of `library`.
     Script { library: str, source: str, input: str }
-    /// What is in an FBX file. The library for it is in C, and no plugin calls one. See [[AuthorCtx.fbx_scene]].
-    Fbx { bytes: Vec<u8> }
+    /// What is in some FBX files. The library for it is in C, and no plugin calls one. See [[AuthorCtx.fbx_scenes]].
+    Fbx { files: Vec<Vec<u8>>, room: FbxRoom }
+}
+
+/// What the host may spend on reading an FBX file. Zero leaves it to the size of the file.
+@derive(Copy, Eq, Show)
+pub struct FbxRoom {
+    pub memory_gib: u32 = 0u32
+    pub minutes: u32 = 0u32
 }
 
 pub enum Answer {
@@ -120,15 +127,55 @@ pub fn AuthorCtx.script_bytes(mut ctx: AuthorCtx, library: str, source: str, inp
     }
 }
 
-/// What the host reads from an FBX file, for the importers: a block that begins with `PFBX`, or the rest of a sentence
-/// that says what is wrong with the file.
-pub fn AuthorCtx.fbx_scene(mut ctx: AuthorCtx, move bytes: Vec<u8>) -> Vec<u8> fails { PluginError } {
-    let i = ctx.told(.Fbx { bytes: move bytes })?
-    match ctx.answers[i] {
-        .Bytes { bytes: read } => read.clone()
-        _ => fail refused("bad_reply", "This host reads no FBX files.", "{}")
-    }
+/// What the host reads from each FBX file, for the importers: a block that begins with `PFBX`, or the rest of a sentence
+/// that says what is wrong with the file. It reads several side by side.
+pub fn AuthorCtx.fbx_scenes(mut ctx: AuthorCtx, move files: Vec<Vec<u8>>, room: FbxRoom) -> Vec<Vec<u8>> fails { PluginError } {
+    let count = files.len()
+    let i = ctx.told(.Fbx { files: move files, room })?
+    if ctx.answers[i] is .Bytes { bytes } && unpack_fbx_scenes(bytes.view_of()) is .Some(read) && read.len() == count { return move read }
+    fail refused("bad_reply", "This host reads no FBX files.", "{}")
 }
+
+/// The answer to [[Ask.Fbx]]: what was read from each file, one after the other, each after its length.
+pub fn pack_fbx_scenes(read: [Vec<u8>]) -> Vec<u8> {
+    let total = 0u64
+    for one in read { total += 8u64 + one.len() }
+    let out = Vec.with_capacity<u8>(total)
+    for one in read {
+        for k in 0u64..8u64 { out.push((one.len() >> (8u64 * k) & 255u64).to_u8()) }
+        out.push_bytes(one.view_of())
+    }
+    move out
+}
+pub fn unpack_fbx_scenes(bytes: [u8]) -> Option<Vec<Vec<u8>>> {
+    let out = Vec.new<Vec<u8>>()
+    let at = 0u64
+    while at < bytes.len() {
+        if bytes.len() - at < 8u64 { return .None }
+        let n = 0u64
+        for k in 0u64..8u64 { n |= bytes[at + k].to_u64() << (8u64 * k) }
+        at += 8u64
+        if n > bytes.len() - at { return .None }
+        out.push(bytes[at..at + n].to_vec())
+        at += n
+    }
+    .Some(move out)
+}
+
+/// `readLimits` in the settings of an import: `{"memoryGiB": 12, "minutes": 10}`.
+pub fn FbxRoom.of(settings: std.json.Value) -> Result<FbxRoom, str> {
+    let given = match settings.get_view("readLimits") { .None | .Some(.Null) => return .Ok(FbxRoom {}), .Some(v) => v }
+    let .Object { keys, values } = given else { return .Err(READ_LIMITS.clone()) }
+    let room = FbxRoom {}
+    for i in 0u64..keys.len() {
+        let most = match keys[i] { "memoryGiB" => 1024.0, "minutes" => 1440.0, _ => return .Err(READ_LIMITS.clone()) }
+        let v = values[i].as_f64() ?? 0.0
+        if !(v >= 1.0 && v <= most) || std.f64.floor(v) != v { return .Err(READ_LIMITS.clone()) }
+        if keys[i] == "minutes" { room.minutes = v.to_u32() } else { room.memory_gib = v.to_u32() }
+    }
+    .Ok(room)
+}
+priv const READ_LIMITS: str = "settings.readLimits takes memoryGiB from 1 to 1024 and minutes from 1 to 1440, both whole"
 
 /// Under which name the host brings what it read from an FBX file, among the files that an import wanted.
 pub fn fbx_scene_name(file: [u8]) -> str { "fbx:${pe_codec.digest(file)}" }

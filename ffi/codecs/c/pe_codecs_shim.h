@@ -72,12 +72,11 @@ _Static_assert(sizeof(PeMeshoptSimplifyResult) == 16, "PeMeshoptSimplifyResult s
 _Static_assert(_Alignof(PeMeshoptSimplifyResult) == 4, "PeMeshoptSimplifyResult align mismatch");
 
 typedef struct PeFbxSpec {
-    uint64_t memory_bytes; /* the most that the library may take */
-    uint64_t most_bytes;   /* the largest block */
+    uint64_t memory_bytes; /* the most that the library may take, and the largest block */
     uint32_t most_keys;
     uint32_t seconds;
 } PeFbxSpec;
-_Static_assert(sizeof(PeFbxSpec) == 24, "PeFbxSpec size mismatch");
+_Static_assert(sizeof(PeFbxSpec) == 16, "PeFbxSpec size mismatch");
 _Static_assert(_Alignof(PeFbxSpec) == 8, "PeFbxSpec align mismatch");
 
 typedef struct PeFbxResult {

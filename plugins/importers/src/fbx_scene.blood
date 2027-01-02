@@ -26,24 +26,29 @@ pub fn read_fbx_scene(
     scene
 }
 
-/// Does `work` for a command, and again with what the host reads of each FBX file that it meets.
+/// Does `work` for a command, and again with what the host reads of each FBX file that it meets. `settings` may say how
+/// much that may take.
 fn with_fbx_scenes<T>(
-    mut ctx: pe_plugin.AuthorCtx, work: |Option<view pe_codec.SortedMap<Vec<u8>>>| -> Result<T, ImportError>,
+    mut ctx: pe_plugin.AuthorCtx, settings: std.json.Value, work: |Option<view pe_codec.SortedMap<Vec<u8>>>| -> Result<T, ImportError>,
 ) -> Result<T, ImportError> fails { pe_plugin.PluginError } {
+    let room = match pe_plugin.FbxRoom.of(settings) { .Ok(r) => r, .Err(why) => fail pe_plugin.refused("invalid_request", why, "{}") }
     let brought = pe_codec.SortedMap.new<Vec<u8>>()
     loop {
         let done = work(.Some(brought))
-        if done is .Err(why) && bring_fbx_scene(mut ctx, why, mut brought)? { continue }
+        if done is .Err(.UnreadFbx { bytes }) { bring_fbx_scenes(mut ctx, [bytes.clone()], room, mut brought)?; continue }
         return move done
     }
 }
 
-/// Whether an import that failed with `why` can start again, since `brought` now has what the host read of the FBX file
-/// that it met.
-fn bring_fbx_scene(mut ctx: pe_plugin.AuthorCtx, why: ImportError, mut brought: pe_codec.SortedMap<Vec<u8>>) -> bool fails { pe_plugin.PluginError } {
-    let .UnreadFbx { bytes } = why else { return false }
-    let _ = brought.insert(pe_plugin.fbx_scene_name(bytes.view_of()), ctx.fbx_scene(bytes.clone())?)
-    true
+/// Adds to `brought` what the host reads of these FBX files.
+fn bring_fbx_scenes(
+    mut ctx: pe_plugin.AuthorCtx, move files: Vec<Vec<u8>>, room: pe_plugin.FbxRoom, mut brought: pe_codec.SortedMap<Vec<u8>>,
+) fails { pe_plugin.PluginError } {
+    if files.is_empty() { return }
+    let names = [pe_plugin.fbx_scene_name(f.view_of()) for f in files]
+    let all = ctx.fbx_scenes(move files, room)?
+    let k = 0u64
+    for read in move all { let _ = brought.insert(names[k].clone(), move read); k += 1u64 }
 }
 
 /// What a node shows: a mesh, where its points lie from the node, and the material of each of its slots.

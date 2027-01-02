@@ -23,7 +23,6 @@
 
 #define FBX_DEPTH 512u
 #define FBX_FACE_TRIANGLES 16384u
-#define FBX_ALLOCATIONS 16000000u
 
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "the block is little-endian"
@@ -33,7 +32,9 @@
 
 typedef struct Out {
     uint8_t *data;
-    size_t len, cap, most;
+    size_t len, cap;
+    size_t file; /* how large the FBX file is */
+    const PeFbxSpec *spec;
     double until;
     char why[512]; /* why the reading ended, or empty */
 } Out;
@@ -46,15 +47,35 @@ static void fbx_end(Out *o, const char *form, ...) {
     va_end(args);
 }
 
+/* A file may be too large for what was allowed without being damaged. So both numbers are said, and what allows more. */
+static const char *megabytes(uint64_t bytes, char *text, size_t n) {
+    double mb = (double)bytes / 1048576.0;
+    if (mb >= 1024.0) snprintf(text, n, "%.4g GB", mb / 1024.0);
+    else snprintf(text, n, mb < 10.0 ? "%.2g MB" : "%.0f MB", mb);
+    return text;
+}
+static void fbx_too_large(Out *o, const char *first) {
+    char most[32], own[32];
+    fbx_end(o, "%sneeds more than %s of memory to be read, and is %s itself. settings.readLimits.memoryGiB allows more",
+        first, megabytes(o->spec->memory_bytes, most, sizeof(most)), megabytes(o->file, own, sizeof(own)));
+}
+static void fbx_too_slow(Out *o, const char *first) {
+    char own[32];
+    unsigned s = o->spec->seconds;
+    fbx_end(o, "%stakes longer than %u %s to be read, and is %s itself. settings.readLimits.minutes allows more",
+        first, s < 120 ? s : s / 60, s < 120 ? "seconds" : "minutes", megabytes(o->file, own, sizeof(own)));
+}
+
 static uint8_t *room(Out *o, size_t n) {
     if (o->why[0]) return NULL;
-    if (n > o->most - o->len) {
-        fbx_end(o, "holds more than the %zu MB that an import can take", o->most >> 20);
+    size_t most = o->spec->memory_bytes < SIZE_MAX / 2 ? (size_t)o->spec->memory_bytes : SIZE_MAX / 2;
+    if (o->len > most || n > most - o->len) {
+        fbx_too_large(o, "");
         return NULL;
     }
     if (o->cap - o->len < n) {
         size_t cap = o->cap ? o->cap : 65536;
-        while (cap - o->len < n) cap = cap > o->most / 2 ? o->most : cap * 2;
+        while (cap - o->len < n) cap = cap > most / 2 ? most : cap * 2;
         uint8_t *data = realloc(o->data, cap);
         if (!data) {
             fbx_end(o, "needs more memory than there is");
@@ -105,7 +126,7 @@ static double now(void) {
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
 static bool in_time(Out *o) {
-    if (now() > o->until) fbx_end(o, "takes too long to read");
+    if (now() > o->until) fbx_too_slow(o, "");
     return !o->why[0];
 }
 static ufbx_progress_result progress(void *user, const ufbx_progress *p) {
@@ -448,13 +469,13 @@ static void put_meshes(Out *o, const ufbx_scene *s) {
 }
 
 /* What the library says, as the rest of a sentence that begins with the name of the file. */
-static void refuse(Out *o, const ufbx_error *e, const PeFbxSpec *spec, const char *first) {
+static void refuse(Out *o, const ufbx_error *e, const char *first) {
     const char *more = e->info_length ? ": " : "";
     switch (e->type) {
-    case UFBX_ERROR_MEMORY_LIMIT: case UFBX_ERROR_ALLOCATION_LIMIT:
-        fbx_end(o, "%sneeds more than %llu MB of memory to be read", first, (unsigned long long)(spec->memory_bytes >> 20)); break;
+    case UFBX_ERROR_MEMORY_LIMIT:
+        fbx_too_large(o, first); break;
     case UFBX_ERROR_OUT_OF_MEMORY: fbx_end(o, "%sneeds more memory than there is", first); break;
-    case UFBX_ERROR_CANCELLED: fbx_end(o, "%stakes longer than %u seconds to be read", first, spec->seconds); break;
+    case UFBX_ERROR_CANCELLED: fbx_too_slow(o, first); break;
     case UFBX_ERROR_TRUNCATED_FILE: case UFBX_ERROR_EMPTY_FILE: fbx_end(o, "%sends too early. It was not saved or copied whole", first); break;
     case UFBX_ERROR_UNKNOWN:
         if (strcmp(e->description.data, "Not an FBX file") == 0) fbx_end(o, "%sis no FBX file", first);
@@ -470,7 +491,7 @@ static void refuse(Out *o, const ufbx_error *e, const PeFbxSpec *spec, const cha
 /* ---- Movement ---- */
 
 static ufbx_allocator_opts memory(uint64_t most) {
-    return (ufbx_allocator_opts){ .memory_limit = (size_t)(most < SIZE_MAX ? most : SIZE_MAX), .allocation_limit = FBX_ALLOCATIONS };
+    return (ufbx_allocator_opts){ .memory_limit = (size_t)(most < SIZE_MAX ? most : SIZE_MAX) };
 }
 
 /* Keys so close that they fall on one time become one, the later of them */
@@ -538,7 +559,7 @@ static void put_clip(Out *o, const ufbx_scene *s, const ufbx_anim_stack *stack, 
     if (!baked) {
         char first[300];
         snprintf(first, sizeof(first), "has a clip \"%.200s\", which ", named(stack->name));
-        refuse(o, &error, spec, first);
+        refuse(o, &error, first);
         return;
     }
     put_str(o, stack->name);
@@ -568,7 +589,7 @@ static void put_clip(Out *o, const ufbx_scene *s, const ufbx_anim_stack *stack, 
     }
     set_later(o, at, tracks);
     ufbx_free_baked_anim(baked);
-    if (*keys > spec->most_keys) fbx_end(o, "has more than %u keys in its clips", spec->most_keys);
+    if (*keys > spec->most_keys) fbx_end(o, "has more than %u keys in its clips. Leave some out of the export, or make it in parts", spec->most_keys);
 }
 
 /* ---- The file ---- */
@@ -594,7 +615,8 @@ void pe_codec_fbx_read(const uint8_t *data_ptr, uint64_t data_len, const PeFbxSp
         return;
     }
     Out o = { 0 };
-    o.most = (size_t)(spec->most_bytes < SIZE_MAX / 2 ? spec->most_bytes : SIZE_MAX / 2);
+    o.file = (size_t)data_len;
+    o.spec = spec;
     o.until = now() + spec->seconds;
     ufbx_load_opts opts = { 0 };
     opts.temp_allocator = memory(spec->memory_bytes);
@@ -619,7 +641,7 @@ void pe_codec_fbx_read(const uint8_t *data_ptr, uint64_t data_len, const PeFbxSp
     if (scene) {
         put_scene(&o, scene, spec);
         ufbx_free_scene(scene);
-    } else refuse(&o, &error, spec, "");
+    } else refuse(&o, &error, "");
     if (o.why[0]) {
         /* The block is the sentence then */
         size_t n = strlen(o.why);

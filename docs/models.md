@@ -178,6 +178,7 @@ Review `warnings` and counts in `details.report`. Submit `fab.import` with the s
 | `lightmap` | Set to true globally or by material name to [import a Blender/glTF lightmap](blender-lightmaps.md) on `TEXCOORD_1`. Defaults to false. |
 | `loadEarly` | Defaults to false. Set true to [stream a model's maps ahead of offscreen work](material-detail.md#load-held-items-early), for held items and other surfaces about to appear close up. Per-material settings can override it. |
 | `vertexColors` | `rgba` is the only value, and what an import does without it: a model takes the vertex colors and alpha that its file has. A [custom material](custom-materials.md) reads the alpha as `p.vertex_color.a`. |
+| `readLimits` | `{"memoryGiB":32,"minutes":20}` lets an [FBX file](import-formats.md#fbx) take more than usual while it is read. |
 | `flipGreen`, `gain`, `roughness`, `metallic`, `emission`, `cutoff` | Flip normal Y, adjust albedo gain from 0.05 to 4, override material factors and glow, or set an alpha mask threshold. |
 
 An import refuses a setting that it does not know. It also refuses `keepFoliage` and `fps`, which an earlier engine had. `maps` gives every material pictures of its own, and `materials.<name>` does so for one: `color`, `normal`, `orm`, `occlusion`, `roughness`, `metallic`, `alpha`, `emissive` and `height` are names of files in the ZIP or beside the model. Skin also takes [`scattering`, `cavity`](materials.md#skin) and [`wrinkles`](materials.md#wrinkle-maps).
