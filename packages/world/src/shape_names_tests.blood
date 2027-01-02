@@ -1,0 +1,35 @@
+/// The table of shape names gives a pose exactly what the search gives.
+namespace world
+
+test "a pose that looks shapes up in a table is the one that searches for them" {
+    let shape = |name: str| -> MorphTarget { MorphTarget { name: name.clone(), weight: 0.125f32, wrinkle: [0.0f32; 4] } }
+    let rig = Rig.none()
+    for name in ["head", "lashes", "boots", "belt"] { rig.nodes.push(RigNode { name: name.clone(), parent: .None, rest: BoneTrs.identity(), matrix: .None }) }
+    rig.nodes[3].parent = .Some(2)
+    rig.morphs.push(MorphRow { node: 0, targets: [shape("jaw"), shape("blink"), shape("smile"), shape("blink")] })
+    rig.morphs.push(MorphRow { node: 1, targets: [shape("smile"), shape("blink")] })
+    rig.morphs.push(MorphRow { node: 2, targets: [] })
+    rig.morphs.push(MorphRow { node: 3, targets: [shape("heavy"), shape("bent")] })
+    rig.bends.push(MorphBend { name: "bent", joint: 3, axis: [1.0f32, 0.0f32, 0.0f32], most: 2.0f32 })
+    let names = ShapeNames.of(rig)
+    let all: Vec<[u32; 2]> = [p for p in names.find("blink")]
+    assert all == [[0u32, 1u32], [1u32, 1u32]]
+    assert names.find("frown").is_empty() && names.find("").is_empty()
+    let p = ActorPose.new(Presentation.default())
+    p.look.set_animation(.Some(Animation {
+        morphs: [
+            MorphControl { node: "*", target: "blink", weight: 0.75f32, mix: 0.5f32 }
+            MorphControl { node: "*", target: "frown", weight: 1.0f32, mix: 1.0f32 }
+            MorphControl { node: "lashes", target: "smile", weight: 9.0f32, mix: 1.0f32 }
+        ]
+        expressions: [NamedWeight { name: "jaw", value: 0.5f32 }, NamedWeight { name: "gone", value: 0.5f32 }, NamedWeight { name: "heavy", value: 1.0f32 }]
+    }))
+    let bodies = [DrivenBone { node: 3, place: pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.one(), pe_math.Quat.from_axis_angle(pe_math.Vec3.unit_x(), 1.0f32), pe_math.Vec3.zero()) }]
+    let tracks = RigTracks { exact: [], packed: [] }
+    let (searched, found) = (rig.pose(tracks, .None, 0.0f32, false), rig.pose(tracks, .None, 0.0f32, false))
+    let a = searched.controlled(rig, tracks, p.look, pe_math.Mat4.identity(), 1.0f32, false, bodies)
+    let b = found.controlled(rig, tracks, p.look, pe_math.Mat4.identity(), 1.0f32, false, bodies, .Some(names))
+    assert (a.morphs, a.expressions, a.unresolved) == (2u64, 2u64, 2u64) && (b.morphs, b.expressions, b.unresolved) == (2u64, 2u64, 2u64)
+    for i in 0u64..4u64 { assert searched.weights[i] == found.weights[i] }
+    assert found.weights[0] == [0.5f32, 0.4375, 0.125, 0.125] && found.weights[3][0] == 1.0f32 && found.weights[3][1] > 0.05f32
+}
