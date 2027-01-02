@@ -507,7 +507,7 @@ fn piece_fields(o:ptr<function,Varying>,instance:ModelInstance){
 const ROW_MOVED:u32=8u;
 // `back` leads from where the vertex was in the last picture, `scale` is how much its piece is enlarged.
 struct MovedVertex{p:vec3f,back:u32,back_scale:u32,n:u32,tangent:u32,flow:u32}
-@group(0) @binding(64) var<storage,read> moved_vertices:array<MovedVertex>;
+@group(0) @binding(69) var<storage,read> moved_vertices:array<MovedVertex>;
 // The code of a game's own material has bits of its own in this word.
 fn row_moved(instance:ModelInstance)->bool{return (instance.custom_mat.z&ROW_MOVED)!=0u&&instance.custom_mat.x==0u;}
 fn moved_at(instance:ModelInstance,corner:u32)->u32{return instance.custom_mat.w+model_vertex_number(corner);}
@@ -814,8 +814,8 @@ fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
 @vertex fn visual_far(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->ModelShadow{return model_shadow(corner,model_instances[inst],f.sun_far);}
 // For each 64 vertices the row of their piece, and the first of them as a triangle would name it. No 64 lie
 // in two groups of the packed vertices. What they give lies at the same place in moved_out.
-@group(0) @binding(65) var<storage,read_write> moved_out:array<MovedVertex>;
-@group(0) @binding(66) var<storage,read> moved_runs:array<vec2u>;
+@group(0) @binding(70) var<storage,read_write> moved_out:array<MovedVertex>;
+@group(0) @binding(71) var<storage,read> moved_runs:array<vec2u>;
 @compute @workgroup_size(64) fn move_vertices(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32){
     let run=moved_runs[group.x];
     let corner=run.y+lane;
