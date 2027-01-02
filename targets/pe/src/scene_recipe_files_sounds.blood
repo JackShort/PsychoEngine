@@ -280,6 +280,11 @@ pub struct SoundMore {
     /// Seconds for both ends to fade.
     fade: f64 = UNSET
     seed: f64 = UNSET
+    /// 0 to 5. A more important sound takes the place of another one when there are too many.
+    priority: f64 = UNSET
+    /// How far it is heard, in metres, and how it is heard from its place ([[placed_sound]]).
+    range: f64 = UNSET
+    placed: Data = own_NO_DATA
 }
 
 /// A sound that the script plays by its name, as long as `seconds`. Without an end (`FOREVER`) it lasts until
@@ -290,8 +295,9 @@ pub fn sound(name: str, seconds: f64, gain: f64, w: Wave, o: SoundMore = SoundMo
     let row = Row.new()
     if seconds == FOREVER { row.flag("continuous", true) } else { row.number("duration", seconds) }
     row.text("bus", o.bus); row.number("gain", gain); row.number("pan", o.pan); row.number("fade", o.fade); row.count("seed", o.seed)
+    row.count("priority", o.priority); row.number("range", o.range); row.data("spatial", o.placed)
     let names = own_final_names(w.nodes)
-    row.text("output", own_named_as(w.out, names))
+    if w.nodes.len() > 1u64 { row.text("output", own_named_as(w.out, names)) }
     row.put("nodes", own_list_of([own_renamed(n.value(), names) for n in w.nodes]))
     Scene.open { (mut b: Book) -> () => b.put_sound("graphs", name, row, line) }
 }
@@ -367,18 +373,21 @@ pub struct CueMore {
     /// Makes the music softer meanwhile.
     duck: bool = false
     caption: str = ""
+    /// How it is heard from its place ([[placed_sound]]).
+    placed: Data = own_NO_DATA
 }
 
 /// A name by which the script plays a recording of the project, or a `sound` of the code in another way.
 pub fn cue(name: str, source: str, gain: f64, o: CueMore = CueMore {}, @caller site: std.Site) needs { Scene } {
     let row = Row.new()
     row.text("file", source); row.number("gain", gain); row.number("range", o.range); row.number("pitch", o.pitch)
-    row.text("bus", o.bus); row.number("priority", o.priority); row.text("caption", o.caption)
+    row.text("bus", o.bus); row.count("priority", o.priority); row.text("caption", o.caption); row.data("spatial", o.placed)
     if o.duck { row.flag("duck", true) }
     Scene.open { (mut b: Book) -> () => b.put_sound("cues", name, row, own_line_of("$site")) }
 }
 
-/// The sound of the place, over and over: a recording or a `sound` of the code.
+/// The sound of the place, over and over: a recording or a `sound` of the code. Up to four of them go on together, such as
+/// wind and a fire.
 pub fn ambient(source: str, gain: f64, @caller site: std.Site) needs { Scene } { own_bed("ambient", source, gain, own_line_of("$site")) }
 
 pub fn music(source: str, gain: f64, @caller site: std.Site) needs { Scene } { own_bed("music", source, gain, own_line_of("$site")) }
@@ -386,7 +395,16 @@ pub fn music(source: str, gain: f64, @caller site: std.Site) needs { Scene } { o
 priv fn own_bed(what: str, source: str, gain: f64, line: Option<u32>) needs { Scene } {
     let row = Row.new()
     row.text("file", source); row.number("gain", gain)
-    Scene.open { (mut b: Book) -> () => b.put_sound("", what, row, line) }
+    Scene.open { (mut b: Book) -> () => if what == "ambient" { b.put_place_sound(row, line) } else { b.put_sound("", what, row, line) } }
+}
+
+/// The sounds of the place wait in a list.
+fn Book.put_place_sound(mut b: Book, row: Row, line: Option<u32>) {
+    let all: Vec<std.json.Value> = []
+    if b.sounds.value_of("ambient") is .List { items } { for i in 0u64..items.len() { all.push(items[i].clone()) } }
+    b.note_place("play.audio.ambient[${all.len()}]", line)
+    all.push(row.value())
+    b.sounds.put("ambient", own_list_of(all))
 }
 
 /// A box in which everything sounds as in a room.
@@ -448,6 +466,25 @@ pub fn hearing(o: HearingMore = HearingMore {}) -> Data {
     Data { row }
 }
 
+@derive(Copy)
+pub struct PlacedSoundMore {
+    /// As in [[hearing]]: from how many metres on it gets quieter, from where on no more, and how steeply.
+    distance: [f64; 3] = UNSET3
+    air: f64 = UNSET
+    doppler: f64 = UNSET
+    /// How much walls muffle it, 0 to 1, and how much it echoes in a room, up to 4.
+    muffled: f64 = UNSET
+    echo: f64 = UNSET
+}
+
+/// One sound is heard from its place in another way than the rest: a bell that carries far, a voice without an echo. The mixer needs a [[hearing]].
+pub fn placed_sound(o: PlacedSoundMore) -> Data {
+    let row = Row.new()
+    if !std.f64.is_nan(o.distance[0]) { row.data("distance", fields().text("model", "inverse").number("min", o.distance[0]).number("max", o.distance[1]).number("rolloff", o.distance[2])) }
+    row.number("air", o.air); row.number("doppler", o.doppler); row.number("occlusion", o.muffled); row.number("reverb", o.echo)
+    Data { row }
+}
+
 pub struct MixerMore {
     /// How many sounds play at once.
     voices: f64 = UNSET
@@ -500,7 +537,11 @@ fn Book.close_sounds(mut b: Book) {
     for name in ["parameters", "graphs", "music", "ambient", "cues", "graphMix"] {
         if !b.sounds.has(name) { continue }
         let it = b.sounds.value_of(name)
-        if name == "ambient" || name == "music" { it = own_from_code(it, made) }
+        if name == "music" { it = own_from_code(it, made) }
+        if name == "ambient" && it is .List { items } {
+            let all = [own_from_code(items[i], made) for i in 0u64..items.len()]
+            it = if all.len() == 1u64 { all[0].clone() } else { own_list_of(all) }
+        }
         if name == "cues" {
             let cues = Row.of(it)
             for k in 0u64..cues.keys.len() { cues.values[k] = own_from_code(cues.values[k], made) }

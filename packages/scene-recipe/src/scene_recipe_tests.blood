@@ -196,12 +196,12 @@ test "a sound is made of waves, and its nodes have names of their own" {
         let hiss = noise(color: "pink").gain(0.07)
         let strike = oscillator(660.0, wave: "triangle").keys("hz", [[0.0, 920.0], [0.02, 660.0]]).modulated(oscillator(4.2), 8.0)
         let both = mix([strike, hiss]).filter("lowpass", 3500.0)
-        sound("bell", 0.74, 0.33, both.envelope(0.003, 0.18, sustain: 0.02, release: 0.16), bus: "effects", seed: 17.0)
+        sound("bell", 0.74, 0.33, both.envelope(0.003, 0.18, sustain: 0.02, release: 0.16), bus: "effects", seed: 17.0, priority: 4.0, range: 90.0, placed: placed_sound(distance: [3.0, 90.0, 0.5], echo: 1.5))
         let clock = node("clock", fields().number("bpm", 110.0))
         dial("cutoff", 200.0, 6000.0, 900.0, smooth_ms: 40.0)
         let amp = oscillator(220.0).node("adsr").feed("trigger", clock, port: "beat")
         sound("pulse", FOREVER, 0.2, amp.filter("lowpass", 900.0).follow("hz", "cutoff", scale: 2.0).times(amp))
-        cue("reply", "bell", 0.6, pitch: 1.25); cue("wood", "knock", 0.5); ambient("pulse", 0.1)
+        cue("reply", "bell", 0.6, pitch: 1.25, placed: placed_sound(muffled: 0.0)); cue("wood", "knock", 0.5); ambient("pulse", 0.1)
         mixer(voices: 4.0, music: 0.65, reverb: 0.0)
         sound("bell", 1.0, 0.1, noise())
         out = report()
@@ -209,12 +209,12 @@ test "a sound is made of waves, and its nodes have names of their own" {
     assert out.mistakes.len() == 1u64 && out.mistakes[0].code == "set_twice"
     let all = told(out, "play.audio")
     for part in [
-        "\"bell\":{\"duration\":0.74,\"bus\":\"effects\",\"gain\":0.33,\"seed\":17,\"output\":\"envelope\",\"nodes\":["
+        "\"bell\":{\"duration\":0.74,\"bus\":\"effects\",\"gain\":0.33,\"seed\":17,\"priority\":4,\"range\":90.0,\"spatial\":{\"distance\":{\"model\":\"inverse\",\"min\":3.0,\"max\":90.0,\"rolloff\":0.5},\"reverb\":1.5},\"output\":\"envelope\",\"nodes\":["
         "{\"id\":\"oscillator\",\"type\":\"oscillator\",\"hz\":4.2}"
         "{\"id\":\"oscillator2\",\"type\":\"oscillator\",\"wave\":\"triangle\",\"hz\":{\"keys\":[[0.0,920.0],[0.02,660.0]]},\"modulator\":\"oscillator\",\"depth\":8.0}"
         "{\"id\":\"mix\",\"type\":\"mix\",\"inputs\":[\"oscillator2\",\"gain\"]}"
         "\"pulse\":{\"continuous\":true,", "\"trigger\":\"clock.beat\"", "\"hz\":{\"parameter\":\"cutoff\",\"scale\":2.0}", "\"a\":\"filter\",\"b\":\"adsr\""
-        "\"reply\":{\"graph\":\"bell\",\"gain\":0.6,\"pitch\":1.25}", "\"wood\":{\"file\":\"knock\",\"gain\":0.5}", "\"ambient\":{\"graph\":\"pulse\",\"gain\":0.1}"
+        "\"reply\":{\"graph\":\"bell\",\"gain\":0.6,\"pitch\":1.25,\"spatial\":{\"occlusion\":0.0}}", "\"wood\":{\"file\":\"knock\",\"gain\":0.5}", "\"ambient\":{\"graph\":\"pulse\",\"gain\":0.1}"
         "\"graphMix\":{\"voices\":4,\"gains\":{\"music\":0.65}}", "\"reverb\":0.0"
     ] { std.test.assert_eq("$part in $all", all.contains(part), true) }
 }
@@ -269,4 +269,19 @@ test "several words fill one setting" {
     std.test.assert_eq("crowds", told(out, "pluginConfigs.crowds"), "{\"groups\":{\"fans\":\"a\",\"guards\":\"b\"},\"doors\":[\"in\",\"out\"]}")
     assert out.places[1].path == "pluginConfigs.crowds.groups.guards"
     assert out.places[1].line == 4u32
+}
+
+test "a place has several sounds at once, and a short capsule is refused" {
+    let out = Report {}
+    provide { Scene.Live } {
+        sound("yard", 15.0, 0.04, recording("yard-take"), bus: "ambient")
+        ambient("yard", 0.5); ambient("kiln", 0.3)
+        place("limb", shape(capsule(0.2, 0.3)), [0.0, 1.0, 0.0])
+        out = report()
+    }
+    std.test.assert_eq("the mistakes", [m.code.clone() for m in out.mistakes], ["bad_form"])
+    let all = told(out, "play.audio")
+    for part in ["\"ambient\":[{\"graph\":\"yard\",\"gain\":0.5},{\"file\":\"kiln\",\"gain\":0.3}]", "\"gain\":0.04,\"nodes\":[{\"id\":\"sample\""] {
+        std.test.assert_eq("$part in $all", all.contains(part), true)
+    }
 }
