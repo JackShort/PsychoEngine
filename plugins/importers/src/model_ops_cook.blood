@@ -447,10 +447,13 @@ fn cook_scene_to_model_file_with<E: ImpExec + Copy>(
     }
     mf.model.correction = .Some(correction)
     let (motion, locomotion) = import_timing(mut mf, settings, correction, lo)?
-    let vmd1 = mf.write()
-    // Strict self-check: ensure `art.ModelFile.read` accepts our VMD1 with 0 faults!
-    let verified = art.ModelFile.read(vmd1.view_of()) catch {
-        e => fail .ValidationFailed { reason: "cooked VMD1 failed ModelFile.read verification: ${e}" }
+    let sealed: Vec<SealJob> = [SealJob {}, SealJob {}]
+    ImpExec.seal_jobs(exec, mut sealed.items.slice_mut(0u64, 2u64), mf)
+    let vmd1 = std.mem.take(mut sealed[0u64].bytes)
+    let verified = match std.mem.replace(mut sealed[0u64].read, .None) {
+        .Some(.Ok(file)) => move file
+        .Some(.Err(e)) => fail .ValidationFailed { reason: "cooked VMD1 failed ModelFile.read verification: ${e}" }
+        .None => fail .ValidationFailed { reason: "cooked VMD1 was not read back" }
     }
     // Expose the addressable in-memory model to callers after validating the
     // same bytes that an independent application will receive.
@@ -459,8 +462,9 @@ fn cook_scene_to_model_file_with<E: ImpExec + Copy>(
     verified.model.mesh_id = move mesh_id
     verified.model.vertex_count = verified.stream.vertices.len().to_u32()
     verified.model.detail_vertex_count = verified.detail.vertices.len().to_u32()
-    let digest = pe_codec.digest(vmd1.view_of())
+    let digest = sealed[0u64].digest.clone()
     level_warnings(mut scene.warnings, verified, levels)
+    for w in sealed[1u64].warnings { scene.warnings.push(w.clone()) }
     let summary = build_model_report_json(verified, input_triangles, digest, scene.warnings.view_of())
     let base_report = enrich_import_report(move summary, scene, verified.model, levels,
         welded, coarse_error, source_nodes, motion, locomotion, lo, hi)

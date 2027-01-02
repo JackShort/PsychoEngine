@@ -59,6 +59,26 @@ priv fn fitted_levels(level:MeshSet,value:std.json.Value)->Option<str> fails {pe
     fail pe_plugin.refused("no_hull","No hull of this kind could be fitted.","{\"fix\":\"Try convex or compound with maxShapes: 8.\"}")
 }
 
+/// Lists that a script computed are easily wound the wrong way round. Normals that agree with the faces hide it.
+priv fn inward_notice(set:MeshSet) -> Option<str> {
+    let (points,indices,ends):(Vec<pe_math.Vec3>,Vec<u32>,Vec<u64>)=([],[],[])
+    for piece in set.pieces {
+        let first=points.len().to_u32()
+        if piece.tress is .None {
+            for p in piece.positions {points.push(pe_math.Vec3.from_array([p.x.to_f32(),p.y.to_f32(),p.z.to_f32()]))}
+            for t in piece.triangles {for v in t {indices.push(first+v)}}
+        }
+        ends.push(indices.len()/3u64)
+    }
+    let found=art.inward_shells(points,indices)
+    if found.count==0u64 {return .None}
+    let at=0u64
+    while ends[at]<=found.face {at+=1u64}
+    let p=points[indices[found.face*3u64].to_u64()]
+    let what=if found.count==1u64 {"A closed shell faces"} else {"${found.count} closed shells face"}
+    .Some("$what inward (${found.triangles} triangles), the largest in piece `${set.pieces[at].name}` near ${p.x}, ${p.y}, ${p.z}. Its near side is culled and the far inner side shows, in its own shadow. Reverse the order of the corners and the normals, unless it is meant to be seen from inside.")
+}
+
 /// Execute `model.mesh`: build a verified `VMD1` model asset directly from raw script-computed lists.
 pub fn mesh_cmd(mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { pe_plugin.PluginError } {
     let args = std.json.Value.parse(args_json) catch { _ => fail pe_plugin.refused("invalid_request", "Arguments are not valid JSON.", "{}") }
@@ -75,6 +95,7 @@ pub fn mesh_cmd(mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { pe_
     let notices = Vec.new<str>()
     let cloth=Vec.new<AnchorSource>()
     let (set, mat_names) = parse_mesh_set_from_args(args, mut notices, mut cloth)?
+    if inward_notice(set) is .Some(note) {notices.push(move note)}
     if cloth.is_empty() {
         anchor_no_replace(old,id)?
     } else {

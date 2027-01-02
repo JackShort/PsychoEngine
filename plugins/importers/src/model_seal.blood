@@ -1,0 +1,51 @@
+/// The last steps of an import: the file is written and read back, and its faces are looked through.
+namespace pe_importers
+
+/// What is done with a finished model. Neither job needs the other, and looking through all faces takes about as long
+/// as reading the file back.
+struct SealJob {
+    bytes: Vec<u8> = []
+    read: Option<Result<art.ModelFile, str>> = .None
+    digest: str = ""
+    warnings: Vec<str> = []
+}
+
+fn run_seal_job(index: u64, mut job: SealJob, mf: art.ModelFile) {
+    if index > 0u64 { inward_warning(mut job.warnings, mf); return }
+    job.bytes = mf.write()
+    // An independent application has to be able to read these bytes.
+    let back: Result<art.ModelFile, str> = .Ok(art.ModelFile.read(job.bytes.view_of()) catch { e => { job.read = .Some(.Err("${e}")); return } })
+    job.read = .Some(move back)
+    job.digest = pe_codec.digest(job.bytes.view_of())
+}
+
+/// Closed shells whose faces look inward, in the finest level. Pieces of one node share their space, and a shell may
+/// wear several materials. Where a node mirrors its mesh nothing can be said.
+fn inward_warning(mut warnings: Vec<str>, mf: art.ModelFile) {
+    for node in mf.model.rig.nodes {
+        let size = node.rest.scale
+        let turned = if node.matrix is .Some(m) { loco_mat4_determinant(m) < 0.0f32 } else { size[0u64] * size[1u64] * size[2u64] < 0.0f32 }
+        if turned { return }
+    }
+    let detail = mf.model.detail is .Some(_)
+    let stream = if detail { mf.detail } else { mf.stream }
+    let points: Vec<pe_math.Vec3> = [pe_math.Vec3.from_array(v.pos) for v in stream.vertices]
+    let (count, triangles) = (0u64, 0u64)
+    let done = Vec.filled<bool>(mf.model.pieces.len(), false)
+    for i in 0u64..done.len() {
+        if done[i] { continue }
+        let indices: Vec<u32> = []
+        for k in i..done.len() {
+            if mf.model.pieces[k].node != mf.model.pieces[i].node { continue }
+            done[k] = true
+            let (first, size) = mo_piece_range(mf.model, detail, k)
+            for j in first..(first + size) { indices.push(stream.indices[j]) }
+        }
+        let found = art.inward_shells(points, indices)
+        count += found.count
+        triangles += found.triangles
+    }
+    if count == 0u64 { return }
+    let what = if count == 1u64 { "A closed shell faces" } else { "$count closed shells face" }
+    warnings.push("$what inward ($triangles triangles). The near side is culled and the far inner side shows, in its own shadow. Turn the faces round in the source, unless it is meant to be seen from inside.")
+}
