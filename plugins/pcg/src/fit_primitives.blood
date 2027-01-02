@@ -138,6 +138,8 @@ pub struct FitInfo {
     pub shape_count: u64
     pub volume: Option<f64>
     pub padded_hulls: u64
+    /// Pieces that had more corners than a body takes
+    pub simplified_hulls: u64
     pub collision_vertices: u64
     pub collision_triangles: u64
     pub query_cost: QueryCost
@@ -154,6 +156,7 @@ pub fn FitInfo.to_json(fi: FitInfo) -> std.json.Value {
     o.put("shapeCount", ju64(fi.shape_count))
     if fi.volume is .Some(v) { o.put("volume", jf64(v)) } else { o.put("volume", jnull()) }
     o.put("paddedHulls", ju64(fi.padded_hulls))
+    o.put("simplifiedHulls", ju64(fi.simplified_hulls))
     o.put("collisionVertices", ju64(fi.collision_vertices))
     o.put("collisionTriangles", ju64(fi.collision_triangles))
     o.put("queryCost", fi.query_cost.to_json())
@@ -412,6 +415,8 @@ priv struct FitHull {
     pub triangles: Vec<[u16; 3]>
     pub volume: f64
     pub padded: bool
+    /// Has fewer corners than what it stands for
+    pub thinned: bool = false
 }
 
 priv struct HullFace {
@@ -545,8 +550,10 @@ priv fn hull_assemble(points: [pe_math.DVec3], faces: [HullFace], inside: pe_mat
     FitHull { vertices: move vertices, triangles: move triangles, volume, padded }
 }
 
+/// The hull of some places. One with more than 4096 faces gets the corners that matter most, as with `few`: so many
+/// corners at most, and each is the one that stands farthest out of what the ones before it enclose.
 @deterministic
-priv fn fit_hull_build(move pts_in: Vec<pe_math.DVec3>, thickness: f64, mut budget: FitBudget) -> FitHull fails { PcgError } {
+fn fit_hull_build(move pts_in: Vec<pe_math.DVec3>, thickness: f64, mut budget: FitBudget, few: u64 = 0u64) -> FitHull fails { PcgError } {
     sort_dvec3(mut pts_in)
     let p = Vec.with_capacity<pe_math.DVec3>(pts_in.len())
     for i in 0u64..pts_in.len() {
@@ -613,13 +620,22 @@ priv fn fit_hull_build(move pts_in: Vec<pe_math.DVec3>, thickness: f64, mut budg
     }
     hull_assign(p.view_of(), cands.view_of(), mut faces, 0u64, eps, mut budget)?
 
-    while true {
+    let corners = 4u64
+    while few == 0u64 || corners < few {
         // Find first live face with non-empty outside conflict list
         let pick_fi: i64 = -1i64
+        let farthest = -1.0
         for fi in 0u64..faces.len() {
             if faces[fi].alive && !faces[fi].outside.is_empty() {
-                pick_fi = fi.to_i64()
-                break
+                if few == 0u64 {
+                    pick_fi = fi.to_i64()
+                    break
+                }
+                budget.take(faces[fi].outside.len())?
+                for v in faces[fi].outside {
+                    let gap = hull_face_gap(faces[fi], p[v])
+                    if gap > farthest { farthest = gap; pick_fi = fi.to_i64() }
+                }
             }
         }
         if pick_fi < 0i64 { break }
@@ -689,9 +705,12 @@ priv fn fit_hull_build(move pts_in: Vec<pe_math.DVec3>, thickness: f64, mut budg
             faces.push(hull_face_new(p.view_of(), inside, [hx, hy, eye])?)
         }
         if live_count + horizon.len() > 4096u64 {
-            fail pcg_err("Hull exceeds 4096 faces. Use a lower LOD or primitive")
+            return fit_hull_build(move pts_in, thickness, mut budget, FEW_CORNERS)?
         }
+        corners += 1u64
         hull_assign(p.view_of(), displaced.view_of(), mut faces, keep_start, eps, mut budget)?
     }
-    hull_assemble(p.view_of(), faces.view_of(), inside, padded)?
+    let made = hull_assemble(p.view_of(), faces.view_of(), inside, padded)?
+    made.thinned = few != 0u64
+    made
 }

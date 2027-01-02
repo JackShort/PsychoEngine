@@ -1,0 +1,61 @@
+/// A model as it stands: pieces on nodes, on joints and with shapes.
+namespace art
+
+priv fn corner(p: [f32; 3]) -> ModelVertex { ModelVertex.new(pe_math.Vec3.from_array(p), pe_math.vec3(0.0f32, 0.0f32, 1.0f32), pe_math.Vec2.zero()) }
+
+priv fn near(a: [f32; 3], b: [f32; 3]) -> bool {
+    std.f32.abs(a[0u64] - b[0u64]) < 1.0e-4f32 && std.f32.abs(a[1u64] - b[1u64]) < 1.0e-4f32 && std.f32.abs(a[2u64] - b[2u64]) < 1.0e-4f32
+}
+
+test "pieces stand where their nodes and joints hold them" {
+    let model = Model.none()
+    let stream = VisualStream.new()
+    for p in [[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32]] { stream.vertices.push(corner(p)) }
+    for i in 0u32..3u32 { stream.indices.push(i) }
+    // The same three corners on a node that is turned by 90 degrees about y, and on a joint of it
+    for i in 0u32..3u32 { stream.indices.push(i) }
+    for p in [[2.0f32, 0.0f32, 0.0f32], [3.0f32, 0.0f32, 0.0f32], [2.0f32, 1.0f32, 0.0f32]] {
+        let v = corner(p)
+        v.weights = [255u8, 0u8, 0u8, 0u8]
+        stream.vertices.push(v)
+    }
+    for i in 3u32..6u32 { stream.indices.push(i) }
+    let rest = world.BoneTrs.identity()
+    rest.translation = [5.0f32, 0.0f32, 0.0f32]
+    rest.rotation = [0.0f32, 0.70710677f32, 0.0f32, 0.70710677f32]
+    model.rig.nodes.push(world.RigNode { name: "arm", parent: .None, rest, matrix: .None })
+    let tip = world.BoneTrs.identity()
+    tip.translation = [0.0f32, 2.0f32, 0.0f32]
+    model.rig.nodes.push(world.RigNode { name: "tip", parent: .Some(0u64), rest: tip, matrix: .None })
+    model.rig.skins.push(world.RigSkin { joints: [1u64], inverse: [pe_math.Mat4.identity()] })
+    let low: [f32; 3] = [0.0f32; 3]
+    let high: [f32; 3] = [3.0f32, 1.0f32, 1.0f32]
+    model.pieces.push(Piece { first: 0u32, count: 3u32, min: low, max: high })
+    model.pieces.push(Piece { first: 3u32, count: 3u32, min: low, max: high, node: .Some(0u64) })
+    model.pieces.push(Piece { first: 6u32, count: 3u32, min: low, max: high, skin: .Some(0u64) })
+    let whole = ModelFile { model: move model, stream: move stream, detail: VisualStream.new(), maps: [] }.standing()
+    assert whole.vertices.len() == 9u64 && whole.indices.len() == 9u64
+    assert whole.ranges == [[0u32, 3u32], [3u32, 3u32], [6u32, 3u32]]
+    assert near(whole.vertices[1u64].pos, [1.0f32, 0.0f32, 0.0f32])
+    assert near(whole.vertices[4u64].pos, [5.0f32, 0.0f32, -1.0f32]) && near(whole.vertices[5u64].pos, [5.0f32, 1.0f32, 0.0f32])
+    assert whole.vertices[4u64].normal[0u64] == 127i8 && whole.vertices[4u64].normal[2u64] == 0i8
+    assert near(whole.vertices[6u64].pos, [5.0f32, 2.0f32, -2.0f32]) && whole.vertices[6u64].normal[0u64] == 127i8
+}
+
+test "a shape that a model has without a clip is in its standing mesh" {
+    let model = Model.none()
+    let stream = VisualStream.new()
+    for p in [[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32]] { stream.vertices.push(corner(p)) }
+    for i in 0u32..3u32 {
+        stream.indices.push(i)
+        stream.deltas.push(MorphDelta.pack(pe_math.vec3(0.0f32, 0.0f32, i.to_f32() * 0.1f32), pe_math.Vec3.zero(), 0.2f32))
+    }
+    model.rig.nodes.push(world.RigNode { name: "face", parent: .None, rest: world.BoneTrs.identity(), matrix: .None })
+    model.rig.morphs.push(world.MorphRow { node: 0u64, targets: [world.MorphTarget { name: "smile", weight: 0.5f32, wrinkle: [0.0f32; 4] }] })
+    model.pieces.push(Piece {
+        first: 0u32, count: 3u32, min: [0.0f32; 3], max: [1.0f32, 1.0f32, 1.0f32], node: .Some(0u64)
+        morph: .Some(MorphSpan { vertex: 0u32, vertices: 3u32, first: 0u32, scales: [0.2f32], blocks: [], ends: [] })
+    })
+    let whole = ModelFile { model: move model, stream: move stream, detail: VisualStream.new(), maps: [] }.standing()
+    assert near(whole.vertices[0u64].pos, [0.0f32, 0.0f32, 0.0f32]) && near(whole.vertices[2u64].pos, [0.0f32, 1.0f32, 0.1f32])
+}

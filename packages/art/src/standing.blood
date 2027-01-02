@@ -1,0 +1,104 @@
+/// A model as it stands when nothing moves it. A file keeps the corners of a piece in the space of the node that the piece
+/// hangs on, so whoever reads them straight from it finds the leaf of a door beside its frame.
+namespace art
+
+/// All pieces in the space of the model, one after the other. `Model.correction` is not in it.
+pub struct StandingMesh {
+    pub vertices: Vec<ModelVertex> = []
+    pub indices: Vec<u32> = []
+    /// First index and count of each piece of the model, no triangles for one that was left out
+    pub ranges: Vec<[u32; 2]> = []
+}
+
+/// Where a corner is and looks after its joints have moved it. `first` is the number of the first joint of its skin.
+@deterministic
+pub fn ModelVertex.skinned(v: ModelVertex, joints: [pe_math.Mat4], first: u64) -> (pe_math.Vec3, pe_math.Vec3) {
+    let p = pe_math.Vec3.from_array(v.pos)
+    let n = standing_normal(v.normal)
+    let sum: f32 = 0.0f32
+    for w in v.weights { sum += w.to_f32() }
+    if sum <= 1.0e-4f32 { return (p, n) }
+    let share = 1.0f32 / sum
+    let at = pe_math.Vec3.zero()
+    let out = pe_math.Vec3.zero()
+    for k in 0u64..4u64 {
+        let w = v.weights[k].to_f32() * share
+        if w <= 1.0e-5f32 { continue }
+        let j = first + v.joints[k].to_u64()
+        at = at.add((if j < joints.len() { joints[j].transform_point3(p) } else { p }).scale(w))
+        out = out.add((if j < joints.len() { joints[j].transform_vector3(n) } else { n }).scale(w))
+    }
+    let unit = out.normalize_or_zero()
+    (at, if unit.length_squared() > 0.01f32 { unit } else { n })
+}
+
+@deterministic
+priv fn standing_normal(n: [i8; 4]) -> pe_math.Vec3 {
+    pe_math.vec3(n[0u64].to_f32() / 127.0f32, n[1u64].to_f32() / 127.0f32, n[2u64].to_f32() / 127.0f32).normalize_or_zero()
+}
+
+/// The corner with the shapes of its piece, each as far as its weight says.
+@deterministic
+pub fn MorphSpan.shaped(s: MorphSpan, stream: VisualStream, vertex: u32, weights: [f32]) -> ModelVertex {
+    let v = stream.vertices[vertex.to_u64()]
+    let p = pe_math.Vec3.from_array(v.pos)
+    let n = pe_math.vec3(v.normal[0u64].to_f32(), v.normal[1u64].to_f32(), v.normal[2u64].to_f32()).scale(1.0f32 / 127.0f32)
+    for t in 0u64..std.num.min(weights.len(), s.scales.len()) {
+        if weights[t] == 0.0f32 { continue }
+        let d = s.delta_at(stream, t, vertex)
+        p = p.add(d.displacement(s.scales[t]).scale(weights[t]))
+        n = n.add(d.direction().scale(weights[t]))
+    }
+    v.pos = p.to_array()
+    v.normal = ModelVertex.new(p, n, pe_math.Vec2.zero()).normal
+    v
+}
+
+/// The mesh that is always there, or the finest one with `fine` if there is one. Hair counts as its cards.
+pub fn ModelFile.standing(f: ModelFile, fine: bool = false) -> StandingMesh {
+    let fine = fine && !(f.model.detail is .None)
+    let level: Level = if fine { .Fine { step: 0u64 } } else { .Base }
+    let pose = f.model.rig.pose(world.RigTracks {}, .None, 0.0f32, false)
+    let out = StandingMesh {}
+    let count = if fine { f.detail.vertices.len() } else { f.stream.vertices.len() }
+    let new: Vec<u32> = Vec.filled<u32>(count, 0u32)
+    // The piece that a corner was last written for, counted from 1: two pieces can share corners and hang apart
+    let written: Vec<u32> = Vec.filled<u32>(count, 0u32)
+    for k in 0u64..f.model.pieces.len() {
+        let first = out.indices.len().to_u32()
+        if f.model.pieces[k].tress is .Some(.Strands) { out.ranges.push([first, 0u32]); continue }
+        let run = f.model.range(level, k)
+        for i in run[0u64]..run[0u64] + run[1u64] {
+            let v = if fine { f.detail.indices[i.to_u64()] } else { f.stream.indices[i.to_u64()] }
+            if written[v.to_u64()] != k.to_u32() + 1u32 {
+                written[v.to_u64()] = k.to_u32() + 1u32
+                new[v.to_u64()] = out.vertices.len().to_u32()
+                out.vertices.push(f.standing_corner(k, v, fine, pose))
+            }
+            out.indices.push(new[v.to_u64()])
+        }
+        out.ranges.push([first, run[1u64]])
+    }
+    out
+}
+
+priv fn ModelFile.standing_corner(f: ModelFile, piece: u64, vertex: u32, fine: bool, pose: world.RigPose) -> ModelVertex {
+    let p = f.model.pieces[piece]
+    let stream = if fine { f.detail } else { f.stream }
+    let v = stream.vertices[vertex.to_u64()]
+    if (if fine { p.detail_morph } else { p.morph }) is .Some(span) {
+        for i in 0u64..f.model.rig.morphs.len() {
+            if f.model.rig.morphs[i].node == (p.node ?? std.u64.MAX) { v = span.shaped(stream, vertex, pose.weights[i].view_of()); break }
+        }
+    }
+    let (at, n) = match p.skin {
+        .Some(s) => v.skinned(pose.joints.view_of(), pose.starts[s])
+        .None => match p.node {
+            .Some(node) => (pose.nodes[node].transform_point3(pe_math.Vec3.from_array(v.pos)), normal_turn(pose.nodes[node]).mul_vec3(standing_normal(v.normal)))
+            .None => return v
+        }
+    }
+    v.pos = at.to_array()
+    v.normal = ModelVertex.new(at, n, pe_math.Vec2.zero()).normal
+    v
+}

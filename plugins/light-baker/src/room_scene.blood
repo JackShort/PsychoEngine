@@ -129,9 +129,11 @@ priv struct PieceMatSummary {
     pub shading: Option<world.Shading>
 }
 
+/// The colour of a textured piece is the mean of its texture, as live bounced light takes it.
 priv fn summarize_finish(f: art.Finish) -> PieceMatSummary {
+    let mean = f.proxy_albedo ?? f.average
     PieceMatSummary {
-        color: f.color
+        color: [f.color[0u64] * mean[0u64], f.color[1u64] * mean[1u64], f.color[2u64] * mean[2u64], f.color[3u64]]
         glow: f.glow
         roughness: f.roughness
         metallic: f.metallic
@@ -387,26 +389,36 @@ pub fn extract_bake_scene(
         let pl = placed[pi]
         let v = pl.visual
         if !v.visible || v.viewmodel || v.shadow_only { continue }
-        let mesh_opt: Option<(Vec<art.ModelVertex>, Vec<u32>, Option<pe_math.Mat4>, Option<PieceMatSummary>)> = match v.asset {
-            .Some(aid) => match models.get_view(aid) {
-                .Some(mf) => {
-                    let fin: Option<PieceMatSummary> = if !mf.model.pieces.is_empty() { .Some(summarize_finish(mf.model.pieces[0u64].material)) } else { .None }
-                    .Some((mf.stream.vertices.clone(), mf.stream.indices.clone(), mf.model.correction, fin))
-                }
-                .None => .None
-            }
-            .None => match art_cook.light_primitive(v) {
-                .Ok((_m, s)) => .Some((move s.vertices, move s.indices, .None, .None))
-                .Err(_) => .None
-            }
+        // A model stands with each part where its node holds it, and each piece wears its own material
+        let pieces: Vec<[u32; 2]> = []
+        let worn: Vec<PieceMatSummary> = []
+        let corr: Option<pe_math.Mat4> = .None
+        let verts: Vec<art.ModelVertex> = []
+        let inds: Vec<u32> = []
+        if v.asset is .Some(aid) {
+            let .Some(mf) = models.get_view(aid) else { continue }
+            let whole = mf.standing()
+            for piece in mf.model.pieces { worn.push(summarize_finish(piece.material)) }
+            corr = mf.model.correction
+            verts = whole.vertices
+            inds = whole.indices
+            pieces = whole.ranges
+        } else {
+            let .Ok(made) = art_cook.light_primitive(v) else { continue }
+            let (_, s) = made
+            verts = s.vertices
+            inds = s.indices
+            pieces.push([0u32, inds.len().to_u32()])
         }
-        let .Some((verts, inds, corr, fin)) = move mesh_opt else { continue }
         let fit_m = world.visual_placement_fit(pl.local, v.size, corr)
         let n_mat = normal_matrix(fit_m)
-        let mat_idx = mats.len().to_u32()
-        mats.push(part_material(lib, v, fin))
+        let first_mat = mats.len().to_u32()
+        for k in 0u64..pieces.len() { mats.push(part_material(lib, v, if k < worn.len() { .Some(worn[k]) } else { .None })) }
+        let piece = 0u64
         let tcnt = inds.len() / 3u64
         for ti in 0u64..tcnt {
+            while ti * 3u64 >= (pieces[piece][0u64] + pieces[piece][1u64]).to_u64() { piece += 1u64 }
+            let mat_idx = first_mat + piece.to_u32()
             let i0 = inds[ti * 3u64].to_u64()
             let i1 = inds[ti * 3u64 + 1u64].to_u64()
             let i2 = inds[ti * 3u64 + 2u64].to_u64()

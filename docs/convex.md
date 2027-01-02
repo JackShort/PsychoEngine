@@ -29,7 +29,7 @@ Supply 4–256 distinct vertices within ±10,000 metres per coordinate and 4–5
 
 For point clouds and imported geometry, call `geometry.collision` with `buffers:true` and `items:[{mesh:{positions:[...]},settings:{kind:"convex"}}]`. A `visual`, `entity` or `asset` can replace the mesh. The response gives each local `shape` and its placement `translation` and `rotation`. Apply that transform with the shape. Passing just the local shape loses the fitted offset. In the code of a scene, `solid(fitted("crate", kind: "convex"))` gives a model this body, and `loose` in place of `solid` one that moves.
 
-An exact hull above the physical limit reports its size. Supply a simpler source or lower LOD. Existing `settings.kind:"hull"` and `"decompose"` return static triangle meshes. A single convex fit fills holes and recesses. Use a [compound body](compound.md) to keep several convex regions rigidly connected around an opening. The `compound` fit setting requests a single body with decomposed parts.
+A hull above the physical limit keeps the 64 corners that stand out the most, and `simplifiedHulls` in the answer says so. `residuals` tells how far the model then sticks out. Existing `settings.kind:"hull"` and `"decompose"` return static triangle meshes. A single convex fit fills holes and recesses. Use a [compound body](compound.md) to keep several convex regions rigidly connected around an opening. The `compound` fit setting requests a single body with decomposed parts.
 
 ## Cast and move
 

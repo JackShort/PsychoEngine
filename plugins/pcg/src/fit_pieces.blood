@@ -1,0 +1,232 @@
+/// What makes a body of the pieces that `fit.blood` cuts: none has more corners than a body takes, and none stands in
+/// another one. Pieces that do are cut where they meet, or become one.
+namespace pe_pcg
+
+/// The most corners of a piece that was simplified.
+const FEW_CORNERS: u64 = 64u64
+
+/// The plane of a face, looking outward: a place on it has `n · p = d`.
+@derive(Copy)
+priv struct HullPlane { n: pe_math.DVec3, d: f64 }
+
+@deterministic
+priv fn FitHull.planes(h: FitHull) -> Vec<HullPlane> {
+    let out = Vec.with_capacity<HullPlane>(h.triangles.len())
+    for t in h.triangles {
+        let a = h.vertices[t[0u64].to_u64()]
+        let .Some(n) = dvec3_try_normalize(h.vertices[t[1u64].to_u64()].sub(a).cross(h.vertices[t[2u64].to_u64()].sub(a))) else { continue }
+        let d = n.dot(a)
+        let known = false
+        for p in out { if p.n.dot(n) > 1.0 - 1.0e-12 && std.f64.abs(p.d - d) < 1.0e-9 { known = true; break } }
+        if !known { out.push(HullPlane { n, d }) }
+    }
+    out
+}
+
+/// As a body takes it: a `convex` one has at most 64 corners and 124 faces, and a part of a `compound` 256 and 508.
+@deterministic
+fn FitHull.with_most(h: FitHull, opts: FitSettings, mut budget: FitBudget) -> FitHull fails { PcgError } {
+    let corners = if opts.kind == .Convex { FEW_CORNERS } else { 256u64 }
+    let faces = if opts.kind == .Convex { 124u64 } else { 508u64 }
+    if h.vertices.len() <= corners && h.triangles.len() <= faces { return h.clone() }
+    let few = fit_hull_build(h.vertices.clone(), opts.thickness, mut budget, FEW_CORNERS)?
+    few.padded = h.padded
+    few
+}
+
+/// What of it lies where `n · p` is at least `d`. None if that is nothing, or as thin as paper.
+@deterministic
+priv fn FitHull.beyond(h: FitHull, n: pe_math.DVec3, d: f64, thickness: f64, mut budget: FitBudget) -> Option<FitHull> fails { PcgError } {
+    let lo = 1.0e308
+    let hi = -1.0e308
+    for v in h.vertices { let x = n.dot(v) - d; lo = pe_math.f64_min(lo, x); hi = pe_math.f64_max(hi, x) }
+    if lo >= 0.0 { return .Some(h.clone()) }
+    if hi <= 1.0e-5 { return .None }
+    let pts = Vec.with_capacity<pe_math.DVec3>(h.vertices.len() + h.triangles.len())
+    for v in h.vertices { if n.dot(v) - d >= 0.0 { pts.push(v) } }
+    for t in h.triangles {
+        for k in 0u64..3u64 {
+            let i = t[k]
+            let j = t[(k + 1u64) % 3u64]
+            // Each edge belongs to two faces, once in each direction
+            if i > j { continue }
+            let a = h.vertices[i.to_u64()]
+            let b = h.vertices[j.to_u64()]
+            let x = n.dot(a) - d
+            let y = n.dot(b) - d
+            if (x < 0.0) != (y < 0.0) { pts.push(a.lerp(b, x / (x - y))) }
+        }
+    }
+    let cut = fit_hull_build(move pts, thickness, mut budget)?
+    if cut.padded { return .None }
+    cut.padded = h.padded
+    cut.thinned = h.thinned
+    .Some(move cut)
+}
+
+/// How much room two pieces share.
+@deterministic
+priv fn FitHull.shared_with(h: FitHull, other: FitHull, thickness: f64, mut budget: FitBudget) -> f64 fails { PcgError } {
+    let left = h.clone()
+    for p in other.planes() {
+        let .Some(rest) = left.beyond(p.n.neg(), -p.d, thickness, mut budget)? else { return 0.0 }
+        left = move rest
+    }
+    left.volume
+}
+
+/// The number that a piece has as long as it is one.
+priv struct StandingPiece { id: u64, part: world.LonePart }
+
+@derive(Copy)
+priv struct PieceMeeting { a: u64, b: u64, depth: f64 }
+
+/// The pieces of one body and which of them stand in each other, in the coordinates that the body will have.
+struct PieceMeetings {
+    origin: pe_math.DVec3
+    next: u64 = 0u64
+    pieces: Vec<StandingPiece> = []
+    meetings: Vec<PieceMeeting> = []
+}
+
+@deterministic
+fn PieceMeetings.part_of(m: PieceMeetings, h: FitHull) -> Result<world.LonePart, str> {
+    let points: Vec<[f32; 3]> = [xyz(v.sub(m.origin)) for v in h.vertices]
+    world.LonePart.of(points.view_of(), h.triangles.view_of())
+}
+
+@deterministic
+fn PieceMeetings.add(mut m: PieceMeetings, h: FitHull) fails { PcgError } {
+    let part = match m.part_of(h) { .Ok(p) => move p, .Err(why) => fail pcg_err(why) }
+    for i in 0u64..m.pieces.len() {
+        if m.pieces[i].part.overlap(part) is .Some(depth) { m.meetings.push(PieceMeeting { a: m.pieces[i].id, b: m.next, depth }) }
+    }
+    m.pieces.push(StandingPiece { id: m.next, part: move part })
+    m.next += 1u64
+}
+
+@deterministic
+fn PieceMeetings.drop_at(mut m: PieceMeetings, at: u64) {
+    let id = m.pieces[at].id
+    for i in at..m.pieces.len() - 1u64 { m.pieces.swap(i, i + 1u64) }
+    m.pieces.truncate(m.pieces.len() - 1u64)
+    let rest: Vec<PieceMeeting> = [x for x in m.meetings if x.a != id && x.b != id]
+    m.meetings = move rest
+}
+
+/// Whether the piece stands in another one.
+fn PieceMeetings.meets(m: PieceMeetings, at: u64) -> bool {
+    let id = m.pieces[at].id
+    for x in m.meetings { if x.a == id || x.b == id { return true } }
+    false
+}
+
+priv fn PieceMeetings.place_of(m: PieceMeetings, id: u64) -> u64 {
+    for i in 0u64..m.pieces.len() { if m.pieces[i].id == id { return i } }
+    0u64
+}
+
+/// What is left of a piece without the room of another one.
+priv struct Remains {
+    hulls: Vec<FitHull> = []
+    /// How much of the form goes away with the cuts, besides what the other piece has anyway
+    lost: f64 = 1.0e308
+}
+
+/// The part of a piece on the far side of a plane of `other`, which only touches that one. Its corners are rounded
+/// afterwards, so a cut that is exact can still be a little too near.
+@deterministic
+priv fn PieceMeetings.clear_of(m: PieceMeetings, h: FitHull, other: u64, p: HullPlane, thickness: f64, mut budget: FitBudget) -> Option<FitHull> fails { PcgError } {
+    let room = 0.0
+    let far = 1.0
+    for v in h.vertices { far = pe_math.f64_max(far, dvec3_max_element(v.sub(m.origin).abs())) }
+    for _ in 0u64..4u64 {
+        let .Some(cut) = h.beyond(p.n, p.d + room, thickness, mut budget)? else { return .None }
+        let .Ok(part) = m.part_of(cut) else { return .None }
+        if m.pieces[other].part.overlap(part) is .None { return .Some(move cut) }
+        room = if room == 0.0 { 2.0 * F32_EPSILON.to_f64() * far } else { room * 4.0 }
+    }
+    .None
+}
+
+/// Takes the room of `cutter`, which is piece `other`, out of a piece. What lies beyond one of its faces is one piece
+/// each, the largest first and no more than `most`. Crumbs that are less than `least` of the piece go away.
+@deterministic
+priv fn PieceMeetings.take_out(
+    m: PieceMeetings, h: FitHull, cutter: FitHull, other: u64, most: u64, least: f64, thickness: f64, mut budget: FitBudget,
+) -> Remains fails { PcgError } {
+    let planes = cutter.planes()
+    let rest = h.clone()
+    let out = Remains { lost: h.volume - h.shared_with(cutter, thickness, mut budget)? }
+    while out.hulls.len() < most {
+        let best: Option<FitHull> = .None
+        let by = 0u64
+        let size = least * h.volume
+        for i in 0u64..planes.len() {
+            if m.clear_of(rest, other, planes[i], thickness, mut budget)? is .Some(cut) {
+                if cut.volume > size { size = cut.volume; by = i; best = .Some(move cut) }
+            }
+        }
+        let .Some(piece) = move best else { break }
+        out.lost -= piece.volume
+        out.hulls.push(move piece)
+        let .Some(inner) = rest.beyond(planes[by].n.neg(), -planes[by].d, thickness, mut budget)? else { break }
+        rest = move inner
+    }
+    out
+}
+
+/// Cuts or joins pieces until none stands in another one. What costs the least of the form wins: the end of a leg that goes
+/// into a table top only loses what the top has anyway, a beam that crosses another one becomes its two arms, and when
+/// there is no room for more pieces, two that are mostly in each other become one.
+@deterministic
+fn stand_apart(move given: Vec<FitHull>, mut m: PieceMeetings, opts: FitSettings, mut budget: FitBudget) -> Vec<FitHull> fails { PcgError } {
+    let hulls = move given
+    let thickness = opts.thickness
+    while !m.meetings.is_empty() {
+        let first = 0u64
+        for i in 1u64..m.meetings.len() { if m.meetings[i].depth < m.meetings[first].depth { first = i } }
+        let i = m.place_of(m.meetings[first].a)
+        let j = m.place_of(m.meetings[first].b)
+        let most = max_u64(opts.max_shapes, hulls.len()) + 1u64 - hulls.len()
+        let of_i = m.take_out(hulls[i], hulls[j], j, most, opts.tolerance, thickness, mut budget)?
+        let of_j = m.take_out(hulls[j], hulls[i], i, most, opts.tolerance, thickness, mut budget)?
+        let points = hulls[i].vertices.clone()
+        points.append_copy(hulls[j].vertices)
+        let whole = fit_hull_build(move points, thickness, mut budget)?
+        whole.padded = hulls[i].padded && hulls[j].padded
+        whole = whole.with_most(opts, mut budget)?
+        let join = whole.volume - (hulls[i].volume + hulls[j].volume - hulls[i].shared_with(hulls[j], thickness, mut budget)?)
+        if pe_math.f64_min(of_i.lost, of_j.lost) <= join {
+            let first_one = of_i.lost < of_j.lost || of_i.lost == of_j.lost && of_i.hulls.len() <= of_j.hulls.len()
+            let at = if first_one { i } else { j }
+            hulls = without(move hulls, at)
+            m.drop_at(at)
+            let left = if first_one { move of_i } else { move of_j }
+            for h in move left.hulls {
+                m.add(h)?
+                hulls.push(move h)
+            }
+        } else {
+            let hi = max_u64(i, j)
+            let lo = min_u64(i, j)
+            hulls = without(move hulls, hi)
+            hulls = without(move hulls, lo)
+            m.drop_at(hi)
+            m.drop_at(lo)
+            m.add(whole)?
+            hulls.push(move whole)
+        }
+    }
+    hulls
+}
+
+priv fn without(move hulls: Vec<FitHull>, at: u64) -> Vec<FitHull> {
+    let out = Vec.with_capacity<FitHull>(hulls.len())
+    let i = 0u64
+    for h in move hulls {
+        if i != at { out.push(move h) }
+        i += 1u64
+    }
+    out
+}

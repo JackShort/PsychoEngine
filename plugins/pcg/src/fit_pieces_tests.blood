@@ -1,0 +1,164 @@
+/// Bodies that fit a model: of a model with several parts, with parts that go into each other, and of one with more
+/// corners than a body takes.
+namespace pe_pcg
+
+/// A model file of boxes, each from one corner to the opposite one. A box with a node stands where the node does.
+fn model_of_boxes(boxes: [[[f32; 3]; 2]], nodes: [Option<[f32; 3]>]) -> Vec<u8> {
+    let model = art.Model.none()
+    let stream = art.VisualStream.new()
+    for i in 0u64..boxes.len() {
+        let half = pe_math.Vec3.from_array(boxes[i][1u64]).sub(pe_math.Vec3.from_array(boxes[i][0u64])).scale(0.5f32)
+        let middle = pe_math.Vec3.from_array(boxes[i][0u64]).add(half)
+        let first = stream.indices.len().to_u32()
+        for axis in 0u64..3u64 {
+            for side in [-1.0f32, 1.0f32] {
+                let n: [f32; 3] = [0.0f32; 3]
+                n[axis] = side
+                let base = stream.vertices.len().to_u32()
+                for c in [[-1.0f32, -1.0f32], [1.0f32, -1.0f32], [1.0f32, 1.0f32], [-1.0f32, 1.0f32]] {
+                    let p = n
+                    p[(axis + 1u64) % 3u64] = c[0u64] * side
+                    p[(axis + 2u64) % 3u64] = c[1u64]
+                    stream.vertices.push(art.ModelVertex.new(middle.add(half.mul(pe_math.Vec3.from_array(p))), pe_math.Vec3.from_array(n), pe_math.Vec2.zero()))
+                }
+                for k in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] { stream.indices.push(base + k) }
+            }
+        }
+        let node: Option<u64> = .None
+        if nodes[i] is .Some(at) {
+            node = .Some(model.rig.nodes.len())
+            let rest = world.BoneTrs.identity()
+            rest.translation = at
+            model.rig.nodes.push(world.RigNode { name: "part$i", parent: .None, rest, matrix: .None })
+        }
+        model.pieces.push(art.Piece { first, count: 36u32, min: boxes[i][0u64], max: boxes[i][1u64], node })
+    }
+    art.ModelFile { model: move model, stream: move stream, detail: art.VisualStream.new(), maps: [] }.write()
+}
+
+priv fn compound_of(mesh: Mesh, most: u64) -> CollisionFit fails { PcgError } {
+    let s = FitSettings.default()
+    s.kind = .Compound
+    s.max_shapes = most
+    s.fit(mesh)?
+}
+
+/// The parts of the only shape, after a look that none stands in another one.
+priv fn parts_apart(fit: CollisionFit) -> Vec<[pe_math.Vec3; 2]> needs { std.test.Asserts } {
+    let out: Vec<[pe_math.Vec3; 2]> = []
+    let known: Vec<world.LonePart> = []
+    assert fit.shapes.len() == 1u64
+    if fit.shapes[0u64].shape is .Compound { parts } {
+        for i in 0u64..parts.len() {
+            if parts[i] is .Convex { vertices, triangles } {
+                let part = match world.LonePart.of(vertices.view_of(), triangles.view_of()) { .Ok(p) => move p, .Err(why) => { std.test.assert_eq("part $i", why, ""); return out } }
+                for j in 0u64..known.len() {
+                    if known[j].overlap(part) is .Some(deep) { std.test.assert_eq("parts $j and $i are $deep m in each other", true, false) }
+                }
+                known.push(move part)
+                let lo = pe_math.Vec3.splat(1.0e9f32)
+                let hi = lo.neg()
+                for v in vertices { lo = lo.min(pe_math.Vec3.from_array(v)); hi = hi.max(pe_math.Vec3.from_array(v)) }
+                let at = pe_math.Vec3.from_array(fit.shapes[0u64].translation)
+                out.push([lo.add(at), hi.add(at)])
+            }
+        }
+    }
+    out
+}
+
+/// A frame of one mesh, 2.2 m wide, and a leaf whose corners are counted from its hinge.
+priv fn door_model() -> Vec<u8> {
+    model_of_boxes([
+        [[-1.1f32, 0.0f32, -0.05f32], [-1.0f32, 2.2f32, 0.05f32]], [[1.0f32, 0.0f32, -0.05f32], [1.1f32, 2.2f32, 0.05f32]]
+        [[-1.1f32, 2.2f32, -0.05f32], [1.1f32, 2.3f32, 0.05f32]], [[0.01f32, -1.075f32, 0.0f32], [1.99f32, 1.075f32, 0.04f32]]
+    ], [.None, .None, .None, .Some([-1.0f32, 1.1f32, -0.02f32])])
+}
+
+test "the leaf of a door gets its piece where the game shows it" {
+    let door = standing_model(door_model().view_of())?
+    for v in door.positions { assert v[1u64] > -0.001f32 && std.f32.abs(v[0u64]) < 1.101f32 }
+    let parts = parts_apart(compound_of(door, 8u64)?)
+    std.test.assert_eq("pieces", parts.len(), 4u64)
+    let leaf = 0u64
+    for p in parts {
+        let wide = p[1u64].sub(p[0u64])
+        if std.f32.abs(wide.x - 1.98f32) < 0.001f32 {
+            leaf += 1u64
+            assert std.f32.abs(p[0u64].x + 0.99f32) < 0.001f32 && std.f32.abs(p[0u64].y - 0.025f32) < 0.001f32 && std.f32.abs(p[0u64].z + 0.02f32) < 0.001f32
+        }
+    }
+    assert leaf == 1u64
+}
+
+test "with too few pieces for it a body is coarser, and still one that the game takes" {
+    let door = standing_model(door_model().view_of())?
+    for most in [1u64, 2u64, 3u64] {
+        let parts = parts_apart(compound_of(door, most)?)
+        std.test.assert_eq("at most $most: ${parts.len()}", parts.len() >= 1u64 && parts.len() <= most, true)
+    }
+}
+
+test "the legs of a table end where its top begins" {
+    let legs = 0.03f32
+    let boxes: Vec<[[f32; 3]; 2]> = [[[-1.0f32, 0.7f32, -0.5f32], [1.0f32, 0.75f32, 0.5f32]]]
+    for x in [-0.9f32, 0.9f32] { for z in [-0.4f32, 0.4f32] { boxes.push([[x - legs, 0.0f32, z - legs], [x + legs, 0.72f32, z + legs]]) } }
+    let none: Vec<Option<[f32; 3]>> = [.None, .None, .None, .None, .None]
+    let fit = compound_of(standing_model(model_of_boxes(boxes.view_of(), none.view_of()).view_of())?, 8u64)?
+    let parts = parts_apart(fit)
+    std.test.assert_eq("pieces", parts.len(), 5u64)
+    for p in parts {
+        let wide = p[1u64].sub(p[0u64])
+        if wide.x > 1.0f32 { assert std.f32.abs(p[0u64].y - 0.7f32) < 1.0e-5f32 && std.f32.abs(wide.y - 0.05f32) < 1.0e-5f32 }
+        else { assert std.f32.abs(p[1u64].y - 0.7f32) < 1.0e-5f32 && p[0u64].y == 0.0f32 }
+    }
+    // What the legs had inside the top counts once
+    let real: f64 = 2.0 * 1.0 * 0.05 + 4.0 * 0.06 * 0.06 * 0.7
+    let volume: f64 = fit.info.volume ?? 0.0
+    std.test.assert_eq("volume $volume of $real", std.f64.abs(volume - real) < 1.0e-5, true)
+}
+
+test "two blocks that cross stay apart as pieces of one body" {
+    let cross = standing_model(model_of_boxes([
+        [[-1.0f32, 0.0f32, -0.1f32], [1.0f32, 1.0f32, 0.1f32]], [[-0.1f32, 0.0f32, -1.0f32], [0.1f32, 1.0f32, 1.0f32]]
+    ], [.None, .None]).view_of())?
+    for most in [2u64, 3u64, 8u64] {
+        let fit = compound_of(cross, most)?
+        let parts = parts_apart(fit)
+        std.test.assert_eq("at most $most: ${parts.len()}", parts.len() <= most, true)
+        // 0.76 m³ is the cross itself. With room for all its arms nothing of it is missing
+        let volume: f64 = fit.info.volume ?? 0.0
+        if most > 2u64 { std.test.assert_eq("volume with $most: $volume", std.f64.abs(volume - 0.76) < 1.0e-4, true) }
+    }
+}
+
+test "a boulder with thousands of corners gets a body with few" {
+    let rock = Mesh.default()
+    let rings = 48u64
+    let round = 64u64
+    for i in 0u64..rings + 1u64 {
+        let up = std.f32.PI * i.to_f32() / rings.to_f32()
+        for j in 0u64..round {
+            let turn = 2.0f32 * std.f32.PI * j.to_f32() / round.to_f32()
+            rock.positions.push([1.5f32 * std.f32.sin(up) * std.f32.cos(turn), std.f32.cos(up), 1.2f32 * std.f32.sin(up) * std.f32.sin(turn)])
+        }
+    }
+    for i in 0u64..rings { for j in 0u64..round {
+        let a = (i * round + j).to_u32()
+        let b = (i * round + (j + 1u64) % round).to_u32()
+        let down = round.to_u32()
+        for k in [a, a + down, b, b, a + down, b + down] { rock.indices.push(k) }
+    } }
+    let whole = 4.0 / 3.0 * pe_math.PI_F64 * 1.5 * 1.2
+    for kind in [FitKind.Convex, FitKind.Compound] {
+        let s = FitSettings.default()
+        s.kind = kind
+        s.max_shapes = 1u64
+        let fit = s.fit(rock) catch { PcgError { message } => { std.test.assert_eq("${kind.name()}: $message", false, true); return } }
+        assert fit.info.simplified_hulls == 1u64 && fit.info.collision_vertices <= 64u64
+        let size = (fit.info.volume ?? 0.0) / whole
+        std.test.assert_eq("as large as the boulder: $size", size > 0.9 && size <= 1.0, true)
+        let gap = match fit.info.residuals { .Some(r) => r.max_outside, .None => 1.0 }
+        std.test.assert_eq("nothing stands out more than 7 cm: $gap", gap < 0.07, true)
+    }
+}

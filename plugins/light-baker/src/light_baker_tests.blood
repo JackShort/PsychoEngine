@@ -699,6 +699,37 @@ test "charts_of_a_part_never_touch_and_large_parts_scale_down" {
     assert multi_sc.light.pages > 1u32 && multi_sc.light.size[0u64] == 1024u32 && multi_sc.light.size[1u64] == 1024u32
 }
 
+test "parts_of_a_model_are_where_the_game_shows_them_and_each_wears_its_own_colour" {
+    let mf = art.ModelFile.read(make_test_quad_vmd1().view_of())?
+    let pane = mf.model.pieces[0u64].clone()
+    mf.model.pieces[0u64].material.color = [1.0f32, 0.0f32, 0.0f32, 0.5f32]
+    mf.model.pieces[0u64].material.blend = true
+    let rest = world.BoneTrs.identity()
+    rest.translation = [4.0f32, 0.0f32, 0.0f32]
+    mf.model.rig.nodes.push(world.RigNode { name: "leaf", parent: .None, rest, matrix: .None })
+    pane.node = .Some(0u64)
+    pane.material.blend = true
+    pane.material.color = [0.5f32, 1.0f32, 1.0f32, 0.5f32]
+    pane.material.average = [1.0f32, 0.5f32, 0.25f32]
+    mf.model.pieces.push(move pane)
+    let models = pe_codec.SortedMap.new<art.ModelFile>()
+    let _ = models.insert("window", move mf)
+    let pt = world.ProjectTexts.new(make_simple_game_json("[0.4,0.8,0.4]", 1.0f32, 1.0f32))
+    let _ = pt.scenes.insert("main", make_scene_json("{\"id\":\"w\",\"name\":\"W\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"model\",\"asset\":\"window\",\"color\":\"#ffffff\"}}},{\"id\":\"b\",\"name\":\"B\",\"components\":{\"Transform\":{\"translation\":[0,-2,0]},\"Visual\":{\"kind\":\"box\",\"size\":[2,1,2]}}}"))
+    let r = world.read_project(pt)
+    let ask = Ask { texels_per_meter: 2.0f32, margin: 2u32, triangles: 65_536u32, edge: 1024u32 }
+    let .Ok(scene) = extract_bake_scene(r.project, r.library, models, pe_codec.SortedMap.new<bool>(), .None, ask) else { assert false; return }
+    let near = 0u64
+    let far = 0u64
+    for t in scene.tris {
+        if std.f32.abs(t.v0.y) > 0.6f32 { continue }
+        let c = scene.mats[t.mat_idx.to_u64()].albedo
+        if t.v0.x < 1.0f32 { near += 1u64; assert c.x > 0.9f32 && c.y < 0.01f32 }
+        else { far += 1u64; assert t.v0.x > 3.0f32 && std.f32.abs(c.x - 0.5f32) < 0.01f32 && std.f32.abs(c.y - 0.5f32) < 0.01f32 && std.f32.abs(c.z - 0.25f32) < 0.01f32 }
+    }
+    assert near == 2u64 && far == 2u64
+}
+
 test "a_model_that_asks_for_clusters_keeps_them_and_its_live_light" {
     let g = make_simple_game_json("[0.4,0.8,0.4]", 1.0f32, 1.0f32)
     let s = make_scene_json("{\"id\":\"m\",\"name\":\"M\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"model\",\"asset\":\"panels\"}}},{\"id\":\"b\",\"name\":\"B\",\"components\":{\"Transform\":{\"translation\":[5,0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[1,1,1]}}}")

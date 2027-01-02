@@ -204,57 +204,6 @@ priv fn PcgHarness.to_project_texts(h: PcgHarness) -> world.ProjectTexts {
     pt
 }
 
-/// Builds a valid minimal `VMD1` -> `VIZ3` cube binary blob for stored-model collision fit testing.
-priv fn rp_make_vmd1_box_blob(hx: f32, hy: f32, hz: f32) -> Vec<u8> {
-    let verts: [[f32; 3]; 8] = [
-        [-hx, -hy, -hz], [hx, -hy, -hz], [hx, hy, -hz], [-hx, hy, -hz],
-        [-hx, -hy,  hz], [hx, -hy,  hz], [hx, hy,  hz], [-hx, hy,  hz],
-    ]
-    let tris: [[u32; 3]; 12] = [
-        [0u32, 2u32, 1u32], [0u32, 3u32, 2u32],
-        [4u32, 5u32, 6u32], [4u32, 6u32, 7u32],
-        [0u32, 1u32, 5u32], [0u32, 5u32, 4u32],
-        [2u32, 3u32, 7u32], [2u32, 7u32, 6u32],
-        [0u32, 4u32, 7u32], [0u32, 7u32, 3u32],
-        [1u32, 2u32, 6u32], [1u32, 6u32, 5u32],
-    ]
-    // Build VIZ3 stream (header 16B: "VIZ3", nv=8, ni=36, skin=0 + 8*44B verts + 36*4B indices)
-    let viz = Vec.new<u8>()
-    let push_u32 = |mut buf: Vec<u8>, v: u32| {
-        buf.push((v & 0xffu32).to_u8())
-        buf.push(((v >> 8u32) & 0xffu32).to_u8())
-        buf.push(((v >> 16u32) & 0xffu32).to_u8())
-        buf.push(((v >> 24u32) & 0xffu32).to_u8())
-    }
-    viz.push(86u8); viz.push(73u8); viz.push(90u8); viz.push(51u8) // "VIZ3"
-    push_u32(mut viz, 8u32)
-    push_u32(mut viz, 36u32)
-    push_u32(mut viz, 0u32)
-    for vi in 0u64..8u64 {
-        let p = verts[vi]
-        push_u32(mut viz, std.f32.to_bits(p[0u64]))
-        push_u32(mut viz, std.f32.to_bits(p[1u64]))
-        push_u32(mut viz, std.f32.to_bits(p[2u64]))
-        for _ in 0u64..32u64 { viz.push(0u8) } // rest of 44B vertex (normal, tangent, uv, uv1, color, flags)
-    }
-    for ti in 0u64..12u64 {
-        push_u32(mut viz, tris[ti][0u64])
-        push_u32(mut viz, tris[ti][1u64])
-        push_u32(mut viz, tris[ti][2u64])
-    }
-    let meta = "{}"
-    let mb: [u8] = meta
-    let out = Vec.new<u8>()
-    out.push(86u8); out.push(77u8); out.push(68u8); out.push(49u8) // "VMD1"
-    push_u32(mut out, mb.len().to_u32())
-    push_u32(mut out, viz.len().to_u32())
-    push_u32(mut out, 0u32)
-    push_u32(mut out, 0u32)
-    out.push_bytes(mb)
-    out.push_bytes(viz.view_of())
-    out
-}
-
 // ============================================================================
 // PART A: `gen/tests.rs` (26/26 Rust tests)
 // ============================================================================
@@ -617,7 +566,7 @@ test "rust_gen_scatter_honors_mask_spacing_surface_normals_and_independent_slots
     for i in 0u64..vs.placements.len() { assert vs.placements[i].transform.translation[1u64] == 0.0f32 }
 }
 
-test "rust_gen_fit_convex_solid_is_opt_in_and_refuses_oversized_hulls" {
+test "rust_gen_fit_convex_solid_is_opt_in_and_takes_the_corners_that_matter" {
     let input = rp_prism()
     let shell = rp_fit(input, .Hull)?
     let solid = rp_fit(input, .Convex)?
@@ -631,7 +580,8 @@ test "rust_gen_fit_convex_solid_is_opt_in_and_refuses_oversized_hulls" {
         cloud.positions.push([x, x * x, 0.0f32])
     }
     cloud.positions.push([0.0f32, 0.0f32, 1.0f32])
-    assert (try rp_fit(cloud, .Convex)).is_err()
+    let few = rp_fit(cloud, .Convex)?
+    assert few.info.collision_vertices <= 64u64 && few.info.simplified_hulls == 1u64
 }
 
 test "rust_gen_fit_compound_cook_preserves_the_notch_under_one_body" {
@@ -1342,13 +1292,24 @@ test "plugin_configs_ocean_rivers_lakes_and_dry_decks_clear_scatter_pcg_and_samp
     }
 }
 
+test "a body for a model that is not there is refused, and no box of a metre" {
+    let h = PcgHarness.new("{\"schema\":1,\"id\":\"pcg_gone\",\"name\":\"Gone\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":600,\"rules\":\"rules\"}", "{\"schema\":1,\"scene\":\"main\",\"entities\":[]}")
+    let ask = "{\"items\":[{\"asset\":\"ghost\",\"settings\":{\"kind\":\"compound\"}}]}"
+    let told = try h.call(pe_plugin.GrantSet.all(), "r1", "geometry.collision", ask)
+    std.test.assert_eq("told: $told", "$told".contains("No model `ghost`"), true)
+    let _ = h.blobs.insert(pe_codec.digest([1u8, 2u8]), [1u8, 2u8])
+    let _ = h.records.insert("assets/ghost.asset.json", "{\"format\":\"model\",\"digest\":\"${pe_codec.digest([1u8, 2u8])}\",\"source\":\"file\",\"license\":\"CC0\"}")
+    let broken = try h.call(pe_plugin.GrantSet.all(), "r2", "geometry.collision", ask)
+    std.test.assert_eq("told: $broken", "$broken".contains("model `ghost`"), true)
+}
+
 test "author_ctx_full_lifecycle_vmd1_fit_sweep_query_interior_layer_validates_with_world_read_project" {
     let game_json = "{\"schema\":1,\"id\":\"pcg_e2e\",\"name\":\"PCG E2E\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":600,\"rules\":\"rules\",\"environment\":{\"waterY\":-2.0},\"terrain\":{\"form\":\"flat\",\"elevation\":1.0}}"
     let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"crate\",\"name\":\"Crate\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"model\",\"asset\":\"crate_mesh\"}}}]}"
     let h = PcgHarness.new(game_json, scene_json)
 
     // Store a real VMD1 model blob and asset record for `crate_mesh` so `geometry.fit` reads it via `ctx.stored`!
-    let vmd_blob = rp_make_vmd1_box_blob(1.5f32, 2.0f32, 0.75f32)
+    let vmd_blob = model_of_boxes([[[-1.5f32, -2.0f32, -0.75f32], [1.5f32, 2.0f32, 0.75f32]]], [.None])
     let digest = pe_codec.digest(vmd_blob.view_of())
     let _ = h.blobs.insert(digest.clone(), move vmd_blob)
     let _ = h.records.insert("assets/crate_mesh.asset.json", "{\"format\":\"model\",\"digest\":\"${digest}\",\"source\":\"file\",\"license\":\"CC0\"}")

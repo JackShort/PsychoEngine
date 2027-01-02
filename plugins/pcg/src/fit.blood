@@ -234,8 +234,10 @@ priv fn split_islands(tris: [FitTri], limit: u64) -> Option<Vec<Vec<FitTri>>> {
     .Some(move groups)
 }
 
+/// With `body` the pieces are for one body with its origin there, and none of them may stand in another one. Those that do
+/// are cut first.
 @deterministic
-priv fn fit_decompose(move triangles: Vec<FitTri>, opts: FitSettings, mut budget: FitBudget) -> Vec<FitHull> fails { PcgError } {
+priv fn fit_decompose(move triangles: Vec<FitTri>, opts: FitSettings, body: Option<pe_math.DVec3>, mut budget: FitBudget) -> Vec<FitHull> fails { PcgError } {
     let root = split_group_new(move triangles, opts.thickness, mut budget)?
     let leaf_groups = Vec.new<SplitGroup>()
     let leaf_props = Vec.new<Option<SplitProposal>>()
@@ -258,6 +260,10 @@ priv fn fit_decompose(move triangles: Vec<FitTri>, opts: FitSettings, mut budget
         leaf_groups.push(move root)
         leaf_props.push(.None)
     }
+    let meetings = PieceMeetings { origin: body ?? pe_math.DVec3.zero() }
+    if body is .Some(_) {
+        for i in 0u64..leaf_groups.len() { meetings.add(leaf_groups[i].hull.with_most(opts, mut budget)?)? }
+    }
     let evaluated: u64 = 0u64
     while leaf_groups.len() < opts.max_shapes {
         for i in evaluated..leaf_groups.len() {
@@ -265,11 +271,14 @@ priv fn fit_decompose(move triangles: Vec<FitTri>, opts: FitSettings, mut budget
         }
         let best_i: i64 = -1i64
         let best_gain = -1.0
+        let best_meets = false
         for i in 0u64..leaf_props.len() {
             if leaf_props[i] is .Some(prop) {
-                if prop.gain > best_gain {
+                let meets = body is .Some(_) && meetings.meets(i)
+                if meets && !best_meets || meets == best_meets && prop.gain > best_gain {
                     best_gain = prop.gain
                     best_i = i.to_i64()
+                    best_meets = meets
                 }
             }
         }
@@ -285,7 +294,12 @@ priv fn fit_decompose(move triangles: Vec<FitTri>, opts: FitSettings, mut budget
         leaf_groups.truncate(last)
         leaf_props.truncate(last)
         evaluated = leaf_groups.len()
+        if body is .Some(_) { meetings.drop_at(idx) }
         if taken is .Some(sp) {
+            if body is .Some(_) {
+                meetings.add(sp.left.hull.with_most(opts, mut budget)?)?
+                meetings.add(sp.right.hull.with_most(opts, mut budget)?)?
+            }
             leaf_groups.push(move sp.left)
             leaf_props.push(.None)
             leaf_groups.push(move sp.right)
@@ -294,13 +308,9 @@ priv fn fit_decompose(move triangles: Vec<FitTri>, opts: FitSettings, mut budget
     }
     let out = Vec.with_capacity<FitHull>(leaf_groups.len())
     for i in 0u64..leaf_groups.len() {
-        let h = leaf_groups[i].hull
-        let vs = Vec.with_capacity<pe_math.DVec3>(h.vertices.len())
-        for j in 0u64..h.vertices.len() { vs.push(h.vertices[j]) }
-        out.push(FitHull {
-            vertices: move vs, triangles: clone_tri16_list(h.triangles.view_of()), volume: h.volume, padded: h.padded,
-        })
+        out.push(if body is .Some(_) { leaf_groups[i].hull.with_most(opts, mut budget)? } else { leaf_groups[i].hull.clone() })
     }
+    if body is .Some(_) { return stand_apart(move out, mut meetings, opts, mut budget)? }
     out
 }
 
@@ -439,6 +449,7 @@ priv fn fit_report(
     source_triangles: u64,
     dropped_triangles: u64,
     padded_hulls: u64,
+    simplified_hulls: u64 = 0u64,
 ) -> CollisionFit fails { PcgError } {
     let query_cost = fit_profile_cost(shapes.view_of(), bounds)?
     let col_v: u64 = 0u64
@@ -467,6 +478,7 @@ priv fn fit_report(
         shape_count: shapes.len()
         volume: if has_vol { .Some(vol_sum) } else { .None }
         padded_hulls
+        simplified_hulls
         collision_vertices: col_v
         collision_triangles: col_t
         query_cost
@@ -570,7 +582,8 @@ pub fn FitSettings.fit(opts: FitSettings, mesh: Mesh) -> CollisionFit fails { Pc
     if opts.kind == .Hull || opts.kind == .Convex {
         let copy = Vec.with_capacity<pe_math.DVec3>(points.len())
         for i in 0u64..points.len() { copy.push(points[i]) }
-        hulls.push(fit_hull_build(move copy, opts.thickness, mut budget)?)
+        let hull = fit_hull_build(move copy, opts.thickness, mut budget)?
+        hulls.push(if opts.kind == .Convex { hull.with_most(opts, mut budget)? } else { move hull })
     } else {
         let (count, tris) = extract_fit_triangles(mesh, points.view_of())?
         source_triangles = count
@@ -591,9 +604,14 @@ pub fn FitSettings.fit(opts: FitSettings, mesh: Mesh) -> CollisionFit fails { Pc
         for i in 0u64..tris.len() {
             soup.push(FitTri { a: points[tris[i][0u64]], b: points[tris[i][1u64]], c: points[tris[i][2u64]] })
         }
-        hulls = fit_decompose(move soup, opts, mut budget)?
+        let body: Option<pe_math.DVec3> = if opts.kind == .Compound { .Some(vector(xyz(fit_center(points.view_of())))) } else { .None }
+        hulls = fit_decompose(move soup, opts, body, mut budget)?
     }
-    for i in 0u64..hulls.len() { if hulls[i].padded { padded += 1u64 } }
+    let simplified = 0u64
+    for i in 0u64..hulls.len() {
+        if hulls[i].padded { padded += 1u64 }
+        if hulls[i].thinned { simplified += 1u64 }
+    }
 
     if opts.kind == .Compound {
         let translation = xyz(fit_center(points.view_of()))
@@ -609,7 +627,7 @@ pub fn FitSettings.fit(opts: FitSettings, mesh: Mesh) -> CollisionFit fails { Pc
         let vol = shape.compound_properties(1.0f32, [0.0f32; 3])?.aggregate.volume
         let shapes = Vec.with_capacity<FittedCollider>(1u64)
         shapes.push(FittedCollider { translation, rotation: UNIT_QUAT_F32, shape: move shape, volume: .Some(vol) })
-        return fit_report(opts.kind, move shapes, points.view_of(), bounds, source_triangles, dropped, padded)?
+        return fit_report(opts.kind, move shapes, points.view_of(), bounds, source_triangles, dropped, padded, simplified)?
     }
 
     let shapes = Vec.with_capacity<FittedCollider>(hulls.len())
@@ -619,9 +637,6 @@ pub fn FitSettings.fit(opts: FitSettings, mesh: Mesh) -> CollisionFit fails { Pc
         if opts.kind == .Convex {
             match fit.shape {
                 .Mesh { vertices, triangles } => {
-                    if vertices.len() > 64u64 || triangles.len() > 124u64 {
-                        fail pcg_err("Convex fit produced ${vertices.len()} hull vertices and ${triangles.len()} triangles, above 64/124. Select a lower LOD or supply a simplified collision source")
-                    }
                     let cshape = Shape.Convex {
                         vertices: clone_vec3_list(vertices.view_of())
                         triangles: clone_tri16_list(triangles.view_of())
@@ -635,5 +650,5 @@ pub fn FitSettings.fit(opts: FitSettings, mesh: Mesh) -> CollisionFit fails { Pc
         }
         shapes.push(move fit)
     }
-    fit_report(opts.kind, move shapes, points.view_of(), bounds, source_triangles, dropped, padded)?
+    fit_report(opts.kind, move shapes, points.view_of(), bounds, source_triangles, dropped, padded, simplified)?
 }
