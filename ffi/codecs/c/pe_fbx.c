@@ -456,6 +456,10 @@ static void refuse(Out *o, const ufbx_error *e, const PeFbxSpec *spec, const cha
     case UFBX_ERROR_OUT_OF_MEMORY: fbx_end(o, "%sneeds more memory than there is", first); break;
     case UFBX_ERROR_CANCELLED: fbx_end(o, "%stakes longer than %u seconds to be read", first, spec->seconds); break;
     case UFBX_ERROR_TRUNCATED_FILE: case UFBX_ERROR_EMPTY_FILE: fbx_end(o, "%sends too early. It was not saved or copied whole", first); break;
+    case UFBX_ERROR_UNKNOWN:
+        if (strcmp(e->description.data, "Not an FBX file") == 0) fbx_end(o, "%sis no FBX file", first);
+        else fbx_end(o, "%sis damaged, or leaves out what FBX needs. Save it again as FBX 2014 or newer, or as GLB", first);
+        break;
     case UFBX_ERROR_NODE_DEPTH_LIMIT: fbx_end(o, "%shas more than %u nodes below each other", first, FBX_DEPTH); break;
     case UFBX_ERROR_UNSUPPORTED_VERSION: case UFBX_ERROR_UNRECOGNIZED_FILE_FORMAT:
         fbx_end(o, "%sis in a form of FBX that cannot be read%s%s. Save it again as FBX 2014 or newer", first, more, e->info); break;
