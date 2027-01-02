@@ -46,7 +46,7 @@ struct Drop{
 }
 // Light from all around at a place, for surfaces of any direction: the mean, and how it grows along
 // each axis, as halves. 32 bytes. Eight particles that were born together share one.
-struct Air{light:array<u32,6>,spare:vec2u}
+struct Around{light:array<u32,6>,spare:vec2u}
 // What the image of the nearest surface says of it: which light it stands in, and its emitter.
 fn owner_of(air:u32,row:u32)->u32{return air|(row<<20u);}
 // Least half width of a piece, in pixels. A thinner one is drawn this wide and lets the rest through.

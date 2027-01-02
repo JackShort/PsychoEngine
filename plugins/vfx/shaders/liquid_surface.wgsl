@@ -5,7 +5,7 @@
 @group(1) @binding(1) var inside:texture_2d<f32>;
 @group(1) @binding(2) var nearest:texture_depth_2d;
 @group(1) @binding(3) var owners:texture_2d<u32>;
-@group(1) @binding(6) var<storage,read> airs:array<Air>;
+@group(1) @binding(6) var<storage,read> airs:array<Around>;
 // The picture without the liquid.
 @group(1) @binding(5) var behind:texture_2d<f32>;
 // Light that a deep layer scatters back per metre, for a dye as dense as blood.
@@ -35,7 +35,7 @@ fn gloss(n:vec3f,v:vec3f,l:vec3f,a2:f32,k:f32)->f32{
     return min(60.,(MIRROR+(1.-MIRROR)*m*m*m*m*m)*d*g*nl);
 }
 // What comes from around `n`.
-fn light_from(air:Air,n:vec3f)->vec3f{
+fn light_from(air:Around,n:vec3f)->vec3f{
     let a=unpack2x16float(air.light[0]);let b=unpack2x16float(air.light[1]);let c=unpack2x16float(air.light[2]);
     let d=unpack2x16float(air.light[3]);let e=unpack2x16float(air.light[4]);let g=unpack2x16float(air.light[5]);
     let mean=vec3f(a,b.x);
