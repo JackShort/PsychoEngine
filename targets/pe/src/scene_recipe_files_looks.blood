@@ -1,0 +1,288 @@
+/// The text of `packages/scene-recipe/src/looks.blood`.
+/// `scripts/recipe_texts.py` writes this file. Change the file it names, then run it.
+namespace pe
+
+const SCENE_RECIPE_LOOKS: str = r##"/// How things take part in the picture: wet, see-through, in the hand of the player, with marks on them, or as a screen
+/// that shows what another camera sees.
+///
+/// ```
+/// place("pane", shape(box([1.2, 1.6, 0.02]), material: "glass").seen(opacity: 0.35, no_shadow: true), [0.0, 1.5, 0.0])
+/// place("curb", shape(box([4.0, 0.3, 0.4]), material: "granite").seen(bevel: 0.02, wetness: 1.0), [0.0, 0.15, 2.0])
+/// place("blood", decal([1.4, 0.3, 1.1], "#5a0a08", texture: "splash", roughness: 0.15), [0.4, 0.0, 1.0])
+/// place("watch", live_camera([0.0, 1.0, 0.0], 60.0, pixels: [1024.0, 576.0], monitor: true), [5.0, 3.0, 5.0])
+/// place("screen", shape(box([1.6, 0.9, 0.05])).shows("watch"), [0.0, 1.4, -3.0])
+/// ```
+namespace scene_recipe
+
+// How it is drawn.
+
+@derive(Copy)
+pub struct SeenMore {
+    /// 1 covers everything behind it, 0 nothing.
+    opacity: f64 = UNSET
+    /// How wet it gets in the rain, 0 to 1. At 0 it stays matt.
+    wetness: f64 = UNSET
+    /// Edges rounded off, in metres.
+    bevel: f64 = UNSET
+    /// How often the picture of its material repeats.
+    repeat: f64 = UNSET
+    /// Throws no shadow, or is nothing but a shadow.
+    no_shadow: bool = false
+    only_shadow: bool = false
+    /// Marks such as a [[decal]] stay off it.
+    no_marks: bool = false
+    /// Its colour does not shine on what is near it.
+    no_bounce: bool = false
+    /// Not to be seen until the script shows it.
+    hidden: bool = false
+    /// In the hand of the player: over all the rest, and through a lens of its own (`hand_fov` of [[camera]]). `hand_shadow` lets it
+    /// throw a shadow there.
+    in_hand: bool = false
+    hand_shadow: bool = false
+    /// Metres that it counts as farther away than it is when see-through things are drawn one over the other. Below 0
+    /// it lies over what is nearer.
+    behind: f64 = UNSET
+    /// Model: shows it broken, as [[breakable]] makes it.
+    broken: bool = false
+    /// Model: the bits of the sections that are drawn, such as 5 for the first and the third. Without it all are.
+    sections: f64 = UNSET
+}
+
+priv fn own_seen_row(mut row: Row, o: SeenMore) {
+    row.number("opacity", o.opacity); row.number("wetness", o.wetness); row.number("bevel", o.bevel); row.number("repeat", o.repeat)
+    if o.no_shadow { row.flag("castsShadow", false) }
+    if o.only_shadow { row.flag("shadowOnly", true) }
+    if o.no_marks { row.flag("receivesDecals", false) }
+    if o.no_bounce { row.flag("gi", false) }
+    if o.hidden { row.flag("visible", false) }
+    if o.in_hand { row.flag("viewmodel", true) }
+    if o.hand_shadow { row.flag("viewmodelShadow", true) }
+    if o.broken { row.text("form", "broken") }
+    row.number("sortOffset", o.behind); row.count("sectionMask", o.sections)
+}
+
+/// How a [[shape]], a [[model]] or a [[group]] takes part in the picture: `model("vase").seen(wetness: 0.0, no_marks: true)`.
+pub fn Part.seen(p: Part, o: SeenMore, @caller site: std.Site) -> Part needs { Scene } {
+    if p.name != "Visual" { own_refuse("bad_part", "`seen` is for what one sees, and this is a `${p.name}`.", "shape(…).seen(opacity: 0.5)", own_line_of("$site")) }
+    let out = p.clone()
+    own_seen_row(mut out.row, o)
+    out
+}
+
+/// The same for a piece of a [[group]], such as a [[rod]].
+pub fn Piece.seen(p: Piece, o: SeenMore) -> Piece {
+    let out = p.clone()
+    own_seen_row(mut out.row, o)
+    out
+}
+
+/// A model with its colours, and what shines on it, times this one: `model("car").tinted("#b8c4d0")`.
+pub fn Part.tinted(p: Part, color: str) -> Part {
+    let out = p.clone()
+    out.row.text("color", color)
+    out
+}
+
+/// Shows what the [[live_camera]] of this thing sees, as a screen or a mirror does.
+pub fn Part.shows(p: Part, camera: str) -> Part {
+    let out = p.clone()
+    out.row.text("renderTarget", camera)
+    out
+}
+
+// Forms that one only sees. A body near them is a `box` or `fitted`.
+
+priv fn own_only_seen(kind: str, size: [f64; 3], share: f64) -> Form {
+    let row = Row.new()
+    row.text("type", kind)
+    if !std.f64.is_nan(share) { row.number("tube", share) }
+    Form { row, kind: kind.clone(), size }
+}
+
+/// A flat square without thickness, by its width and its depth, with its face up. Only to be seen.
+pub fn plane(width: f64, depth: f64) -> Form { own_only_seen("plane", [width, 1.0, depth], UNSET) }
+
+/// A lying ring like a tyre, by the radius to the middle of its rim and by the radius of that rim. Only to be seen.
+pub fn torus(radius: f64, rim: f64) -> Form {
+    let wide = (radius + rim) * 2.0
+    own_only_seen("torus", [wide, wide, wide], rim / wide)
+}
+
+/// An upright pipe, by its radius, its height and how thick its wall is. Only to be seen.
+pub fn pipe(radius: f64, height: f64, wall: f64) -> Form { own_only_seen("tube", [radius * 2.0, height, radius * 2.0], wall / (radius * 2.0)) }
+
+// Light.
+
+/// The lamp shines from a ball and not from a point, so its shadows are soft and its highlights round: `source: bulb(0.04)`.
+pub fn bulb(radius: f64) -> Data { fields().text("kind", "sphere").number("radius", radius) }
+
+/// The lamp is a panel in X and Y that shines along -Z, such as a window or a softbox.
+pub fn panel(width: f64, height: f64) -> Data { fields().text("kind", "rect").number("width", width).number("height", height) }
+
+/// The lamp is a rod along X, such as a neon tube.
+pub fn glow_tube(length: f64, radius: f64) -> Data { fields().text("kind", "tube").number("length", length).number("radius", radius) }
+
+// Marks on surfaces.
+
+pub struct DecalMore {
+    /// A surface of the project: its colour, its relief and where it has holes. Without one it is plain.
+    texture: str = ""
+    opacity: f64 = UNSET
+    /// Round instead of a box.
+    round: bool = false
+    /// Only on faces that look its way.
+    one_sided: bool = false
+    /// How much of it fades out at its rim, 0 to 1.
+    edge: f64 = UNSET
+    /// Without these the surface below keeps its own. Blood is smooth, soot is rough.
+    roughness: f64 = UNSET
+    metallic: f64 = UNSET
+    /// How strong its relief is, 0 to 2.
+    relief: f64 = UNSET
+    /// How much it shines by itself, and the surface with the colour of that.
+    emission: f64 = UNSET
+    glow: str = ""
+    /// The script puts it somewhere, and the oldest one goes when there are too many.
+    pooled: bool = false
+}
+
+/// A mark on everything in a box: blood, soot, dirt, a crack, paint. It falls along -Y of the thing, and `size` is its width,
+/// how deep it reaches, and its length.
+pub fn decal(size: [f64; 3], color: str, o: DecalMore = DecalMore {}) -> Part {
+    let row = Row.new()
+    row.numbers("size", size); row.text("color", color); row.text("texture", o.texture); row.number("opacity", o.opacity)
+    if o.round { row.text("shape", "disc") }
+    if o.one_sided { row.flag("oneSided", true) }
+    if o.pooled { row.flag("pooled", true) }
+    row.number("edge", o.edge); row.number("roughness", o.roughness); row.number("metallic", o.metallic); row.number("normal", o.relief)
+    row.number("emission", o.emission); row.text("emissive", o.glow)
+    Part { name: "Decal", row }
+}
+
+// Smoke and fire that were worked out before.
+
+@derive(Copy)
+pub struct GasMore {
+    /// Seconds into it at the start, and how fast it runs. 0 stands still.
+    begin: f64 = UNSET
+    speed: f64 = UNSET
+    /// Times its smoke and times its fire.
+    density: f64 = UNSET
+    fire: f64 = UNSET
+    /// Fine whirls on top, 0 to 1.
+    turbulence: f64 = UNSET
+    /// Seconds in which it comes, and in which it goes.
+    fade: [f64; 2] = UNSET2
+    /// Runs with the clock that the script gives the thing, not with that of the scene.
+    script_clock: bool = false
+}
+
+/// A recording of smoke and fire in three dimensions, by the ID of its asset.
+pub fn gas(asset: str, o: GasMore = GasMore {}) -> Part {
+    let row = Row.new()
+    row.text("asset", asset); row.number("offset", o.begin); row.number("speed", o.speed); row.number("density", o.density); row.number("fire", o.fire)
+    row.number("turbulence", o.turbulence); row.numbers("fade", o.fade)
+    if o.script_clock { row.flag("actorClock", true) }
+    Part { name: "Gas", row }
+}
+
+// Plants that make way.
+
+@derive(Copy)
+pub struct PressesMore {
+    /// The middle of its underside, from the thing.
+    offset: [f64; 3] = UNSET3
+    rotation: [f64; 4] = [std.f64.NAN, 0.0, 0.0, 0.0]
+    /// Metres around the box in which it fades out.
+    edge: f64 = UNSET
+    /// 1 presses them all the way down, and how far they go aside.
+    strength: f64 = UNSET
+    splay: f64 = UNSET
+    /// The height of the ground. Then it presses with the underside of the body, also of one that rolls.
+    ground: f64 = UNSET
+}
+
+/// Presses grass and leaves down in a box, by its width, its height above the underside and its length: a foot, a wheel, a
+/// body that lies there.
+pub fn presses_plants(size: [f64; 3], o: PressesMore = PressesMore {}) -> Part {
+    let row = Row.new()
+    row.numbers("size", size); row.numbers("offset", o.offset); row.numbers("rotation", o.rotation); row.number("edge", o.edge)
+    row.number("strength", o.strength); row.number("splay", o.splay); row.number("contactPlaneY", o.ground)
+    Part { name: "BendVolume", row }
+}
+
+/// No grass of the ground grows here, in rectangles by their middle and their size along x and z from the thing:
+/// `no_grass([([0.0, 0.0], [6.0, 4.0])])` for the floor of a house.
+pub fn no_grass(areas: Vec<([f64; 2], [f64; 2])>) -> Part {
+    let row = Row.new()
+    row.put("areas", own_list_of([fields().numbers("center", a.0).numbers("size", a.1).row.value() for a in areas]))
+    Part { name: "Clearing", row }
+}
+
+// Cameras in the world.
+
+pub struct LiveCameraMore {
+    /// Pixels across and up, each even.
+    pixels: [f64; 2] = UNSET2
+    /// Shows the picture as a screen does, with an exposure of its own. Without it one sees through, as in a scope or a mirror.
+    monitor: bool = false
+    exposure: f64 = UNSET
+    /// A new picture every so many frames. 0 only when the script asks.
+    every_frames: f64 = UNSET
+    /// Off until the script turns it on.
+    off: bool = false
+    /// Radians about the line of sight.
+    roll: f64 = UNSET
+    near: f64 = UNSET
+    far: f64 = UNSET
+    /// Keeps what one sees across at this width by height.
+    aspect: f64 = UNSET
+    /// Smooth edges over several frames.
+    smooth: bool = false
+    /// The things that it does not see, such as its own housing.
+    without: Vec<str> = []
+}
+
+/// A camera on a thing, whose picture another one shows ([[shows]]), by the point it looks at and its angle in degrees.
+pub fn live_camera(target: [f64; 3], fov: f64, o: LiveCameraMore = LiveCameraMore {}) -> Part {
+    let row = Row.new()
+    row.numbers("target", target); row.number("fov", fov); row.counts("size", o.pixels); row.number("exposure", o.exposure); row.count("every", o.every_frames)
+    if o.monitor { row.text("mode", "monitor") }
+    if o.off { row.flag("active", false) }
+    if o.smooth { row.flag("taa", true) }
+    row.number("roll", o.roll); row.number("nearMeters", o.near); row.number("farMeters", o.far); row.number("referenceAspect", o.aspect)
+    if o.without.len() != 0u64 { row.put("hide", own_texts(o.without)) }
+    Part { name: "RenderTarget", row }
+}
+
+// Soft bodies.
+
+pub struct SoftMore {
+    /// Its cells along each axis, 1 to 32, and its size in metres. Without these it takes the form of the model.
+    cells: [f64; 3] = UNSET3
+    size: [f64; 3] = UNSET3
+    /// Pascal, and how much it bulges when pressed, 0 to 0.5.
+    stiffness: f64 = UNSET
+    bulge: f64 = UNSET
+    /// Kilograms in a cubic metre.
+    density: f64 = UNSET
+    damping: f64 = UNSET
+    friction: f64 = UNSET
+    restitution: f64 = UNSET
+    substeps: f64 = UNSET
+    iterations: f64 = UNSET
+    /// The corners that hold still, and the thing that they hang on.
+    pinned: Vec<f64> = []
+    on: str = ""
+}
+
+/// A body that gives way when it is pressed: `rubber`, `stiffRubber`, `flesh`, `cube`, `beam` or `capsule`. Fields such as
+/// `tetherVertices` come with `.with`.
+pub fn soft(kind: str, o: SoftMore = SoftMore {}) -> Part {
+    let row = Row.new()
+    row.text("preset", kind); row.counts("grid", o.cells); row.numbers("size", o.size); row.number("youngsModulus", o.stiffness); row.number("poissonRatio", o.bulge)
+    row.number("density", o.density); row.number("damping", o.damping); row.number("friction", o.friction); row.number("restitution", o.restitution)
+    row.count("substeps", o.substeps); row.count("iterations", o.iterations); row.counts("pinnedVertices", o.pinned); row.text("rigidAnchorEntity", o.on)
+    Part { name: "SoftBody", row }
+}
+"##

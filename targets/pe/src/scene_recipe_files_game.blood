@@ -183,15 +183,22 @@ pub struct GradeMore {
     bloom_from: f64 = UNSET
     sharpen: f64 = UNSET
     grain: f64 = UNSET
+    /// It gets used to the light ([[eye]]), blurs what moves ([[shutter]]), and has the flaws of a lens ([[lens_flaws]])
+    /// and the look of a film ([[look_of]]).
+    eye: Data = own_NO_DATA
+    moving: Data = own_NO_DATA
+    glass: Data = own_NO_DATA
+    look: Data = own_NO_DATA
 }
 
-/// The colours of the picture, for the weather, a camera or a shot: `grade(stops: 0.3, contrast: 1.1, bloom: 0.2)`.
+/// The colours of the picture, for the weather, a camera or a shot. `curve` can also be `aces2`, `agx` or `agxPunchy`: `grade(stops: 0.3, contrast: 1.1, bloom: 0.2)`.
 pub fn grade(o: GradeMore) -> Data {
     let row = Row.new()
     row.text("curve", o.curve); row.number("stops", o.stops); row.numbers("whiteBalance", o.white_balance); row.numbers("gain", o.gain)
     row.numbers("lift", o.lift); row.number("contrast", o.contrast); row.number("saturation", o.saturation); row.number("gamma", o.gamma)
     row.number("vignette", o.vignette); row.number("bloom", o.bloom); row.number("bloomThreshold", o.bloom_from)
     row.number("sharpen", o.sharpen); row.number("grain", o.grain)
+    row.data("autoExposure", o.eye); row.data("motionBlur", o.moving); row.data("lensOptics", o.glass); row.data("colorLut", o.look)
     Data { row }
 }
 
@@ -202,13 +209,15 @@ pub struct SkyMore {
     /// Radians about the upright axis.
     yaw: f64 = UNSET
     tint: str = ""
+    /// `box` softens its reflections more simply than `ggx`.
+    filter: str = ""
 }
 
 /// A sky picture of the project.
 pub fn sky(asset: str, o: SkyMore = SkyMore {}) -> Data {
     let row = Row.new()
     row.text("asset", asset); row.number("brightness", o.brightness); row.number("ambient", o.ambient)
-    row.text("tint", o.tint); row.number("yaw", o.yaw)
+    row.text("tint", o.tint); row.number("yaw", o.yaw); row.text("filter", o.filter)
     Data { row }
 }
 
@@ -219,14 +228,18 @@ pub struct MistMore {
     velocity: [f64; 3] = UNSET3
     /// How much of each colour it scatters, 0 to 1.
     color: [f64; 3] = UNSET3
+    /// How torn its edges are, 0 to 1.
+    erosion: f64 = UNSET
+    /// Stands up like a cloud instead of lying flat.
+    cloud: bool = false
 }
 
 /// A bank of mist by its centre and its reach along each axis.
 pub fn mist(id: str, center: [f64; 3], radii: [f64; 3], o: MistMore = MistMore {}) -> Data {
     let row = Row.new()
-    row.text("id", id); row.text("kind", "mist"); row.numbers("center", center); row.numbers("radii", radii)
+    row.text("id", id); row.text("kind", if o.cloud { "cloud" } else { "mist" }); row.numbers("center", center); row.numbers("radii", radii)
     row.number("density", o.density); row.number("scale", o.scale); row.count("seed", o.seed)
-    row.numbers("velocity", o.velocity); row.numbers("albedo", o.color)
+    row.numbers("velocity", o.velocity); row.numbers("albedo", o.color); row.number("erosion", o.erosion)
     Data { row }
 }
 
@@ -247,6 +260,13 @@ pub struct LandMore {
     center: [f64; 2] = UNSET2
     radius: [f64; 2] = UNSET2
     shore: f64 = UNSET
+    /// The colours of ground without a material: meadow, beach, paths and water.
+    turf: str = ""
+    sand: str = ""
+    trail_color: str = ""
+    water_color: str = ""
+    /// Heights of its own instead of hills ([[heights]]).
+    field: Data = own_NO_DATA
     /// What it is made of, each a `surface(…)`: the ground, the paths, patches in the ground, steep places and the
     /// edge of the water.
     ground: Data = own_NO_DATA
@@ -265,6 +285,7 @@ pub fn land(form: str, o: LandMore = LandMore {}) -> Data {
     row.text("form", form); row.count("seed", o.seed); row.text("water", o.water)
     row.number("elevation", o.elevation); row.number("relief", o.relief); row.number("wavelength", o.wavelength)
     row.numbers("center", o.center); row.numbers("radius", o.radius); row.number("shore", o.shore)
+    row.text("turf", o.turf); row.text("beach", o.sand); row.text("trail", o.trail_color); row.text("waterColor", o.water_color); row.data("field", o.field)
     let surfaces = Row.new()
     surfaces.data("ground", o.ground); surfaces.data("trail", o.trail); surfaces.data("variation", o.patches)
     surfaces.data("rock", o.rock); surfaces.data("shore", o.beach); surfaces.list("cover", o.cover)
@@ -290,6 +311,21 @@ pub struct CoverMore {
     clearance: f64 = UNSET
     /// The plants in the picture, each as left, top, right and bottom from 0 to 1.
     plants: Vec<[f64; 4]> = []
+    /// Times its colour.
+    tint: str = ""
+    /// The steepest ground that it grows on, in degrees, and the lowest and highest place.
+    steepest: f64 = UNSET
+    low: f64 = UNSET
+    high: f64 = UNSET
+}
+
+/// Heights of the ground from a list in metres, row after row, `spacing` metres from one to the next and from `origin` on:
+/// the scan of a real place, for `field`. They are kept to the centimetre.
+pub fn heights(columns: f64, rows: f64, spacing: f64, origin: [f64; 2], values: Vec<f64>) -> Data {
+    let row = Row.new()
+    row.count("columns", columns); row.count("rows", rows); row.number("spacing", spacing); row.numbers("origin", origin)
+    row.put("cm", own_list_of([std.json.Value.from_i64(std.f64.round(v * 100.0).to_i64()) for v in values]))
+    Data { row }
 }
 
 /// Grass and other small plants.
@@ -297,6 +333,7 @@ pub fn cover(material: str, o: CoverMore) -> Data {
     let row = Row.new()
     row.text("material", material); row.count("seed", o.seed); row.number("density", o.density)
     row.numbers("height", o.height); row.number("width", o.width); row.number("pathClearance", o.clearance)
+    row.text("tint", o.tint); row.number("maxSlope", o.steepest); row.number("minElevation", o.low); row.number("maxElevation", o.high)
     if o.plants.len() != 0u64 {
         row.put("rects", own_list_of([own_list_of([std.json.Value.from_f64(n) for n in p]) for p in o.plants]))
     }
@@ -325,9 +362,9 @@ pub fn levelled(center: [f64; 2], radius: f64, height: f64, o: LevelledMore = Le
 }
 
 /// Raise the ground around a point, or lower it with a number below 0.
-pub fn raised(center: [f64; 2], radius: f64, by: f64) -> Data {
+pub fn raised(center: [f64; 2], radius: f64, by: f64, o: LevelledMore = LevelledMore {}) -> Data {
     let row = Row.new()
-    row.numbers("center", center); row.number("radius", radius); row.number("add", by)
+    row.numbers("center", center); row.number("radius", radius); row.number("core", o.core); row.number("add", by)
     Data { row }
 }
 

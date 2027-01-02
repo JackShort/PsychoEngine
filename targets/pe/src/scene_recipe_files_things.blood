@@ -121,24 +121,45 @@ pub fn built(asset: str, o: BuiltMore = BuiltMore {}, @caller site: std.Site) ->
 /// Where a `Visual` keeps what `built` says, until the engine has worked out the bodies.
 pub const BUILT: str = "built"
 
-@derive(Copy)
 pub struct LightMore {
+    /// Exact shadows, with the form of each thing. Without this it reckons with boxes around them, which costs less.
     shadow: bool = false
+    /// Shines through everything, without a shadow.
+    no_shadow: bool = false
     /// How much of it the mist shows.
     scattering: f64 = UNSET
     /// A beam along -Z: the half angles in degrees where it begins to fade and where it ends.
     beam: [f64; 2] = UNSET2
+    /// Another way for the beam.
+    way: [f64; 3] = UNSET3
+    /// What shines: a [[bulb]], a [[panel]] or a [[glow_tube]]. Without it a point.
+    source: Data = own_NO_DATA
+    /// Unsteady like a fire: how much brighter and darker it gets, 0 to 1, how often in a second, and how many metres it
+    /// wanders.
+    flicker: [f64; 3] = UNSET3
+    /// How a beam spreads: the ID of a light profile (IES) or of a picture that it throws, turned by so many degrees.
+    profile: str = ""
+    profile_turn: f64 = UNSET
+    /// The thing whose own glow follows this lamp.
+    glows: str = ""
 }
 
 /// A lamp by its colour, its lumens and how far it reaches in metres: `light("#ffd493", 340.0, 6.0)`.
 pub fn light(color: str, lumens: f64, radius: f64, o: LightMore = LightMore {}) -> Part {
     let row = Row.new()
     row.text("color", color); row.number("lumens", lumens); row.number("radius", radius); row.number("scattering", o.scattering)
-    if o.shadow { row.text("shadow", "map") }
+    if o.shadow { row.text("shadow", "map") } else if o.no_shadow { row.text("shadow", "none") }
     if !std.f64.is_nan(o.beam[0]) {
         let spot = Row.new()
-        spot.number("inner", o.beam[0]); spot.number("outer", o.beam[1])
+        spot.number("inner", o.beam[0]); spot.number("outer", o.beam[1]); spot.numbers("direction", o.way)
         row.put("spot", spot.value())
+    }
+    row.data("source", o.source); row.text("emissive", o.glows)
+    if !std.f64.is_nan(o.flicker[0]) { row.data("flicker", own_given([("amount", o.flicker[0]), ("rate", o.flicker[1]), ("sway", o.flicker[2])])) }
+    if !o.profile.is_empty() {
+        let map = Row.new()
+        map.text("asset", o.profile); map.number("roll", o.profile_turn)
+        row.put("profile", map.value())
     }
     Part { name: "Light", row }
 }
@@ -156,15 +177,26 @@ pub struct EmitterMore {
     acceleration: [f64; 3] = UNSET3
     drag: f64 = UNSET
     wind: f64 = UNSET
-    /// How big one is at the start and at the end.
+    /// How big one is at the start and at the end, and how far one may differ from that, 0 to 0.95.
     radius: [f64; 2] = UNSET2
+    size_spread: f64 = UNSET
     opacity: f64 = UNSET
+    /// Radians in a second that one turns, and its height by its width.
+    spin: f64 = UNSET
+    aspect: f64 = UNSET
+    /// So many at once when it starts, and the seconds that have already gone by then.
+    burst: f64 = UNSET
+    start: f64 = UNSET
+    /// Metres in a second away from the middle, so a burst leaves as a ring.
+    outward: f64 = UNSET
+    /// They stay where they were born when the thing moves on.
+    left_behind: bool = false
     /// How much of its opacity it loses in the rain, 0 to 1.
     rain: f64 = UNSET
-    /// The height off which they bounce when they fall, with how much of their speed, 0 to 1. Water can put them out.
-    floor: f64 = UNSET
-    bounce: f64 = UNSET
-    dies_in_water: bool = false
+    /// In the light of the sun, the sky and the lamps instead of its own brightness.
+    lit: bool = false
+    /// What is special about them, such as [[bounces_off]], [[film_sheet]], [[stirred]], [[drawn_to]], [[trailing]] or [[bursts]].
+    does: Vec<Data> = []
 }
 
 /// Particles, such as `embers` or `motes`, and how many start each second.
@@ -173,11 +205,11 @@ pub fn emitter(kind: str, color: str, rate: f64, o: EmitterMore = EmitterMore {}
     sim.count("seed", o.seed); sim.count("capacity", o.capacity); sim.number("lifetime", o.lifetime)
     sim.numbers("volume", o.volume); sim.numbers("velocity", o.velocity); sim.numbers("spread", o.spread)
     sim.numbers("acceleration", o.acceleration); sim.number("drag", o.drag); sim.number("wind", o.wind)
-    sim.numbers("radius", o.radius); sim.number("opacity", o.opacity); sim.number("rain", o.rain)
-    let hits = Row.new()
-    hits.number("floor", o.floor); hits.number("restitution", o.bounce)
-    if o.dies_in_water { hits.flag("extinguishInWater", true) }
-    if hits.keys.len() != 0u64 { sim.put("collision", hits.value()) }
+    sim.numbers("radius", o.radius); sim.number("opacity", o.opacity); sim.number("sizeSpread", o.size_spread); sim.number("spin", o.spin)
+    sim.number("aspect", o.aspect); sim.count("burst", o.burst); sim.number("start", o.start); sim.number("outward", o.outward); sim.number("rain", o.rain)
+    if o.left_behind { sim.text("space", "world") }
+    if o.lit { sim.flag("sceneLight", true) }
+    for d in o.does { sim.also(d) }
     let row = Row.new()
     row.text("kind", kind); row.text("color", color); row.number("rate", rate)
     // Mist without this moves by itself.
@@ -427,6 +459,14 @@ pub struct CameraMore {
     /// Its own colours, a [[grade]], and what is sharp, a [[focus]].
     grade: Data = own_NO_DATA
     focus: Data = own_NO_DATA
+    /// Nothing nearer and nothing farther is seen, in metres. 0.07 and 490 without these.
+    near: f64 = UNSET
+    far: f64 = UNSET
+    /// On a narrower screen it still shows what this width by height shows across.
+    aspect: f64 = UNSET
+    /// What is `in_hand` ([[seen]]): its own angle in degrees, and the nearest it may be.
+    hand_fov: f64 = UNSET
+    hand_near: f64 = UNSET
     /// More components. `component("Camera", "{…}")` adds other fields of the camera.
     with: Vec<Part> = []
 }
@@ -436,6 +476,10 @@ pub struct FocusMore {
     sensor_mm: f64 = UNSET
     /// The most blur, in pixels.
     most: f64 = UNSET
+    /// The blades of its opening, 3 to 16. 0 is round.
+    blades: f64 = UNSET
+    /// What moves is blurred: the degrees of its turn that the shutter is open, such as 180.
+    shutter: f64 = UNSET
 }
 
 /// A camera that is sharp at so many metres. The smaller the f-number `aperture`, the more blurred is what lies before and
@@ -443,13 +487,15 @@ pub struct FocusMore {
 pub fn focus(meters: f64, aperture: f64, o: FocusMore = FocusMore {}) -> Data {
     let row = Row.new()
     row.number("focusMeters", meters); row.number("aperture", aperture); row.number("sensorHeightMm", o.sensor_mm); row.number("maxRadiusPx", o.most)
+    row.count("blades", o.blades); row.number("shutterAngle", o.shutter)
     Data { row }
 }
 
 /// The parts of a camera together with its colours and its focus.
 priv fn own_camera_parts(o: CameraMore) -> Vec<Part> {
     let picture = Row.new()
-    picture.data("grade", o.grade); picture.data("optics", o.focus)
+    picture.data("grade", o.grade); picture.data("optics", o.focus); picture.number("nearMeters", o.near); picture.number("farMeters", o.far)
+    picture.number("referenceAspect", o.aspect); picture.number("viewmodelFov", o.hand_fov); picture.number("viewmodelNearMeters", o.hand_near)
     let (out, added) = (o.with.clone(), picture.keys.len() == 0u64)
     for i in 0u64..out.len() {
         if added || out[i].name != "Camera" { continue }
