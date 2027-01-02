@@ -1,0 +1,175 @@
+/// The readers of pictures in full brightness, against files that another program wrote.
+namespace art_cook
+
+priv fn stored_sky(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("tests/fixtures/sky/${name}.exr")? }
+
+/// All points of an OpenEXR picture.
+priv fn exr_points(data: [u8]) -> (ExrFile, Vec<f32>) fails { art.ArtError } {
+    let f = ExrFile.open(data)?
+    let out = Vec.filled<f32>(3u64 * f.width * f.height, 0.0f32)
+    for i in 0u64..f.bands() {
+        let (from, _) = f.band(i)
+        let rows = f.read(data, i)?
+        for k in 0u64..rows.len() { out[from * f.width * 3u64 + k] = rows[k] }
+    }
+    (move f, move out)
+}
+
+test "every packing of OpenEXR gives the picture that was packed" {
+    let plain = provide { std.sys.SystemFs } { stored_sky("none")? }
+    let (f, want) = exr_points(plain.view_of())?
+    assert f.width == 40u64 && f.height == 20u64
+    // A sun of 30000 and a sky below 2.
+    let most = 0.0f32
+    for v in want { most = pe_math.f32_max(most, v) }
+    assert most > 29000.0f32 && want[0u64] > 0.05f32 && want[0u64] < 2.0f32
+    for (name, loss) in [("rle", 0.0f32), ("zips", 0.0f32), ("zip", 0.0f32), ("zip-tiles", 0.0f32), ("piz", 0.0f32), ("piz-tiles", 0.0f32), ("pxr24", 0.0f32), ("b44", 0.05f32), ("b44a", 0.05f32), ("dwaa", 0.06f32), ("dwaa-tiles", 0.06f32), ("dwab", 0.06f32)] {
+        let bytes = provide { std.sys.SystemFs } { stored_sky(name)? }
+        let (g, got) = exr_points(bytes.view_of())?
+        assert g.width == 40u64 && got.len() == want.len()
+        let (off, all) = (0.0f32, 0.0f32)
+        for i in 0u64..want.len() {
+            if loss == 0.0f32 { assert got[i] == want[i] }
+            // A packing with losses may blur the edge of the sun, and nothing else.
+            if want[i] < 100.0f32 && got[i] < 100.0f32 { off += std.f32.abs(got[i] - want[i]); all += want[i] }
+        }
+        assert off <= loss * all
+    }
+}
+
+test "a damaged or cut OpenEXR picture is refused, never read beyond its end" {
+    for name in ["none", "rle", "zip-tiles", "piz", "pxr24", "b44", "dwaa"] {
+        let bytes = provide { std.sys.SystemFs } { stored_sky(name)? }
+        for cut in [5u64, 60u64, 340u64, 420u64, bytes.len() / 2u64, bytes.len() - 1u64] {
+            assert (try exr_points(bytes.view_of()[0u64..cut])) is .Err(_)
+        }
+        // Whatever a wrong byte does, it may not stop the program.
+        for k in 0u64..120u64 {
+            let wrong = Vec.with_capacity<u8>(bytes.len())
+            for i in 0u64..bytes.len() { wrong.push(bytes[i]) }
+            let at = 8u64 + k * (bytes.len() - 9u64) / 119u64
+            wrong[at] = wrong[at] ^ (1u8 << (k % 8u64).to_u8())
+            let _ = try exr_points(wrong.view_of())
+        }
+    }
+}
+
+priv fn put32(mut out: Vec<u8>, v: u32) { for i in 0u32..4u32 { out.push((v >> (8u32 * i) & 255u32).to_u8()) } }
+priv fn put_text(mut out: Vec<u8>, t: str) { for i in 0u64..t.len() { out.push(t.byte(i)) }; out.push(0u8) }
+priv fn put_setting(mut out: Vec<u8>, name: str, kind: str, value: Vec<u8>) {
+    put_text(mut out, name)
+    put_text(mut out, kind)
+    put32(mut out, value.len().to_u32())
+    for v in value { out.push(v) }
+}
+
+/// A header for pictures of 32-bit numbers that are not packed.
+priv fn plain_header(mut out: Vec<u8>, names: [str], stored: [u32; 4], shown: [u32; 4], more: [(str, str, Vec<u8>)]) {
+    let list = Vec.new<u8>()
+    for n in names { put_text(mut list, n); for w in [2u32, 0u32, 1u32, 1u32] { put32(mut list, w) } }
+    list.push(0u8)
+    put_setting(mut out, "channels", "chlist", list)
+    put_setting(mut out, "compression", "compression", [0u8])
+    for (name, box) in [("dataWindow", stored), ("displayWindow", shown)] {
+        let b = Vec.new<u8>()
+        for v in box { put32(mut b, v) }
+        put_setting(mut out, name, "box2i", b)
+    }
+    put_setting(mut out, "lineOrder", "lineOrder", [0u8])
+    for (name, kind, value) in more { put_setting(mut out, name, kind, value) }
+    out.push(0u8)
+}
+
+test "a layer, a second part, a smaller window and other colours of OpenEXR are understood" {
+    // Two rows of two points at 1, 1 in a picture of 4 x 3, in a layer, behind a part with depth alone.
+    let out = Vec.new<u8>()
+    put32(mut out, 20000630u32)
+    put32(mut out, 2u32 | 0x1000u32)
+    let kind = Vec.new<u8>()
+    for c in std.bytes.of_str("scanlineimage") { kind.push(c) }
+    let count = Vec.new<u8>()
+    put32(mut count, 2u32)
+    let more = [("type", "string", kind.clone()), ("chunkCount", "int", count.clone())]
+    plain_header(mut out, ["Z"], [0u32, 0u32, 1u32, 1u32], [0u32, 0u32, 1u32, 1u32], more)
+    plain_header(mut out, ["sky.B", "sky.G", "sky.R"], [1u32, 1u32, 2u32, 2u32], [0u32, 0u32, 3u32, 2u32], more)
+    out.push(0u8)
+    let blocks = out.len() + 4u64 * 8u64
+    let body = Vec.new<u8>()
+    for y in 0u32..2u32 {
+        put32(mut out, (blocks + body.len()).to_u32()); put32(mut out, 0u32)
+        for v in [0u32, y, 8u32] { put32(mut body, v) }
+        for v in [7.0f32, 7.0f32] { put32(mut body, std.f32.to_bits(v)) }
+    }
+    for y in 0u32..2u32 {
+        put32(mut out, (blocks + body.len()).to_u32()); put32(mut out, 0u32)
+        for v in [1u32, y + 1u32, 24u32] { put32(mut body, v) }
+        // Blue, green and red of both points: a sun of 32 bits, and one that was endless in 16
+        for v in [3.0f32, 30.0f32, 2.0f32, std.f32.INFINITY, 1.0f32, 400000.0f32] { put32(mut body, std.f32.to_bits(v)) }
+    }
+    for b in body { out.push(b) }
+    let (f, v) = exr_points(out.view_of())?
+    assert f.width == 4u64 && f.height == 3u64 && v.len() == 36u64
+    for y in 0u64..3u64 {
+        for x in 0u64..4u64 {
+            let want = if y == 0u64 || x == 0u64 || x == 3u64 { [0.0f32, 0.0f32, 0.0f32] } else if x == 1u64 { [1.0f32, 2.0f32, 3.0f32] } else { [400000.0f32, 65504.0f32, 30.0f32] }
+            for c in 0u64..3u64 { assert v[3u64 * (4u64 * y + x) + c] == want[c] }
+        }
+    }
+
+    // Full white stays white, and the red of a wide space is a brighter red here.
+    let .Some(m) = srgb_from([0.713f32, 0.293f32, 0.165f32, 0.83f32, 0.128f32, 0.044f32, 0.32168f32, 0.33767f32]) else { assert false; return }
+    for i in 0u64..3u64 { assert std.f32.abs(m[3u64 * i] + m[3u64 * i + 1u64] + m[3u64 * i + 2u64] - 1.0f32) < 0.001f32 }
+    assert std.f32.abs(m[0u64] - 1.705f32) < 0.01f32 && std.f32.abs(m[4u64] - 1.1408f32) < 0.01f32
+    assert srgb_from([0.64f32, 0.33f32, 0.3f32, 0.6f32, 0.15f32, 0.06f32, 0.3127f32, 0.329f32]) is .None
+}
+
+/// A Radiance picture from its points, with the lines `head`.
+fn radiance_file(head: str, size: str, rgb: [f32], width: u64, packed: bool) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for c in std.bytes.of_str("#?RADIANCE\n${head}FORMAT=32-bit_rle_rgbe\n\n${size}\n") { out.push(c) }
+    for y in 0u64..rgb.len() / (3u64 * width) {
+        let row = Vec.filled<u8>(4u64 * width, 0u8)
+        for x in 0u64..width {
+            let at = 3u64 * (y * width + x)
+            let most = pe_math.f32_max(rgb[at], pe_math.f32_max(rgb[at + 1u64], rgb[at + 2u64]))
+            if !(most > 1.0e-30f32) { continue }
+            let e = std.f32.floor(std.f32.log2(most)) + 1.0f32
+            for c in 0u64..3u64 { row[4u64 * x + c] = std.num.min((rgb[at + c] * std.f32.exp2(8.0f32 - e)).to_u32(), 255u32).to_u8() }
+            row[4u64 * x + 3u64] = (e + 128.0f32).to_u8()
+        }
+        if !packed { for v in row { out.push(v) }; continue }
+        for v in [2u8, 2u8, (width >> 8u64).to_u8(), (width & 255u64).to_u8()] { out.push(v) }
+        for c in 0u64..4u64 {
+            let x = 0u64
+            while x < width {
+                let same = 1u64
+                while x + same < width && same < 127u64 && row[4u64 * (x + same) + c] == row[4u64 * x + c] { same += 1u64 }
+                if same > 2u64 { out.push((128u64 + same).to_u8()); out.push(row[4u64 * x + c]); x += same } else { out.push(1u8); out.push(row[4u64 * x + c]); x += 1u64 }
+            }
+        }
+    }
+    move out
+}
+
+test "a Radiance picture is read with its exposure, packed or not, and from below" {
+    let rgb = Vec.new<f32>()
+    for y in 0u64..4u64 { for x in 0u64..16u64 { for v in [0.5f32, 0.01f32 * (x + 1u64).to_f32(), if y == 1u64 && x == 3u64 { 40000.0f32 } else { 0.25f32 }] { rgb.push(v) } } }
+    for packed in [true, false] {
+        for (size, flip) in [("-Y 4 +X 16", false), ("+Y 4 +X 16", true)] {
+            let bytes = radiance_file("EXPOSURE=2\nEXPOSURE= 0.25\n", size, rgb.view_of(), 16u64, packed)
+            let f = HdrFile.open(bytes.view_of())?
+            assert f.width == 16u64 && f.height == 4u64
+            for y in 0u64..4u64 {
+                let row = f.read(bytes.view_of(), if flip { 3u64 - y } else { y })?
+                // A byte holds 1/256 of the brightest of the three colours.
+                for x in 0u64..16u64 {
+                    let most = if y == 1u64 && x == 3u64 { 40000.0f32 } else { 0.5f32 }
+                    for c in 0u64..3u64 { assert std.f32.abs(row[3u64 * x + c] - 2.0f32 * rgb[3u64 * (16u64 * y + x) + c]) <= 2.0f32 * most / 128.0f32 }
+                }
+            }
+            for cut in [3u64, 30u64, bytes.len() / 2u64, bytes.len() - 1u64] { assert (try HdrFile.open(bytes.view_of()[0u64..cut])) is .Err(_) }
+        }
+    }
+    let wrong = radiance_file("", "+X 16 -Y 4", rgb.view_of(), 16u64, false)
+    assert (try HdrFile.open(wrong.view_of())) is .Err(.Unsupported(_))
+}

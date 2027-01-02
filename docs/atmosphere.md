@@ -172,14 +172,14 @@ Use `view.diagnose` to read `airVisibility` on the same visible surfaces as `sha
 
 ## Photographed backgrounds
 
-When a project owns a 2:1 panorama at least 4096 pixels wide and 2048 high, `fab.import` can retain a finer background. Keep the original entry, exposure and explicit ZIP member when renewing an existing binding. Use the digest of the download already accepted for this project.
+A [measured sky](environment.md#import-a-measured-sky) or another 2:1 picture that is wider than 2048 points brings a finer background of 4096 by 2048. Keep the original entry, strength and ZIP member when renewing an existing binding. For a file from Fab, use the digest of the download already accepted for this project.
 
 ```sh
 pe --session "$SID" fab.import --base "$REV" --id field-sky --digest "$DIGEST" --kind sky \
-  --settings '{"file":"field_4k.exr","backgroundWidth":4096}' --key field-sky-1
+  --settings '{"file":"field_4k.exr"}' --key field-sky-1
 ```
 
-Select the imported asset as the scene sky. Use `sky.inspect` to compare `packageSha256`, direction samples and `backgroundDetail` on the new revision. A 4096 image requires 32 MiB of additional GPU memory. The compressed packet also consumes transfer bytes. Omit `backgroundWidth` or use 2048 to keep the base image alone.
+Select the imported asset as the scene sky. Use `sky.inspect` to compare `packageSha256`, direction samples and `backgroundDetail` on the new revision. A 4096 image requires 32 MiB of additional GPU memory. The compressed packet also consumes transfer bytes. Set `backgroundWidth` to 2048 to keep the base image alone.
 
 The 2048 image, lighting coefficients, reflections and filtered mips stay unchanged. Compact starts with the 1024 level and never requests the extra image. During Standard play the renderer continues to draw the base while the page verifies and decodes the optional image and uploads at most 64 rows per stream step. It switches the sky draw after all 2048 rows are resident. A missing or damaged packet leaves the base in place. Replacing the base or level cancels the previous upload.
 

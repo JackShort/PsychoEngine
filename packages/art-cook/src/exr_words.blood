@@ -1,0 +1,202 @@
+/// The two steps with which OpenEXR packs numbers of 16 bits: a code of variable length, and a
+/// wavelet that turns a picture into small differences. `PIZ` uses both, `DWAA` and `DWAB` the code.
+namespace art_cook
+
+priv const CODE_SYMBOLS: u64 = 65537u64
+/// Lengths from here on stand for several symbols that do not occur.
+priv const SHORT_GAP: u64 = 59u64
+priv const LONG_GAP: u64 = 63u64
+/// Codes up to this length are looked up at once.
+priv const LOOKUP_BITS: u64 = 12u64
+priv const LONGEST_CODE: u64 = 56u64
+
+fn exr_damaged() -> art.ArtError { .InvalidData("The OpenEXR picture is damaged: a block of it does not unpack.") }
+
+/// Reads from the highest bit of each byte on.
+priv struct WordBits {
+    at: u64
+    held: u64
+    count: u64
+}
+
+@inline
+@overflow(wrap)
+priv fn WordBits.fill(mut b: WordBits, data: [u8]) {
+    while b.count <= 56u64 {
+        let next = if b.at < data.len() { data[b.at].to_u64() } else { 0u64 }
+        b.at += 1u64
+        b.held = (b.held << 8u64) | next
+        b.count += 8u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn WordBits.peek(b: WordBits, n: u64) -> u64 { (b.held >> (b.count - n)) & ((1u64 << n) - 1u64) }
+
+/// `count` numbers from the code with its table in front.
+@overflow(wrap)
+fn exr_code_words(data: [u8], count: u64) -> Vec<u16> fails { art.ArtError } {
+    if count == 0u64 { return Vec.new<u16>() }
+    if data.len() < 20u64 { fail exr_damaged() }
+    let first = art.read_u32_le(data, 0u64).to_u64()
+    let last = art.read_u32_le(data, 4u64).to_u64()
+    let total_bits = art.read_u32_le(data, 12u64).to_u64()
+    if first > last || last >= CODE_SYMBOLS { fail exr_damaged() }
+    let lengths = Vec.filled<u8>(CODE_SYMBOLS, 0u8)
+    let bits = WordBits { at: 20u64, held: 0u64, count: 0u64 }
+    let used = 0u64
+    let symbol = first
+    while symbol <= last {
+        if 20u64 + used / 8u64 > data.len() { fail exr_damaged() }
+        bits.fill(data)
+        let n = bits.peek(6u64)
+        bits.count -= 6u64
+        used += 6u64
+        if n == LONG_GAP {
+            symbol += bits.peek(8u64) + 6u64
+            bits.count -= 8u64
+            used += 8u64
+        } else if n >= SHORT_GAP {
+            symbol += n - SHORT_GAP + 2u64
+        } else {
+            lengths[symbol] = n.to_u8()
+            symbol += 1u64
+        }
+    }
+    if symbol != last + 1u64 { fail exr_damaged() }
+    let start = 20u64 + (used + 7u64) / 8u64
+    if start > data.len() || total_bits > 8u64 * (data.len() - start) { fail exr_damaged() }
+
+    // The codes of one length follow each other, in the order of their symbols. Longer ones are lower.
+    let counts: [u64; 64] = [0u64; 64]
+    for i in first..last + 1u64 { counts[lengths[i].to_u64()] += 1u64 }
+    counts[0u64] = 0u64
+    let base: [u64; 64] = [0u64; 64]
+    let place: [u64; 64] = [0u64; 64]
+    let code = 0u64
+    for back in 0u64..58u64 {
+        let n = 58u64 - back
+        if counts[n] > 0u64 && n > LONGEST_CODE { fail exr_damaged() }
+        base[n] = code
+        code = (code + counts[n]) >> 1u64
+    }
+    let symbols_total = 0u64
+    for n in 1u64..59u64 { place[n] = symbols_total; symbols_total += counts[n] }
+    let symbols = Vec.filled<u32>(symbols_total, 0u32)
+    let next = place
+    for i in first..last + 1u64 {
+        let n = lengths[i].to_u64()
+        if n > 0u64 { symbols[next[n]] = i.to_u32(); next[n] += 1u64 }
+    }
+    let lookup = Vec.filled<u32>(1u64 << LOOKUP_BITS, 0u32)
+    for n in 1u64..LOOKUP_BITS + 1u64 {
+        for k in 0u64..counts[n] {
+            let from = (base[n] + k) << (LOOKUP_BITS - n)
+            let reach = 1u64 << (LOOKUP_BITS - n)
+            if from + reach > lookup.len() { fail exr_damaged() }
+            for j in from..from + reach { lookup[j] = (symbols[place[n] + k] << 8u32) | n.to_u32() }
+        }
+    }
+
+    let out = Vec.filled<u16>(count, 0u16)
+    let made = 0u64
+    let left = total_bits
+    bits = WordBits { at: start, held: 0u64, count: 0u64 }
+    while left > 0u64 {
+        bits.fill(data)
+        let entry = lookup[bits.peek(LOOKUP_BITS)]
+        let n = (entry & 255u32).to_u64()
+        let found = (entry >> 8u32).to_u64()
+        if n == 0u64 {
+            n = LOOKUP_BITS + 1u64
+            while n <= LONGEST_CODE {
+                let v = bits.peek(n)
+                if counts[n] > 0u64 && v >= base[n] && v - base[n] < counts[n] { found = symbols[place[n] + v - base[n]].to_u64(); break }
+                n += 1u64
+            }
+            if n > LONGEST_CODE { fail exr_damaged() }
+        }
+        if n > left { fail exr_damaged() }
+        bits.count -= n
+        left -= n
+        if found == last {
+            // The last symbol repeats the number before it.
+            if left < 8u64 || made == 0u64 { fail exr_damaged() }
+            bits.fill(data)
+            let again = bits.peek(8u64)
+            bits.count -= 8u64
+            left -= 8u64
+            if made + again > count { fail exr_damaged() }
+            let v = out[made - 1u64]
+            for _ in 0u64..again { out[made] = v; made += 1u64 }
+        } else {
+            if made >= count { fail exr_damaged() }
+            out[made] = found.to_u16()
+            made += 1u64
+        }
+    }
+    if made != count { fail exr_damaged() }
+    move out
+}
+
+/// Two numbers from their mean and their difference. Up to 14 bits the sum has room in 16.
+@inline(always)
+@overflow(wrap)
+priv fn wave_pair(mean: u16, difference: u16, small: bool) -> (u16, u16) {
+    let (m, d) = (mean.to_u32(), difference.to_u32())
+    if small {
+        let half = (d >> 1u32) | (d & 0x8000u32)
+        let a = (m + (d & 1u32) + half) & 0xffffu32
+        return (a.to_u16(), ((a + 0x10000u32 - d) & 0xffffu32).to_u16())
+    }
+    let b = (m + 0x10000u32 - (d >> 1u32)) & 0xffffu32
+    (((d + b + 0x8000u32) & 0xffffu32).to_u16(), b.to_u16())
+}
+
+/// Undoes the wavelet of `across` by `down` numbers. They lie `step` apart from `start` on, their
+/// rows `stride`, and none is larger than `most`.
+@overflow(wrap)
+fn exr_unwave(mut v: [u16], start: u64, across: u64, step: u64, down: u64, stride: u64, most: u64) {
+    let small = most < 16384u64
+    let least = std.num.min(across, down)
+    let wide = 1u64
+    while wide * 2u64 <= least { wide *= 2u64 }
+    let half = wide / 2u64
+    while half >= 1u64 {
+        let y = 0u64
+        while y + wide <= down {
+            let row = start + y * stride
+            let below = row + half * stride
+            let x = 0u64
+            while x + wide <= across {
+                let (a, c) = (row + x * step, below + x * step)
+                let (b, d) = (a + half * step, c + half * step)
+                let (left_top, left_low) = wave_pair(v[a], v[c], small)
+                let (right_top, right_low) = wave_pair(v[b], v[d], small)
+                let (p, q) = wave_pair(left_top, right_top, small)
+                let (r, s) = wave_pair(left_low, right_low, small)
+                v[a] = p; v[b] = q; v[c] = r; v[d] = s
+                x += wide
+            }
+            if (across & half) != 0u64 {
+                let (a, c) = (row + x * step, below + x * step)
+                let (p, q) = wave_pair(v[a], v[c], small)
+                v[a] = p; v[c] = q
+            }
+            y += wide
+        }
+        if (down & half) != 0u64 {
+            let row = start + y * stride
+            let x = 0u64
+            while x + wide <= across {
+                let a = row + x * step
+                let (p, q) = wave_pair(v[a], v[a + half * step], small)
+                v[a] = p; v[a + half * step] = q
+                x += wide
+            }
+        }
+        wide = half
+        half = half / 2u64
+    }
+}

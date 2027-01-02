@@ -1,0 +1,372 @@
+/// Turns a measured picture of the sky, in full brightness, into the file that a scene hangs up: the picture to look
+/// at, and the light that matt and shiny surfaces get from it. That light comes from the measured numbers, not from the
+/// texels, which end far below the light of a sun.
+namespace art_cook
+
+pub struct SkyAsk {
+    /// Whether the sky gets a finer picture that is only looked at
+    pub background: bool = true
+    /// Multiplies all of its light
+    pub strength: f32 = 1.0f32
+}
+
+pub struct SkyImport {
+    pub file: Vec<u8>
+    /// The format, in words
+    pub form: str
+    pub width: u64
+    pub height: u64
+    /// How wide the finer picture is, 0 without one
+    pub background: u64
+    /// The brightest point of the picture, times the strength
+    pub brightest: f32
+    /// The mean light of the whole sky, with the strength
+    pub mean: pe_math.Vec3
+    /// The part of that light which lies above what a texel can hold. Matt surfaces get it all the same.
+    pub above: f32
+}
+
+/// The brightest light that a texel of a stored sky can say.
+pub const BRIGHTEST_TEXEL: f32 = 63.998047f32
+
+/// The smallest and largest pictures, by their width.
+priv const SMALLEST_SKY: u64 = 128u64
+priv const LARGEST_SKY: u64 = 32768u64
+/// A picture that is smaller than a finer one is enlarged smoothly, and for that it stays as a whole.
+priv const KEPT_WHOLE: u64 = 4096u64
+
+priv enum SkyPixels {
+    Exr { f: ExrFile }
+    Hdr { f: HdrFile }
+    Plain { width: u64, height: u64, rgb: Vec<u8> }
+}
+
+priv fn SkyPixels.open(data: [u8]) -> (SkyPixels, str) fails { art.ArtError } {
+    if data.len() > 10u64 && data[0u64] == 0x76u8 && data[1u64] == 0x2fu8 && data[2u64] == 0x31u8 && data[3u64] == 1u8 {
+        let f = ExrFile.open(data)?
+        let form = "OpenEXR, ${f.packing.name()}"
+        return (SkyPixels.Exr { f: move f }, move form)
+    }
+    if data.len() > 10u64 && data[0u64] == 35u8 && data[1u64] == 63u8 { return (SkyPixels.Hdr { f: HdrFile.open(data)? }, "Radiance") }
+    if data.len() > 10u64 && data[0u64] == 0xffu8 && data[1u64] == 0xd8u8 {
+        let image = art.jpeg_decode_bounded(data, .Rgb, false, 16384u32)?
+        return (SkyPixels.Plain { width: image.width.to_u64(), height: image.height.to_u64(), rgb: move image.pixels }, "JPEG, 8 bits")
+    }
+    if data.len() > 10u64 && data[0u64] == 0x89u8 && data[1u64] == 80u8 {
+        let image = art.png_decode_rgba_bounded(data, 16384u32)?
+        let rgb = Vec.with_capacity<u8>(image.rgba.len() / 4u64 * 3u64)
+        for i in 0u64..image.rgba.len() / 4u64 { for c in 0u64..3u64 { rgb.push(image.rgba[4u64 * i + c]) } }
+        return (SkyPixels.Plain { width: image.width.to_u64(), height: image.height.to_u64(), rgb: move rgb }, "PNG, 8 bits")
+    }
+    fail .InvalidData("This is no picture of a sky that this version reads. It reads OpenEXR (.exr), Radiance (.hdr), JPEG and PNG.")
+}
+
+/// How large a measured picture is, from its header alone. Nothing for any other file.
+pub fn measured_size(data: [u8]) -> Option<(u64, u64)> {
+    if (try ExrFile.open(data)) is .Ok(f) { return .Some((f.width, f.height)) }
+    if (try HdrFile.open(data)) is .Ok(f) { return .Some((f.width, f.height)) }
+    .None
+}
+
+priv fn SkyPixels.size(p: SkyPixels) -> (u64, u64) {
+    match p {
+        .Exr { f } => (f.width, f.height)
+        .Hdr { f } => (f.width, f.height)
+        .Plain { width, height, .. } => (width, height)
+    }
+}
+
+/// Rows that are read together.
+priv const ROWS_AT_ONCE: u64 = 16u64
+
+priv fn SkyPixels.bands(p: SkyPixels) -> u64 {
+    match p {
+        .Exr { f } => f.bands()
+        .Hdr { f } => (f.height + ROWS_AT_ONCE - 1u64) / ROWS_AT_ONCE
+        .Plain { height, .. } => (height + ROWS_AT_ONCE - 1u64) / ROWS_AT_ONCE
+    }
+}
+
+priv fn SkyPixels.band(p: SkyPixels, i: u64) -> (u64, u64) {
+    let (_, height) = p.size()
+    match p {
+        .Exr { f } => f.band(i)
+        _ => (i * ROWS_AT_ONCE, std.num.min(ROWS_AT_ONCE, height - i * ROWS_AT_ONCE))
+    }
+}
+
+priv fn SkyPixels.read(p: SkyPixels, data: [u8], i: u64) -> Vec<f32> fails { art.ArtError } {
+    match p {
+        .Exr { f } => f.read(data, i)?
+        .Hdr { f } => {
+            let (from, rows) = p.band(i)
+            let out = Vec.with_capacity<f32>(rows * f.width * 3u64)
+            for y in from..from + rows {
+                let row = f.read(data, y)?
+                for k in 0u64..row.len() { out.push(row[k]) }
+            }
+            move out
+        }
+        .Plain { width, rgb, .. } => {
+            let (from, rows) = p.band(i)
+            [light_of_byte(rgb[k]) for k in from * width * 3u64..(from + rows) * width * 3u64]
+        }
+    }
+}
+
+/// The light that an ordinary picture means with a number.
+priv fn light_of_byte(b: u8) -> f32 {
+    let v = b.to_f32() / 255.0f32
+    if v <= 0.04045f32 { v / 12.92f32 } else { std.f32.pow((v + 0.055f32) / 1.055f32, 2.4f32) }
+}
+
+/// A picture that is made smaller while its rows come. Each point gets the mean of what lies under it.
+priv struct SkyShrunk {
+    width: u64
+    rgb: Vec<f32>
+}
+
+/// Rows of `from` points as rows of `to` points.
+priv fn narrowed(rows: [f32], from: u64, to: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(rows.len() / from * to, 0.0f32)
+    let even = from % to == 0u64
+    let whole = from / to
+    let step = from.to_f64() / to.to_f64()
+    for y in 0u64..rows.len() / (3u64 * from) {
+        for x in 0u64..to {
+            let (r, g, b, sum) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+            let (left, right) = if even { (x * whole, (x + 1u64) * whole) } else { ((x.to_f64() * step).to_u64(), std.num.min(std.f64.ceil((x + 1u64).to_f64() * step).to_u64(), from)) }
+            for s in left..right {
+                let part = if even { 1.0f32 } else { (std.f64.min((s + 1u64).to_f64(), (x + 1u64).to_f64() * step) - std.f64.max(s.to_f64(), x.to_f64() * step)).to_f32() }
+                let at = 3u64 * (y * from + s)
+                r += rows[at] * part
+                g += rows[at + 1u64] * part
+                b += rows[at + 2u64] * part
+                sum += part
+            }
+            let at = 3u64 * (y * to + x)
+            out[at] = r / sum
+            out[at + 1u64] = g / sum
+            out[at + 2u64] = b / sum
+        }
+    }
+    move out
+}
+
+/// Adds rows of the right width, which begin at row `first` of `height`.
+priv fn SkyShrunk.add(mut s: SkyShrunk, rows: [f32], first: u64, height: u64) {
+    let down = s.width / 2u64
+    let step = down.to_f64() / height.to_f64()
+    let n = 3u64 * s.width
+    for y in 0u64..rows.len() / n {
+        let (top, low) = ((first + y).to_f64() * step, (first + y + 1u64).to_f64() * step)
+        let to = top.to_u64()
+        while to < down && to.to_f64() < low {
+            let part = (std.f64.min(low, (to + 1u64).to_f64()) - std.f64.max(top, to.to_f64())).to_f32()
+            if part > 0.0f32 { for k in 0u64..n { s.rgb[to * n + k] += rows[y * n + k] * part } }
+            to += 1u64
+        }
+    }
+}
+
+/// A smaller picture in the size `to`, its points joined smoothly.
+priv fn widened(rgb: [f32], from: u64, to: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(3u64 * to * to / 2u64, 0.0f32)
+    let down = from / 2u64
+    let scale = from.to_f32() / to.to_f32()
+    std.sync.SimPool.par_chunks_mut<f32>(mut out.items.slice_mut(0u64, 3u64 * to * to / 2u64), 3u64 * to, |y: u64, mut row: [f32]| {
+        let v = pe_math.f32_clamp((y.to_f32() + 0.5f32) * scale - 0.5f32, 0.0f32, (down - 1u64).to_f32())
+        let (upper, beside) = (v.to_u64(), v - std.f32.floor(v))
+        let lower = std.num.min(upper + 1u64, down - 1u64)
+        for x in 0u64..to {
+            let u = (x.to_f32() + 0.5f32) * scale - 0.5f32 + from.to_f32()
+            let (a, across) = (u.to_u64() % from, u - std.f32.floor(u))
+            let b = (a + 1u64) % from
+            for c in 0u64..3u64 {
+                let (high_a, high_b) = (rgb[3u64 * (upper * from + a) + c], rgb[3u64 * (upper * from + b) + c])
+                let (low_a, low_b) = (rgb[3u64 * (lower * from + a) + c], rgb[3u64 * (lower * from + b) + c])
+                let (high, low) = (high_a + (high_b - high_a) * across, low_a + (low_b - low_a) * across)
+                row[3u64 * x + c] = high + (low - high) * beside
+            }
+        }
+    })
+    move out
+}
+
+/// A part of the picture after it was read, in every size that somebody wants.
+priv struct SkyBand {
+    fault: Option<art.ArtError>
+    brightest: f32
+    sizes: Vec<Vec<f32>>
+}
+
+/// The whole picture in the sizes `wanted`, and its brightest point.
+priv fn gathered(pixels: SkyPixels, data: [u8], wanted: [u64]) -> (Vec<Vec<f32>>, f32) fails { art.ArtError } {
+    let (width, height) = pixels.size()
+    let keep = width < KEPT_WHOLE
+    let kept = width - width % 2u64
+    let sizes: Vec<u64> = if keep { [kept] } else { [wanted[i] for i in 0u64..wanted.len()] }
+    let made = Vec.new<SkyShrunk>()
+    for i in 0u64..sizes.len() { made.push(SkyShrunk { width: sizes[i], rgb: Vec.filled<f32>(3u64 * sizes[i] * (sizes[i] / 2u64), 0.0f32) }) }
+    let brightest = 0.0f32
+    let at_once = std.sync.SimPool.configured_threads() * 2u64
+    let count = pixels.bands()
+    let next = 0u64
+    while next < count {
+        let n = std.num.min(at_once, count - next)
+        let slots = Vec.with_capacity<SkyBand>(n)
+        for _ in 0u64..n { slots.push(SkyBand { fault: .None, brightest: 0.0f32, sizes: Vec.new<Vec<f32>>() }) }
+        std.sync.SimPool.par_chunks_mut<SkyBand>(mut slots.items.slice_mut(0u64, n), 1u64, |i: u64, mut slot: [SkyBand]| {
+            match try pixels.read(data, next + i) {
+                .Err(why) => { slot[0u64].fault = .Some(why) }
+                .Ok(rows) => {
+                    let most = 0.0f32
+                    for k in 0u64..rows.len() { most = pe_math.f32_max(most, rows[k]) }
+                    slot[0u64].brightest = most
+                    for k in 0u64..sizes.len() { slot[0u64].sizes.push(narrowed(rows.view_of(), width, sizes[k])) }
+                }
+            }
+        })
+        for i in 0u64..n {
+            if slots[i].fault is .Some(why) { fail why.clone() }
+            brightest = pe_math.f32_max(brightest, slots[i].brightest)
+            let (first, _) = pixels.band(next + i)
+            for k in 0u64..sizes.len() { made[k].add(slots[i].sizes[k].view_of(), first, height) }
+        }
+        next += n
+    }
+    let out = Vec.new<Vec<f32>>()
+    if keep {
+        for i in 0u64..wanted.len() { out.push(if wanted[i] <= kept { shrunk_once(made[0u64].rgb.view_of(), kept, wanted[i]) } else { widened(made[0u64].rgb.view_of(), kept, wanted[i]) }) }
+    } else {
+        for m in move made { out.push(move m.rgb) }
+    }
+    (move out, brightest)
+}
+
+priv fn shrunk_once(rgb: [f32], from: u64, to: u64) -> Vec<f32> {
+    let s = SkyShrunk { width: to, rgb: Vec.filled<f32>(3u64 * to * to / 2u64, 0.0f32) }
+    s.add(narrowed(rgb, from, to).view_of(), 0u64, from / 2u64)
+    move s.rgb
+}
+
+/// Half as wide and half as high.
+priv fn SkyField.halved(f: SkyField) -> SkyField {
+    let w = f.width / 2u64
+    let data = Vec.with_capacity<pe_math.Vec3>(w * w / 2u64)
+    for y in 0u64..w / 2u64 {
+        for x in 0u64..w {
+            let at = 2u64 * y * f.width + 2u64 * x
+            data.push(f.data[at].add(f.data[at + 1u64]).add(f.data[at + f.width]).add(f.data[at + f.width + 1u64]).scale(0.25f32))
+        }
+    }
+    SkyField { width: w, data: move data }
+}
+
+/// What a surface of roughness `r` mirrors of `fields`, the same sky in halves of its size. Each ray
+/// takes the one whose points are as large as its own part of the sky, so that a small, strong light
+/// reaches every ray near it.
+priv fn mirrored(fields: [SkyField], width: u64, r: f32, count: u32) -> SkyField {
+    let taps = Vec.with_capacity<(pe_math.Vec3, u64)>(count.to_u64() / 2u64)
+    let total = 0.0f32
+    let a2 = (r * r) * (r * r)
+    let point = 2.0f32 * pe_math.TAU_F32 * pe_math.PI_F32 / (fields[0u64].width * fields[0u64].width).to_f32()
+    for i in 0u32..count / 2u32 {
+        let h = half_vector(i, count / 2u32, r)
+        let l = h.scale(2.0f32 * h.z).sub(pe_math.Vec3.unit_z())
+        if l.z <= 0.0f32 { continue }
+        let bend = h.z * h.z * (a2 - 1.0f32) + 1.0f32
+        let density = a2 / (pe_math.PI_F32 * bend * bend) / 4.0f32
+        let level = 0.5f32 * std.f32.log2(1.0f32 / (count.to_f32() * density) / point) + 1.0f32
+        taps.push((l, std.num.min(pe_math.f32_max(std.f32.round(level), 0.0f32).to_u64(), fields.len() - 1u64)))
+        total += 2.0f32 * l.z
+    }
+    let data = Vec.filled<pe_math.Vec3>(width * width / 2u64, pe_math.Vec3.zero())
+    std.sync.SimPool.par_chunks_mut<pe_math.Vec3>(mut data.items.slice_mut(0u64, width * width / 2u64), width, |y: u64, mut row: [pe_math.Vec3]| {
+        for x in 0u64..width {
+            let n = sky_pixel(width, x, y)
+            let tangent = pe_math.Vec3.new(-n.z, 0.0f32, n.x).normalize()
+            let bitangent = n.cross(tangent)
+            let color = pe_math.Vec3.zero()
+            for i in 0u64..taps.len() {
+                let (l, level) = taps[i]
+                let offset = tangent.scale(l.x).add(bitangent.scale(l.y))
+                let axial = n.scale(l.z)
+                color = color.add(fields[level].sample(axial.add(offset)).add(fields[level].sample(axial.sub(offset))).scale(l.z))
+            }
+            row[x] = color.div(pe_math.Vec3.splat(total))
+        }
+    })
+    SkyField { width, data: move data }
+}
+
+/// How bright a color looks.
+@inline
+fn sky_luminance(c: pe_math.Vec3) -> f32 { c.dot(pe_math.vec3(0.2126f32, 0.7152f32, 0.0722f32)) }
+
+/// A file with all levels, and the picture `fine` of the sky alone if there is one.
+priv fn sky_file(shown: SkyField, fine: Option<SkyField>) -> Vec<u8> fails { art.ArtError } {
+    let base = Vec.with_capacity<u8>(4u64 * 1024u64 * 1024u64)
+    for c in [68u8, 77u8, 69u8, 50u8] { base.push(c) }
+    let half = shown.halved()
+    let bands = half.diffuse()
+    for i in 0u64..9u64 {
+        for c in bands[i].truncate().to_array() {
+            if !(std.f32.abs(c) <= 128.0f32) { fail .LimitExceeded("The sky is too bright: its light is ${std.f32.round(bands[0u64].x)} on average, where about 1 is usual. Import it with a smaller settings.strength.") }
+            push_sky_word(mut base, std.f32.to_bits(c))
+        }
+    }
+    art.push_slice(mut base, sky_return_table().view_of())
+    let add = |mut out: Vec<u8>, bytes: Vec<u8>| { push_sky_word(mut out, bytes.len().to_u32()); art.push_slice(mut out, bytes.view_of()) }
+    add(mut base, shown.encoded()?)
+    add(mut base, half.encoded()?)
+    let fields: Vec<SkyField> = [move half]
+    while fields[fields.len() - 1u64].width > 8u64 { fields.push(fields[fields.len() - 1u64].halved()) }
+    for (i, count) in [(2u64, 64u32), (3u64, 128u32), (4u64, 256u32), (5u64, 512u32), (6u64, 1024u32)] {
+        add(mut base, mirrored(fields.view_of(), art.SKY_TOP >> i, art.sky_roughness(i), count).encoded()?)
+    }
+    let .Some(f) = fine else { return base }
+    let out = Vec.with_capacity<u8>(base.len() + 8u64 * 1024u64 * 1024u64)
+    for c in [68u8, 77u8, 66u8, 49u8] { out.push(c) }
+    push_sky_word(mut out, base.len().to_u32())
+    art.push_slice(mut out, base.view_of())
+    art.push_slice(mut out, f.encoded()?.view_of())
+    move out
+}
+
+priv fn field_of(rgb: [f32], width: u64) -> SkyField {
+    SkyField { width, data: [pe_math.vec3(rgb[3u64 * i], rgb[3u64 * i + 1u64], rgb[3u64 * i + 2u64]) for i in 0u64..width * width / 2u64] }
+}
+
+/// Reads a picture and makes the file of a sky of it. What is in `data` may come from anywhere.
+pub fn import_sky(data: [u8], ask: SkyAsk) -> SkyImport fails { art.ArtError } {
+    let (pixels, form) = SkyPixels.open(data)?
+    let (width, height) = pixels.size()
+    // Some programs cut off a few rows. That bends nothing that anybody sees.
+    let missing = if width > 2u64 * height { width - 2u64 * height } else { 2u64 * height - width }
+    if missing > std.num.max(2u64, width / 100u64) { fail .InvalidDimensions("A picture of the whole sky is twice as wide as high. This one has ${width} x ${height} points.") }
+    if width < SMALLEST_SKY || width > LARGEST_SKY { fail .InvalidDimensions("A picture of the sky is ${SMALLEST_SKY} to ${LARGEST_SKY} points wide. This one has ${width}.") }
+    if !(ask.strength > 0.0f32 && ask.strength <= 1024.0f32) { fail .LimitExceeded("The strength of a sky is above 0 and at most 1024.") }
+    let background = if width <= art.SKY_TOP || !ask.background { 0u64 } else { art.BACKDROP_WIDTH }
+    let wanted: Vec<u64> = if background == 0u64 { [art.SKY_TOP] } else { [art.SKY_TOP, background] }
+    let (sizes, brightest) = gathered(pixels, data, wanted.view_of())?
+    if !(brightest > 0.0f32) { fail .InvalidData("The picture of the sky is black everywhere.") }
+    for k in 0u64..sizes.len() { for i in 0u64..sizes[k].len() { sizes[k][i] *= ask.strength } }
+
+    let shown = field_of(sizes[0u64].view_of(), art.SKY_TOP)
+    let (whole, weights) = (pe_math.DVec3.zero(), 0.0f64)
+    let (all, above) = (0.0f64, 0.0f64)
+    for y in 0u64..art.SKY_TOP / 2u64 {
+        let weight = std.f64.sin((y.to_f64() + 0.5) * std.f64.TAU / art.SKY_TOP.to_f64())
+        for x in 0u64..art.SKY_TOP {
+            let c = shown.data[y * art.SKY_TOP + x]
+            whole = whole.add(c.as_dvec3().scale(weight))
+            all += c.max_element().to_f64() * weight
+            above += pe_math.f32_max(c.max_element() - BRIGHTEST_TEXEL, 0.0f32).to_f64() * weight
+            weights += weight
+        }
+    }
+    let fine: Option<SkyField> = if background == 0u64 { .None } else { .Some(field_of(sizes[1u64].view_of(), background)) }
+    let file = sky_file(shown, fine)?
+    SkyImport { file: move file, form, width, height, background, brightest: brightest * ask.strength, mean: whole.scale(1.0 / weights).as_vec3(), above: if all > 0.0 { (above / all).to_f32() } else { 0.0f32 } }
+}

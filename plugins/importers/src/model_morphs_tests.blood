@@ -1185,6 +1185,46 @@ test "models.prepare keeps the wish for clusters where the cooker of a scene loo
     assert !asked(store, "dense")
 }
 
+/// A Radiance picture of an even sky, 128 points wide.
+priv fn even_sky(byte: u8) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for c in std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 64 +X 128\n") { out.push(c) }
+    for _ in 0u64..128u64 * 64u64 { for v in [byte, byte, byte, 128u8] { out.push(v) } }
+    move out
+}
+
+test "fab.import makes a sky of a measured picture, also out of an archive" {
+    let ap = ImportersAuthorPlugin.new()
+    let reg = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(ap, mut reg)?
+    let store = TestProjectStore.new()
+    let zip = build_stored_zip([("preview/dusk.png", [1u8, 2u8, 3u8]), ("hdri/dusk.hdr", even_sky(200u8)), ("readme.txt", [65u8])])
+    let digest = store.put_blob("raw", move zip)
+    store.put_file("fab/sources.json", "[{\"digest\":\"$digest\",\"file\":\"dusk.zip\",\"uid\":\"dusk-uid\",\"seller\":\"Test studio\",\"license\":\"CC-BY\"}]")
+    let ask = |settings: str, more: str| -> str { "{\"id\":\"dusk\",\"kind\":\"sky\",\"digest\":\"$digest\",\"settings\":$settings$more}" }
+    let said = |answer: Result<str, pe_plugin.PluginError>| -> str { match answer { .Err(.Refused { message, .. }) => message.clone(), .Err(_) => "another error", .Ok(_) => "" } }
+    assert ge_str_contains(store.run_cmd(ap, reg, "fab.contents", "{\"digest\":\"$digest\",\"file\":\"hdri/dusk.hdr\"}")?, "\"dimensions\":[128,64]")
+    // Two pictures: the importer does not guess.
+    let which = said(try store.run_cmd(ap, reg, "fab.import", ask("{}", "")))
+    assert ge_str_contains(which, "settings.file") && ge_str_contains(which, "hdri/dusk.hdr") && ge_str_contains(which, "preview/dusk.png")
+    assert ge_str_contains(said(try store.run_cmd(ap, reg, "fab.import", ask("{\"file\":\"hdri/dusk.hdr\",\"yaw\":1}", ""))), "environment.sky")
+    let _ = store.run_cmd(ap, reg, "fab.import", ask("{\"file\":\"hdri/dusk.hdr\"}", ",\"dryRun\":true"))?
+    assert store.blob_digests.len() == 1u64
+
+    let answer = store.run_cmd(ap, reg, "fab.import", ask("{\"file\":\"hdri/dusk.hdr\",\"strength\":2}", ""))?
+    assert ge_str_contains(answer, "\"format\":\"Radiance\"")
+    let .Some(record) = store.get_record("assets/dusk.asset.json") else { assert false; return }
+    let rec = std.json.Value.parse(record)?
+    assert mo_json_str(rec, "format", "") == "sky" && mo_json_str(rec, "author", "") == "Test studio" && mo_json_str(rec, "license", "") == "CC BY 4.0"
+    let .Some(settings) = rec.get_view("settings") else { assert false; return }
+    let .Some(source) = settings.get_view("provenance") else { assert false; return }
+    assert mo_json_str(source, "uid", "") == "dusk-uid" && mo_json_str(settings, "file", "") == "hdri/dusk.hdr" && mo_json_f32(settings, "strength", 0.0f32) == 2.0f32
+    let .Some(raw) = store.get_blob(mo_json_str(rec, "digest", "")) else { assert false; return }
+    let light = art_cook.read_sky_light(art_cook.package_sky(raw.view_of(), false)?.base.view_of(), [pe_math.Vec3.unit_y()], 0.0f32)?
+    // 200.5 of 256, twice
+    assert approx_f32(light.radiance[0u64].x, 1.566f32, 0.02f32) && approx_f32(light.diffuse[0u64].x, 1.566f32, 0.02f32)
+}
+
 test "prototype importer stages a real Fab packet and preserves the acquired provenance" {
     let ap = ImportersAuthorPlugin.new()
     let reg = pe_plugin.CommandRegistry.new()

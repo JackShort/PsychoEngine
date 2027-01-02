@@ -1,0 +1,31 @@
+/// Skies for `asset.import`: a measured picture (`.exr`, `.hdr`), an ordinary one with `settings.kind` "sky", an archive
+/// with one of them, or a finished `.sky`.
+namespace engine
+
+/// Whether the request is for a sky. An ordinary picture or an archive is one only when the settings say so.
+fn is_sky_import(ending: str, kind: str) -> bool { kind == "sky" || (kind.is_empty() && art_cook.only_a_sky(ending)) }
+
+fn read_sky_file(name: str, ending: str, raw: [u8], settings: std.json.Value) -> Result<AssetFile, EngineFault> {
+    if !art_cook.only_a_sky(ending) && !is_one_of(ending, ["jpg", "jpeg", "png", "zip"]) {
+        return .Err(EngineFault.new("invalid_request", "'.${ending}' files are no skies. A sky is an .exr, .hdr, .jpg or .png picture, or a .zip with one"))
+    }
+    match try art_cook.import_sky_asset(name, raw, settings) {
+        .Ok(made) => .Ok(AssetFile { format: "sky", settings: move made.settings, report: move made.report, cooked: .Some(move made.file) })
+        .Err(why) => .Err(art_fault(why))
+    }
+}
+
+/// The same, but a file that came in before with the same settings is not worked out again.
+fn read_sky_once(root: str, name: str, ending: str, raw: [u8], raw_digest: str, settings: std.json.Value) -> Result<AssetFile, EngineFault> needs { Errands } {
+    let note = kept_import_name(raw_digest, name, settings.encode(), "sky")
+    if kept_import(root, note, "sky") is .Some(before) {
+        let kept = object_value(before.report_json)
+        let report = match kept.get_view("report") { .Some(r) => r.to_owned(), .None => empty_object() }
+        return .Ok(AssetFile { format: "sky", settings: move kept, report: move report, cooked: .Some(move before.vmd1_bytes) })
+    }
+    let made = read_sky_file(name, ending, raw, settings)?
+    if made.cooked is .Some(bytes) {
+        keep_import(root, note, CookedModelAsset { vmd1_bytes: [], digest: pe_codec.digest(bytes.view_of()), report_json: made.settings.encode() })
+    }
+    .Ok(move made)
+}

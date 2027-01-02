@@ -1,0 +1,35 @@
+/// A sky from an acquired Fab source. It is made exactly as `asset.import` makes one from a file.
+namespace pe_importers
+
+fn stage_fab_sky(
+    mut ctx: pe_plugin.AuthorCtx, id: str, digest: str, raw: [u8], settings: std.json.Value, args: std.json.Value,
+) -> str fails { pe_plugin.PluginError } {
+    if !world.valid_id(id) || pe_codec.digest(raw) != digest || !settings.is_object() {
+        fail pe_plugin.refused("invalid_request", "invalid sky ID, source digest or settings", "{}")
+    }
+    let (source, catalogued) = fab_source_record(mut ctx, digest, settings, args)?
+    // The catalogue writes its own facts into the settings.
+    let asked = std.json.object()
+    if settings is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] == "strength" || keys[i] == "backgroundWidth" || keys[i] == "file" || keys[i] == "kind" { asked.push(keys[i], values[i]); continue }
+            if !fab_protected_setting(keys[i]) { fail pe_plugin.refused("invalid_request", "settings.${keys[i]}: a sky takes file, strength and backgroundWidth. environment.sky of a scene has yaw, brightness and tint", "{}") }
+        }
+    }
+    let made = art_cook.import_sky_asset(mo_json_str(source, "file", ""), raw, asked.finish()) catch {
+        why => fail pe_plugin.refused("import_failed", why.message(), "{}")
+    }
+    let kept = imp_json_obj_set(made.settings, "provenance", source)
+    let length = made.file.len()
+    let hash = if mo_json_bool(args, "dryRun", false) { pe_codec.digest(made.file.view_of()) } else { ctx.keep("sky", move made.file) }
+    let record = imp_build_asset_record_val(hash, length, mo_json_str(source, "seller", ""), fab_record_license(source, catalogued), catalogued, kept, "sky")
+    // A dry run stages the record as well, so that it meets the limits of the project. It stores nothing.
+    ctx.write("assets/${id}.asset.json", encode_json_val(record))
+    let details = std.json.object()
+    details.push("id", j_str(id))
+    details.push("asset", record)
+    details.push("source", match source.get_view("uid") { .Some(uid) => uid.to_owned(), .None => .Null })
+    details.push("report", made.report)
+    details.push("modifications", j_str("Resampled, packed and optimized for real-time rendering"))
+    encode_json_val(details.finish())
+}

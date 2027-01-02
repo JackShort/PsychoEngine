@@ -1,0 +1,78 @@
+/// A measured sky through `asset.import`, up to the light that it gives a scene.
+namespace engine
+
+/// A Radiance picture 256 wide, grey above and dark below, with a small sun of `light` straight up.
+priv fn small_sky(light: u8) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for c in std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 128 +X 256\n") { out.push(c) }
+    for y in 0u64..128u64 {
+        for _ in 0u64..256u64 {
+            // Two bytes of exponent 128 are halves, so 128 is a half. A sun has 2 to the 12th of it.
+            let (c, e) = if y < 2u64 && light > 0u8 { (light, 140u8) } else if y < 64u64 { (128u8, 128u8) } else { (64u8, 126u8) }
+            for v in [c, c, c, e] { out.push(v) }
+        }
+    }
+    move out
+}
+
+test "a measured sky comes into a project with all of its light, and a scene hangs it up" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, ShaderCompiler.Unavailable, Errands.Folder(words()) } {
+        let done = imports_a_sky()
+        if done is .Err(f) { std.test.assert_eq("${f.code}: ${f.message}", 1u64, 2u64) }
+    }
+}
+
+/// The red light on matt surfaces that face up and down, after a scene has hung up the sky.
+fn sky_gives(mut svc: EngineService, sid: str, id: str, more: str) -> Result<(f64, f64), EngineFault> needs { Errands } {
+    let _ = patch_main(mut svc, sid, "{\"op\":\"game.set\",\"field\":\"environment.sky\",\"value\":{\"asset\":\"$id\",\"ambient\":1$more}}", "$id${more.len()}")?
+    let seen = object_value(svc.run("sky.inspect", "{\"session\":\"$sid\",\"directions\":[[0,1,0],[0,-1,0]],\"roughness\":0.2}")?)
+    let .Some(.List { items }) = seen.get_view("rows") else { return .Err(EngineFault.new("test", "no rows")) }
+    let up = match items[0u64].get_view("diffuse") { .Some(.List { items: c }) => c[0u64].as_f64() ?? -1.0, _ => -1.0 }
+    let down = match items[1u64].get_view("diffuse") { .Some(.List { items: c }) => c[0u64].as_f64() ?? -1.0, _ => -1.0 }
+    .Ok((up, down))
+}
+
+fn imports_a_sky() -> Result<(), EngineFault> needs { std.sys.Env, Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, sid) = service_with_folder("sky")?
+    let root = db.root.clone()
+    assert (try std.sys.Fs.make_dir_all("$root/assets/in")).is_ok()
+    for (name, light) in [("noon", 200u8), ("cloudy", 0u8)] { assert (try std.sys.Fs.write("$root/assets/in/$name.hdr", small_sky(light))).is_ok() }
+    let ask = |svc: EngineService, id: str, path: str, settings: str, key: str| -> str { "{\"session\":\"$sid\",\"base\":\"${head_of(svc)}\",\"id\":\"$id\",\"path\":\"assets/in/$path\",\"author\":\"Art\",\"license\":\"CC0-1.0\",\"distribute\":true,\"settings\":$settings,\"requestKey\":\"$key\"}" }
+    let made = object_value(svc.import_asset(ask(svc, "cloudy", "cloudy.hdr", "{}", "a"))?)
+    let .Some(details) = made.get_view("details") else { assert false; return .Ok(()) }
+    let .Some(report) = details.get_view("report") else { assert false; return .Ok(()) }
+    // A byte of this format stands for the middle of its step.
+    assert std.json.encode<std.json.Value>(report).starts_with("{\"kind\":\"sky\",\"format\":\"Radiance\",\"source\":[256,128],\"brightest\":0.502,\"mean\":[0.2825,0.2825,0.2825],\"above\":0.0,\"backgroundWidth\":2048,")
+    let (up, down) = sky_gives(mut svc, sid, "cloudy", "")?
+    // The upper half of the sky has 0.5, the lower one a sixteenth.
+    assert up > 0.49 && up < 0.53 && down > 0.05 && down < 0.1
+
+    let _ = svc.import_asset(ask(svc, "noon", "noon.hdr", "{}", "b"))?
+    let (bright, _) = sky_gives(mut svc, sid, "noon", "")?
+    // A cap of two rows with 3200, far above the 64 of a texel
+    let cap = 6.283185 * (1.0 - std.f64.cos(3.14159265 / 64.0))
+    assert bright > 3200.0 * cap / 3.14159265 && bright < 1.25 * 3200.0 * cap / 3.14159265 + 0.6
+    // The strength of the file and that of the scene both multiply it.
+    let _ = svc.import_asset(ask(svc, "noon", "noon.hdr", "{\"strength\":0.5}", "c"))?
+    let (half, _) = sky_gives(mut svc, sid, "noon", ",\"brightness\":0.5")?
+    assert std.f64.abs(half - bright * 0.25) < 0.01 * bright
+
+    // An unchanged file is not worked out again: its note says what it said.
+    let parts = std.sys.Fs.list("$root/.engine/cook-parts") catch { std.sys.IoError { .. } => return .Err(EngineFault.new("test", "no parts were kept")) }
+    for part in parts {
+        let .Some(note) = Errands.part(root, part.name) else { assert false; continue }
+        let said = std.text.from_utf8_lossy(note.view_of()).replace("Radiance", "from the note")
+        Errands.keep_part(root, part.name, std.bytes.of_str(said))
+    }
+    let again = svc.import_asset(ask(svc, "noon", "noon.hdr", "{\"strength\":0.5}", "d"))?
+    assert parts.len() == 3u64 && again.contains("from the note") && again.contains("\"brightest\":1604.0")
+
+    for (path, settings, why) in [
+        ("noon.hdr", "{\"yaw\":1}", "environment.sky.yaw"), ("noon.hdr", "{\"exposure\":1}", "this is strength"),
+        ("noon.hdr", "{\"strength\":0}", "above 0"), ("noon.hdr", "{\"backgroundWidth\":4096}", "only 256 points wide"),
+        ("noon.hdr", "{\"kind\":\"sky\",\"file\":\"other.hdr\"}", "names a picture in an archive"),
+    ] {
+        match svc.import_asset(ask(svc, "bad", path, settings, "bad")) { .Ok(_) => { assert false }, .Err(e) => { std.test.assert_eq(e.message, e.message.contains(why), true) } }
+    }
+    end_service(mut svc, db)
+}
