@@ -1,0 +1,245 @@
+/// Lines that lie on the surface of a model: what runs down it, what was thrown at it and what grows over it. Their ways
+/// are worked out on the surface in cells, and then each texel asks for the line next to it.
+namespace pe_importers
+
+const NO_ITEM: u32 = 0xffff_ffffu32
+
+/// Things that lie in the cells of a grid.
+struct Buckets {
+    table: CellTable
+    heads: Vec<u32>
+    /// A thing, and the next of the same cell
+    links: Vec<[u32; 2]>
+}
+fn Buckets.new(size: f32) -> Buckets { Buckets { table: CellTable.new(size), heads: [], links: [] } }
+fn Buckets.add(mut b: Buckets, cell: [i32; 3], item: u32) {
+    let c = b.table.take(cell).to_u64()
+    if c == b.heads.len() { b.heads.push(NO_ITEM) }
+    b.links.push([item, b.heads[c]])
+    b.heads[c] = (b.links.len() - 1u64).to_u32()
+}
+@inline
+fn Buckets.first(b: Buckets, cell: [i32; 3]) -> u32 { let c = b.table.find(cell); if c == NO_CELL { NO_ITEM } else { b.heads[c.to_u64()] } }
+
+/// One of the 27 cells around a cell, itself among them.
+@inline
+fn cell_beside(c: [i32; 3], k: u64) -> [i32; 3] { [c[0u64] + (k % 3u64).to_i32() - 1i32, c[1u64] + (k / 3u64 % 3u64).to_i32() - 1i32, c[2u64] + (k / 9u64).to_i32() - 1i32] }
+
+/// Places that keep away from each other.
+struct Apart {
+    at: Buckets
+    places: Vec<pe_math.Vec3>
+}
+/// `most` is the widest distance that anything asks for.
+fn Apart.new(most: f32) -> Apart { Apart { at: Buckets.new(most), places: [] } }
+/// Whether nothing lies within `far` of a place.
+fn Apart.free(a: Apart, g: SurfaceCells, p: pe_math.Vec3, far: f32) -> bool {
+    let cell = a.at.table.around(p)
+    for k in 0u64..27u64 {
+        let at = a.at.first(cell_beside(cell, k))
+        while at != NO_ITEM {
+            let link = a.at.links[at.to_u64()]
+            if g.gap(p, a.places[link[0u64].to_u64()]).length() < far { return false }
+            at = link[1u64]
+        }
+    }
+    true
+}
+fn Apart.add(mut a: Apart, p: pe_math.Vec3) {
+    a.at.add(a.at.table.around(p), a.places.len().to_u32())
+    a.places.push(p)
+}
+
+@inline @overflow(wrap)
+fn stroke_hash(key: u64, seed: u64) -> u64 {
+    let h = (key ^ seed * 0x9e37_79b9_7f4a_7c15u64) * 0xbf58_476d_1ce4_e5b9u64
+    let g = (h ^ (h >> 31u32)) * 0x94d0_49bb_1331_11ebu64
+    g ^ (g >> 29u32)
+}
+/// One of four numbers from 0 to 1 that a hash holds.
+@inline
+fn hash_part(h: u64, k: u32) -> f32 { ((h >> (16u32 * k)) & 65535u64).to_f32() / 65535.0f32 }
+
+/// The surface in cells: the middle of each, where it faces, how much of something lies there and how far it stands out.
+struct SurfaceCells {
+    table: CellTable
+    places: Vec<pe_math.Vec3>
+    /// Without the relief, and with it
+    flats: Vec<pe_math.Vec3>
+    faces: Vec<pe_math.Vec3>
+    wet: Vec<f32>
+    /// About -3 in a deep joint to 3 on a ridge
+    stands: Vec<f32>
+    /// The side in metres of a picture that repeats, where the surface goes on at the other side, or else 0
+    side: f32
+}
+@derive(Copy)
+struct SurfaceSpot {
+    p: pe_math.Vec3
+    flat: pe_math.Vec3
+    face: pe_math.Vec3
+    wet: f32
+    stands: f32
+}
+
+/// The way from one place to another. In a picture that repeats it may be shorter over the border.
+@inline
+fn SurfaceCells.gap(g: SurfaceCells, a: pe_math.Vec3, b: pe_math.Vec3) -> pe_math.Vec3 {
+    let d = b.sub(a)
+    if g.side == 0.0f32 { return d }
+    pe_math.Vec3.new(d.x - std.f32.round(d.x / g.side) * g.side, d.y, d.z - std.f32.round(d.z / g.side) * g.side)
+}
+@inline
+fn SurfaceCells.find(g: SurfaceCells, c: [i32; 3]) -> u32 {
+    if g.side == 0.0f32 { return g.table.find(c) }
+    let n = std.f32.round(g.side / g.table.size).to_i32()
+    g.table.find([((c[0u64] % n) + n) % n, 0i32, ((c[2u64] % n) + n) % n])
+}
+
+/// `values` is what lies there, or empty.
+fn SurfaceCells.of(mask: LayerMask, values: [f32], wanted: f32) -> SurfaceCells {
+    let sites = mask.sites
+    let side = if sites.repeats { sites.metres } else { 0.0f32 }
+    let size = if sites.repeats { side / pe_math.f32_max(std.f32.round(side / wanted), 3.0f32) } else { wanted }
+    let out = SurfaceCells { table: CellTable.new(size), places: [], flats: [], faces: [], wet: [], stands: [], side }
+    let many: Vec<f32> = []
+    let step = pe_math.f32_max(std.f32.floor(size / sites.texel * 0.5f32), 1.0f32).to_u64()
+    let y = 0u64
+    while y < sites.edge {
+        let x = 0u64
+        while x < sites.edge {
+            let i = y * sites.edge + x
+            x += step
+            if !sites.repeats && !sites.own(i) { continue }
+            let site = mask.spot(i)
+            let c = out.table.take(out.table.around(site.p)).to_u64()
+            if c == many.len() {
+                many.push(0.0f32)
+                out.places.push(pe_math.Vec3.zero())
+                out.flats.push(pe_math.Vec3.zero())
+                out.faces.push(pe_math.Vec3.zero())
+                out.wet.push(0.0f32)
+                out.stands.push(0.0f32)
+            }
+            let n = site.n
+            if !mask.relief.slopes.is_empty() {
+                let s = mask.relief.slopes[i]
+                n = n.add(site.right.scale(s[0u64])).add(site.up.scale(s[1u64])).normalize_or_zero()
+            }
+            many[c] += 1.0f32
+            out.places[c] = out.places[c].add(site.p)
+            out.flats[c] = out.flats[c].add(site.n)
+            out.faces[c] = out.faces[c].add(n)
+            if !values.is_empty() { out.wet[c] += values[i] }
+            if !mask.main.is_empty() { out.stands[c] += mask.main[i] }
+        }
+        y += step
+    }
+    for c in 0u64..many.len() {
+        out.places[c] = out.places[c].scale(1.0f32 / many[c])
+        out.flats[c] = out.flats[c].normalize_or_zero()
+        out.faces[c] = out.faces[c].normalize_or_zero()
+        out.wet[c] = out.wet[c] / many[c]
+        out.stands[c] = out.stands[c] / many[c]
+    }
+    move out
+}
+
+/// The surface next to a point.
+fn SurfaceCells.near(g: SurfaceCells, q: pe_math.Vec3) -> Option<SurfaceSpot> {
+    let cell = g.table.around(q)
+    let (off, flat, face, wet, stands, all) = (pe_math.Vec3.zero(), pe_math.Vec3.zero(), pe_math.Vec3.zero(), 0.0f32, 0.0f32, 0.0f32)
+    for k in 0u64..27u64 {
+        let at = g.find(cell_beside(cell, k))
+        if at == NO_CELL { continue }
+        let c = at.to_u64()
+        let way = g.gap(q, g.places[c])
+        let w = 1.5f32 - way.length() / g.table.size
+        if w <= 0.0f32 { continue }
+        let part = w * w
+        off = off.add(way.scale(part))
+        flat = flat.add(g.flats[c].scale(part))
+        face = face.add(g.faces[c].scale(part))
+        wet += g.wet[c] * part
+        stands += g.stands[c] * part
+        all += part
+    }
+    if all < 0.02f32 { return .None }
+    let n = flat.normalize_or_zero()
+    if n == pe_math.Vec3.zero() { return .None }
+    .Some(SurfaceSpot { p: q.add(n.scale(off.dot(n) / all)), flat: n, face: face.normalize_or_zero(), wet: wet / all, stands: stands / all })
+}
+
+/// A short piece of a line.
+@derive(Copy)
+struct StrokePiece {
+    a: pe_math.Vec3
+    b: pe_math.Vec3
+    n: pe_math.Vec3
+    /// Half the width at both ends
+    wa: f32
+    wb: f32
+    /// How much of the layer lies there, 0 to 1
+    fa: f32
+    fb: f32
+}
+
+struct Strokes {
+    at: Buckets
+    pieces: Vec<StrokePiece>
+    /// How long the bumps of their rims are
+    bumps: f32
+    seed: u64
+    side: f32
+}
+/// `half` is half the usual width.
+fn Strokes.new(half: f32, g: SurfaceCells, seed: u64) -> Strokes {
+    Strokes { at: Buckets.new(pe_math.f32_max(half * 4.0f32, g.table.size)), pieces: [], bumps: half * 2.5f32, seed, side: g.side }
+}
+
+fn Strokes.draw(mut s: Strokes, piece: StrokePiece) {
+    let pad = pe_math.Vec3.splat(1.6f32 * pe_math.f32_max(piece.wa, piece.wb))
+    let (lo, hi) = (piece.a.min(piece.b).sub(pad), piece.a.max(piece.b).add(pad))
+    // Over the border of a picture that repeats it comes in at the other side.
+    let turns = |low: f32, high: f32| -> [i32; 2] { if s.side == 0.0f32 { [0i32, 0i32] } else { [if high > s.side { -1i32 } else { 0i32 }, if low < 0.0f32 { 1i32 } else { 0i32 }] } }
+    let (tx, tz) = (turns(lo.x, hi.x), turns(lo.z, hi.z))
+    for i in tx[0u64]..(tx[1u64] + 1i32) { for j in tz[0u64]..(tz[1u64] + 1i32) {
+        let by = pe_math.Vec3.new(i.to_f32() * s.side, 0.0f32, j.to_f32() * s.side)
+        let (from, to) = (s.at.table.around(lo.add(by)), s.at.table.around(hi.add(by)))
+        for x in from[0u64]..(to[0u64] + 1i32) { for y in from[1u64]..(to[1u64] + 1i32) { for z in from[2u64]..(to[2u64] + 1i32) { s.at.add([x, y, z], s.pieces.len().to_u32()) } } }
+        let there = piece
+        there.a = piece.a.add(by)
+        there.b = piece.b.add(by)
+        s.pieces.push(there)
+    } }
+}
+
+/// How sure a line is of this place, 1 in its middle and one half at its rim, and how much lies there. A line that is
+/// finer than a texel is as wide as one and weaker.
+fn Strokes.at(s: Strokes, site: LayerSite, texel: f32) -> (f32, f32) {
+    let at = s.at.first(s.at.table.around(site.p))
+    if at == NO_ITEM { return (0.0f32, 0.0f32) }
+    let p = site.p.as_dvec3()
+    // No rim is drawn with a ruler.
+    let rough = 1.0f32 + 0.3f32 * art.wave_cloud(p.x, p.y, p.z, s.bumps, 2u64, 0.6f32, s.seed + 5u64, texel)
+    let (best, full, deep) = (0.0f32, 0.0f32, -0.5f32)
+    while at != NO_ITEM {
+        let link = s.at.links[at.to_u64()]
+        let piece = s.pieces[link[0u64].to_u64()]
+        at = link[1u64]
+        if piece.n.dot(site.n) < 0.0f32 { continue }
+        let (ab, ap) = (piece.b.sub(piece.a), site.p.sub(piece.a))
+        let t = sure(ap.dot(ab) / pe_math.f32_max(ab.length_squared(), 1.0e-12f32))
+        let off = ap.sub(ab.scale(t)).length()
+        // Beside it is nothing, however deep the hollows are there.
+        let wide = piece.wa + (piece.wb - piece.wa) * t
+        let share = if wide < 0.8f32 * texel { wide / (0.8f32 * texel) } else { 1.0f32 }
+        let out = off * rough * share / wide
+        let here = if out < 1.0f32 { 1.0f32 - 0.5f32 * out } else { 1.5f32 - out }
+        if share < 1.0f32 && here > 0.5f32 { here = 0.5f32 + (here - 0.5f32) * share }
+        // Where a fine line meets a thick one, the thick one is what is there.
+        let inside = if here > 0.5f32 { (here - 0.5f32) * wide } else { here - 0.5f32 }
+        if inside > deep { deep = inside; best = here; full = piece.fa + (piece.fb - piece.fa) * t }
+    }
+    (best, full)
+}

@@ -10,18 +10,24 @@ priv const LAYER_HEIGHT: f32 = 0.5
 const LAYER_WIDTH: f32 = 0.02
 
 /// A place on the finished shape, 0 to 1 at every point. Lengths are metres.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum LayerPlace {
     /// What stands out of its surroundings, and what lies deeper than them.
     Edges { width: f32 }
     Cavities { width: f32 }
     /// Above the lowest point of the model.
     Height { at: f32, width: f32, below: bool }
+    /// Around a point of the finished model, or along the line through several.
+    Near { at: Vec<[f32; 3]>, radius: f32 }
+    /// Threads that grow over the surface, branch and run out: veins, roots, cracks with something in them. They start at
+    /// the points of `starts`, or else along the foot of the model.
+    /// With `clumps`, 0 to 1, the finer ones crowd near the thick ones and leave other spots bare.
+    Veins { apart: f32, width: f32, starts: Vec<[f32; 3]>, clumps: f32 }
     /// Faces within an angle of a direction, in radians.
     Slope { way: [f32; 3], angle: f32 }
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct LayerTerm {
     pub place: LayerPlace
     pub strength: f32
@@ -39,6 +45,11 @@ pub struct LayerSource {
     pub metallic_tex: Option<TextureRef> = .None
     /// Red is read: 0 bare, 1 covered.
     pub mask: Option<TextureRef> = .None
+    /// The light that it gives off, as a picture or as linear colors from its rim to its middle, and how many times
+    /// brighter than they are it is
+    pub glow: Option<TextureRef> = .None
+    pub glow_shades: Vec<[f32; 3]> = []
+    pub glow_strength: f32 = 1.0f32
     /// Linear colors in the place of a picture, from the hollows of the layer to its tips
     pub shades: Vec<[f32; 3]> = []
     /// How far it is lighter and darker from place to place, 0 to 1
@@ -47,6 +58,8 @@ pub struct LayerSource {
     pub grain: f32 = 0.0f32
     pub tint: [f32; 3] = [1.0f32; 3]
     pub roughness: Option<f32> = .None
+    /// How rough it is where it is roughest, when it is not the same everywhere
+    pub roughest: Option<f32> = .None
     pub metallic: Option<f32> = .None
     /// How many metres one repeat of its pictures covers. Without it they lie as those of the material do.
     pub size: Option<f32> = .None
@@ -61,6 +74,21 @@ pub struct LayerSource {
     pub opacity: f32 = 1.0f32
     /// How dark the surface is at the foot of a thick layer, 0 to 1
     pub shade: f32 = 0.35f32
+    /// How wide the plates are that it breaks into where it is thick, in metres, and how wide the cracks between them
+    pub cracks: f32 = 0.0f32
+    pub crack_width: f32 = 0.0f32
+    /// How deep the cracks go, from 0 to 1, where the surface below shows
+    pub crack_depth: f32 = 1.0f32
+    /// How much of it has soaked in, 0 to 1. Where little lies it only stains the surface, whose own grain stays.
+    pub soak: f32 = 0.0f32
+    /// How much of it has dried at its rim, 0 to 1, as blood, coffee and hard water do, and how wide the rim is in metres
+    pub ring: f32 = 0.0f32
+    pub ring_width: f32 = 0.0015f32
+    /// How far drops of it flew from where it begins, in metres, and how many
+    pub splash: f32 = 0.0f32
+    pub drops: u32 = 160u32
+    /// How far it has sunk into the surface, as a share of its thickness
+    pub sink: f32 = 0.0f32
     /// How far it runs or hangs down from where it begins, in metres
     pub runs: f32 = 0.0f32
     /// How wide a drip of it is, in metres. Water, blood and paint are all close to this.
@@ -70,6 +98,22 @@ pub struct LayerSource {
     pub seed: u32 = 1u32
     pub on: Vec<LayerTerm> = []
     pub except: Vec<LayerTerm> = []
+    /// Where its veins grow densely. Away from there they thin out.
+    pub grows: Vec<LayerTerm> = []
+}
+
+/// How far a place is from a point, or from the line through several.
+fn line_far(p: pe_math.Vec3, points: [[f32; 3]]) -> f32 {
+    let last = pe_math.Vec3.from_array(points[0u64])
+    let best = p.sub(last).length()
+    for k in 1u64..points.len() {
+        let next = pe_math.Vec3.from_array(points[k])
+        let way = next.sub(last)
+        let t = pe_math.f32_clamp(p.sub(last).dot(way) / pe_math.f32_max(way.length_squared(), 1.0e-12f32), 0.0f32, 1.0f32)
+        best = pe_math.f32_min(best, p.sub(last.add(way.scale(t))).length())
+        last = next
+    }
+    best
 }
 
 /// Whether a mask has to be worked out, because no picture alone says where the layer lies.
@@ -78,6 +122,11 @@ fn LayerSource.grows(l: LayerSource) -> bool {
 }
 /// Whether it shows something of its own, and not only the surface below in another tone.
 fn LayerSource.covers(l: LayerSource) -> bool { l.color is .Some(_) || !l.shades.is_empty() }
+/// Whether it is a film whose color and cover follow from how much of it lies at a place.
+fn LayerSource.film(l: LayerSource) -> bool { l.soak > 0.0f32 || l.ring > 0.0f32 }
+/// How much of the surface a film hides where this much of it lies. The rest of it has only soaked in.
+fn LayerSource.body(l: LayerSource, full: f32) -> f32 { 1.0f32 - l.soak * (1.0f32 - rise(0.5f32, 1.05f32, full)) }
+fn LayerSource.glows(l: LayerSource) -> bool { (l.glow is .Some(_) || !l.glow_shades.is_empty()) && l.glow_strength > 0.0f32 }
 
 priv fn layer_wrong(what: str, why: str) -> ImportError { ImportError.ValidationFailed { reason: "${what} ${why}" } }
 
@@ -94,9 +143,21 @@ priv fn layer_triple(v: std.json.Value, what: str, low: f64, high: f64) -> [f32;
     out
 }
 
-/// The places in `on` or `except`: `{"cavities":0.02,"slope":{"way":[0,1,0],"angle":60,"strength":0.8}}`.
-priv fn layer_terms(v: std.json.Value, what: str) -> Vec<LayerTerm> fails { ImportError } {
-    let .Object { keys, values } = v else { fail layer_wrong(what, "must be an object with edges, cavities, below, above or slope") }
+/// One point of the finished model or a list of up to 8.
+priv fn layer_points(v: std.json.Value, what: str) -> Vec<[f32; 3]> fails { ImportError } {
+    let wrong = || layer_wrong(what, "must be a point of the finished model in metres, or a list of up to 8")
+    let .List { items } = v else { fail wrong() }
+    if items.len() == 3u64 && mo_json_f64_opt(items[0u64]) is .Some(_) { return [layer_triple(v, what, -4096.0, 4096.0)?] }
+    if items.len() == 0u64 || items.len() > 8u64 { fail wrong() }
+    let out = Vec.with_capacity<[f32; 3]>(items.len())
+    for j in 0u64..items.len() { out.push(layer_triple(items[j], what, -4096.0, 4096.0)?) }
+    move out
+}
+
+/// The places in `on` or `except`: `{"cavities":0.02,"slope":{"way":[0,1,0],"angle":60,"strength":0.8}}`. `grows` takes
+/// those where veins shall grow.
+priv fn layer_terms(v: std.json.Value, what: str, mut grows: Vec<LayerTerm>) -> Vec<LayerTerm> fails { ImportError } {
+    let .Object { keys, values } = v else { fail layer_wrong(what, "must be an object with edges, cavities, below, above, slope, near or veins") }
     let out: Vec<LayerTerm> = []
     for i in 0u64..keys.len() {
         let kind = keys[i]
@@ -105,14 +166,25 @@ priv fn layer_terms(v: std.json.Value, what: str) -> Vec<LayerTerm> fails { Impo
         let width: Option<f32> = .None
         let main: Option<f32> = .None
         let way = [0.0f32, 1.0f32, 0.0f32]
-        let first = if kind == "edges" || kind == "cavities" { "width" } else if kind == "slope" { "angle" } else { "at" }
-        let (low, high) = if kind == "slope" { (1.0f64, 180.0f64) } else if first == "at" { (-4096.0f64, 4096.0f64) } else { (0.0005f64, 1.0f64) }
+        let points: Vec<[f32; 3]> = []
+        let clumps = 0.0f32
+        let first = if kind == "edges" || kind == "cavities" { "width" } else if kind == "slope" { "angle" } else if kind == "near" { "radius" } else if kind == "veins" { "apart" } else { "at" }
+        let (low, high) = if kind == "slope" { (1.0f64, 180.0f64) } else if first == "at" { (-4096.0f64, 4096.0f64) } else if first == "radius" || first == "apart" { (0.001f64, 4096.0f64) } else { (0.0005f64, 1.0f64) }
         if values[i] is .Object { keys: words, values: says } {
             for k in 0u64..words.len() {
                 let word = words[k]
                 if word == "strength" { strength = layer_number(says[k], "${at}.strength", 0.0, 1.0)? }
                 else if word == first { main = .Some(layer_number(says[k], "${at}.${word}", low, high)?) }
                 else if word == "width" && first == "at" { width = .Some(layer_number(says[k], "${at}.width", 0.0, 4096.0)?) }
+                else if word == "width" && kind == "veins" { width = .Some(layer_number(says[k], "${at}.width", 0.0001, 1.0)?) }
+                else if word == "from" && kind == "veins" { points = layer_points(says[k], "${at}.from")? }
+                else if word == "clumps" && kind == "veins" { clumps = layer_number(says[k], "${at}.clumps", 0.0, 1.0)? }
+                else if word == "where" && kind == "veins" {
+                    let none: Vec<LayerTerm> = []
+                    grows = layer_terms(says[k], "${at}.where", mut none)?
+                    for t in grows { if t.place is .Veins { .. } { fail layer_wrong("${at}.where", "cannot be veins") } }
+                }
+                else if word == "at" && kind == "near" { points = layer_points(says[k], "${at}.at")? }
                 else if word == "way" && first == "angle" { way = layer_triple(says[k], "${at}.way", -1.0, 1.0)? }
                 else { fail layer_wrong(at, "has no setting '$word'") }
             }
@@ -124,12 +196,18 @@ priv fn layer_terms(v: std.json.Value, what: str) -> Vec<LayerTerm> fails { Impo
             else if kind == "below" || kind == "above" {
                 let .Some(level) = main else { fail layer_wrong(at, "needs at, the metres above the lowest point of the model") }
                 LayerPlace.Height { at: level, width: width ?? 0.1f32, below: kind == "below" }
+            } else if kind == "near" {
+                if points.is_empty() { fail layer_wrong(at, "needs at, a point of the finished model in metres") }
+                LayerPlace.Near { at: move points, radius: main ?? 0.1f32 }
+            } else if kind == "veins" {
+                let apart = main ?? 0.2f32
+                LayerPlace.Veins { apart, width: width ?? apart * 0.03f32, starts: move points, clumps }
             } else if kind == "slope" {
                 let long = std.f32.sqrt(way[0u64] * way[0u64] + way[1u64] * way[1u64] + way[2u64] * way[2u64])
                 if long < 1.0e-3f32 { fail layer_wrong("${at}.way", "must point somewhere") }
                 for k in 0u64..3u64 { way[k] /= long }
                 LayerPlace.Slope { way, angle: (main ?? 45.0f32) * std.f32.PI / 180.0f32 }
-            } else { fail layer_wrong(what, "has no place '$kind'. There is edges, cavities, below, above and slope") }
+            } else { fail layer_wrong(what, "has no place '$kind'. There is edges, cavities, below, above, slope, near and veins") }
         out.push(LayerTerm { place, strength })
     }
     move out
@@ -155,6 +233,7 @@ fn LayerSource.read(
     let (uneven, mottle, grain): (Option<f32>, Option<f32>, Option<f32>) = (.None, .None, .None)
     // Whether a picture is still to come
     let waits = false
+    let (crack, shade): (Option<f32>, Option<f32>) = (.None, .None)
     for i in 0u64..keys.len() {
         let key = keys[i]
         let given = values[i]
@@ -178,11 +257,29 @@ fn LayerSource.read(
             if items.len() < 2u64 || items.len() > 6u64 { fail layer_wrong(at, "takes two to six colors, from its hollows to its tips") }
             for k in 0u64..items.len() { l.shades.push(layer_shade(items[k], at)?) }
         } else if key == "color" { l.color = one_of(find(given, at, false)?, mut waits) }
+        else if key == "glow" && given.as_str() is .Some(text) && text.starts_with("#") { l.glow_shades = [layer_shade(given, at)?] }
+        else if key == "glow" && mo_json_f64_opt(given) is .Some(_) { l.glow_shades = hot_shades([layer_number(given, at, 500.0, 20000.0)?]) }
+        else if key == "glow" && given is .List { items } {
+            if items.len() < 2u64 || items.len() > 6u64 { fail layer_wrong(at, "takes two to six colors or temperatures in kelvin, from its rim to its middle") }
+            if mo_json_f64_opt(items[0u64]) is .Some(_) {
+                let hot: Vec<f32> = []
+                for k in 0u64..items.len() { hot.push(layer_number(items[k], at, 500.0, 20000.0)?) }
+                l.glow_shades = hot_shades(hot.view_of())
+            } else { for k in 0u64..items.len() { l.glow_shades.push(layer_shade(items[k], at)?) } }
+        } else if key == "glow" { l.glow = one_of(find(given, at, false)?, mut waits) }
+        else if key == "glowStrength" { l.glow_strength = layer_number(given, at, 0.0, 4096.0)? }
+        else if key == "cracksMm" { l.cracks = layer_number(given, at, 0.0, 10000.0)? * 0.001f32 }
+        else if key == "crackWidthMm" { crack = .Some(layer_number(given, at, 0.0, 1000.0)? * 0.001f32) }
+        else if key == "crackDepth" { l.crack_depth = layer_number(given, at, 0.0, 1.0)? }
         else if key == "normal" { l.normal = one_of(find(given, at, false)?, mut waits) }
         else if key == "mask" { l.mask = one_of(find(given, at, false)?, mut waits) }
         else if (key == "roughness" || key == "metallic") && mo_json_f64_opt(given) is .Some(_) {
             let x = layer_number(given, at, 0.0, 1.0)?
             if key == "roughness" { l.roughness = .Some(x) } else { l.metallic = .Some(x) }
+        } else if key == "roughness" && given is .List { items } {
+            if items.len() != 2u64 { fail layer_wrong(at, "takes one number, or two for where it is smoothest and roughest") }
+            l.roughness = .Some(layer_number(items[0u64], at, 0.0, 1.0)?)
+            l.roughest = .Some(layer_number(items[1u64], at, 0.0, 1.0)?)
         } else if key == "roughness" { l.roughness_tex = one_of(find(given, at, false)?, mut waits) }
         else if key == "metallic" { l.metallic_tex = one_of(find(given, at, false)?, mut waits) }
         else if key == "tint" { l.tint = layer_triple(given, at, 0.0, 1.0)? }
@@ -194,24 +291,36 @@ fn LayerSource.read(
         else if key == "mottle" { mottle = .Some(layer_number(given, at, 0.0, 1.0)?) }
         else if key == "grainMm" { grain = .Some(layer_number(given, at, 0.0, 1000.0)? * 0.001f32) }
         else if key == "patches" { l.patches = layer_number(given, at, 0.001, 1000.0)? }
-        else if key == "shade" { l.shade = layer_number(given, at, 0.0, 1.0)? }
+        else if key == "shade" { shade = .Some(layer_number(given, at, 0.0, 1.0)?) }
         else if key == "runs" { l.runs = layer_number(given, at, 0.0, 1000.0)? }
         else if key == "runWidthMm" { l.run_width = layer_number(given, at, 0.1, 1000.0)? * 0.001f32 }
+        else if key == "soak" { l.soak = layer_number(given, at, 0.0, 1.0)? }
+        else if key == "ring" { l.ring = layer_number(given, at, 0.0, 1.0)? }
+        else if key == "ringMm" { l.ring_width = layer_number(given, at, 0.1, 1000.0)? * 0.001f32 }
+        else if key == "splash" { l.splash = layer_number(given, at, 0.0, 100.0)? }
+        else if key == "drops" { l.drops = layer_number(given, at, 0.0, 4096.0)?.to_u32() }
+        else if key == "sink" { l.sink = layer_number(given, at, 0.0, 1.0)? }
         else if key == "opacity" { l.opacity = layer_number(given, at, 0.0, 1.0)? }
         else if key == "thickMm" { l.thick = layer_number(given, at, 0.0, 100.0)? * 0.001f32 }
         else if key == "seed" { l.seed = layer_number(given, at, 0.0, 4294967295.0)?.to_u32() }
-        else if key == "on" { l.on = layer_terms(given, at)? }
-        else if key == "except" { l.except = layer_terms(given, at)? }
+        else if key == "on" { l.on = layer_terms(given, at, mut l.grows)? }
+        else if key == "except" { l.except = layer_terms(given, at, mut l.grows)? }
         else { fail layer_wrong(what, "has no setting '$key'") }
     }
+    if l.splash > 0.0f32 && !(for t in l.on { if t.place is .Near { .. } { break true } } else { false }) { fail layer_wrong("${what}.splash", "needs a place to fly from: on.near") }
     // A picture says for itself where its edges are ragged.
     l.uneven = uneven ?? (if l.mask is .Some(_) { 0.0f32 } else { 1.0f32 })
     // Nothing in nature has one even color, and nothing thick is as smooth as plastic.
     l.mottle = mottle ?? (if l.shades.is_empty() { 0.0f32 } else { 0.3f32 })
-    l.grain = grain ?? (if l.thick > 0.0f32 && l.normal is .None { pe_math.f32_clamp(l.thick * 0.3f32, 0.002f32, 0.02f32) } else { 0.0f32 })
+    l.crack_width = crack ?? l.cracks * 0.06f32
+    // A film throws no shade.
+    l.shade = shade ?? (if l.film() { 0.0f32 } else { 0.35f32 })
+    // Neither a film nor a thread has tufts.
+    let plain = l.film() || (for t in l.on { if t.place is .Veins { .. } { break true } } else { false })
+    l.grain = grain ?? (if l.thick > 0.0f32 && l.normal is .None && !plain { pe_math.f32_clamp(l.thick * 0.3f32, 0.002f32, 0.02f32) } else { 0.0f32 })
     if !waits && !l.covers() && l.normal is .None && l.orm is .None && l.roughness_tex is .None && l.metallic_tex is .None
-        && l.roughness is .None && l.metallic is .None && l.tint == [1.0f32; 3] && l.thick == 0.0f32 {
-        fail layer_wrong(what, "is made of nothing. Give it a surface, a color, a tint or a roughness")
+        && l.roughness is .None && l.metallic is .None && l.tint == [1.0f32; 3] && l.thick == 0.0f32 && !l.glows() {
+        fail layer_wrong(what, "is made of nothing. Give it a surface, a color, a tint, a roughness or a glow")
     }
     move l
 }

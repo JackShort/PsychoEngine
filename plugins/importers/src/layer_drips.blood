@@ -1,98 +1,11 @@
-/// What runs down from a film. Every drip begins where the film ends, finds its own way down the relief, keeps its
-/// width and stops in a drop. Most of them are short.
+/// A film that was wet: what runs down from it, what fills a joint on the way, and the drops that it threw around itself.
 namespace pe_importers
 
-/// How far apart drips begin, in their widths.
+/// How far apart runs begin, in their widths.
 priv const DRIP_SPACE: f32 = 3.4
-priv const NO_ITEM: u32 = 0xffff_ffffu32
+/// What lies deeper than this is a joint that holds what runs over it.
+priv const JOINT: f32 = -0.8
 
-/// Things that lie in the cells of a grid.
-priv struct Buckets {
-    table: CellTable
-    heads: Vec<u32>
-    /// A thing, and the next of the same cell
-    links: Vec<[u32; 2]>
-}
-priv fn Buckets.new(size: f32) -> Buckets { Buckets { table: CellTable.new(size), heads: [], links: [] } }
-priv fn Buckets.add(mut b: Buckets, cell: [i32; 3], item: u32) {
-    let c = b.table.take(cell).to_u64()
-    if c == b.heads.len() { b.heads.push(NO_ITEM) }
-    b.links.push([item, b.heads[c]])
-    b.heads[c] = (b.links.len() - 1u64).to_u32()
-}
-@inline
-priv fn Buckets.first(b: Buckets, cell: [i32; 3]) -> u32 { let c = b.table.find(cell); if c == NO_CELL { NO_ITEM } else { b.heads[c.to_u64()] } }
-
-/// The surface in cells: its middle, where it faces with its relief, and how sure the film is there.
-priv struct DripGround {
-    table: CellTable
-    places: Vec<pe_math.Vec3>
-    faces: Vec<pe_math.Vec3>
-    wet: Vec<f32>
-}
-@derive(Copy)
-priv struct DripSpot {
-    p: pe_math.Vec3
-    n: pe_math.Vec3
-    wet: f32
-}
-
-priv fn DripGround.of(mask: LayerMask, values: [f32]) -> DripGround {
-    let sites = mask.sites
-    let table = CellTable.new(pe_math.f32_max(sites.texel * 4.0f32, 0.003f32))
-    let out = DripGround { table: move table, places: [], faces: [], wet: [] }
-    let many: Vec<f32> = []
-    let step = pe_math.f32_max(std.f32.floor(out.table.size / sites.texel * 0.5f32), 1.0f32).to_u64()
-    let y = 0u64
-    while y < sites.edge {
-        let x = 0u64
-        while x < sites.edge {
-            let i = y * sites.edge + x
-            x += step
-            if !sites.own(i) { continue }
-            let site = sites.at(i)
-            let c = out.table.take(out.table.around(site.p)).to_u64()
-            if c == many.len() { many.push(0.0f32); out.places.push(pe_math.Vec3.zero()); out.faces.push(pe_math.Vec3.zero()); out.wet.push(0.0f32) }
-            let n = site.n
-            if !mask.relief.slopes.is_empty() {
-                let s = mask.relief.slopes[i]
-                n = n.add(site.right.scale(0.6f32 * s[0u64])).add(site.up.scale(0.6f32 * s[1u64])).normalize_or_zero()
-            }
-            many[c] += 1.0f32
-            out.places[c] = out.places[c].add(site.p)
-            out.faces[c] = out.faces[c].add(n)
-            out.wet[c] += values[i]
-        }
-        y += step
-    }
-    for c in 0u64..many.len() {
-        out.places[c] = out.places[c].scale(1.0f32 / many[c])
-        out.faces[c] = out.faces[c].normalize_or_zero()
-        out.wet[c] = out.wet[c] / many[c]
-    }
-    move out
-}
-/// The surface next to a point.
-priv fn DripGround.near(g: DripGround, q: pe_math.Vec3) -> Option<DripSpot> {
-    let cell = g.table.around(q)
-    let (place, n, wet, all) = (pe_math.Vec3.zero(), pe_math.Vec3.zero(), 0.0f32, 0.0f32)
-    for k in 0u64..27u64 {
-        let c = g.table.find([cell[0u64] + (k % 3u64).to_i32() - 1i32, cell[1u64] + (k / 3u64 % 3u64).to_i32() - 1i32, cell[2u64] + (k / 9u64).to_i32() - 1i32])
-        if c == NO_CELL { continue }
-        let w = 1.5f32 - g.places[c.to_u64()].sub(q).length() / g.table.size
-        if w <= 0.0f32 { continue }
-        let part = w * w
-        place = place.add(g.places[c.to_u64()].scale(part))
-        n = n.add(g.faces[c.to_u64()].scale(part))
-        wet += g.wet[c.to_u64()] * part
-        all += part
-    }
-    if all < 0.02f32 { return .None }
-    let face = n.normalize_or_zero()
-    if face == pe_math.Vec3.zero() { return .None }
-    let off = q.sub(place.scale(1.0f32 / all)).dot(face)
-    .Some(DripSpot { p: q.sub(face.scale(off)), n: face, wet: wet / all })
-}
 /// The way straight up the surface, or nothing on a floor, where nothing runs.
 @inline
 priv fn up_of(n: pe_math.Vec3) -> pe_math.Vec3 {
@@ -101,151 +14,213 @@ priv fn up_of(n: pe_math.Vec3) -> pe_math.Vec3 {
     let up = pe_math.Vec3.unit_y().sub(n.scale(n.y))
     if up.length() < 0.15f32 { pe_math.Vec3.zero() } else { up.normalize_or_zero() }
 }
-
-@derive(Copy)
-priv struct DripPiece {
-    a: pe_math.Vec3
-    b: pe_math.Vec3
-    n: pe_math.Vec3
-    /// Half the width at both ends
-    wa: f32
-    wb: f32
-}
-
-struct LayerDrips {
-    at: Buckets
-    pieces: Vec<DripPiece>
-    half: f32
-    seed: u64
-}
-
-@inline @overflow(wrap)
-priv fn drip_hash(key: u64, seed: u64) -> u64 {
-    let h = (key ^ seed * 0x9e37_79b9_7f4a_7c15u64) * 0xbf58_476d_1ce4_e5b9u64
-    let g = (h ^ (h >> 31u32)) * 0x94d0_49bb_1331_11ebu64
-    g ^ (g >> 29u32)
-}
-/// One of several numbers from 0 to 1 that a hash holds.
+/// Gravity is stronger than small bumps.
 @inline
-priv fn drip_part(h: u64, k: u32) -> f32 { ((h >> (16u32 * k)) & 65535u64).to_f32() / 65535.0f32 }
+priv fn SurfaceSpot.up(s: SurfaceSpot) -> pe_math.Vec3 { up_of(s.flat.scale(0.72f32).add(s.face.scale(0.28f32)).normalize_or_zero()) }
 
-/// The drips of a film that lies where `values` are above one half.
-fn LayerDrips.of(mask: LayerMask, values: [f32]) -> LayerDrips {
-    let g = DripGround.of(mask, values)
-    let (h, half) = (g.table.size, pe_math.f32_max(mask.layer.run_width * 0.5f32, mask.sites.texel * 1.6f32))
-    let seed = mask.seed + 83u64
-    let out = LayerDrips { at: Buckets.new(pe_math.f32_max(half * 4.0f32, h)), pieces: [], half, seed }
-    // Where the film ends at the bottom, in an order that looks like none
-    let rim: Vec<[u64; 2]> = []
-    for c in 0u64..g.places.len() {
-        if g.wet[c] < 0.5f32 { continue }
-        let up = up_of(g.faces[c])
-        if up == pe_math.Vec3.zero() { continue }
-        if g.near(g.places[c].sub(up.scale(h * 1.5f32))) is .Some(below) && below.wet < 0.5f32 { rim.push([drip_hash(cell_key(g.table.of[c]), seed), c]) }
-    }
-    rim.sort_by(|a: [u64; 2], b: [u64; 2]| -> std.Ordering { if a[0u64] == b[0u64] { a[1u64].cmp(b[1u64]) } else { a[0u64].cmp(b[0u64]) } })
-    let space = half * 2.0f32 * DRIP_SPACE
-    let begun = Buckets.new(space * 1.5f32)
-    let starts: Vec<pe_math.Vec3> = []
-    for r in rim {
-        let p = g.places[r[1u64]]
-        let apart = space * (0.55f32 + 0.95f32 * drip_part(r[0u64], 0u32))
-        let (cell, free) = (begun.table.around(p), true)
-        for k in 0u64..27u64 {
-            let at = begun.first([cell[0u64] + (k % 3u64).to_i32() - 1i32, cell[1u64] + (k / 3u64 % 3u64).to_i32() - 1i32, cell[2u64] + (k / 9u64).to_i32() - 1i32])
-            while at != NO_ITEM && free {
-                let link = begun.links[at.to_u64()]
-                if starts[link[0u64].to_u64()].sub(p).length() < apart { free = false }
-                at = link[1u64]
-            }
-            if !free { break }
-        }
-        if !free { continue }
-        begun.add(cell, starts.len().to_u32())
-        starts.push(p)
-        out.run(g, p, g.faces[r[1u64]], r[0u64], mask.layer.runs)
-    }
+/// How a run gets thinner: how much of it is left where a piece of its way begins, and how long it all is.
+@derive(Copy)
+priv struct DripLeft {
+    half: f32
+    keep: f32
+    began: f32
+    long: f32
+    /// Whether it ends in a drop
+    drop: bool
+}
+@inline
+priv fn DripLeft.at(d: DripLeft, far: f32) -> f32 { d.keep * sure(1.0f32 - far / d.long) }
+
+/// What runs and flies from a film that lies where `values` are above one half.
+fn LayerMask.drips(mask: LayerMask, values: [f32]) -> Strokes {
+    let l = mask.layer
+    let half = pe_math.f32_max(l.run_width * 0.5f32, mask.sites.texel * 1.1f32)
+    let g = SurfaceCells.of(mask, values, pe_math.f32_max(mask.sites.texel * 4.0f32, 0.003f32))
+    let out = Strokes.new(half, g, mask.seed + 83u64)
+    if l.splash > 0.0f32 { for t in l.on { if t.place is .Near { at, radius } { for j in 0u64..at.len() { out.splash(g, mask, pe_math.Vec3.from_array(at[j]), radius, half, 101u64 * j) } } } }
+    if l.runs > 0.0f32 { out.runs(g, half, l.runs) }
     move out
 }
 
-/// Lets one drip run down from `start`.
-priv fn LayerDrips.run(mut d: LayerDrips, g: DripGround, start: pe_math.Vec3, face: pe_math.Vec3, h: u64, runs: f32) {
+/// Runs begin where the film ends at the bottom.
+priv fn Strokes.runs(mut s: Strokes, g: SurfaceCells, half: f32, runs: f32) {
+    let h = g.table.size
+    // In an order that looks like none
+    let rim: Vec<[u64; 2]> = []
+    for c in 0u64..g.places.len() {
+        if g.wet[c] < 0.5f32 { continue }
+        let up = up_of(g.flats[c])
+        if up == pe_math.Vec3.zero() { continue }
+        if g.near(g.places[c].sub(up.scale(h * 1.5f32))) is .Some(below) && below.wet < 0.5f32 { rim.push([stroke_hash(cell_key(g.table.of[c]), s.seed), c]) }
+    }
+    rim.sort_by(|a: [u64; 2], b: [u64; 2]| -> std.Ordering { if a[0u64] == b[0u64] { a[1u64].cmp(b[1u64]) } else { a[0u64].cmp(b[0u64]) } })
+    let space = half * 2.0f32 * DRIP_SPACE
+    let begun = Apart.new(space * 1.9f32)
+    for r in rim {
+        let p = g.places[r[1u64]]
+        if !begun.free(g, p, space * (0.55f32 + 1.35f32 * hash_part(r[0u64], 0u32))) { continue }
+        begun.add(p)
+        let .Some(spot) = g.near(p) else { continue }
+        // A little film gives little to run.
+        let (deep, up) = (1u64, spot.up())
+        while deep < 24u64 && deep.to_f32() * h < half * 10.0f32 && g.near(spot.p.add(up.scale(h * deep.to_f32()))) is .Some(above) && above.wet >= 0.5f32 { deep += 1u64 }
+        s.run(g, spot, half, r[0u64], runs, pe_math.f32_min(deep.to_f32() * h / (half * 10.0f32), 1.0f32))
+    }
+}
+
+/// Lets one run go down from `start`.
+/// `much` is how much of it there is, 0 to 1.
+priv fn Strokes.run(mut s: Strokes, g: SurfaceCells, start: SurfaceSpot, usual: f32, h: u64, runs: f32, much: f32) {
     let size = g.table.size
-    // A little film gives little to run.
-    let (deep, up) = (1u64, up_of(face))
-    while deep < 24u64 && deep.to_f32() * size < d.half * 10.0f32 && g.near(start.add(up.scale(size * deep.to_f32()))) is .Some(above) && above.wet >= 0.5f32 { deep += 1u64 }
-    let u = drip_part(h, 1u32)
-    let long = runs * (0.06f32 + 0.94f32 * u * u) * pe_math.f32_min(deep.to_f32() * size / (d.half * 10.0f32), 1.0f32)
-    let half = d.half * (0.65f32 + 0.35f32 * drip_part(h, 2u32) + 0.25f32 * u)
-    let way: Vec<DripSpot> = [DripSpot { p: start, n: face, wet: 1.0f32 }]
-    let (far, stuck, last, met) = (0.0f32, 0u64, up.neg(), false)
-    while far < long && way.len() < 8192u64 && stuck < 4u64 {
+    let u = hash_part(h, 1u32)
+    let left = DripLeft { half: usual * (0.55f32 + 0.4f32 * hash_part(h, 2u32) + 0.45f32 * u * much), keep: 1.0f32, began: 0.0f32, long: pe_math.f32_max(runs * (0.05f32 + 0.95f32 * u * u) * much, size), drop: true }
+    let way: Vec<SurfaceSpot> = [start]
+    let (far, stuck, last, since) = (0.0f32, 0u64, start.up().neg(), 0u64)
+    while far < left.long && way.len() < 8192u64 && stuck < 4u64 {
         let here = way[way.len() - 1u64]
-        let down = up_of(here.n).neg()
+        let down = here.up().neg()
         if down == pe_math.Vec3.zero() { break }
         let p = here.p.as_dvec3()
-        let side = here.n.cross(down).scale(0.22f32 / art.WAVE_SPREAD * art.wave_cloud(p.x, p.y, p.z, half * 10.0f32, 2u64, 0.6f32, d.seed + 3u64, 0.0f32))
+        let side = here.flat.cross(down).normalize_or_zero()
+        let sway = 0.12f32 * art.wave_cloud(p.x, p.y, p.z, left.half * 12.0f32, 2u64, 0.6f32, s.seed + 3u64, 0.0f32)
         // It does not turn at once.
-        let to = down.add(side).add(last.scale(1.2f32)).normalize_or_zero()
+        let to = down.add(side.scale(sway)).add(last.scale(0.9f32)).normalize_or_zero()
         let q = here.p.add(to.scale(size))
         let next = g.near(q)
         // Below an edge the surface goes on further back.
-        let back = pe_math.Vec3.new(here.n.x, 0.0f32, here.n.z).normalize_or_zero()
+        let back = pe_math.Vec3.new(here.flat.x, 0.0f32, here.flat.z).normalize_or_zero()
         for k in 1u64..7u64 { if next is .None { next = g.near(q.sub(back.scale(size * k.to_f32()))) } }
         let .Some(there) = next else { break }
         if there.p.y > here.p.y - 0.1f32 * size { stuck += 1u64 }
         last = there.p.sub(here.p).normalize_or_zero()
         far += there.p.sub(here.p).length()
+        since += 1u64
         way.push(there)
         // Where it meets another they go on as one.
-        if far > half * 4.0f32 && d.at(LayerSite { p: there.p, n: there.n, right: last, up: last }, 0.0f32) > 0.6f32 { met = true; break }
-    }
-    for _ in 0u64..2u64 {
-        let before = way[0u64].p
-        for k in 1u64..way.len() {
-            if k + 1u64 == way.len() { break }
-            let here = way[k].p
-            way[k].p = before.add(here.scale(2.0f32)).add(way[k + 1u64].p).scale(0.25f32)
-            before = here
+        let (met, _) = s.at(LayerSite { p: there.p, n: there.flat, right: last, up: last }, 0.0f32)
+        if far > left.half * 4.0f32 && since > 3u64 && met > 0.6f32 { left.drop = false; break }
+        if since > 5u64 && g.joint(there, side) {
+            // The joint drinks a part of it and leads it to both sides. Less goes on below.
+            left.drop = false
+            s.lay(way, left)
+            let much = left.at(far)
+            s.fill(g, there, side, left.half, much, stroke_hash(h, way.len()))
+            left.keep *= 0.35f32 + 0.45f32 * hash_part(stroke_hash(h, way.len()), 3u32)
+            left.began = far
+            left.drop = true
+            since = 0u64
+            way = [there]
+            if left.at(far) < 0.14f32 { return }
         }
     }
-    let s = 0.0f32
-    let drop = if met { 0.0f32 } else { 0.4f32 }
-    let width = |at: f32| -> f32 {
-        let left = (far - at) / half - 1.3f32
-        half * (1.0f32 - 0.3f32 * at / pe_math.f32_max(far, half)) * (1.0f32 + 1.1f32 * pe_math.libm_exp_f32(-at / (half * 2.5f32)) + drop * pe_math.libm_exp_f32(-left * left * 0.35f32))
+    s.lay(way, left)
+}
+
+/// Whether a joint lies across the way.
+priv fn SurfaceCells.joint(g: SurfaceCells, at: SurfaceSpot, side: pe_math.Vec3) -> bool {
+    if at.stands > JOINT { return false }
+    for k in [-2.0f32, 2.0f32] {
+        let beside = g.near(at.p.add(side.scale(k * g.table.size)))
+        if !(beside is .Some(b) && b.stands < JOINT * 0.6f32) { return false }
     }
-    for k in 1u64..way.len() {
-        let (a, b) = (way[k - 1u64], way[k])
-        let end = s + b.p.sub(a.p).length()
-        let piece = DripPiece { a: a.p, b: b.p, n: a.n.add(b.n), wa: width(s), wb: width(end) }
-        s = end
-        let pad = pe_math.Vec3.splat(1.6f32 * pe_math.f32_max(piece.wa, piece.wb))
-        let (lo, hi) = (d.at.table.around(a.p.min(b.p).sub(pad)), d.at.table.around(a.p.max(b.p).add(pad)))
-        for x in lo[0u64]..(hi[0u64] + 1i32) { for y in lo[1u64]..(hi[1u64] + 1i32) { for z in lo[2u64]..(hi[2u64] + 1i32) { d.at.add([x, y, z], d.pieces.len().to_u32()) } } }
-        d.pieces.push(piece)
+    true
+}
+
+/// Spreads along a joint to both sides, as far as there is something left.
+priv fn Strokes.fill(mut s: Strokes, g: SurfaceCells, at: SurfaceSpot, side: pe_math.Vec3, half: f32, much: f32, h: u64) {
+    let size = g.table.size
+    for k in 0u32..2u32 {
+        let long = half * (2.0f32 + 13.0f32 * hash_part(h, k)) * std.f32.sqrt(much)
+        let (to, far, way) = (side.scale(if k == 0u32 { -1.0f32 } else { 1.0f32 }), 0.0f32, Vec.new<SurfaceSpot>())
+        way.push(at)
+        while far < long {
+            let here = way[way.len() - 1u64]
+            let down = here.up().neg()
+            let best: Option<SurfaceSpot> = .None
+            // It keeps to the bottom of the joint.
+            for off in [0.0f32, 0.7f32, -0.7f32] {
+                let there = g.near(here.p.add(to.scale(size)).add(down.scale(off * size)))
+                if there is .Some(t) && (if best is .Some(b) { t.stands < b.stands - 0.15f32 } else { true }) { best = .Some(t) }
+            }
+            let .Some(there) = best else { break }
+            if there.stands > JOINT * 0.35f32 || there.p.sub(here.p).length() < 0.2f32 * size { break }
+            far += there.p.sub(here.p).length()
+            way.push(there)
+        }
+        s.lay(way, DripLeft { half: half * 0.9f32, keep: 0.75f32 * much + 0.1f32, began: 0.0f32, long: pe_math.f32_max(far, size) * 1.15f32, drop: false })
     }
 }
 
-/// How sure a drip is of this place: 1 in its middle, one half at its rim.
-fn LayerDrips.at(d: LayerDrips, site: LayerSite, texel: f32) -> f32 {
-    let at = d.at.first(d.at.table.around(site.p))
-    if at == NO_ITEM { return 0.0f32 }
-    let p = site.p.as_dvec3()
-    // No rim is drawn with a ruler.
-    let rough = 1.0f32 + 0.1f32 / art.WAVE_SPREAD * art.wave_cloud(p.x, p.y, p.z, d.half * 2.5f32, 2u64, 0.6f32, d.seed + 5u64, texel)
-    let best = 0.0f32
-    while at != NO_ITEM {
-        let link = d.at.links[at.to_u64()]
-        let piece = d.pieces[link[0u64].to_u64()]
-        at = link[1u64]
-        if piece.n.dot(site.n) < 0.0f32 { continue }
-        let (ab, ap) = (piece.b.sub(piece.a), site.p.sub(piece.a))
-        let t = sure(ap.dot(ab) / pe_math.f32_max(ab.length_squared(), 1.0e-12f32))
-        let off = ap.sub(ab.scale(t)).length()
-        // Beside it is nothing, however deep the hollows are there.
-        let out = off * rough / (piece.wa + (piece.wb - piece.wa) * t)
-        best = pe_math.f32_max(best, if out < 1.0f32 { 1.0f32 - 0.5f32 * out } else { 1.5f32 - out })
+/// Draws one way from its start to its end.
+priv fn Strokes.lay(mut s: Strokes, way: [SurfaceSpot], left: DripLeft) {
+    if way.len() < 2u64 { return }
+    let at: Vec<pe_math.Vec3> = []
+    for w in way { at.push(w.p) }
+    for _ in 0u64..2u64 {
+        let before = at[0u64]
+        for k in 1u64..(at.len() - 1u64) {
+            let here = at[k]
+            at[k] = before.add(here.scale(2.0f32)).add(at[k + 1u64]).scale(0.25f32)
+            before = here
+        }
     }
-    best
+    let whole = 0.0f32
+    for k in 1u64..at.len() { whole += at[k].sub(at[k - 1u64]).length() }
+    // A flat start, then thinner and thinner. What is left at the end gathers in a drop that dries last.
+    let bead = |far: f32| -> f32 { if !left.drop { return 0.0f32 }; let b = (whole - far) / left.half - 0.9f32; pe_math.libm_exp_f32(-b * b * 0.5f32) }
+    let width = |far: f32| -> f32 { left.half * ((0.36f32 + 0.64f32 * left.at(left.began + far)) * (1.0f32 + 0.5f32 * pe_math.libm_exp_f32(-far / (left.half * 2.2f32))) + 0.38f32 * bead(far)) }
+    let full = |far: f32| -> f32 { 0.17f32 + 0.28f32 * left.at(left.began + far) + 0.34f32 * bead(far) }
+    let far = 0.0f32
+    for k in 1u64..at.len() {
+        let end = far + at[k].sub(at[k - 1u64]).length()
+        s.draw(StrokePiece { a: at[k - 1u64], b: at[k], n: way[k - 1u64].flat.add(way[k].flat), wa: width(far), wb: width(end), fa: full(far), fb: full(end) })
+        far = end
+    }
+}
+
+/// Drops that flew from `at`. Near to it they are many and round, further out they are long and point away.
+priv fn Strokes.splash(mut s: Strokes, g: SurfaceCells, mask: LayerMask, at: pe_math.Vec3, radius: f32, half: f32, salt: u64) {
+    let (near, best) = (std.f32.MAX, 0u64)
+    for c in 0u64..g.places.len() { let far = g.places[c].sub(at).length_squared(); if far < near { near = far; best = c } }
+    if g.places.is_empty() { return }
+    let n = pe_math.Vec3.zero()
+    for c in 0u64..g.places.len() { if g.places[c].sub(g.places[best]).length() < radius && g.flats[c].dot(g.flats[best]) > 0.0f32 { n = n.add(g.flats[c]) } }
+    n = n.normalize_or_zero()
+    let right = (if std.f32.abs(n.y) < 0.9f32 { pe_math.Vec3.unit_y() } else { pe_math.Vec3.unit_x() }).cross(n).normalize_or_zero()
+    let up = n.cross(right)
+    let l = mask.layer
+    // Each drop comes with two that are as fine as mist and stay near.
+    for k in 0u64..(3u64 * l.drops.to_u64()) {
+        let mist = k >= l.drops.to_u64()
+        let (h, more) = (stroke_hash(k + 1u64, s.seed + 17u64 + salt), stroke_hash(k + 1u64, s.seed + 29u64 + salt))
+        let turn = hash_part(h, 0u32) * 2.0f32 * std.f32.PI
+        let far = hash_part(h, 1u32)
+        far = if mist { 0.5f32 * far * far } else { far * std.f32.sqrt(far) }
+        let to = right.scale(std.f32.cos(turn)).add(up.scale(std.f32.sin(turn)))
+        let q = at.add(to.scale(radius * 0.55f32 + l.splash * far))
+        // Where it hits the surface, in front of the plane of the start or behind it
+        let hit: Option<SurfaceSpot> = .None
+        for j in 0u64..25u64 {
+            let off = ((j + 1u64) / 2u64).to_f32() * (if j % 2u64 == 0u64 { -1.0f32 } else { 1.0f32 })
+            hit = g.near(q.add(n.scale(off * g.table.size)))
+            if hit is .Some(_) { break }
+        }
+        let .Some(spot) = hit else { continue }
+        let way = to.sub(spot.flat.scale(to.dot(spot.flat))).normalize_or_zero()
+        if way == pe_math.Vec3.zero() { continue }
+        let small = hash_part(h, 2u32)
+        let wide = l.splash * (if mist { 0.0013f32 + 0.0018f32 * small } else { (0.0022f32 + 0.0135f32 * small * small * small * small) * (1.0f32 - 0.4f32 * far) })
+        let stretch = 1.0f32 + (0.3f32 + 3.4f32 * far) * hash_part(h, 3u32)
+        let (from, end) = (spot.p.sub(way.scale(wide * (stretch - 1.0f32))), spot.p.add(way.scale(wide * (stretch - 1.0f32))))
+        let full = 0.3f32 + 0.3f32 * small
+        s.draw(StrokePiece { a: from, b: end, n: spot.flat, wa: wide, wb: wide * (if stretch > 1.4f32 { 0.3f32 } else { 1.0f32 }), fa: full, fb: full })
+        // A fast one leaves a smaller one ahead of itself.
+        if stretch > 2.4f32 && hash_part(more, 0u32) < 0.5f32 { let ahead = end.add(way.scale(wide * (1.2f32 + 2.0f32 * hash_part(more, 1u32)))); s.draw(StrokePiece { a: ahead, b: ahead, n: spot.flat, wa: wide * 0.3f32, wb: wide * 0.3f32, fa: 0.4f32, fb: 0.4f32 }) }
+        // Only some of the big ones are heavy enough to run.
+        if l.runs > 0.0f32 && !mist && small > 0.8f32 && hash_part(more, 2u32) < 0.22f32 && spot.up() != pe_math.Vec3.zero() {
+            let wet = spot
+            wet.wet = 1.0f32
+            s.run(g, wet, pe_math.f32_min(wide, half) * 0.75f32, more, l.runs * 0.6f32, 0.08f32 + 0.6f32 * hash_part(more, 3u32) * hash_part(more, 3u32))
+        }
+    }
 }
