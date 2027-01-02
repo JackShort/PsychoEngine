@@ -1,0 +1,242 @@
+/// Where each texel of a material lies on the finished model: its place, its directions and its size in metres.
+/// A material whose pictures repeat has no such place, only a size.
+namespace pe_importers
+
+priv const NO_SITE: u32 = 0xffff_ffffu32
+/// The share of texels that may lie at two different places, as on the two halves of a mirrored shape.
+priv const SHARED_TEXELS: f32 = 0.05
+
+/// Turns each mesh of an import into the finished model, in metres and with Y up.
+struct LayerStage {
+    turns: Vec<pe_math.Mat4>
+    /// The lowest point of the model
+    low: f32
+}
+
+/// `nodes` has where each node of the file is in `rig`.
+fn LayerStage.of(scene: ImportedScene, rig: world.Rig, nodes: [u64], settings: std.json.Value) -> LayerStage fails { ImportError } {
+    let stage = pe_math.Mat4.from_scale(pe_math.Vec3.splat(scene.meters_per_unit)).mul_mat4(up_axis_rotation(scene.up_axis))
+    let basis = mo_fit_basis(settings, stage) catch {
+        pe_plugin.PluginError.Refused { message, .. } => fail .InvalidData { reason: message.clone() }
+        _ => fail .InvalidData { reason: "invalid model transform" }
+    }
+    let rest = rig.at_rest()
+    let turns = Vec.with_capacity<pe_math.Mat4>(scene.meshes.len())
+    let (lo, hi) = (pe_math.Vec3.splat(std.f32.MAX), pe_math.Vec3.splat(-std.f32.MAX))
+    for mesh in scene.meshes {
+        let turn = basis
+        // The bones place a skinned mesh, not its node.
+        if mesh.skin_index is .None && mesh.node_index is .Some(k) && k.to_u64() < nodes.len() && nodes[k.to_u64()] < rest.len() {
+            turn = basis.mul_mat4(rest[nodes[k.to_u64()]])
+        }
+        for p in mesh.positions {
+            let at = turn.transform_point3(pe_math.Vec3.from_array(p))
+            lo = lo.min(at)
+            hi = hi.max(at)
+        }
+        turns.push(turn)
+    }
+    if !(lo.x <= hi.x) { return LayerStage { turns, low: 0.0f32 } }
+    let (more, low, _) = mo_resolve_fit(settings, pe_math.Mat4.identity(), lo, hi) catch {
+        pe_plugin.PluginError.Refused { message, .. } => fail .InvalidData { reason: message.clone() }
+        _ => fail .InvalidData { reason: "invalid model transform" }
+    }
+    for i in 0u64..turns.len() { turns[i] = more.mul_mat4(turns[i]) }
+    LayerStage { turns: move turns, low: low.y }
+}
+
+/// How place and direction change over the texels of one triangle.
+@derive(Copy)
+priv struct SiteFrame {
+    /// The texel that the other values count from
+    x: f32
+    y: f32
+    p: pe_math.Vec3
+    px: pe_math.Vec3
+    py: pe_math.Vec3
+    n: pe_math.Vec3
+    nx: pe_math.Vec3
+    ny: pe_math.Vec3
+    /// Along +U and up the image, as a normal map counts
+    right: pe_math.Vec3
+    up: pe_math.Vec3
+}
+
+/// What a texel knows of its place.
+@derive(Copy)
+struct LayerSite {
+    p: pe_math.Vec3
+    n: pe_math.Vec3
+    right: pe_math.Vec3
+    up: pe_math.Vec3
+}
+
+struct LayerSites {
+    edge: u64
+    /// Typical size of a texel in metres
+    texel: f32
+    /// Metres that the picture covers once
+    metres: f32
+    repeats: bool
+    /// The triangle of each texel, and for those between the charts that of the nearest
+    of: Vec<u32>
+    frames: Vec<SiteFrame>
+    /// The texel on the model that is nearest to each, which for those on the model is the texel itself
+    nearest: Vec<u32>
+    low: f32
+}
+
+/// Whether the texel lies on the model itself.
+@inline
+fn LayerSites.own(s: LayerSites, i: u64) -> bool { s.nearest[i] == i.to_u32() }
+
+/// Coordinates outside of the picture count from where the texel is.
+@inline
+priv fn near_side(d: f32, side: f32) -> f32 { d - std.f32.round(d / side) * side }
+
+@inline
+fn LayerSites.at(s: LayerSites, i: u64) -> LayerSite {
+    let f = s.frames[s.of[i].to_u64()]
+    let (dx, dy) = (near_side((i % s.edge).to_f32() + 0.5f32 - f.x, s.edge.to_f32()), near_side((i / s.edge).to_f32() + 0.5f32 - f.y, s.edge.to_f32()))
+    LayerSite {
+        p: f.p.add(f.px.scale(dx)).add(f.py.scale(dy))
+        n: f.n.add(f.nx.scale(dx)).add(f.ny.scale(dy)).normalize_or_zero()
+        right: f.right, up: f.up
+    }
+}
+
+/// Whether two texels side by side in the picture are neighbours on the model too.
+@inline
+fn LayerSites.beside(s: LayerSites, i: u64, j: u64) -> bool {
+    s.repeats || s.of[i] == s.of[j] || s.at(i).p.sub(s.at(j).p).length() < 4.0f32 * s.texel
+}
+
+/// A plane through the three values of a triangle, as its start and its change for one texel right and down.
+@inline
+priv fn across(a: pe_math.Vec3, b: pe_math.Vec3, c: pe_math.Vec3, s: pe_math.Vec2, t: pe_math.Vec2, det: f32) -> (pe_math.Vec3, pe_math.Vec3) {
+    let (ab, ac) = (b.sub(a), c.sub(a))
+    (ab.scale(t.y / det).sub(ac.scale(s.y / det)), ac.scale(s.x / det).sub(ab.scale(t.x / det)))
+}
+
+/// Finds the place of each of `edge` x `edge` texels of `material`. Nothing when no triangle with coordinates wears it.
+fn LayerStage.sites(stage: LayerStage, scene: ImportedScene, material: u32, edge: u32) -> Option<LayerSites> {
+    let side = edge.to_u64()
+    let wide = edge.to_f32()
+    let frames: Vec<SiteFrame> = []
+    let corners: Vec<[pe_math.Vec2; 3]> = []
+    let (area, flat, repeats) = (0.0f64, 0.0f64, false)
+    for m in 0u64..scene.meshes.len() {
+        let mesh = scene.meshes[m]
+        if mesh.material_index != .Some(material) || mesh.uv0.len() != mesh.positions.len() { continue }
+        let turn = stage.turns[m]
+        for t in 0u64..mesh.triangle_count() {
+            let (p, n, uv) = ([pe_math.Vec3.zero(); 3], [pe_math.Vec3.zero(); 3], [pe_math.Vec2.zero(); 3])
+            for k in 0u64..3u64 {
+                let v = mesh.indices[3u64 * t + k].to_u64()
+                p[k] = turn.transform_point3(pe_math.Vec3.from_array(mesh.positions[v]))
+                if v < mesh.normals.len() { n[k] = turn.transform_vector3(pe_math.Vec3.from_array(mesh.normals[v])).normalize_or_zero() }
+                uv[k] = pe_math.Vec2.from_array(mesh.uv0[v]).scale(wide)
+            }
+            let (s, d) = (uv[1u64].sub(uv[0u64]), uv[2u64].sub(uv[0u64]))
+            let det = s.x * d.y - d.x * s.y
+            let face = p[1u64].sub(p[0u64]).cross(p[2u64].sub(p[0u64]))
+            if !(std.f32.abs(det) > 1e-9f32) || !(face.length_squared() > 0.0f32) { continue }
+            let normal = face.normalize_or_zero()
+            for k in 0u64..3u64 { if n[k] == pe_math.Vec3.zero() { n[k] = normal } }
+            area += face.length().to_f64()
+            flat += std.f32.abs(det).to_f64()
+            let (px, py) = across(p[0u64], p[1u64], p[2u64], s, d, det)
+            let (nx, ny) = across(n[0u64], n[1u64], n[2u64], s, d, det)
+            // From the middle, so that no texel of it is further away than half a picture, where the count wraps around
+            let mid = uv[0u64].min(uv[1u64]).min(uv[2u64]).add(uv[0u64].max(uv[1u64]).max(uv[2u64])).scale(0.5f32)
+            let off = mid.sub(uv[0u64])
+            frames.push(SiteFrame {
+                x: mid.x, y: mid.y, p: p[0u64].add(px.scale(off.x)).add(py.scale(off.y)), px, py
+                n: n[0u64].add(nx.scale(off.x)).add(ny.scale(off.y)), nx, ny
+                right: px.normalize_or_zero(), up: py.neg().normalize_or_zero()
+            })
+            corners.push(uv)
+        }
+    }
+    if frames.is_empty() { return .None }
+    let texel = std.f64.sqrt(area / flat).to_f32()
+    let out = LayerSites { edge: side, texel, metres: texel * wide, repeats: flat > 2.2 * (side * side).to_f64(), of: [], frames: move frames, nearest: [], low: stage.low }
+    if !out.repeats { out.repeats = !out.draw(corners.view_of()) }
+    if out.repeats { out.of = []; out.nearest = []; out.frames = [] }
+    .Some(move out)
+}
+
+/// Gives each texel its triangle. False when too many of them lie at several places at once.
+priv fn LayerSites.draw(mut s: LayerSites, corners: [[pe_math.Vec2; 3]]) -> bool {
+    let side = s.edge
+    let n = side.to_i64()
+    s.of = Vec.filled<u32>(side * side, NO_SITE)
+    let (covered, shared) = (0u64, 0u64)
+    let near = 0.02f32 + 4.0f32 * s.texel
+    for t in 0u64..corners.len() {
+        let c = corners[t]
+        let lo = c[0u64].min(c[1u64]).min(c[2u64])
+        let hi = c[0u64].max(c[1u64]).max(c[2u64])
+        let span = hi.sub(lo)
+        if !span.is_finite() || span.x > side.to_f32() * 1.01f32 || span.y > side.to_f32() * 1.01f32 { return false }
+        let (ab, ac) = (c[1u64].sub(c[0u64]), c[2u64].sub(c[0u64]))
+        let det = ab.x * ac.y - ab.y * ac.x
+        let (x0, x1) = (std.f32.floor(lo.x - 0.5f32).to_i64(), std.f32.ceil(hi.x + 0.5f32).to_i64())
+        let (y0, y1) = (std.f32.floor(lo.y - 0.5f32).to_i64(), std.f32.ceil(hi.y + 0.5f32).to_i64())
+        for y in y0..y1 {
+            let row = (((y % n) + n) % n).to_u64() * side
+            for x in x0..x1 {
+                let p = pe_math.Vec2.new(x.to_f32() + 0.5f32, y.to_f32() + 0.5f32).sub(c[0u64])
+                let u = (p.x * ac.y - p.y * ac.x) / det
+                let v = (ab.x * p.y - ab.y * p.x) / det
+                if u < -1e-5f32 || v < -1e-5f32 || u + v > 1.00001f32 { continue }
+                let i = row + (((x % n) + n) % n).to_u64()
+                if s.of[i] == NO_SITE { s.of[i] = t.to_u32(); covered += 1u64; continue }
+                let (first, second) = (s.frames[s.of[i].to_u64()], s.frames[t])
+                let (dx, dy) = (near_side((i % side).to_f32() + 0.5f32 - first.x, side.to_f32()), near_side((i / side).to_f32() + 0.5f32 - first.y, side.to_f32()))
+                let (a, b) = (first.p.y + first.px.y * dx + first.py.y * dy, s.at_y(t, x, y))
+                if std.f32.abs(a - b) > near || std.f32.abs(first.n.y - second.n.y) > 0.4f32 { shared += 1u64 }
+            }
+        }
+    }
+    if shared.to_f32() > SHARED_TEXELS * covered.to_f32() { return false }
+    s.nearest = Vec.filled<u32>(side * side, NO_SITE)
+    if covered == 0u64 { s.of = Vec.filled<u32>(side * side, 0u32); return true }
+    s.spread()
+    true
+}
+
+/// How high triangle `t` is at a texel.
+@inline
+priv fn LayerSites.at_y(s: LayerSites, t: u64, x: i64, y: i64) -> f32 {
+    let f = s.frames[t]
+    f.p.y + f.px.y * (x.to_f32() + 0.5f32 - f.x) + f.py.y * (y.to_f32() + 0.5f32 - f.y)
+}
+
+/// Gives the texels between the charts the nearest place, so that a smaller copy of the picture shows no seams.
+priv fn LayerSites.spread(mut s: LayerSites) {
+    let side = s.edge
+    let from = Vec.filled<u32>(side * side, NO_SITE)
+    for i in 0u64..from.len() { if s.of[i] != NO_SITE { from[i] = i.to_u32() } }
+    for pass in 0u64..2u64 {
+        let step = if pass == 0u64 { -1i64 } else { 1i64 }
+        let (dx, dy) = ([step, 0i64, step, -step], [0i64, step, step, step])
+        for j in 0u64..from.len() {
+            let i = if pass == 0u64 { j } else { from.len() - 1u64 - j }
+            if from[i] == i.to_u32() { continue }
+            let best = from[i]
+            let distance = if best == NO_SITE { 2u64 * side * side + 1u64 } else { uv_apart(i, best.to_u64(), side) }
+            for k in 0u64..4u64 {
+                let (x, y) = ((i % side).to_i64() + dx[k], (i / side).to_i64() + dy[k])
+                if x < 0i64 || y < 0i64 || x >= side.to_i64() || y >= side.to_i64() { continue }
+                let other = from[(y * side.to_i64() + x).to_u64()]
+                if other == NO_SITE { continue }
+                let far = uv_apart(i, other.to_u64(), side)
+                if far < distance { best = other; distance = far }
+            }
+            from[i] = best
+        }
+    }
+    for i in 0u64..from.len() { if from[i] != i.to_u32() && from[i] != NO_SITE { s.of[i] = s.of[from[i].to_u64()] } }
+    s.nearest = move from
+}

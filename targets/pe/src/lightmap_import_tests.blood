@@ -98,6 +98,16 @@ test "asset.import takes a wall with its lightmap from a GLB to the model" {
         }
         for v in file.stream.vertices { assert v.uv[0u64] >= 0.0f32 && v.uv[0u64] <= 1.0f32 && v.uv[1u64] >= 0.0f32 && v.uv[1u64] <= 1.0f32 }
 
+        // A layer over the concrete, from a picture that lies beside the model
+        assert (try std.sys.Fs.write("${root}/assets/in/moss.png", lit_picture([30u8, 90u8, 20u8], [30u8, 90u8, 20u8])?)).is_ok()
+        let mossy = hw_mcp_call(mut svc, bundle, sid, "asset.import",
+            request(next, "mossy", "{\"materials\":{\"Concrete\":{\"layers\":[{\"name\":\"moss\",\"color\":\"moss.png\",\"amount\":0.5}]}}}"))
+        std.test.assert_eq("a layer: ${mossy}", mossy.contains("\"isError\":false"), true)
+        next = match svc.store.branch_head("main") { .Ok(h) => h, .Err(_) => "" }
+        let grown = match svc.store.read_revision(next) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+        let .Some(moss) = grown.assets.get_view("mossy") else { assert false; return }
+        std.test.assert_eq("its report: ${moss.settings_json}", moss.settings_json.contains("\"layers\":{\"Concrete\":[{\"name\":\"moss\",\"covers\":0.") && moss.settings_json.contains("\"files\":{\"moss.png\":\""), true)
+
         // What cannot be done is told, and leaves the project as it was.
         let wrong = hw_mcp_call(mut svc, bundle, sid, "asset.import", request(next, "other", "{\"visual\":true,\"materials\":{\"Steel\":{\"lightmap\":true}}}"))
         std.test.assert_eq("no such material: ${wrong}", wrong.contains("\"isError\":true") && wrong.contains("missing lightmap on Steel"), true)

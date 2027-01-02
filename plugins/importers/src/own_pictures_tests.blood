@@ -1,0 +1,303 @@
+/// Tests for the pictures and the layers that the settings of an import give to a material.
+namespace pe_importers
+
+/// A wall of 2 m with a ledge behind its upper edge, in one picture: the wall on the left half and the ledge on the
+/// right. Narrow joints cut both every 32 texels. `across` repeats the picture so many times.
+priv fn opt_block(joints: bool, across: f32 = 1.0f32) -> Vec<u8> {
+    let bin = Vec.new<u8>()
+    for p in [[-1.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [1.0f32, 2.0f32, 0.0f32], [-1.0f32, 2.0f32, 0.0f32],
+        [-1.0f32, 2.0f32, 0.0f32], [1.0f32, 2.0f32, 0.0f32], [1.0f32, 2.0f32, -2.0f32], [-1.0f32, 2.0f32, -2.0f32]] {
+        for k in 0u64..3u64 { push_f32_le(mut bin, p[k]) }
+    }
+    for i in 0u64..8u64 { for k in 0u64..3u64 { push_f32_le(mut bin, if k == (if i < 4u64 { 2u64 } else { 1u64 }) { 1.0f32 } else { 0.0f32 }) } }
+    for side in [0.0f32, 0.5f32] { for uv in [[0.0f32, 1.0f32], [0.5f32, 1.0f32], [0.5f32, 0.0f32], [0.0f32, 0.0f32]] {
+        push_f32_le(mut bin, (uv[0u64] + side) * across)
+        push_f32_le(mut bin, uv[1u64] * across)
+    } }
+    for i in [0u16, 1u16, 2u16, 2u16, 3u16, 0u16, 4u16, 5u16, 6u16, 6u16, 7u16, 4u16] { push_u16_le(mut bin, i) }
+    let color = opt_png(256u64, |_: u64, _: u64| -> [u8; 4] { [150u8, 150u8, 150u8, 255u8] })
+    let normal = opt_png(256u64, |x: u64, _: u64| -> [u8; 4] {
+        // The surface falls into a joint on its left side and comes up again on its right.
+        let at = x % 32u64
+        if !joints { [128u8, 128u8, 255u8, 255u8] } else if at == 14u64 || at == 15u64 { [210u8, 128u8, 220u8, 255u8] }
+            else if at == 17u64 || at == 18u64 { [46u8, 128u8, 220u8, 255u8] } else { [128u8, 128u8, 255u8, 255u8] }
+    })
+    let (c, n) = (bin.len(), bin.len() + color.len())
+    push_bytes(mut bin, color.view_of())
+    push_bytes(mut bin, normal.view_of())
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"material\":0,\"indices\":3,\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2}}]}],\"materials\":[{\"name\":\"stone\",\"normalTexture\":{\"index\":1},\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0},\"metallicFactor\":0,\"roughnessFactor\":0.8}}],\"textures\":[{\"source\":0},{\"source\":1}],\"images\":[{\"name\":\"stone color\",\"bufferView\":4,\"mimeType\":\"image/png\"},{\"bufferView\":5,\"mimeType\":\"image/png\"}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":96},{\"buffer\":0,\"byteOffset\":96,\"byteLength\":96},{\"buffer\":0,\"byteOffset\":192,\"byteLength\":64},{\"buffer\":0,\"byteOffset\":256,\"byteLength\":24},{\"buffer\":0,\"byteOffset\":$c,\"byteLength\":${color.len()}},{\"buffer\":0,\"byteOffset\":$n,\"byteLength\":${normal.len()}}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":8,\"type\":\"VEC3\",\"min\":[-1,0,-2],\"max\":[1,2,0]},{\"bufferView\":1,\"componentType\":5126,\"count\":8,\"type\":\"VEC3\"},{\"bufferView\":2,\"componentType\":5126,\"count\":8,\"type\":\"VEC2\"},{\"bufferView\":3,\"componentType\":5123,\"count\":12,\"type\":\"SCALAR\"}],\"buffers\":[{\"byteLength\":${bin.len()}}]}"
+    mmt_pack_glb(json, bin.view_of())
+}
+priv fn opt_png(edge: u64, texel: |u64, u64| -> [u8; 4]) -> Vec<u8> {
+    let rgba = Vec.with_capacity<u8>(edge * edge * 4u64)
+    for y in 0u64..edge { for x in 0u64..edge { let t = texel(x, y); for k in 0u64..4u64 { rgba.push(t[k]) } } }
+    art.png_encode_rgba(rgba.view_of(), edge.to_u32(), edge.to_u32()) catch { _ => Vec.new<u8>() }
+}
+
+/// Imports the block. `files` are those beside it.
+priv fn opt_import(model: [u8], settings: str, files: [(str, Vec<u8>)] = []) -> CookedModelOutput fails { ImportError } {
+    let brought = pe_codec.SortedMap.new<Vec<u8>>()
+    for (name, bytes) in files { let _ = brought.insert(name.clone(), bytes.clone()) }
+    match import_model_with_files("block.glb", model, settings, ImportLimits.default(), .Some(brought))? {
+        .Cooked(m) => move m
+        .Wants(_) => fail .InvalidData { reason: "wants more" }
+    }
+}
+priv fn opt_refused(model: [u8], settings: str) -> str {
+    match try opt_import(model, settings) { .Ok(_) => "", .Err(e) => e.message() }
+}
+/// The sharpest copy of a map of the model.
+priv fn opt_tile(m: CookedModelOutput, map: Option<u32>) -> art.MaterialTile fails { ImportError } {
+    let .Some(i) = map else { fail .InvalidData { reason: "no such map" } }
+    surface_tile(m.model_file.maps[i.to_u64()].view_of(), "map")?
+}
+priv fn opt_at(t: art.MaterialTile, plane: [u8], u: f32, v: f32) -> [i64; 4] {
+    let (x, y) = ((u * t.edge.to_f32()).to_u64(), (v * t.edge.to_f32()).to_u64())
+    let i = 4u64 * (y * t.edge.to_u64() + x)
+    [plane[i].to_i64(), plane[i + 1u64].to_i64(), plane[i + 2u64].to_i64(), plane[i + 3u64].to_i64()]
+}
+/// Texel column `x` of 256, for the joints.
+priv fn opt_u(x: f32) -> f32 { (x + 0.5f32) / 256.0f32 }
+
+test "an import asks for the pictures that its settings name, and shows them without the factors of the file" {
+    let settings = "{\"materials\":{\"stone\":{\"color\":\"moss.png\",\"roughness\":\"rough.png\",\"metallic\":0.25}}}"
+    let model = opt_block(false)
+    match import_model_with_files("block.glb", model.view_of(), settings, ImportLimits.default(), .None)? {
+        .Wants(names) => std.test.assert_eq("wants", std.text.join(names, " "), "moss.png rough.png")
+        .Cooked(_) => { assert false }
+    }
+    let files: Vec<(str, Vec<u8>)> = [
+        ("moss.png", opt_png(64u64, |_: u64, _: u64| -> [u8; 4] { [40u8, 90u8, 20u8, 255u8] })),
+        ("rough.png", opt_png(128u64, |x: u64, _: u64| -> [u8; 4] { let r = if x < 64u64 { 60u8 } else { 200u8 }; [r, 0u8, 0u8, 255u8] })),
+    ]
+    let m = opt_import(model.view_of(), settings, files.view_of())?
+    let fin = m.model_file.model.pieces[0u64].material
+    assert fin.roughness == 1.0f32 && fin.metallic == 0.25f32
+    let t = opt_tile(m, fin.texture)?
+    let c = opt_at(t, t.color.view_of(), 0.5f32, 0.5f32)
+    assert (c[0u64] - 40i64).abs() < 6i64 && (c[1u64] - 90i64).abs() < 6i64 && (c[2u64] - 20i64).abs() < 6i64
+    assert (opt_at(t, t.response.view_of(), 0.2f32, 0.5f32)[2u64] - 60i64).abs() < 6i64
+    assert (opt_at(t, t.response.view_of(), 0.8f32, 0.5f32)[2u64] - 200i64).abs() < 6i64
+    // One that is not there is an error with its name
+    assert (match try opt_import(model.view_of(), settings, files.view_of()[0u64..1u64]) { .Ok(_) => "", .Err(e) => e.message() }).contains("materials.stone.roughness names rough.png")
+}
+
+test "a layer that is painted in lies where its places are" {
+    let model = opt_block(true)
+    let under = "\"color\":\"#1e3010\",\"uneven\":0,\"height\":0,\"roughness\":0.5"
+    let green = |t: art.MaterialTile, x: f32, v: f32| -> bool {
+        let c = opt_at(t, t.color.view_of(), opt_u(x), v)
+        c[1u64] > c[2u64] + 15i64
+    }
+    // In the joints, and not between them
+    let m = opt_import(model.view_of(), "{\"materials\":{\"stone\":{\"layers\":[{\"name\":\"dirt\",$under,\"on\":{\"cavities\":0.05}}]}}}")?
+    let t = opt_tile(m, m.model_file.model.pieces[0u64].material.texture)?
+    assert green(t, 16.0f32, 0.5f32) && green(t, 48.0f32, 0.3f32) && !green(t, 32.0f32, 0.5f32) && !green(t, 64.0f32, 0.5f32)
+    // The factor of the file is in the picture now
+    assert m.model_file.model.pieces[0u64].material.roughness == 1.0f32
+    assert (opt_at(t, t.response.view_of(), opt_u(32.0f32), 0.5f32)[2u64] - 204i64).abs() < 6i64
+    assert (opt_at(t, t.response.view_of(), opt_u(16.0f32), 0.5f32)[2u64] - 128i64).abs() < 20i64
+    assert m.report_json.contains("\"layers\":{\"stone\":[{\"name\":\"dirt\",\"covers\":0.")
+
+    // Below half a metre: the wall is upright in the picture, and the ledge lies at 2 m.
+    let low = opt_import(model.view_of(), "{\"materials\":{\"stone\":{\"layers\":[{$under,\"on\":{\"below\":{\"at\":0.5,\"width\":0.05}}}]}}}")?
+    let b = opt_tile(low, low.model_file.model.pieces[0u64].material.texture)?
+    assert green(b, 32.0f32, 0.9f32) && !green(b, 32.0f32, 0.6f32) && !green(b, 200.0f32, 0.9f32)
+
+    // Only what faces up
+    let top = opt_import(model.view_of(), "{\"materials\":{\"stone\":{\"layers\":[{$under,\"on\":{\"slope\":40}}]}}}")?
+    let s = opt_tile(top, top.model_file.model.pieces[0u64].material.texture)?
+    assert green(s, 200.0f32, 0.5f32) && !green(s, 32.0f32, 0.5f32)
+
+    // The same import is the same file, with one thread or with many.
+    let again = opt_import(model.view_of(), "{\"materials\":{\"stone\":{\"layers\":[{\"color\":\"#1e3010\",\"amount\":0.5,\"patches\":0.3}]}}}")?
+    match import_model_with_files_parallel("block.glb", model.view_of(), "{\"materials\":{\"stone\":{\"layers\":[{\"color\":\"#1e3010\",\"amount\":0.5,\"patches\":0.3}]}}}", ImportLimits.default(), .None)? {
+        .Cooked(other) => { assert other.digest == again.digest }
+        .Wants(_) => { assert false }
+    }
+}
+
+priv fn opt_covers(report: str) -> f32 {
+    let all = std.json.Value.parse(report) catch { _ => std.json.Value.Null }
+    let .Some(layers) = all.get_view("layers") else { return -1.0f32 }
+    let .Some(.List { items }) = layers.get_view("stone") else { return -1.0f32 }
+    mo_json_f32(items[0u64], "covers", -1.0f32)
+}
+
+/// How much the color changes within the layer, and how far it leans at most.
+priv fn opt_spread(extra: str) -> (i64, i64) fails { ImportError } {
+    let m = opt_import(opt_block(false).view_of(), "{\"materials\":{\"stone\":{\"layers\":[{\"color\":[\"#101806\",\"#8a8c40\"],\"thickMm\":20$extra}]}}}")?
+    let t = opt_tile(m, m.model_file.model.pieces[0u64].material.texture)?
+    let (low, high, lean) = (255i64, 0i64, 0i64)
+    for y in 20u64..60u64 { for x in 20u64..60u64 {
+        let o = 4u64 * (y * t.edge.to_u64() + x)
+        let g = t.color[o + 1u64].to_i64()
+        if g < low { low = g }
+        if g > high { high = g }
+        let tilt = (t.response[o].to_i64() - 128i64).abs()
+        if tilt > lean { lean = tilt }
+    } }
+    (high - low, lean)
+}
+
+test "a thick layer has tufts, dark in their creases and light at their tips" {
+    let (tones, lean) = opt_spread(",\"grainMm\":60")?
+    assert tones > 40i64 && lean > 25i64
+    // Smooth as tar when it is told to be
+    let (one, flat) = opt_spread(",\"grainMm\":0,\"mottle\":0")?
+    assert one < tones && flat < 6i64
+}
+
+/// The copy of `edge` texels.
+priv fn opt_sized(m: CookedModelOutput, edge: u32) -> art.MaterialTile fails { ImportError } {
+    let raw = m.model_file.maps[(m.model_file.model.pieces[0u64].material.texture ?? 0u32).to_u64()].view_of()
+    for span in art.parse_material_stream(raw) catch { _ => fail .InvalidData { reason: "no stream" } } {
+        if span.edge == edge { return art.decode_material_tile(raw, span) catch { _ => fail .InvalidData { reason: "no tile" } } }
+    }
+    fail .InvalidData { reason: "no copy of $edge" }
+}
+
+test "an enlarged picture has the small one as its means" {
+    let small = art.png_decode_rgba(opt_png(64u64, |x: u64, y: u64| -> [u8; 4] { let v = (x * 37u64 + y * 91u64 + x * y * 13u64) % 120u64 + 60u64; [v.to_u8(), (x * 3u64).to_u8(), 200u8, 255u8] }).view_of())?
+    let img = DecodedModelImage { width: 64u32, height: 64u32, rgba: small.rgba.clone() }
+    let large = grown(img, 256u32)
+    for y in 0u64..64u64 { for x in 0u64..64u64 { for c in 0u64..4u64 {
+        let sum = 0i64
+        for k in 0u64..16u64 { sum += large.rgba[4u64 * ((4u64 * y + k / 4u64) * 256u64 + 4u64 * x + k % 4u64) + c].to_i64() }
+        assert (sum - 16i64 * img.rgba[4u64 * (64u64 * y + x) + c].to_i64()).abs() <= 8i64
+        // Nothing is brighter or darker than what lies around it, so no edge has a rim.
+        let (low, high) = (255u8, 0u8)
+        for k in 0u64..9u64 {
+            let b = img.rgba[4u64 * ((y + 63u64 + k / 3u64) % 64u64 * 64u64 + (x + 63u64 + k % 3u64) % 64u64) + c]
+            if b < low { low = b }
+            if b > high { high = b }
+        }
+        for k in 0u64..16u64 { let b = large.rgba[4u64 * ((4u64 * y + k / 4u64) * 256u64 + 4u64 * x + k % 4u64) + c]; assert b >= low && b <= high }
+    } } }
+}
+
+test "a layer leaves the stone alone where it does not lie" {
+    let model = opt_block(true)
+    // The layers are painted at twice the size of the pictures, and must not soften what is not theirs.
+    let one = "\"textureEdge\":512,\"materials\":{\"stone\":{\"roughness\":1,\"metallic\":1"
+    let bare = opt_import(model.view_of(), "{$one}}}")?
+    // One that is nowhere, and one that stands off the surface further down
+    for (layer, whole) in [("\"amount\":0", true), ("\"on\":{\"below\":{\"at\":0.5,\"width\":0.05}},\"thickMm\":12", false)] {
+        let m = opt_import(model.view_of(), "{$one,\"layers\":[{\"color\":\"#1e3010\",$layer}]}}}")?
+        // Once around, the largest copy is twice the picture of the file. Its means are that picture.
+        let (large, file) = (opt_sized(m, 512u32)?, opt_sized(bare, 256u32)?)
+        for y in 0u64..128u64 { for x in 0u64..256u64 { for c in 0u64..3u64 {
+            let (a, b) = (0i64, 0i64)
+            for k in 0u64..4u64 { let o = 4u64 * ((2u64 * y + k / 2u64) * 512u64 + 2u64 * x + k % 2u64) + c; a += large.color[o].to_i64(); b += large.response[o].to_i64() }
+            let o = 4u64 * (y * 256u64 + x) + c
+            if !whole && y > 120u64 { continue }
+            assert (a - 4i64 * file.color[o].to_i64()).abs() < 12i64 && (b - 4i64 * file.response[o].to_i64()).abs() < 64i64
+        } } }
+        for edge in [64u32, 256u32] {
+            let (plain, t) = (opt_sized(bare, edge)?, opt_sized(m, edge)?)
+            // The upper half of the picture is half a metre away from the layer.
+            let n = if whole { t.color.len() } else { t.color.len() / 2u64 }
+            let (a, b, at) = (0i64, 0i64, 0u64)
+            for i in 0u64..n {
+                let (x, y) = ((t.color[i].to_i64() - plain.color[i].to_i64()).abs(), (t.response[i].to_i64() - plain.response[i].to_i64()).abs())
+                if (x > a || y > b) && i % 4u64 < 3u64 { at = i / 4u64 }
+                if x > a { a = x }
+                if y > b { b = y }
+            }
+            std.test.assert_eq("$layer $edge at ${at % edge.to_u64()} ${at / edge.to_u64()}: $a $b", a + b == 0i64, true)
+            assert whole || t.color != plain.color
+        }
+    }
+}
+
+test "half of a surface is covered when the amount is one half" {
+    for amount in [0.2f32, 0.5f32, 0.8f32] {
+        let m = opt_import(opt_block(false).view_of(), "{\"materials\":{\"stone\":{\"layers\":[{\"color\":\"#1e3010\",\"amount\":$amount,\"patches\":0.12,\"height\":0}]}}}")?
+        let covers = opt_covers(m.report_json)
+        if std.f32.abs(covers - amount) > 0.07f32 { std.test.assert_eq("covers $covers for $amount", true, false) }
+    }
+}
+
+test "a layer that stays one of its own has a mask in the relief map and its own pictures" {
+    let mask = opt_png(128u64, |x: u64, _: u64| -> [u8; 4] { let m = if x < 64u64 { 255u8 } else { 0u8 }; [m, m, m, 255u8] })
+    let files: Vec<(str, Vec<u8>)> = [("where.png", move mask)]
+    let m = opt_import(opt_block(true).view_of(), "{\"materials\":{\"stone\":{\"layer\":{\"color\":\"#1e3010\",\"roughness\":0.25,\"mask\":\"where.png\",\"height\":0.6,\"sharpness\":0.75}}}}", files.view_of())?
+    let fin = m.model_file.model.pieces[0u64].material
+    assert fin.layer_edge == [0.6f32, 0.75f32] && fin.roughness == 0.8f32
+    let relief = opt_tile(m, fin.relief_map)?
+    // The green of the relief map is the root of the mask.
+    assert opt_at(relief, relief.color.view_of(), 0.2f32, 0.5f32)[1u64] > 240i64 && opt_at(relief, relief.color.view_of(), 0.8f32, 0.5f32)[1u64] < 15i64
+    let over = opt_tile(m, fin.layer_map)?
+    let c = opt_at(over, over.color.view_of(), 0.8f32, 0.5f32)
+    assert c[1u64] > c[2u64] + 20i64 && (opt_at(over, over.response.view_of(), 0.5f32, 0.5f32)[2u64] - 64i64).abs() < 5i64
+    let below = opt_tile(m, fin.texture)?
+    let d = opt_at(below, below.color.view_of(), 0.2f32, 0.5f32)
+    assert (d[1u64] - d[2u64]).abs() < 6i64
+    assert m.report_json.contains("\"layer\":{\"name\":\"layer\",\"maps\":[\"mask\"],\"roughness\":0.25")
+}
+
+test "a picture that repeats can take patches but no height, and uvTile repeats it" {
+    let twice = opt_import(opt_block(false).view_of(), "{\"maps\":{\"uvTile\":[3,2]}}")?
+    let most = [0.0f32; 2]
+    for v in twice.model_file.stream.vertices { most = [pe_math.f32_max(most[0u64], v.uv[0u64]), pe_math.f32_max(most[1u64], v.uv[1u64])] }
+    assert most == [3.0f32, 2.0f32]
+    let many = opt_block(true, 4.0f32)
+    assert opt_refused(many.view_of(), "{\"materials\":{\"stone\":{\"layers\":[{\"color\":\"#1e3010\",\"on\":{\"below\":1}}]}}}").contains("the pictures of stone repeat")
+    let m = opt_import(many.view_of(), "{\"materials\":{\"stone\":{\"layers\":[{\"color\":\"#1e3010\",\"amount\":0.5}]}}}")?
+    // The patches go on across the sides of the picture.
+    let t = opt_tile(m, m.model_file.model.pieces[0u64].material.texture)?
+    let (inside, seam) = (0i64, 0i64)
+    for y in 0u64..t.edge.to_u64() {
+        let row = y * t.edge.to_u64()
+        let g = |x: u64| -> i64 { t.color[4u64 * (row + x)].to_i64() }
+        seam += (g(0u64) - g(t.edge.to_u64() - 1u64)).abs()
+        inside += (g(100u64) - g(101u64)).abs()
+    }
+    assert seam < inside * 3i64 + t.edge.to_i64() * 6i64
+}
+
+/// How much of a block of 2 x 2 metres a layer covers.
+priv fn opt_layer_covers(layer: str) -> f32 fails { ImportError } {
+    let m = opt_import(opt_block(false).view_of(), "{\"materials\":{\"stone\":{\"layers\":[{\"color\":\"#1e3010\",\"uneven\":0,$layer}]}}}")?
+    opt_covers(m.report_json)
+}
+
+test "a film runs down in drips from where it ends" {
+    // The ledge and the upper edge of the wall
+    let top = "\"on\":{\"above\":{\"at\":1.7,\"width\":0.02}}"
+    let still = opt_layer_covers(top)?
+    let run = opt_layer_covers("$top,\"runs\":1.2,\"runWidthMm\":30")?
+    let thin = opt_layer_covers("$top,\"runs\":1.2,\"runWidthMm\":15")?
+    assert still > 0.5f32 && still < 0.6f32
+    assert run > still + 0.01f32 && run < still + 0.2f32 && thin != run
+}
+
+test "a layer becomes whole without a line" {
+    // Certain from a height of 50 cm down, over a flat wall
+    let m = opt_import(opt_block(false).view_of(), "{\"materials\":{\"stone\":{\"layers\":[{\"color\":\"#1e3010\",\"thickMm\":12,\"grainMm\":0,\"height\":0,\"on\":{\"below\":{\"at\":1,\"width\":1}}}]}}}")?
+    let t = opt_tile(m, m.model_file.model.pieces[0u64].material.texture)?
+    let edge = t.edge.to_u64()
+    let before: Option<i64> = .None
+    for y in (edge * 65u64 / 100u64)..(edge * 80u64 / 100u64) {
+        // Bumps lean to all sides. A line leans its whole row, and not the next one.
+        let (lean, many) = (0i64, 0i64)
+        for x in (edge / 50u64)..(edge * 48u64 / 100u64) { lean += t.response[4u64 * (y * edge + x) + 1u64].to_i64() - 128i64; many += 1i64 }
+        if before is .Some(last) { assert (lean - last).abs() < many }
+        before = .Some(lean)
+    }
+}
+
+test "a wrong layer says what is wrong with it" {
+    let model = opt_block(false)
+    let refused = |layer: str| -> str { opt_refused(model.view_of(), "{\"materials\":{\"stone\":{\"layers\":[$layer]}}}") }
+    for (layer, why) in [
+        ("{}", "is made of nothing"), ("{\"color\":\"#1e3010\",\"amonut\":1}", "has no setting 'amonut'"),
+        ("{\"color\":\"#1e3010\",\"on\":{\"corners\":1}}", "has no place 'corners'"), ("{\"color\":\"#xyz\"}", "must be a picture or a color"), ("{\"color\":[\"#1e3010\"]}", "takes two to six colors"),
+        ("{\"color\":\"#1e3010\",\"on\":{\"below\":{\"width\":1}}}", "needs at"), ("{\"surface\":\"moss\"}", "no surface `moss`"),
+        ("{\"color\":\"#1e3010\",\"amount\":2}", "must be from 0.0 to 1.0"), ("{\"color\":\"gone.png\"}", "layers[0].color names gone.png"),
+    ] { let said = refused(layer); if !said.contains(why) { std.test.assert_eq("refusal of $why, which says: $said", "0", "1") } }
+    assert opt_refused(model.view_of(), "{\"maps\":{\"colour\":\"a.png\"}}").contains("no picture `colour`")
+    // A layer that lies nowhere is worth a word.
+    let none = opt_import(model.view_of(), "{\"materials\":{\"stone\":{\"layers\":[{\"name\":\"soot\",\"color\":\"#101010\",\"on\":{\"above\":{\"at\":40,\"width\":1}}}]}}}")?
+    assert none.report_json.contains("the layer soot shows nowhere on stone")
+}
