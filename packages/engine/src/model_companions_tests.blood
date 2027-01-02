@@ -38,3 +38,100 @@ fn brings_the_files() -> Result<(), EngineFault> needs { std.sys.Env, Errands, s
     assert calls == 2u64 && made.contains("\"files\":{\"maps/moss.png\":\"${pe_codec.digest(png.view_of())}\",\"surface:damp\":\"")
     end_service(mut svc, db)
 }
+
+test "an import that did not change is not cooked again" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, ShaderCompiler.Unavailable, Errands.Folder(words()) } {
+        ended_well(imports_once())
+    }
+}
+
+/// Imports `file` as `id`, counts how often a model is cooked, and gives what the project then has of it.
+fn imports_again(mut svc: EngineService, sid: str, id: str, file: str, thick: u64, mut cooked: u64, mut asked: u64) -> Result<str, EngineFault> needs { Errands } {
+    asked += 1u64
+    let settings = if file.ends_with("gltf") { "{\"textureEdge\":${thick * 512u64}}" } else { "{\"maps\":{\"layers\":[{\"color\":\"moss.png\",\"thickMm\":$thick}]}}" }
+    let ask = "{\"session\":\"$sid\",\"base\":\"${head_of(svc)}\",\"id\":\"$id\",\"path\":\"assets/in/$file\",\"author\":\"Art\",\"license\":\"CC0-1.0\",\"distribute\":true,\"settings\":$settings,\"requestKey\":\"r$asked\"}"
+    let _ = svc.import_asset_with(ask, |name: str, _raw: [u8], _settings: str, brought: Option<view pe_codec.SortedMap<Vec<u8>>>| -> Result<CookedModelAsset, EngineFault> {
+        if brought is .None && !name.ends_with("gltf") { return .Ok(CookedModelAsset { vmd1_bytes: [], digest: "", report_json: "", wants: ["moss.png"] }) }
+        cooked += 1u64
+        let bytes = make_test_vmd1_quad(name)
+        .Ok(CookedModelAsset { digest: pe_codec.digest(bytes.view_of()), vmd1_bytes: move bytes, report_json: "{\"triangles\":2}" })
+    })?
+    let p = svc.store.read_revision(head_of(svc))?
+    let .Some(asset) = p.assets.get_view(id) else { return .Err(EngineFault.new("test", "$id is not there")) }
+    .Ok("${asset.digest} ${asset.settings_json}")
+}
+
+fn imports_once() -> Result<(), EngineFault> needs { std.sys.Env, Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, sid) = service_with_folder("once")?
+    let root = db.root.clone()
+    assert (try std.sys.Fs.make_dir_all("$root/assets/in")).is_ok()
+    let picture = |grey: u8| -> Result<(), EngineFault> {
+        let png = art.png_encode_rgba(Vec.filled<u8>(64u64, grey).view_of(), 4u32, 4u32) catch { _ => Vec.new<u8>() }
+        assert (try std.sys.Fs.write("$root/assets/in/moss.png", png)).is_ok()
+        .Ok(())
+    }
+    picture(90u8)?
+    write_text(root, "assets/in/wall.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")
+    write_text(root, "assets/in/pillar.obj", "v 0 0 0\nv 1 0 0\nv 0 2 0\nf 1 2 3\n")
+    write_text(root, "assets/in/crate.gltf", "{\"asset\":{\"version\":\"2.0\"}}")
+    let (cooked, asked) = (0u64, 0u64)
+    let first = imports_again(mut svc, sid, "wall", "wall.obj", 5u64, mut cooked, mut asked)?
+    std.test.assert_eq("cooked once", cooked, 1u64)
+    assert first.contains("moss.png")
+    std.test.assert_eq("the same again", imports_again(mut svc, sid, "wall", "wall.obj", 5u64, mut cooked, mut asked)?, first)
+    std.test.assert_eq("nothing changed", cooked, 1u64)
+    // A lamp is another revision of the project, and no reason to cook a model
+    let lamp = |lumens: u64| -> str { "{\"op\":\"component.set\",\"entity\":\"lamp\",\"component\":\"Light\",\"value\":{\"color\":\"#ffd48a\",\"radius\":6,\"lumens\":$lumens}}" }
+    let _ = patch_main(mut svc, sid, "{\"op\":\"create\",\"id\":\"lamp\",\"at\":[0,3,0]},${lamp(300u64)}", "lamp")?
+    let _ = patch_main(mut svc, sid, lamp(500u64), "brighter")?
+    std.test.assert_eq("after a lamp", imports_again(mut svc, sid, "wall", "wall.obj", 5u64, mut cooked, mut asked)?, first)
+    std.test.assert_eq("a lamp changed", cooked, 1u64)
+    let _ = imports_again(mut svc, sid, "pillar", "pillar.obj", 5u64, mut cooked, mut asked)?
+    std.test.assert_eq("another model", cooked, 2u64)
+    let _ = imports_again(mut svc, sid, "pillar", "pillar.obj", 9u64, mut cooked, mut asked)?
+    std.test.assert_eq("another layer on the other model", cooked, 3u64)
+    std.test.assert_eq("after the other model", imports_again(mut svc, sid, "wall", "wall.obj", 5u64, mut cooked, mut asked)?, first)
+    std.test.assert_eq("the other model changed", cooked, 3u64)
+    // What goes into it counts, and so does what was there before it
+    let _ = imports_again(mut svc, sid, "wall", "wall.obj", 7u64, mut cooked, mut asked)?
+    std.test.assert_eq("its layer changed", cooked, 4u64)
+    picture(140u8)?
+    let _ = imports_again(mut svc, sid, "wall", "wall.obj", 7u64, mut cooked, mut asked)?
+    std.test.assert_eq("its picture changed", cooked, 5u64)
+    picture(90u8)?
+    std.test.assert_eq("as at first", imports_again(mut svc, sid, "wall", "wall.obj", 5u64, mut cooked, mut asked)?, first)
+    std.test.assert_eq("all of it is as it was", cooked, 5u64)
+    // A document stays as it came, and its model is not among the files of the project
+    let _ = imports_again(mut svc, sid, "crate", "crate.gltf", 1u64, mut cooked, mut asked)?
+    let _ = imports_again(mut svc, sid, "crate", "crate.gltf", 1u64, mut cooked, mut asked)?
+    std.test.assert_eq("a document", cooked, 6u64)
+    // A note that is damaged counts for nothing
+    for entry in std.sys.Fs.list("$root/.engine/cook-parts") catch { std.sys.IoError { .. } => return .Err(EngineFault.new("test", "no parts were kept")) } {
+        write_text(root, ".engine/cook-parts/${entry.name}", "{}")
+    }
+    std.test.assert_eq("made again", imports_again(mut svc, sid, "wall", "wall.obj", 5u64, mut cooked, mut asked)?, first)
+    std.test.assert_eq("its note was damaged", cooked, 7u64)
+    // Neither does a model that lost its end, or changed, or is gone. The import puts it right.
+    let digest = std.text.from_utf8_lossy(std.bytes.of_str(first).view_of()[0u64..64u64])
+    let places = [".engine/blobs/$digest", canonical_asset_source(digest, "model")]
+    let .Ok(.Some(whole)) = read_stored(root, digest, "model") else { return .Err(EngineFault.new("test", "the model is not stored")) }
+    let broken = whole.clone()
+    broken[broken.len() / 2u64] ^= 1u8
+    for (what, left) in [("half written", whole.view_of()[0u64..whole.len() / 2u64].to_vec()), ("changed", move broken), ("gone", [])] {
+        let before = cooked
+        for at in places {
+            if left.is_empty() { let _ = try std.sys.Fs.remove("$root/$at") } else if std.sys.Fs.exists("$root/$at") catch { std.sys.IoError { .. } => false } { assert (try std.sys.Fs.write("$root/$at", left)).is_ok() }
+        }
+        std.test.assert_eq(what, imports_again(mut svc, sid, "wall", "wall.obj", 5u64, mut cooked, mut asked)?, first)
+        std.test.assert_eq("$what: cooked again", cooked, before + 1u64)
+        std.test.assert_eq("$what: whole again", match read_stored(root, digest, "model") { .Ok(.Some(found)) => pe_codec.digest(found.view_of()), .Ok(.None) => "missing", .Err(e) => e.code }, digest)
+        for at in places { if (try std.sys.Fs.read("$root/$at")) is .Ok(found) { std.test.assert_eq("$what: $at", pe_codec.digest(found.view_of()), digest) } }
+    }
+    // One whole copy is enough
+    assert place_stored(root, digest, "model")?
+    write_text(root, places[0u64], "{}")
+    assert read_stored(root, digest, "model") is .Ok(.Some(_))
+    write_text(root, places[1u64], "{}")
+    std.test.assert_eq("both damaged", match read_stored(root, digest, "model") { .Ok(_) => "", .Err(e) => e.code.clone() }, "damaged_file")
+    end_service(mut svc, db)
+}

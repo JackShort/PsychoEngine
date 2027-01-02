@@ -231,6 +231,8 @@ def cleanup_publish_locks(*paths):
 CACHE_LEAST_GB = 12
 CACHE_MOST_GB = 40
 UNUSED_ATOMIC_DAYS = 7
+CACHE_LOOK_HOURS = 24
+CACHE_BUSY_MINUTES = 15
 
 
 def cache_max_gb(cache, env=None):
@@ -256,8 +258,32 @@ def cache_max_gb(cache, env=None):
     return min(CACHE_MOST_GB, CACHE_LEAST_GB + free // 2)
 
 
-def _drop_unused_atomic(target, now, dry_run):
-    """Delete the caches of the threaded web player (`wasm_stage.py`) that compilers of the past left behind."""
+def _trim_with_compiler(cache, max_gb, dry_run, env):
+    """Let the compiler trim `cache` to `max_gb` GiB and return its report, or say why it did not.
+
+    Only the compiler knows which stores a build or an editor is using: each holds a lease on
+    `v1/ws/<key>/f<N>/.prune.lock` and `objs/.leases` for as long as it runs. Nothing else here may delete in a cache.
+    """
+    venom, store = resolve_venom(env)
+    if not Path(venom).is_file():
+        return None, f"no compiler at {venom}"
+    cmd = [venom, "cache", "prune", "--max-gb", str(int(max_gb)), "--json"]
+    if dry_run:
+        cmd.append("--dry-run")
+    run_env = {**env, "BLOOD_CACHE_DIR": str(cache), "BLOOD_STD_STORE": store}
+    proc = subprocess.run(cmd, env=run_env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    try:
+        report = json.loads(proc.stdout)
+    except ValueError:
+        report = None
+    if proc.returncode != 0 or not isinstance(report, dict):
+        said = (proc.stderr or proc.stdout).strip().splitlines()
+        return None, said[-1] if said else f"the compiler ended with {proc.returncode}"
+    return report, None
+
+
+def _trim_unused_atomic(target, now, dry_run, env):
+    """Empty the caches of the threaded web player (`wasm_stage.py`) that compilers of the past left behind."""
     freed = 0
     for folder in sorted(target.glob("atomic-*")):
         try:
@@ -266,49 +292,49 @@ def _drop_unused_atomic(target, now, dry_run):
             continue
         if folder.is_symlink() or not folder.is_dir() or now - used < UNUSED_ATOMIC_DAYS * 86400:
             continue
-        freed += _dir_size_bytes(folder)
-        if not dry_run:
-            shutil.rmtree(folder, ignore_errors=True)
+        report, _ = _trim_with_compiler(folder, 0, dry_run, env)
+        freed += report["freed_bytes"] if report else 0
     return freed
 
 
-def _dir_size_bytes(path):
-    total = 0
-    for folder, _, files in os.walk(path):
-        for name in files:
-            try:
-                total += (Path(folder) / name).lstat().st_size
-            except OSError:
-                pass
-    return total
+def _cache_may_be_over(stamp, free, max_bytes, now):
+    """Whether the cache may have outgrown its limit since the compiler last looked.
+
+    It can have grown by no more than the disk has lost since then. What other programs deleted meanwhile hides
+    growth, so the compiler looks once a day in any case.
+    """
+    try:
+        age = now - stamp.stat().st_mtime
+        last = json.loads(stamp.read_text(encoding="utf-8"))
+        remaining, room = int(last["remaining"]), int(last["free"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return True
+    if age >= CACHE_LOOK_HOURS * 3600:
+        return True
+    # Running builds kept it over the limit. Looking takes seconds, so not at every build.
+    if remaining > max_bytes and age < CACHE_BUSY_MINUTES * 60:
+        return False
+    return remaining + max(0, room - free) > max_bytes
 
 
-def prune_blood_cache(
-    cache_dir=None,
-    *,
-    max_gb=None,
-    dry_run=False,
-    auto=False,
-    min_interval_hours=24.0,
-    env=None,
-):
-    """Safely prune Blood's cache when it exceeds `max_gb`, never touching locked workspaces."""
+def prune_blood_cache(cache_dir=None, *, max_gb=None, dry_run=False, auto=False, env=None):
+    """Have the compiler trim its cache to `max_gb`. With `auto` only when it may be over that."""
     e = dict(os.environ if env is None else env)
     target = Path(cache_dir) if cache_dir is not None else blood_cache_dir(e, create=False)
     unlimited = False
     if max_gb is None:
         max_gb = cache_max_gb(target, e)
         unlimited = max_gb == 0
-    max_bytes = max(1, int(max_gb * (1 << 30)))
+    max_bytes = int(max_gb) << 30
     result = {
         "cacheDir": str(target),
         "maxBytes": max_bytes,
         "totalBytes": 0,
         "freedBytes": 0,
         "dryRun": bool(dry_run),
-        "pruned": False,
+        "busyStores": 0,
         "skipped": None,
-        "method": [],
+        "failed": None,
     }
     if unlimited or (auto and e.get("PE_CACHE_AUTO_PRUNE", "1") == "0"):
         result["skipped"] = "disabled"
@@ -319,143 +345,25 @@ def prune_blood_cache(
 
     stamp = target / ".pe-prune-stamp"
     now = time.time()
-    if auto and stamp.is_file():
-        try:
-            age_hours = (now - stamp.stat().st_mtime) / 3600.0
-            if age_hours < min_interval_hours:
-                result["skipped"] = "recent"
-                return result
-        except OSError:
-            pass
-
-    unused = _drop_unused_atomic(target, now, dry_run)
-    if unused:
-        result["freedBytes"] = unused
-        result["method"].append("unused-atomic")
-        result["pruned"] = True
-    before = _dir_size_bytes(target) - (unused if dry_run else 0)
-    result["totalBytes"] = before
-    if before <= max_bytes:
-        if not dry_run:
-            try:
-                stamp.write_text(f"{int(now)}\n", encoding="utf-8")
-            except OSError:
-                pass
-        result["skipped"] = "under_budget"
+    if auto and not _cache_may_be_over(stamp, shutil.disk_usage(target).free, max_bytes, now):
+        result["skipped"] = "under_limit"
         return result
 
-    # 1. Prefer Blood's own lock-safe `cache prune` first.
-    venom, store = resolve_venom(e)
-    if Path(venom).is_file():
-        cmd = [venom, "cache", "prune", "--max-gb", str(max(1, int(max_gb)))]
-        if dry_run:
-            cmd.append("--dry-run")
-        run_env = {**e, "BLOOD_CACHE_DIR": str(target), "BLOOD_STD_STORE": store}
-        proc = subprocess.run(cmd, env=run_env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
-        if proc.returncode == 0:
-            result["method"].append("venom-cache-prune")
-            result["pruned"] = True
-
-    after = before if dry_run else _dir_size_bytes(target)
-    freed = unused + max(0, before - after)
-
-    # 2. If store subtrees still exceed budget, safely prune the high-growth buckets
-    # that `venom cache prune` does not reclaim yet (`k2-cache/**/close-cache`,
-    # `k2-tests/bundle`, orphaned `k2-objects/scratch-*`, and stale `k2-{tests,objects,reach}`),
-    # skipping any workspace whose lock is currently held and never deleting `.lock` files.
-    if after > max_bytes:
-        ws_root = target / "v1/ws"
-        locks_root = target / "v1/locks"
-        ws_dirs = sorted(p for p in ws_root.iterdir() if p.is_dir()) if ws_root.is_dir() else []
-        # Also allow pruning a standalone `--db` folder directly when passed via `--cache-dir`.
-        if not ws_dirs and any(target.glob("f*/k2-*")):
-            ws_dirs = [target]
-        if ws_dirs:
-            fcntl_mod = None
-            if os.name != "nt":
-                import fcntl as fcntl_mod
-            # (priority, mtime_ns, size, path): lower priority number pruned first.
-            # 0 = orphaned scratch-* & k2-tests/bundle & close-cache (highest bloat, safest)
-            # 1 = general k2-{tests,objects,reach} entries
-            candidates = []
-            held_locks = []
-            try:
-                for ws in ws_dirs:
-                    lock_handle = None
-                    if fcntl_mod is not None and ws != target:
-                        lock_path = locks_root / f"{ws.name}.lock"
-                        if lock_path.exists():
-                            try:
-                                lock_handle = lock_path.open("a+b")
-                                fcntl_mod.flock(lock_handle, fcntl_mod.LOCK_EX | fcntl_mod.LOCK_NB)
-                            except OSError:
-                                if lock_handle is not None:
-                                    lock_handle.close()
-                                continue
-                            held_locks.append(lock_handle)
-                    seen_paths = set()
-
-                    def collect_tree(root_dir, prio):
-                        if not root_dir.is_dir():
-                            return
-                        for folder, _, files in os.walk(root_dir):
-                            for name in files:
-                                if name.endswith(".lock"):
-                                    continue
-                                p = Path(folder) / name
-                                if p in seen_paths:
-                                    continue
-                                seen_paths.add(p)
-                                try:
-                                    st = p.lstat()
-                                    candidates.append((prio, st.st_mtime_ns, st.st_size, p))
-                                except OSError:
-                                    pass
-
-                    for bucket in ws.glob("f*/k2-objects/scratch-*"):
-                        collect_tree(bucket, 0)
-                    for bucket in ws.glob("f*/k2-tests/bundle"):
-                        collect_tree(bucket, 0)
-                    for bucket in ws.glob("f*/k2-cache/**/close-cache"):
-                        collect_tree(bucket, 0)
-                    for bucket_name in ("k2-tests", "k2-objects", "k2-reach"):
-                        for bucket in ws.glob(f"f*/{bucket_name}"):
-                            collect_tree(bucket, 1)
-
-                candidates.sort(key=lambda item: (item[0], item[1]))
-                remaining = after
-                extra_freed = 0
-                for _, _, size, path in candidates:
-                    if remaining <= max_bytes:
-                        break
-                    if dry_run:
-                        remaining -= size
-                        extra_freed += size
-                    else:
-                        try:
-                            path.unlink()
-                            remaining -= size
-                            extra_freed += size
-                        except OSError:
-                            pass
-                if extra_freed > 0:
-                    freed += extra_freed
-                    result["method"].append("k2-store-prune")
-                    result["pruned"] = True
-            finally:
-                for handle in held_locks:
-                    try:
-                        handle.close()
-                    except OSError:
-                        pass
-
-    result["freedBytes"] = freed
+    unused = _trim_unused_atomic(target, now, dry_run, e)
+    report, failed = _trim_with_compiler(target, max_gb, dry_run, e)
+    result["freedBytes"] = unused
+    if report is None:
+        result["failed"] = failed
+        return result
+    result["freedBytes"] += report["freed_bytes"]
+    result["totalBytes"] = report["remaining_bytes"]
+    result["busyStores"] = report.get("skipped_busy_stores", 0)
     if not dry_run:
-        result["totalBytes"] = _dir_size_bytes(target)
+        last = {"remaining": report["remaining_bytes"], "free": shutil.disk_usage(target).free}
         try:
-            stamp.write_text(f"{int(now)}\n", encoding="utf-8")
-        except OSError:
-            pass
+            stamp.write_text(json.dumps(last) + "\n", encoding="utf-8")
+        except OSError as error:
+            result["failed"] = f"cannot write {stamp.name}: {error.strerror}"
     return result
 
 
@@ -627,12 +535,15 @@ if __name__ == "__main__":
         parser.add_argument("--auto", action="store_true")
         parser.add_argument("--cache-dir", type=Path, default=None)
         parsed = parser.parse_args(rest)
-        print(json.dumps(prune_blood_cache(
+        done = prune_blood_cache(
             parsed.cache_dir,
             max_gb=parsed.max_gb,
             dry_run=parsed.dry_run,
             auto=parsed.auto,
-        )))
+        )
+        print(json.dumps(done))
+        if done["failed"]:
+            raise SystemExit(f"The compiler's cache was not trimmed: {done['failed']}")
     elif command == "venom":
         env = tool_environment(os.environ)
         run(env["VENOM_BIN"], rest, env)

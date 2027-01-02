@@ -1,0 +1,282 @@
+/// Which parts of the floor can be reached from which others. A region is a set of cells that all lead to each other.
+namespace pe_walk
+
+pub struct RegionRow {
+    pub id: u64
+    pub example: [f32; 3]
+    pub cells: u64
+    pub horizontal_area: f32
+    pub bounds: [f32; 6]
+    pub outgoing: Vec<u32>
+    pub incoming: Vec<u32>
+    pub reachable: Option<bool>
+}
+
+pub struct RegionsReport {
+    pub profile: str
+    pub mesh_revision: str
+    pub navigation_revision: str
+    pub total: u64
+    pub free_cells: u64
+    pub blocked_cells: u64
+    pub start_region: Option<u64>
+    pub reachable_cells: Option<u64>
+    pub rows: Vec<RegionRow>
+}
+
+/// All regions of one profile, for as many questions as one has.
+pub struct RegionGraph {
+    /// In the order of their ids. `reachable` is `.None` here, since there is no start
+    pub rows: Vec<RegionRow>
+    pub free_cells: u64
+    pub blocked_cells: u64
+    /// What `LiveView.revision` says of the bodies that were looked at
+    pub revision: str
+    /// The place in `rows` for each cell, or `.None` where a body stands
+    of_cell: Vec<Option<u32>>
+}
+
+/// The region of the floor under `point`, as its place in `rows`. `.None` if there is no free floor.
+@deterministic
+pub fn RegionGraph.at(g: RegionGraph, layer: NavLayer, point: [f32; 3]) -> Option<u64> {
+    let .Some(cell) = layer.pick(point) else { return .None }
+    match g.of_cell[cell.to_u64()] { .Some(slot) => .Some(slot.to_u64()), .None => .None }
+}
+
+/// Where the region with this id is in `rows`
+@deterministic
+pub fn RegionGraph.place_of(g: RegionGraph, id: u32) -> Option<u64> {
+    let lo = 0u64
+    let hi = g.rows.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if g.rows[mid].id == id.to_u64() { return .Some(mid) }
+        if g.rows[mid].id < id.to_u64() { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+/// For each of `rows`, whether somebody who starts in the one at `from` gets there.
+@deterministic
+pub fn RegionGraph.reached_from(g: RegionGraph, from: u64) -> Vec<bool> {
+    let seen = Vec.filled<bool>(g.rows.len(), false)
+    let open = Vec.new<u64>()
+    open.push(from)
+    seen[from] = true
+    while !open.is_empty() {
+        let last = open.len() - 1u64
+        let at = open[last]
+        open.truncate(last)
+        for i in 0u64..g.rows[at].outgoing.len() {
+            let .Some(next) = g.place_of(g.rows[at].outgoing[i]) else { continue }
+            if seen[next] { continue }
+            seen[next] = true
+            open.push(next)
+        }
+    }
+    move seen
+}
+
+/// For each of `rows`, the number of the island that it belongs to, and how many islands there are. Two regions
+/// are of one island if a way leads from one to the other in at least one direction, over any others.
+@deterministic
+pub fn RegionGraph.islands(g: RegionGraph) -> (Vec<u64>, u64) {
+    let of = Vec.filled<Option<u64>>(g.rows.len(), .None)
+    let count = 0u64
+    for first in 0u64..g.rows.len() {
+        if of[first] is .Some(_) { continue }
+        let open = Vec.new<u64>()
+        open.push(first)
+        of[first] = .Some(count)
+        while !open.is_empty() {
+            let last = open.len() - 1u64
+            let at = open[last]
+            open.truncate(last)
+            for side in 0u64..2u64 {
+                let n = if side == 0u64 { g.rows[at].outgoing.len() } else { g.rows[at].incoming.len() }
+                for i in 0u64..n {
+                    let id = if side == 0u64 { g.rows[at].outgoing[i] } else { g.rows[at].incoming[i] }
+                    let .Some(next) = g.place_of(id) else { continue }
+                    if of[next] is .Some(_) { continue }
+                    of[next] = .Some(count)
+                    open.push(next)
+                }
+            }
+        }
+        count += 1u64
+    }
+    let out = Vec.with_capacity<u64>(of.len())
+    for i in 0u64..of.len() { out.push(of[i] ?? 0u64) }
+    (move out, count)
+}
+
+/// Whether the way is only shut for now: somebody opens the door, and the platform comes back.
+@deterministic
+priv fn only_for_now(why: Block) -> bool { why.reason == "doorClosed" || why.reason == "platformAway" }
+
+/// Finds the regions of `profile`. The bodies that `skip` names by their place do not stand in the way, as in
+/// `NavMesh.live_bodies`, and `actor` does not either. With `waits` a way counts that is only shut for now.
+@deterministic
+pub fn NavMesh.region_graph<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
+    m: NavMesh,
+    terrain: G,
+    physics: B,
+    profile: str,
+    actor: Option<str>,
+    skip: [bool],
+    waits: bool,
+) -> RegionGraph fails { NavError } {
+    let all = m.live_bodies(terrain, physics, skip)
+    let shared = LiveShared.alone(m, physics, all, profile, actor)?
+    let here: Lent<G, B> = Lent { ground: terrain, bodies: physics }
+    let v = shared.seen_by(here, actor)
+    let layer = m.layer_view(profile)?
+    let n = layer.len()
+    let blocked = Vec.with_capacity<bool>(n)
+    for i in 0u64..n {
+        let pt = layer.at(i.to_u32())
+        blocked.push(v.blocked(layer, pt, pt, .None) is .Some(_))
+    }
+    let outgoing = Vec.with_capacity<Vec<u64>>(n)
+    let incoming = Vec.with_capacity<Vec<u64>>(n)
+    for _ in 0u64..n {
+        outgoing.push(Vec.new<u64>())
+        incoming.push(Vec.new<u64>())
+    }
+    for i in 0u64..n {
+        if blocked[i] { continue }
+        let span = layer.spans.at(i)
+        for ei in 0u64..span.edges.len() {
+            let e = span.edges[ei]
+            let j = e.to.to_u64()
+            let both = e.link is .None && layer.joined(e.to, i.to_u32())
+            if (both && j < i) || blocked[j] { continue }
+            let there = v.check_edge(m, layer, i.to_u32(), e)?
+            if there is .None || (waits && there is .Some(why) && only_for_now(why)) {
+                outgoing[i].push(j)
+                incoming[j].push(i)
+            }
+            if both {
+                let rev_e = NavEdge { to: i.to_u32(), cost: e.cost, link: e.link, sides: e.sides }
+                if v.check_edge(m, layer, e.to, rev_e)? is .None {
+                    outgoing[j].push(i)
+                    incoming[i].push(j)
+                }
+            }
+        }
+    }
+    let labels = kosaraju_scc(n, blocked.view_of(), outgoing.view_of(), incoming.view_of())
+    let reg_ids = Vec.new<u32>()
+    let blocked_count: u64 = 0u64
+    for i in 0u64..n {
+        match labels[i] {
+            .None => { blocked_count += 1u64 }
+            .Some(rid) => { let _ = sorted_u32_insert(mut reg_ids, rid.to_u32()) }
+        }
+    }
+    let nregs = reg_ids.len()
+    let r_cells = Vec.filled<u64>(nregs, 0u64)
+    let r_min = Vec.filled<[f32; 3]>(nregs, [0.0f32, 0.0f32, 0.0f32])
+    let r_max = Vec.filled<[f32; 3]>(nregs, [0.0f32, 0.0f32, 0.0f32])
+    let r_out = Vec.with_capacity<Vec<u32>>(nregs)
+    let r_in = Vec.with_capacity<Vec<u32>>(nregs)
+    for _ in 0u64..nregs { r_out.push(Vec.new<u32>()); r_in.push(Vec.new<u32>()) }
+
+    let of_cell = Vec.with_capacity<Option<u32>>(n)
+    for i in 0u64..n {
+        let .Some(rid) = labels[i] else { of_cell.push(.None); continue }
+        let slot = find_u32_idx(reg_ids.view_of(), rid.to_u32())
+        of_cell.push(.Some(slot.to_u32()))
+        let pt = layer.at(i.to_u32())
+        if r_cells[slot] == 0u64 { r_min[slot] = pt; r_max[slot] = pt }
+        r_cells[slot] += 1u64
+        for k in 0u64..3u64 {
+            r_min[slot][k] = pe_math.f32_min(r_min[slot][k], pt[k])
+            r_max[slot][k] = pe_math.f32_max(r_max[slot][k], pt[k])
+        }
+        for oi in 0u64..outgoing[i].len() {
+            if labels[outgoing[i][oi]] is .Some(dst) {
+                if dst != rid { let _ = sorted_u32_insert(mut r_out[slot], dst.to_u32()) }
+            }
+        }
+        for ii in 0u64..incoming[i].len() {
+            if labels[incoming[i][ii]] is .Some(src) {
+                if src != rid { let _ = sorted_u32_insert(mut r_in[slot], src.to_u32()) }
+            }
+        }
+    }
+    let sx = layer.grid.spacing[0u64]
+    let sz = layer.grid.spacing[1u64]
+    let rows = Vec.with_capacity<RegionRow>(nregs)
+    for slot in 0u64..nregs {
+        let rid = reg_ids[slot]
+        let mn = r_min[slot]
+        let mx = r_max[slot]
+        let out_c = Vec.with_capacity<u32>(r_out[slot].len())
+        for k in 0u64..r_out[slot].len() { out_c.push(r_out[slot][k]) }
+        let in_c = Vec.with_capacity<u32>(r_in[slot].len())
+        for k in 0u64..r_in[slot].len() { in_c.push(r_in[slot][k]) }
+        rows.push(RegionRow {
+            id: rid.to_u64()
+            example: layer.at(rid)
+            cells: r_cells[slot]
+            horizontal_area: sx * sz * r_cells[slot].to_f32()
+            bounds: [mn[0u64] - sx * 0.5f32, mn[1u64], mn[2u64] - sz * 0.5f32, mx[0u64] + sx * 0.5f32, mx[1u64], mx[2u64] + sz * 0.5f32]
+            outgoing: move out_c
+            incoming: move in_c
+            reachable: .None
+        })
+    }
+    RegionGraph { rows: move rows, free_cells: n - blocked_count, blocked_cells: blocked_count, revision: v.revision(), of_cell: move of_cell }
+}
+
+/// One page of the regions, and which of them `actor` or somebody at `from` gets to.
+@deterministic
+pub fn NavMesh.regions<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
+    m: NavMesh,
+    terrain: G,
+    physics: B,
+    profile: str,
+    actor: Option<str>,
+    from: Option<[f32; 3]>,
+    offset: u64,
+    limit: u64,
+) -> RegionsReport fails { NavError } {
+    if limit == 0u64 || limit > 256u64 { fail nav_err("navigation page limit 1-256") }
+    let layer = m.layer_view(profile)?
+    let start: Option<[f32; 3]> = match (actor, from) {
+        (.Some(aid), .None) => .Some(layer.profile.check_actor(physics, aid)?)
+        (.None, .Some(pt)) => {
+            if !finite_point(pt) { fail nav_err("non-finite from point") }
+            .Some(pt)
+        }
+        (.None, .None) => .None
+        _ => fail nav_err("choose one navigation start: actor or from:[x,y,z]")
+    }
+    let g = m.region_graph(terrain, physics, profile, actor, [], false)?
+    let total = g.rows.len()
+    if offset > total { fail nav_err("navigation offset beyond end") }
+    let root: Option<u64> = match start { .Some(at) => g.at(layer, at), .None => .None }
+    let reached: Option<Vec<bool>> = match root { .Some(slot) => .Some(g.reached_from(slot)), .None => .None }
+    let cells = 0u64
+    if reached is .Some(all) { for i in 0u64..total { if all[i] { cells += g.rows[i].cells } } }
+    let start_region: Option<u64> = match root { .Some(slot) => .Some(g.rows[slot].id), .None => .None }
+    let RegionGraph { rows, free_cells, blocked_cells, revision, of_cell: _ } = move g
+    let end = std.num.min(offset + limit, total)
+    let page = Vec.with_capacity<RegionRow>(end - offset)
+    let at = 0u64
+    for row in move rows {
+        if at >= offset && at < end {
+            page.push(RegionRow { reachable: match reached { .Some(all) => .Some(all[at]), .None => .None }, ..row })
+        }
+        at += 1u64
+    }
+    RegionsReport {
+        profile: profile.clone()
+        mesh_revision: m.revision.clone()
+        navigation_revision: move revision
+        total, free_cells, blocked_cells, start_region
+        reachable_cells: match root { .Some(_) => .Some(cells), .None => .None }
+        rows: move page
+    }
+}

@@ -1,0 +1,76 @@
+/// Finds progress that a game stores and no script ever reads.
+namespace engine
+
+/// A script without its comments, texts and spaces
+priv fn bare_code(src: str) -> str {
+    let b: [u8] = src
+    let n = b.len()
+    let at = |i: u64| -> u8 { if i < n { b[i] } else { 0u8 } }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let c = b[i]
+        if c == '/' && at(i + 1u64) == '/' {
+            while i < n && b[i] != '\n' { i += 1u64 }
+            continue
+        }
+        if c == '/' && at(i + 1u64) == '*' {
+            i += 2u64
+            while i < n && !(b[i] == '*' && at(i + 1u64) == '/') { i += 1u64 }
+            i += 2u64
+            continue
+        }
+        if c == '"' {
+            i += 1u64
+            while i < n && b[i] != '"' { i += if b[i] == '\\' { 2u64 } else { 1u64 } }
+            i += 1u64
+            // Something stands here, so `progress("x")` does not look like `progress()`
+            out.push_byte('"')
+            continue
+        }
+        if c > ' ' { out.push_byte(c) }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// What a script does with progress: whether it stores some, and whether it reads what was stored. `Frame` gives it
+/// as `progress<T>()` and takes it with `set_progress`. A `HookCtx` takes it with `progress(text)`. Scripts that
+/// work on the text of a tick name it "progress".
+priv fn progress_use(source: str) -> (bool, bool) {
+    if !source.contains("progress") { return (false, false) }
+    let bare = bare_code(source)
+    let stores = bare.contains(".set_progress(")
+    let reads = false
+    let parts = bare.split(".progress")
+    for i in 1u64..parts.len() {
+        if parts[i].starts_with("<") || parts[i].starts_with("()") { reads = true }
+        else if parts[i].starts_with("(") && parts[i - 1u64].ends_with("ctx") { stores = true }
+    }
+    let words = script_words(source)
+    for i in 0u64..words.len() {
+        if words[i].text == "progress" {
+            if is_one_of(words[i].given_to, ["push", "insert", "set", "put"]) { stores = true } else { reads = true }
+        } else if words[i].text.contains("\"progress\":{") { stores = true }
+    }
+    (stores, reads)
+}
+
+/// Each new run of such a game writes over what the player kept.
+fn check_unread_progress(p: Project, mut f: GameFaults) {
+    let writer: Option<str> = .None
+    for i in 0u64..p.scripts.len() {
+        let .Some(id) = p.scripts.key_at(i) else { continue }
+        let .Some(source) = p.scripts.val_at_view(i) else { continue }
+        let (stores, reads) = progress_use(source)
+        if reads { return }
+        if stores && writer is .None { writer = .Some(id.to_owned()) }
+    }
+    if writer is .Some(name) {
+        f.warning(
+            "progress_never_read", "script/${name}",
+            "The game stores progress and no script reads f.progress, so each new run writes over what the player kept",
+            "When f.progress is there, join it with the state and give the result to f.set_progress. See docs/progress.md.",
+        )
+    }
+}

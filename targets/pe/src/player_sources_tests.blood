@@ -132,3 +132,23 @@ test "a live player with other sources gets no game, and the caller hears why" {
         }
     }
 }
+
+test "opening a build that has no browser player says so, before a browser starts" {
+    provide { std.os.Libc, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Live, pe.ffi.codecs.CodecsRaw, pe.ffi.pipe.PipeRaw, pe.ffi.sqlite.SqliteRaw } {
+        let root = test_folder.fresh("no-browser-player")
+        let svc = engine.EngineService.local(root, engine.Project.blank("bare", "Bare"))
+        let sid = told_text("{\"result\":${svc.call("session.open", "{}") catch { _ => "{}" }}}", "session")
+        let id = "0123456789abcdef0123"
+        let place = engine.build_place(root, id)
+        let manifest = "{\"build\":\"${id}\",\"project\":\"bare\",\"files\":{\"world.json\":{\"path\":\"world.json\"}}}"
+        assert (try std.sys.Fs.make_dir_all(place)).is_ok()
+        assert (try std.sys.Fs.write("${place}/manifest.json", std.bytes.of_str(manifest))).is_ok()
+        let head = svc.store.branch_head("main") catch { _ => "" }
+        assert svc.jobs.pin_build_seal(id, head, pe_codec.sha256_str(manifest), "{\"build\":\"${id}\"}") is .Ok(_)
+        let told = match execute_host_runtime_op(mut svc, resolve_home_dir(), "runtime.open", "{\"session\":\"${sid}\",\"build\":\"${id}\",\"requestKey\":\"a\"}") {
+            .Ok(answer) => answer
+            .Err(why) => "${why.code}: ${why.message}"
+        }
+        if !told.starts_with("missing_player: Build '${id}' has no browser player") || !told.contains("wasm.sh web") { std.test.assert_eq("${told}", 1u32, 2u32) }
+    }
+}

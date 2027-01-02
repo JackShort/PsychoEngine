@@ -4,20 +4,38 @@ namespace engine
 /// What a script asks a frame of the game with the name of a control
 priv const CONTROL_WORDS: [str; 6] = ["input", "pressed", "released", "input_of", "pressed_of", "released_of"]
 
-/// Answers with the number of controls. Those with a wrong value were told when the game was read.
-fn check_controls(plan: world.ControlPlan, p: Project, game: std.json.Value, said: pe_codec.SortedMap<Vec<ScriptWord>>, mut f: GameFaults) -> u64 {
-    if !member_names(value_below(object_value(p.ui_json), ["presentation", "controls"])).is_empty() {
-        f.warning("controls_unchecked", "ui.presentation.controls", "this version reads only the controls in game.play.controls", "Move them to game.play.controls.")
+/// Answers with the number of controls. `plan` has those of `game.play.controls`, and what is wrong with them was told
+/// when the game was read. The interface may bring others along, which replace them in every player.
+fn check_controls(plan: world.ControlPlan, supplied: Option<Result<world.ControlPlan, Vec<world.Issue>>>, p: Project, game: std.json.Value, said: pe_codec.SortedMap<Vec<ScriptWord>>, mut f: GameFaults) -> u64 {
+    let has_own = !member_names(value_below(game, ["play", "controls"])).is_empty()
+    match supplied {
+        .Some(.Ok(other)) => {
+            if has_own && !plan.bindings.is_empty() {
+                f.warning("unread_controls", "game.play.controls", "Nobody reads these ${plan.bindings.len()} controls, because those in ui.presentation.controls replace them", "Keep the controls in one of the two places.")
+            }
+            return check_plan(other, "ui.presentation.controls", said, mut f)
+        }
+        .Some(.Err(issues)) => {
+            for i in 0u64..issues.len() { f.error(control_fault_kind(issues[i]), issues[i].path, issues[i].message, "Repair the value. Until then every player uses game.play.controls.") }
+        }
+        .None => {}
     }
+    // A game that says nothing of controls may get them from somewhere else
+    if !has_own { return plan.bindings.len() }
+    check_plan(plan, "play.controls", said, mut f)
+}
+
+/// A field that no player knows, or a value that is wrong
+fn control_fault_kind(i: world.Issue) -> str { if i.message == "unknown field" { "unread_control_field" } else { "control_binding_error" } }
+
+priv fn check_plan(plan: world.ControlPlan, place: str, said: pe_codec.SortedMap<Vec<ScriptWord>>, mut f: GameFaults) -> u64 {
     for i in 0u64..plan.bindings.len() {
         let b = plan.bindings[i]
         if b.keys.is_empty() && b.button is .None && b.mouse is .None && b.stick is .None {
             let name = b.reference()
-            f.error("unmapped_control_action", "controls/${name}", "Control binding '${name}' has no keyboard key, mouse button, gamepad button, or axis mapped", "Assign a key, mouse, or button in play.controls.actions or play.controls.axes.")
+            f.error("unmapped_control_action", "controls/${name}", "Control binding '${name}' has no keyboard key, mouse button, gamepad button, or axis mapped", "Assign a key, mouse, or button in ${place}.actions or ${place}.axes.")
         }
     }
-    // A game that says nothing of controls may get them from somewhere else
-    if member_names(value_below(game, ["play", "controls"])).is_empty() { return plan.bindings.len() }
 
     let some_known = false
     for i in 0u64..said.len() {
@@ -26,7 +44,7 @@ fn check_controls(plan: world.ControlPlan, p: Project, game: std.json.Value, sai
             if words[k].text.is_empty() || !is_one_of(words[k].given_to, CONTROL_WORDS) { continue }
             if means_a_control(words[k].text, plan) { some_known = true; continue }
             let name = shown_name(words[k].text)
-            f.warning("unmapped_control_action", "controls/${name}", "Gameplay script reads input '${name}', which is not mapped in declared controls", "Add an entry for this input in play.controls.actions or play.controls.axes.")
+            f.warning("unmapped_control_action", "controls/${name}", "Gameplay script reads input '${name}', which is not mapped in declared controls", "Add an entry for this input in ${place}.actions or ${place}.axes.")
         }
     }
     // Without any known one, the scripts read them in a way that nobody sees here

@@ -2,7 +2,7 @@
 /// `origin/main:crates/engine/src/shelf.rs` and `checkpoint.rs`.
 ///
 /// Each part file is sealed with a leading 32-byte BLAKE3 digest over `(filename, body)` and
-/// written via atomic temp-file rename so damaged, truncated, or copied-over files count as
+/// written beside its place first and then renamed, so damaged, truncated, or copied-over files count as
 /// missing. Unused oldest entries are trimmed when total bytes exceed `SHELF_MOST_BYTES` (1 GiB).
 ///
 /// 100% Pure Venom (`needs { std.sys.Fs }`, zero `std.Unsafe`, zero FFI).
@@ -51,25 +51,10 @@ pub fn shelf_put_preframed(folder: str, name: str, move framed: Vec<u8>) -> Resu
     }
     let seal = shelf_seal(name, framed.view_of()[SHELF_DIGEST_LEN..framed.len()])
     for i in 0u64..SHELF_DIGEST_LEN { framed[i] = seal[i] }
-    let seal_hex = pe_codec.hex_encode(seal)
-    let suffix = short_digest(seal_hex, 12u64)
-    let path = "${folder}/${name}"
-    let part = "${folder}/${name}.${suffix}.part"
-
-    let wrote = std.sys.Fs.write(part, framed) catch {
-        _ => {
-            let _ = try std.sys.Fs.remove(part)
-            return .Err(EngineFault.new("io_error", "failed to write shelf temp file '${part}'"))
-        }
-    }
-    let _ = wrote
-    std.sys.Fs.rename(part, path) catch {
-        _ => {
-            let _ = try std.sys.Fs.remove(part)
-            return .Err(EngineFault.new("io_error", "failed to seal shelf file '${path}'"))
-        }
-    }
-    .Ok(())
+    // Several can keep the same part at once, so each writes a file of its own first. Where another was quicker, its
+    // part is as good. Nothing waits for the disk here: a part that a power cut has spoilt breaks its seal.
+    if (try std.sys.Fs.write_atomic("${folder}/${name}", framed.view_of())).is_ok() || shelf_get_raw_verified(folder, name) is .Some(_) { return .Ok(()) }
+    .Err(EngineFault.new("io_error", "failed to write shelf file '${folder}/${name}'"))
 }
 
 /// Atomically writes `[seal(name, body), body]` to `<folder>/<name>` (`checkpoint.rs::put`).
@@ -143,7 +128,6 @@ pub fn shelf_trim(folder: str, used: [str], limit: u64) needs { std.sys.Fs } {
     for i in 0u64..entries.len() {
         let e = entries[i]
         if !(e.kind is .File) { continue }
-        if e.name.ends_with(".part") { continue }
         let full = "${folder}/${e.name}"
         let st = std.sys.Fs.stat(full) catch { _ => continue }
         let flen = st.len

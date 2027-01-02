@@ -197,6 +197,9 @@ needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
     // #endif pe-sdf
     let (maps, tiles, pages) = (files.reader(.Maps), files.reader(.Tiles), files.page_reader())
     defer { maps.close(); tiles.close(); pages.close() }
+    let has_cuts = !s.painter.scene.is_empty() && !s.painter.scene[0u64].cuts.is_empty()
+    let wait = PageWait { scale: 1.0f32 }
+    let lit = 0u32
     for shown in 1u32..STILL_LOADING {
         s.stream(mut keeper, mut files)?
         skin.draw(mut keeper, mut s, a, 1.0f32, true)?
@@ -204,12 +207,15 @@ needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
         let (map, page) = (maps.step(), pages.step())
         let _ = read_wanted(tiles)
         // What the first pictures show says which triangles and maps are wanted at all.
-        if grows && shown < STILL_LOOKS || map || page || s.is_loading(files) { continue }
-        if still.warmup < LIGHT_WARMUP || shown >= LIGHT_PICTURES || !s.painter.light_settling() { break }
+        let busy = grows && shown < STILL_LOOKS || map || page || s.is_loading(files)
+        wait.drawn(if busy { 1u64 } else { 0u64 }, if has_cuts { s.painter.scene[0u64].cuts[0u64].cut.scale() } else { 1.0f32 })
+        // A wish of the card reaches the files some pictures later, so one quiet picture says nothing.
+        if busy || has_cuts && wait.more() { continue }
+        lit += 1u32
+        if still.warmup < LIGHT_WARMUP || lit >= LIGHT_PICTURES || !s.painter.light_settling() { break }
     }
     let _ = settle_tiles(ctx, mut skin, mut keeper, mut s, a, 1.0f32, mut files, maps, tiles)?
     let warm = StillWarmup {}
-    let has_cuts = !s.painter.scene.is_empty() && !s.painter.scene[0u64].cuts.is_empty()
     while warm.more(still.warmup) {
         skin.draw(mut keeper, mut s, a, 1.0f32)?
         if has_cuts {
