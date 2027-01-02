@@ -573,9 +573,9 @@ pub struct ImportedScene {
     pub links: Vec<PictureLink> = []
     /// Material libraries of an OBJ file that were not in its archive
     pub libraries: Vec<str> = []
-    /// The materials that no library of an OBJ file describes, or of which an FBX file may have lost the pictures
     /// The variants that a USD stage offers
     pub variants: Vec<UsdOffer> = []
+    /// The materials that no library of an OBJ file describes, or of which an FBX file may have lost the pictures
     pub guess_pictures: Vec<u32> = []
 }
 
@@ -629,6 +629,23 @@ pub fn ImportedScene.total_anim_keys(s: ImportedScene) -> u64 {
     let sum: u64 = 0u64
     for i in 0u64..s.animations.len() { sum += s.animations[i].keys.len() }
     sum
+}
+
+/// Frees the bones and everything that a clip moves from their matrix, so that clips, scripts and physics can move them.
+/// A skewed one cannot be freed, and a warning names those that a clip would have moved.
+fn ImportedScene.free_what_moves(mut s: ImportedScene) {
+    let moved = Vec.filled<bool>(s.nodes.len(), false)
+    for clip in s.animations { for c in clip.channels { if !(c.path is .Weights { .. }) && c.node.to_u64() < moved.len() { moved[c.node.to_u64()] = true } } }
+    let free = moved.clone()
+    for skin in s.skins { for joint in skin.joints { if joint.to_u64() < free.len() { free[joint.to_u64()] = true } } }
+    let stuck = Vec.new<str>()
+    for i in 0u64..free.len() {
+        if !free[i] { continue }
+        let .Some(own) = s.nodes[i].matrix else { continue }
+        s.nodes[i].stand(pe_math.Mat4.from_cols_array(own))
+        if moved[i] && s.nodes[i].matrix is .Some(_) { stuck.push(if s.nodes[i].name.is_empty() { "node $i" } else { s.nodes[i].name.clone() }) }
+    }
+    if !stuck.is_empty() { s.add_warning("No clip moves ${std.text.join(stuck, ", ")}: the file gives a skewed matrix for it, which has no place, turn and size") }
 }
 
 /// Computes world matrices for every node in `scene.nodes`.
