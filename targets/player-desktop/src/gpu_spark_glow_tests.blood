@@ -1,0 +1,71 @@
+/// What glows before something that moves stays in its place.
+namespace pe_player_desktop
+
+priv const SG_SIZE: [u32; 2] = [640u32, 360u32]
+priv const SG_TICKS: u32 = 40u32
+
+/// Sparks that hover before a dark wall without any pattern. The wall goes `speed` metres to the right in each tick,
+/// which nothing in the picture can show.
+priv fn sg_game(speed: str) -> world.ProjectTexts {
+    let texts = world.ProjectTexts.new(r#"{"schema":1,"id":"hover","name":"Hover","scene":"main","seed":1,"tickLimit":600,"rules":"game",
+        "environment":{"clouds":0,"vegetation":0,"wind":0,"waterY":-50},"terrain":{"form":"void","water":"dry"},"play":{"state":{},"controls":{"move":false}}}"#)
+    let _ = texts.scenes.insert("main", r##"{"schema":1,"scene":"main","entities":[
+        {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,2,5]},"Camera":{"target":[0,2,0],"fov":50}}},
+        {"id":"wall","name":"Wall","components":{"Transform":{"translation":[0,2,-0.5]},"Visual":{"kind":"box","size":[60,12,0.2],"color":"#1c1c1c","roughness":1},"Driver":{}}},
+        {"id":"sparks","name":"Sparks","components":{"Transform":{"translation":[0,2,0.5]},"Emitter":{"kind":"embers","rate":120,"color":"#ffaa33",
+            "simulation":{"capacity":64,"lifetime":4,"velocity":[0,0,0],"spread":[0,0,0],"volume":[1.5,0.8,0.1],"wind":0,"radius":[0.1,0.1],"spin":0}}}}
+    ]}"##)
+    let script = r#"@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let _ = state
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    let x = tick.to_f64() * SPEED
+    .Ok("{\"state\":{},\"actors\":{\"wall\":{\"translation\":[${x},2,-0.5]}}}")
+}
+"#
+    let _ = texts.scripts.insert("game", script.replace("SPEED", speed))
+    move texts
+}
+
+/// The pixels on the display after some ticks.
+priv fn sg_shown(speed: str) -> Result<Vec<u8>, str> needs { pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc, std.sys.Fs } {
+    let backend = NativeGpuBackend.open_headless(SG_SIZE[0u64], SG_SIZE[1u64], .None)
+    if !backend.has_wgpu_native || backend.wgpu_ctx == 0u64 { return .Err("missing GPU device") }
+    defer { backend.close() }
+    let read = world.read_project_playable(sg_game(speed))
+    if !read.issues.is_empty() { return .Err(read.issues[0u64].message.clone()) }
+    let .Ok(run) = pe_project.start_game_venom(read, .None) else { return .Err("the game does not start") }
+    let (pack, files, _) = cooked_scene(".", world.read_project_playable(sg_game(speed)), backend.texture_format())?
+    defer { art.PackFiles.close(files) }
+    let (choice, limits) = backend.level(pack.project)
+    let keeper = pe_render.Keeper.within(SG_SIZE[0u64], SG_SIZE[1u64], limits)
+    let scene = ShownScene.open_stage(mut keeper, move pack, run.state.play, pe_stage.SceneOptions {
+        drawn: SG_SIZE, shown: SG_SIZE, tier: choice.tier, binding: backend.largest_binding(), notes: backend.material_notes(), read: true
+    })?
+    for _ in 0u32..SG_TICKS {
+        let _ = run.step_n(1u32)?
+        scene.tick(run.state.play, 1u32)
+        scene.draw(mut keeper, run.state.play, 1.0f32)?
+        let _ = send_and_wait(backend.wgpu_ctx, mut keeper)?
+    }
+    picture_rows(backend.wgpu_ctx, SG_SIZE)
+}
+
+test "the glow of sparks stays with them while something moves behind them" {
+    provide { pe.ffi.wgpu.WgpuRaw, card_turn.Shared, pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        let .Ok(rests) = move sg_shown("0.0") else { assert false; return }
+        let .Ok(moves) = move sg_shown("0.1") else { assert false; return }
+        let (bright, off, most) = (0u64, 0u64, 0u32)
+        for i in 0u64..rests.len() / 4u64 {
+            let (a, b) = (rests[i * 4u64].to_u32(), moves[i * 4u64].to_u32())
+            if a > 200u32 { bright += 1u64 }
+            let d = if a > b { a - b } else { b - a }
+            most = std.num.max(most, d)
+            if d > 6u32 { off += 1u64 }
+        }
+        assert bright > 200u64
+        std.test.assert_eq("pixels up to ${most} off before the moving wall", off, 0u64)
+    }
+}
