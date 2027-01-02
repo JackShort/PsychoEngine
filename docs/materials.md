@@ -393,15 +393,17 @@ On glTF skin, the importer reads `KHR_materials_ior.ior` and `KHR_materials_spec
 
 **Pores.** The shader adds fine relief from tiling noise, about 21 mm to a tile whatever the unwrap. It bends the highlight normal, never the diffuse one, and dims the highlight in pores. Once the relief is smaller than a pixel it widens the highlight instead.
 
-**Scattering and cavity maps.** This engine does not import these maps, and `asset.import` refuses the two settings. Skin can carry two maps of its own: `scattering`, how far light travels under each texel as a share of the distance `weight` sets, and `cavity`, how much of the highlight its pores and creases keep. Red is read from each, white is all. Name them in `maps` or `materials.<name>` as images, or carry them in `extras.psychoengine` as `{"index":N}`:
+**Scattering and cavity maps.** Skin can carry two maps of its own: `scattering`, how far light travels under each texel as a share of the distance `weight` sets, and `cavity`, how much of the highlight its pores and creases keep. Red is read from each, white is all. Name them in `maps` or `materials.<name>` as images, or carry them in `extras.psychoengine` as `{"index":N}`:
 
 ```json
 {"materials":{"Head":{"shading":{"family":"skin"},"scattering":"head_scatter.png","cavity":"head_cavity.png"}}}
 ```
 
-They go in a relief map of their own, which the program for skin reads; skin's occlusion stays in its colour. The scattering share scales the profile in sevenths like `weight`, `round(7 × weight × share)` from 1 to 7, for the screen pass, the distant form and the light through thin parts alike. The cavity multiplies the dimming of the pore noise, on the sun's, the lamps' and the environment's highlights. `shading.skinMaps` in the report says whether a draw used them, and `shading: {skinMaps: false}` leaves them out. Other families warn that the maps are not used.
+They go in a relief map of their own, which the program for skin reads; skin's occlusion stays in its colour. The scattering share scales the profile in sevenths like `weight`, `round(7 × weight × share)` from 1 to 7, for the screen pass, the distant form and the light through thin parts alike. The cavity multiplies the dimming of the pore noise, on the sun's, the lamps' and the environment's highlights. `shading.skinMaps` in the report says whether a draw used them, and `shading: {skinMaps: false}` leaves them out. Other families, `relief:false` and lightmapped materials warn that the maps are not used.
 
-Both maps stop at 512 pixels by default, whatever the material's `textureEdge`. For close-ups, [`skinMapEdge`](material-detail.md#sharper-scattering-and-cavity-on-skin) raises them to 1024 or 2048.
+Both maps are as sharp as the material's `textureEdge`, up to 2048. [`skinMapEdge`](material-detail.md#sharper-scattering-and-cavity-on-skin) lowers them alone.
+
+What a layer of `layers` [paints on skin](#two-layer-blend), such as mud or dried blood, lets no light into it. Where it lies, the scattering share goes down to the least, the pores dim the highlight no more, and wrinkle maps leave the relief of the layer alone. A layer with only a `tint` changes none of this.
 
 The screen pass takes each pixel's spread from the pixel it filters, so where the scattering share changes sharply, light from a neighbour that scatters farther is spread as far as the pixel's own share allows.
 
@@ -415,8 +417,6 @@ Check it with the `skin` pass of `render.capture` or `view.diagnose`: red is thi
 
 ## Wrinkle maps
 
-> This engine does not import wrinkle maps. `asset.import` refuses `wrinkles`.
-
 Skin can lay two more normal maps over its own as the face moves: `stretched`, its normal map with the face stretched, and `compressed`, with the face compressed. Up to four regions say where they apply, one in each channel of a `regions` image, and each blend shape gives, at full weight, how far it stretches (above zero) or compresses (below) each region:
 
 ```json
@@ -426,7 +426,7 @@ Skin can lay two more normal maps over its own as the face moves: `stretched`, i
     "shapes":{"browInnerUp":[1,1],"browDownLeft":[-1],"browDownRight":[0,-1],"mouthSmileLeft":[0,0,-1],"mouthSmileRight":[0,0,0,-1]}}}}}
 ```
 
-Either map may be left out. Without `regions` the first region covers the whole surface. A file carries the same object in `extras.psychoengine.wrinkles`, naming its maps as `{"index":N}`, and an import setting replaces it. `shapes` lists one to four weights from −1 to 1 for each blend shape it names. A name that no blend shape of the model has is refused, and so are two materials that give one shape different weights. Other families, `relief:false` and lightmapped materials warn that the maps are not used. The import report lists them under `relief.materials.<name>.wrinkles`.
+Either map may be left out. Without `regions` the first region covers the whole surface. A file carries the same object in `extras.psychoengine.wrinkles`, naming its maps as `{"index":N}`, and an import setting replaces it. `shapes` lists one to four weights from −1 to 1 for each blend shape it names. A name that no blend shape of the model has is refused, and so are two materials that give one shape different weights. The report warns about wrinkles that no shape folds, and about weights for a region that no map of regions shows. The `scale` of the normal texture in the file holds for the two maps as well. Other families, `relief:false` and lightmapped materials warn that the maps are not used. The import report lists them under `relief.materials.<name>.wrinkles`.
 
 Each frame a region's weight is the sum, over the piece's blend shapes, of each shape's weight times what it gives that region, clamped to −1..1. Above zero the region's normal map mixes toward the stretched map by that weight; below zero, toward the compressed one. The two maps are whole normal maps of the face, read in the same glTF frame as its own, so where a region is fully on they replace it. Pores, scattering and the highlights then use the wrinkled normal as they would the skin's own. `shading.wrinkles` in the report says whether a draw used them, and `shading: {wrinkles: false}` draws skin with its own normal map alone.
 

@@ -4,7 +4,9 @@ namespace pe_importers
 
 /// How a setting asks for a stored surface of the project, among the names of files.
 pub const SURFACE_WANTED: str = "surface:"
-priv const PICTURE_SETTINGS: [str; 9] = ["color", "normal", "orm", "occlusion", "roughness", "metallic", "alpha", "emissive", "height"]
+priv const PICTURE_SETTINGS: [str; 11] = ["color", "normal", "orm", "occlusion", "roughness", "metallic", "alpha", "emissive", "height", "scattering", "cavity"]
+/// Those that hold more than one picture or none
+priv const SURFACE_PARTS: [str; 5] = ["anisotropy", "layer", "layers", "uvTile", "wrinkles"]
 
 /// What the import has found so far. Each file is read once.
 priv struct PictureShelf {
@@ -113,7 +115,7 @@ fn has_own_pictures(settings: std.json.Value) -> bool {
     for i in 0u64..values.len() {
         let own = values[i]
         for key in PICTURE_SETTINGS { if own.get_view(key) is .Some(v) && !(mo_json_f64_opt(v) is .Some(_)) { return true } }
-        for key in ["anisotropy", "layer", "layers", "uvTile"] { if own.get_view(key) is .Some(_) { return true } }
+        for key in SURFACE_PARTS { if own.get_view(key) is .Some(_) { return true } }
     }
     false
 }
@@ -130,9 +132,9 @@ fn apply_own_pictures(
         let .Object { keys, .. } = v else { fail .ValidationFailed { reason: "settings.maps must be an object" } }
         for k in 0u64..keys.len() {
             let key = keys[k]
-            if key == "anisotropy" || key == "layer" || key == "layers" || key == "uvTile" { continue }
             if for known in PICTURE_SETTINGS { if known == key { break true } } else { false } { continue }
-            fail .ValidationFailed { reason: "settings.maps has no picture `$key`. There is color, normal, orm, occlusion, roughness, metallic, alpha, emissive, height, anisotropy, layer, layers and uvTile" }
+            if for known in SURFACE_PARTS { if known == key { break true } } else { false } { continue }
+            fail .ValidationFailed { reason: "settings.maps has no picture `$key`. There is color, normal, orm, occlusion, roughness, metallic, alpha, emissive, height, scattering, cavity, anisotropy, wrinkles, layer, layers and uvTile" }
         }
     }
     let shelf = PictureShelf {
@@ -187,7 +189,14 @@ priv fn own_pictures_of(
         } else if key == "emissive" {
             m.emissive_tex = found
             if given && m.emissive == [0.0f32; 3] { m.emissive = [1.0f32; 3] }
-        } else { m.height_tex = found }
+        } else if key == "scattering" { m.scattering_tex = found }
+        else if key == "cavity" { m.cavity_tex = found }
+        else { m.height_tex = found }
+    }
+    if chosen(own, every, name, "wrinkles") is .Some((v, what)) {
+        m.wrinkles = WrinkleSource.read(v, "settings.$what", |all: std.json.Value, key: str, at: str| -> Result<Option<TextureRef>, ImportError> {
+            match all.get_view(key) { .Some(one) => shelf.picture(one, at.replace("settings.", ""), file, archive, brought), .None => .Ok(.None) }
+        })?
     }
     if chosen(own, every, name, "anisotropy") is .Some((v, what)) {
         m.anisotropy_strength = 0.0f32

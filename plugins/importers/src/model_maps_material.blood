@@ -12,6 +12,8 @@ pub struct CookedMaterialEntry {
     pub relief_report: Option<(str, std.json.Value)>
     /// How much of the surface each painted layer covers
     pub layer_report: Option<(str, std.json.Value)> = .None
+    /// What the blend shapes of the model fold on this skin
+    pub wrinkles: Vec<WrinkleFold> = []
     pub warnings: Vec<str> = []
 }
 
@@ -304,6 +306,8 @@ fn cook_scene_pbr_material<E: ImpExec + Copy>(
     let second: Option<SecondLayer> = .None
     let below: Option<(SurfaceImages, DecodedModelImage, BareFactors)> = .None
     let painted_scale = normal_scale
+    let skin = match fin.shading { .Some(sh) => sh.family == .Skin, .None => false }
+    let hidden: Option<DecodedModelImage> = .None
     if (!pm.layers.is_empty() || pm.layer is .Some(_)) && scene is .Some(source) && stage is .Some(standing) {
         let is_hair_or_skin = living
         let sites = standing.sites(source, index, cap)
@@ -315,7 +319,8 @@ fn cook_scene_pbr_material<E: ImpExec + Copy>(
                 // Light on the second set belongs to the place and not to the surface.
                 let baked = pm.lightmap is .Some(layout) && layout.emissive
                 if baked { for l in pm.layers { if l.glows() { warnings.push("the layer ${l.name} of $name gives off no light, since the emission of $name holds baked light") } } }
-                let (painted, touched) = paint_layers<E>(exec, mut maps, as_view(height_img), mut fin, normal_scale, pm.layers.view_of(), images, mut img_cache, places, flip_green, !baked)?
+                let (painted, touched, over) = paint_layers<E>(exec, mut maps, as_view(height_img), mut fin, normal_scale, pm.layers.view_of(), images, mut img_cache, places, flip_green, !baked, skin)?
+                hidden = move over
                 below = .Some((move file_maps, move touched, factors))
                 painted_scale = 1.0f32
                 let rows: Vec<std.json.Value> = []
@@ -351,12 +356,15 @@ fn cook_scene_pbr_material<E: ImpExec + Copy>(
         && pm.lightmap is .None
         && (maps.occlusion is .Some(_) || height_img is .Some(_) || has_aniso || second is .Some(_))
 
+    let flesh = SkinMaps.of(pm, skin, want_relief, images, mut img_cache, move hidden, settings, cap, mut warnings)?
+    let folds: Vec<WrinkleFold> = match flesh { .Some(_) => match pm.wrinkles { .Some(w) => w.shapes.clone(), .None => [] }, .None => [] }
+
     // 6. Encode primary colour + response texture stream into `pool`
     let colour_virtual_edge: Option<u32> = .None
     let pigment_opt: Option<GroomPigment> = .None
     let relief_report: Option<(str, std.json.Value)> = .None
 
-    if mapped || use_relief {
+    if mapped || use_relief || flesh is .Some(_) {
         let flags = art.MAT_FLAG_MODEL
         if has_alpha { flags = flags | art.MAT_FLAG_ALPHA }
         if foliage { flags = flags | art.MAT_FLAG_LEAVES }
@@ -461,6 +469,9 @@ fn cook_scene_pbr_material<E: ImpExec + Copy>(
                 ro.push("layer", l.report())
             }
             relief_report = .Some((name.clone(), ro.finish()))
+        } else if flesh is .Some(s) {
+            let said = s.cook(pm, images, mut img_cache, mut pool, mut fin, cap, colour_virtual_edge is .Some(_), flip_green)?
+            relief_report = .Some((name.clone(), said))
         }
     }
 
@@ -491,6 +502,7 @@ fn cook_scene_pbr_material<E: ImpExec + Copy>(
         pigment: pigment_opt
         relief_report
         layer_report
+        wrinkles: move folds
         warnings: move warnings
     }
 }

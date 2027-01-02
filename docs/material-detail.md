@@ -145,9 +145,7 @@ first-frame timing and peak memory on the intended device.
 
 ## Sharper scattering and cavity on skin
 
-> This engine does not import scattering and cavity maps. `asset.import` refuses `skinMapEdge`, `scattering` and `cavity`.
-
-Skin's `scattering` and `cavity` maps share a relief map beside its colour map, and `textureEdge` does not raise it: it stops at 512 however sharp the colour is. Set `skinMapEdge` to 1024 or 2048 to add one more packet to that relief map. The default is 512, which cooks exactly the bytes it did before. It works at the top level or per named material, like `textureEdge`, and other materials ignore a top-level value.
+Skin's `scattering` and `cavity` maps share a relief map beside its colour map. It follows `textureEdge` up to 2048, as far as the two source maps are that large: above 512 it gets one more packet. Set `skinMapEdge` to 512 or 1024 to save that memory while the colour stays sharp. It works at the top level or per named material, like `textureEdge`, and other materials ignore a top-level value.
 
 ```json
 {
@@ -157,9 +155,9 @@ Skin's `scattering` and `cavity` maps share a relief map beside its colour map, 
 }
 ```
 
-The packet takes the largest supported edge no greater than `skinMapEdge`, the material's own `textureEdge` and the larger of the two source maps. The report warns when `textureEdge` lowers it, and when a named material has neither map. `report.relief.materials.<name>.detail` gives its `edge`, the extra download in `bytes` and the extra texture memory as RGBA8 in `gpuBytes`; divide the memory by four where the player uses [block compression](mobile.md#material-block-compression). The same packet is listed in `textureDetail.layers`.
+The packet takes the largest supported edge no greater than `skinMapEdge`, the material's own `textureEdge` and the larger of the two source maps. The report warns when `textureEdge` lowers it, and when a named material has neither map. `report.relief.materials.<name>.detail` gives its `edge` and the extra download in `bytes`. The same packet is listed in `textureDetail.layers` with its texture memory as RGBA8 in `gpuBytes`; divide that by four where the player uses [block compression](mobile.md#material-block-compression).
 
-These maps only scale scattering and dim highlights, so the gain can be too small to see, even close up. Compare the same frame with and without the setting before paying for it.
+These maps only scale scattering and dim highlights, so the gain can be too small to see from afar. Compare the same frame with `skinMapEdge` 512 before paying for it on many figures.
 
 It takes no extra material slot. It streams like any high packet, follows `loadEarly` and the [opening wait](#wait-for-selected-materials-in-the-opening-screen), and goes after its colour map's high packet when both are wanted equally. Compact and Mobile skip it. A virtual colour map keeps its tiles while the relief map streams this packet whole.
 
