@@ -2,7 +2,7 @@
 namespace world
 
 @cold
-priv fn pull_fallback() -> std.json.Bad {
+fn pull_fallback() -> std.json.Bad {
     std.json.Bad { at: 0u64, expected: "", found: std.json.Token.Other }
 }
 
@@ -76,7 +76,7 @@ priv fn count_array_elems_from(src: [u8], start: u64) -> u64 {
 }
 
 @inline
-priv fn pull_f32(mut p: std.json.Pull) -> f32 fails { std.json.Bad } {
+fn pull_f32(mut p: std.json.Pull) -> f32 fails { std.json.Bad } {
     let y = p.read_f64()?.to_f32()
     if !std.f32.is_finite(y) { fail pull_fallback() }
     y
@@ -97,7 +97,7 @@ priv fn pull_f32_2(mut p: std.json.Pull) -> [f32; 2] fails { std.json.Bad } {
 }
 
 @inline
-priv fn pull_f32_3(mut p: std.json.Pull) -> [f32; 3] fails { std.json.Bad } {
+fn pull_f32_3(mut p: std.json.Pull) -> [f32; 3] fails { std.json.Bad } {
     p.enter_array()?
     let out = [0.0f32; 3]
     for i in 0u64..3u64 {
@@ -566,9 +566,10 @@ priv fn pull_driver(mut p: std.json.Pull) -> Driver fails { std.json.Bad } {
     move d
 }
 
-priv fn pull_components(mut p: std.json.Pull, mut e: Entity, mut scratch: std.bytes.Bytes) fails { std.json.Bad } {
+priv fn pull_components(mut p: std.json.Pull, mut e: Entity, mut scratch: std.bytes.Bytes, mut known: KnownShapes) fails { std.json.Bad } {
     p.enter_object()?
     let seen: u32 = 0u32
+    let (rare, values) = (Vec.new<str>(), Vec.new<std.json.Value>())
     loop {
         let tag: u8 = match p.next_field_key()? {
             .None => break
@@ -577,7 +578,8 @@ priv fn pull_components(mut p: std.json.Pull, mut e: Entity, mut scratch: std.by
                 else if std.json.key_eq(key, "Visual") { 2u8 }
                 else if std.json.key_eq(key, "Camera") { 3u8 }
                 else if std.json.key_eq(key, "Driver") { 4u8 }
-                else { fail pull_fallback() }
+                else if std.json.key_eq(key, "Body") { 5u8 }
+                else { rare.push(std.json.key_str(key)?); 6u8 }
             }
         }
         if tag == 1u8 {
@@ -592,17 +594,24 @@ priv fn pull_components(mut p: std.json.Pull, mut e: Entity, mut scratch: std.by
             if (seen & 4u32) != 0u32 { fail pull_fallback() }
             seen |= 4u32
             if p.peek_kind()? is .Null { p.read_null()? } else { e.camera = .Some(pull_camera(mut p)?) }
+        } else if tag == 5u8 {
+            if (seen & 16u32) != 0u32 { fail pull_fallback() }
+            seen |= 16u32
+            if p.peek_kind()? is .Null { p.read_null()? } else { e.body = .Some(pull_body(mut p, mut known)?) }
+        } else if tag == 6u8 {
+            values.push(std.json.Value.parse_bytes(p.read_raw()?)?)
         } else {
             if (seen & 8u32) != 0u32 { fail pull_fallback() }
             seen |= 8u32
             if p.peek_kind()? is .Null { p.read_null()? } else { e.driver = .Some(pull_driver(mut p)?) }
         }
     }
+    if !rare.is_empty() { pull_rare_components(move rare, move values, mut e)? }
 }
 
 /// Fast single-pass zero-DOM in-place entity reader. Fails on any duplicate key, unknown field,
 /// invalid value, or rare component so the caller pops the slot and delegates to `fallback_entity`.
-priv fn pull_entity_into(mut p: std.json.Pull, mut scratch: std.bytes.Bytes, mut e: Entity) fails { std.json.Bad } {
+priv fn pull_entity_into(mut p: std.json.Pull, mut scratch: std.bytes.Bytes, mut known: KnownShapes, mut e: Entity) fails { std.json.Bad } {
     p.enter_object()?
     let seen: u8 = 0u8
     loop {
@@ -638,7 +647,7 @@ priv fn pull_entity_into(mut p: std.json.Pull, mut scratch: std.bytes.Bytes, mut
         } else if tag == 4u8 {
             if (seen & 4u8) != 0u8 { fail pull_fallback() }
             seen |= 4u8
-            if p.peek_kind()? is .Null { p.read_null()? } else { pull_components(mut p, mut e, mut scratch)? }
+            if p.peek_kind()? is .Null { p.read_null()? } else { pull_components(mut p, mut e, mut scratch, mut known)? }
         } else {
             if (seen & 16u8) != 0u8 { fail pull_fallback() }
             seen |= 16u8
@@ -654,7 +663,6 @@ priv fn fallback_entity(
     mut pos: u64,
     list: str,
     index: u64,
-    legacy_advisories: bool,
     mut entities: Vec<Entity>,
     mut found: Vec<Issue>,
 ) fails { std.json.Bad } {
@@ -662,7 +670,7 @@ priv fn fallback_entity(
     std.json.skip_value_at(src, mut end, 1u64)?
     let value = std.json.Value.parse_bytes(src[pos..end])?
     if Fields.of(move value, "${list}[${index}]", mut found) is .Some(f) {
-        entities.push(read_entity_mode(move f, list, legacy_advisories, mut found))
+        entities.push(read_entity(move f, list, mut found))
     }
     pos = end
 }
@@ -672,12 +680,11 @@ priv fn finish_scene_fields(
     move keys: Vec<str>,
     move values: Vec<std.json.Value>,
     path: str,
-    legacy_advisories: bool,
     mut issues: Vec<Issue>,
     move entities: Vec<Entity>,
     move found: Vec<Issue>,
 ) -> SceneData {
     let value = std.json.Value.Object { keys: move keys.items, values: move values.items }
     let .Some(f) = Fields.of(move value, path, mut issues) else { return SceneData.new("") }
-    read_scene_mode(move f, legacy_advisories, mut issues, move entities, move found)
+    read_scene(move f, mut issues, move entities, move found)
 }

@@ -40,35 +40,20 @@ pub fn Project.from_texts(texts: ProjectTexts) -> Result<Project, Vec<Issue>> {
     if issues.is_empty() { .Ok(move project) } else { .Err(move issues) }
 }
 
-/// Full playable project reader that accepts `game.play.{sdk,levels,ui,npc,sequences,params,triggers,animation}`,
-/// `audio.{soundEvents,parameters,graphs.*.continuous}`, and object `clouds` without legacy refusal advisories.
-pub fn Project.from_texts_playable(texts: ProjectTexts) -> Result<Project, Vec<Issue>> {
-    let Reading { project, issues, .. } = read_project_playable(texts)
-    if issues.is_empty() { .Ok(move project) } else { .Err(move issues) }
-}
-
 pub fn read_project(texts: ProjectTexts) -> Reading {
-    read_project_mode(texts, true)
-}
-
-pub fn read_project_playable(texts: ProjectTexts) -> Reading {
-    read_project_mode(texts, false)
-}
-
-priv fn read_project_mode(texts: ProjectTexts, legacy_advisories: bool) -> Reading {
     let issues = Vec.new<Issue>()
     let .Some(f) = Fields.of_text(texts.game, "game", mut issues) else {
         // Nothing else means anything without it
         return Reading { project: Project.new(Game.default("", ""), SceneData.new("")), issues: move issues, library: MaterialLibrary {} }
     }
     let declares_rules = f.has("rules")
-    let g = read_game_mode(move f, legacy_advisories, mut issues)
+    let g = read_game(move f, mut issues)
     let scene = match texts.scenes.get_view(g.scene) {
         .Some(text) => {
             let path = "scenes/${g.scene}"
             // The collision mesh of a landscape can occupy millions of numbers.
             // Decode entities separately, never a DOM of the entire level.
-            read_scene_file(text, path, g.scene, legacy_advisories, mut issues)
+            read_scene_file(text, path, g.scene, mut issues)
         }
         .None => {
             issues.push(Issue { path: "game.scene", message: "there is no scene '${g.scene}'" })
@@ -105,7 +90,7 @@ priv fn file_stem_in(path: str, folder: str, ending: str) -> Option<str> {
 }
 
 /// Reads an exported `{"files": {"game.json": "...", "scenes/main.scene.json": "...", "scripts/game.venom": "...", ...}}`
-/// bundle (written by `Project.played_json()`) through `read_project_playable`, matching native project startup 1:1.
+/// bundle (written by `Project.played_json()`) through `read_project`, matching native project startup 1:1.
 pub fn read_world_files(files_obj: std.json.Value, move primary: str = "") -> Reading {
     let files = pe_codec.SortedMap.new<str>()
     if files_obj is .Object { keys, values } {
@@ -153,7 +138,7 @@ pub fn read_world_files(files_obj: std.json.Value, move primary: str = "") -> Re
             texts.ui = std.json.encode<std.json.Value>(all.finish())
         }
     }
-    read_project_playable(texts)
+    read_project(texts)
 }
 
 /// Read the files of an export and its primary scene without building a second tree
@@ -200,8 +185,8 @@ pub fn read_world(text: str) -> Reading {
         return Reading { project: move project, issues: move issues, library: MaterialLibrary {} }
     }
     f.needs(["game", "scene"])
-    if f.object("game") is .Some(g) { project.game = read_game_mode(move g, false, mut issues) }
-    if f.object("scene") is .Some(s) { project.scene = read_scene_mode(move s, false, mut issues) }
+    if f.object("game") is .Some(g) { project.game = read_game(move g, mut issues) }
+    if f.object("scene") is .Some(s) { project.scene = read_scene(move s, mut issues) }
     project.scripts = f.named_texts("scripts")
     read_assets(f.raw_texts("assets"), true, mut project.assets, mut issues)
     let library = MaterialLibrary.from_texts(f.raw_texts("materialFunctions"), f.raw_texts("materials"), f.raw_texts("materialInstances"), mut issues)

@@ -79,11 +79,7 @@ pub fn rules_issue(rules: str, plays: bool, scripts: pe_codec.SortedMap<str>) ->
     .None
 }
 
-priv fn read_game(move f: Fields, mut issues: Vec<Issue>) -> Game {
-    read_game_mode(move f, true, mut issues)
-}
-
-fn read_game_mode(move f: Fields, legacy_advisories: bool, mut issues: Vec<Issue>) -> Game {
+fn read_game(move f: Fields, mut issues: Vec<Issue>) -> Game {
     f.needs(["schema", "id", "name", "scene", "seed", "tickLimit", "environment"])
     if f.member_is_object("play") { f.needs(["rules"]) }
     let g = Game.default(f.text("id", ""), f.text("name", ""))
@@ -100,9 +96,9 @@ fn read_game_mode(move f: Fields, legacy_advisories: bool, mut issues: Vec<Issue
     g.description = f.text("description", "")
     g.requirements = f.texts("requirements")
     g.plugin_configs = f.raw_texts("pluginConfigs")
-    if f.object("environment") is .Some(e) { g.environment = read_environment_mode(move e, legacy_advisories, mut f.found) }
+    if f.object("environment") is .Some(e) { g.environment = read_environment(move e, mut f.found) }
     if f.object("terrain") is .Some(t) { g.terrain = .Some(read_terrain(move t, mut f.found)) }
-    if f.object("play") is .Some(p) { g.play = .Some(read_play_mode(move p, legacy_advisories, mut f.found)) }
+    if f.object("play") is .Some(p) { g.play = .Some(read_play(move p, mut f.found)) }
     if f.object("budgets") is .Some(b) { g.budgets = .Some(read_budgets(move b, mut f.found)) }
     if f.maybe("videos") is .Some(vv) {
         g.videos = read_cutscene_videos(vv, "${f.path}.videos", mut f.found)
@@ -115,12 +111,8 @@ fn read_game_mode(move f: Fields, legacy_advisories: bool, mut issues: Vec<Issue
     let _ = f.take("release")
     // From before the battle mode went. An empty list, or the project belongs to it
     if !f.list("armies").is_empty() { f.issue("armies", "belong to the battle mode, which the engine no longer has") }
-    if legacy_advisories {
-        f.end(["gpu"], mut issues)
-    } else {
-        if f.object("gpu") is .Some(gv) { g.gpu = .Some(read_screen_graph(move gv, mut f.found)) }
-        f.end([], mut issues)
-    }
+    if f.object("gpu") is .Some(gv) { g.gpu = .Some(read_screen_graph(move gv, mut f.found)) }
+    f.end([], mut issues)
     g
 }
 
@@ -133,7 +125,7 @@ pub fn LevelPlan.scene_environment(plan: LevelPlan, level: str) -> Result<Option
             let issues = Vec.new<Issue>()
             let path = "game.play.levels.scenes.${level}.environment"
             let .Some(fields) = Fields.of_text(raw, path, mut issues) else { return .Err("${path} needs an object") }
-            let env = read_environment_mode(move fields, false, mut issues)
+            let env = read_environment(move fields, mut issues)
             if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
             return .Ok(.Some(move env))
         }
@@ -141,7 +133,7 @@ pub fn LevelPlan.scene_environment(plan: LevelPlan, level: str) -> Result<Option
     .Ok(.None)
 }
 
-priv fn read_environment_mode(move f: Fields, legacy_advisories: bool, mut issues: Vec<Issue>) -> Environment {
+priv fn read_environment(move f: Fields, mut issues: Vec<Issue>) -> Environment {
     let e = Environment.default()
     e.sun = f.triple("sun", e.sun)
     let long = 0.0f32
@@ -153,10 +145,7 @@ priv fn read_environment_mode(move f: Fields, legacy_advisories: bool, mut issue
     e.wind = f.within("wind", e.wind, -340.0f32, 340.0f32)
     let layer: Option<Clouds> = .None
     if f.member_is_object("clouds") {
-        if legacy_advisories {
-            let _ = f.take("clouds")
-            f.issue("clouds", "this version reads their cover as a number, and cannot read more yet")
-        } else if f.object("clouds") is .Some(cf) {
+        if f.object("clouds") is .Some(cf) {
             let clouds = read_clouds(move cf, mut f.found, true)
             e.clouds = clouds.coverage ?? e.clouds
             layer = .Some(clouds)

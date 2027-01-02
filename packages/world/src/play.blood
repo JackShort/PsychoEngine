@@ -61,7 +61,7 @@ pub fn Play.clone_play(p: Play) -> Play {
     }
 }
 
-fn read_play_mode(move f: Fields, legacy_advisories: bool, mut issues: Vec<Issue>) -> Play {
+fn read_play(move f: Fields, mut issues: Vec<Issue>) -> Play {
     let p = Play.default()
     if f.maybe("state") is .Some(v) {
         if v is .Object { .. } {
@@ -81,14 +81,11 @@ fn read_play_mode(move f: Fields, legacy_advisories: bool, mut issues: Vec<Issue
         let jb = JsonBuf.with_capacity(256u64)
         push_value(mut jb, v, path, mut f.found)
         p.audio_json = jb.into_str()
-        check_audio(v, f.path, path, legacy_advisories, mut f.found)
+        check_audio(v, f.path, path, mut f.found)
     }
     if f.object("levels") is .Some(l) {
         // Always parse `levels` (including `cells` & `stream` config)
         p.levels = .Some(read_level_plan(move l, mut f.found))
-        if legacy_advisories {
-            f.issue("levels", "this version cannot play it yet")
-        }
     }
     if f.maybe("navigation") is .Some(v) {
         let read = try pe_walk.WalkConfig.from_json_value(v)
@@ -115,9 +112,6 @@ fn read_play_mode(move f: Fields, legacy_advisories: bool, mut issues: Vec<Issue
         } else {
             f.issue("sdk", "needs an object")
         }
-        if legacy_advisories {
-            f.issue("sdk", "this version cannot read it yet")
-        }
     }
     if f.maybe("actorView") is .Some(v) {
         if v.is_object() {
@@ -126,9 +120,6 @@ fn read_play_mode(move f: Fields, legacy_advisories: bool, mut issues: Vec<Issue
             p.actor_view_json = .Some(jb.into_str())
         } else {
             f.issue("actorView", "needs an object")
-        }
-        if legacy_advisories {
-            f.issue("actorView", "this version cannot read it yet")
         }
     }
     if f.maybe("network") is .Some(v) {
@@ -139,18 +130,12 @@ fn read_play_mode(move f: Fields, legacy_advisories: bool, mut issues: Vec<Issue
         } else {
             f.issue("network", "needs an object")
         }
-        if legacy_advisories {
-            f.issue("network", "this version cannot read it yet")
-        }
     }
     if f.maybe("ui") is .Some(v) {
         if v.is_object() {
             let jb = JsonBuf.with_capacity(256u64)
             push_value(mut jb, v, "${f.path}.ui", mut f.found)
             p.ui_json = jb.into_str()
-            if legacy_advisories && !empty_value(v) {
-                f.issue("ui", "this version cannot read it yet")
-            }
         } else {
             f.issue("ui", "needs an object")
         }
@@ -241,7 +226,7 @@ priv fn check_audio_alias(
     }
 }
 
-priv fn check_audio(audio: std.json.Value, play_path: str, path: str, legacy_advisories: bool, mut issues: Vec<Issue>) {
+priv fn check_audio(audio: std.json.Value, play_path: str, path: str, mut issues: Vec<Issue>) {
     if !audio.is_object() {
         issues.push(Issue { path: path.clone(), message: "needs an object" })
         return
@@ -275,19 +260,6 @@ priv fn check_audio(audio: std.json.Value, play_path: str, path: str, legacy_adv
             }
         } else {
             issues.push(Issue { path: "${path}.voiceLimits", message: "needs an object" })
-        }
-    }
-    if !legacy_advisories { return }
-    // The state of a game counts what these did last.
-    for name in ["soundEvents", "parameters"] {
-        if audio.get_view(name) is .Some(v) && !empty_value(v) {
-            issues.push(Issue { path: "${path}.${name}", message: "this version cannot play it yet" })
-        }
-    }
-    let .Some(.Object { keys, values }) = audio.get_view("graphs") else { return }
-    for i in 0u64..keys.len() {
-        if values[i].get_view("continuous") is .Some(.Bool { value: true }) {
-            issues.push(Issue { path: "${path}.graphs.${keys[i]}.continuous", message: "this version cannot play it yet" })
         }
     }
 }

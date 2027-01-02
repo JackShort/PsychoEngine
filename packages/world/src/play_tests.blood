@@ -64,15 +64,12 @@ test "a game knows its controls" {
     assert faults("{\"controls\":{\"move\":false,\"actions\":[{\"key\":\"KeyE\"}]}}") == "game.play.controls.actions[0].id: is missing\n"
 }
 
-test "what a running game cannot have yet is an issue" {
+test "a field of a running game that nobody reads is an issue" {
     // Nothing is asked for
     assert faults("{\"state\":{\"n\":0},\"ui\":{},\"audio\":null,\"params\":{},\"physics\":{},\"sdk\":null}") == ""
     // An empty SDK is still one
     assert faults("{\"ui\":{\"title\":\"T\"},\"audio\":{\"cues\":{}},\"sdk\":{},\"levels\":{\"version\":1},\"gravity\":1}")
-        == "game.play.levels: this version cannot play it yet
-game.play.sdk: this version cannot read it yet
-game.play.ui: this version cannot read it yet
-game.play.gravity: unknown field
+        == "game.play.gravity: unknown field
 game.play.levels: levels needs version 1, one to 4096 named scenes and an existing initial ID
 "
 }
@@ -82,12 +79,12 @@ test "the playable reader rejects malformed levels without legacy feature adviso
     let texts = ProjectTexts.new(game)
     let _ = texts.scenes.insert("main", r#"{"schema":1,"scene":"main","entities":[]}"#)
     let _ = texts.scripts.insert("game", "")
-    let invalid = read_project_playable(texts)
+    let invalid = read_project(texts)
     assert invalid.issues.len() == 1u64 && invalid.issues[0].path == "game.play.levels"
     assert invalid.issues[0].message == "levels needs version 1, one to 4096 named scenes and an existing initial ID"
     texts.game = game.replace(r#""version":1"#, r#""version":1,"initial":"a","shared":["camera"],"scenes":{"a":{},"b":{}}"#)
     let _ = texts.scenes.insert("main", r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Camera":{"target":[0,0,0],"fov":50}}}]}"#)
-    let valid = read_project_playable(texts)
+    let valid = read_project(texts)
     assert valid.issues.is_empty()
 }
 
@@ -102,7 +99,7 @@ test "level selection keeps implicit roots at the authored opening" {
         {"id":"b_cam","name":"Camera","tags":["other"],"components":{"Camera":{"target":[0,0,0],"fov":60}}}
     ]}"#)
     let _ = texts.scripts.insert("game", "")
-    let read = read_project_playable(texts)
+    let read = read_project(texts)
     assert read.issues.is_empty()
     let p = read.project.clone_project()
     assert p.select_opening_level("b") is .Ok(_)
@@ -128,7 +125,7 @@ test "level selection keeps implicit roots at the authored opening" {
     assert read.project.opening_entities() is .Ok(base) && base == a
 }
 
-test "a game keeps the settings of its sounds and says what cannot play yet" {
+test "a game keeps the settings of its sounds and says what is wrong with them" {
     let r = read_playing("{\"audio\":{ \"music\":{\"bpm\":96.50}, \"voiceLimits\":{\"tracked\":4096,\"active\":1}, \"soundEvents\":{}, \"graphs\":{\"g\":{\"duration\":1,\"continuous\":false}} }}")
     assert r.issues.is_empty()
     assert r.project.game.play is .Some(p)
@@ -140,9 +137,6 @@ test "a game keeps the settings of its sounds and says what cannot play yet" {
         == "game.play.audio.voiceLimits.tracked: needs a whole number from 1 to 4096
 game.play.audio.voiceLimits.active: needs a whole number from 1 to 4096
 game.play.audio.voiceLimits.all: unknown field
-game.play.audio.soundEvents: this version cannot play it yet
-game.play.audio.parameters: this version cannot play it yet
-game.play.audio.graphs.g.continuous: this version cannot play it yet
 "
 }
 
@@ -155,7 +149,7 @@ test "play.audio.cues rejects unknown fields on graph aliases with exact Rust pa
     let texts = ProjectTexts.new(bad_game)
     let _ = texts.scenes.insert("main", r#"{"schema":1,"scene":"main","entities":[]}"#)
     let _ = texts.scripts.insert("game", "")
-    let invalid = read_project_playable(texts)
+    let invalid = read_project(texts)
     assert invalid.issues.len() == 1u64
     assert invalid.issues[0u64].path == "game.play"
     assert invalid.issues[0u64].message == "audio.cues.air: unknown field 'loop', expected one of 'graph', 'bus', 'gain', 'pitch', 'range', 'priority', 'duck', 'caption', 'captionMs', 'rise', 'spatial'"

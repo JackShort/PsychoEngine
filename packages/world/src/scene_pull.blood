@@ -53,7 +53,6 @@ fn read_scene_span(
     src: [u8],
     mut pos: u64,
     path: str,
-    legacy_advisories: bool,
     mut issues: Vec<Issue>,
 ) -> SceneData fails { std.json.Bad } {
     expect_byte(src, mut pos, 123u8, "'{'")?
@@ -70,6 +69,7 @@ fn read_scene_span(
     let has_extras = false
     let seen_top: u8 = 0u8
     let scratch = std.bytes.Bytes.with_capacity(64u64)
+    let known = KnownShapes.new()
 
     pos = std.json.skip_ws(src, pos)
     if pos < src.len() && src[pos] == 125u8 {
@@ -110,7 +110,7 @@ fn read_scene_span(
                             let idx = entities.len()
                             entities.push(bare_entity())
                             let ep = std.json.Pull.new(src[pos..])
-                            if (try pull_entity_into(mut ep, mut scratch, mut entities[idx])) is .Ok(_) {
+                            if (try pull_entity_into(mut ep, mut scratch, mut known, mut entities[idx])) is .Ok(_) {
                                 pos += ep.offset()
                                 handled = true
                             } else {
@@ -118,7 +118,7 @@ fn read_scene_span(
                             }
                         }
                         if !handled {
-                            fallback_entity(src, mut pos, list, index, legacy_advisories, mut entities, mut found)?
+                            fallback_entity(src, mut pos, list, index, mut entities, mut found)?
                         }
                         index += 1u64
                         pos = std.json.skip_ws(src, pos)
@@ -221,14 +221,14 @@ fn read_scene_span(
             values.push(std.json.Value.List { items: Vec.new<std.json.Value>().items })
         }
     }
-    finish_scene_fields(move keys, move values, path, legacy_advisories, mut issues, move entities, move found)
+    finish_scene_fields(move keys, move values, path, mut issues, move entities, move found)
 }
 
 /// Decodes a scene file directly from UTF-8 bytes without constructing a DOM of the scene.
-pub fn read_scene_bytes(src: [u8], path: str, scene: str, legacy_advisories: bool, mut issues: Vec<Issue>) -> SceneData {
+pub fn read_scene_bytes(src: [u8], path: str, scene: str, mut issues: Vec<Issue>) -> SceneData {
     let parsed = try {
         let pos: u64 = 0u64
-        let s = read_scene_span(src, mut pos, path, legacy_advisories, mut issues)?
+        let s = read_scene_span(src, mut pos, path, mut issues)?
         pos = std.json.skip_ws(src, pos)
         if pos != src.len() {
             fail std.json.Bad { at: pos, expected: "end of scene", found: std.json.Token.Open }
@@ -238,7 +238,7 @@ pub fn read_scene_bytes(src: [u8], path: str, scene: str, legacy_advisories: boo
     match move parsed {
         .Ok(s) => move s
         .Err(_) => match move Fields.of_bytes(src, path, mut issues) {
-            .Some(f) => read_scene_mode(move f, legacy_advisories, mut issues)
+            .Some(f) => read_scene(move f, mut issues)
             .None => SceneData.new(scene)
         }
     }
@@ -383,13 +383,13 @@ pub fn read_web_world_fast(world_text: str) -> Option<Reading> {
             has_game = true
             let .Some(f) = Fields.of_bytes(src[pos..end], "game", mut game_issues) else { return .None }
             declares_rules = f.has("rules")
-            game = read_game_mode(move f, false, mut game_issues)
+            game = read_game(move f, mut game_issues)
             pos = end
         } else if ktag == 3u8 {
             if has_scene_parsed || has_scene_span || pos >= src.len() || src[pos] != 123u8 { return .None }
             if has_game {
                 let path = "scenes/${game.scene}"
-                let .Ok(sc) = (try read_scene_span(src, mut pos, path, false, mut scene_issues)) else { return .None }
+                let .Ok(sc) = (try read_scene_span(src, mut pos, path, mut scene_issues)) else { return .None }
                 scene = move sc
                 has_scene_parsed = true
             } else {
@@ -481,7 +481,7 @@ pub fn read_web_world_fast(world_text: str) -> Option<Reading> {
 
     if has_scene_span {
         let path = "scenes/${game.scene}"
-        scene = read_scene_bytes(src[scene_from..scene_to], path, game.scene, false, mut scene_issues)
+        scene = read_scene_bytes(src[scene_from..scene_to], path, game.scene, mut scene_issues)
     }
 
     let issues = move game_issues
@@ -557,12 +557,12 @@ fn read_world_fast(world_text: str) -> Option<Reading> {
             let end = pos
             if (try std.json.skip_value_at(src, mut end, 1u64)) is .Err(_) { return .None }
             let .Some(f) = Fields.of_bytes(src[pos..end], "world.game", mut game_issues) else { return .None }
-            game = read_game_mode(move f, false, mut game_issues)
+            game = read_game(move f, mut game_issues)
             pos = end
         } else if ktag == 2u8 {
             if (seen & 2u32) != 0u32 || pos >= src.len() || src[pos] != 123u8 { return .None }
             seen |= 2u32
-            let .Ok(sc) = (try read_scene_span(src, mut pos, "world.scene", false, mut scene_issues)) else { return .None }
+            let .Ok(sc) = (try read_scene_span(src, mut pos, "world.scene", mut scene_issues)) else { return .None }
             scene = move sc
         } else if ktag == 3u8 {
             if (seen & 4u32) != 0u32 { return .None }

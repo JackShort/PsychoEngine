@@ -460,7 +460,14 @@ pub fn SceneDoc.to_json(s: SceneDoc) -> str {
         if i > 0u64 { jb.push_byte(44u8) }
         push_entity_json(mut jb, s.entities[i])
     }
-    jb.push_raw("],\"instances\":{")
+    jb.push_byte(93u8)
+    s.push_rest(mut jb)
+    jb.into_str()
+}
+
+/// Everything of a scene that comes after its things.
+priv fn SceneDoc.push_rest(s: SceneDoc, mut jb: JsonOut) {
+    jb.push_raw(",\"instances\":{")
     for i in 0u64..s.instances.len() {
         if i > 0u64 { jb.push_byte(44u8) }
         if s.instances.key_at(i) is .Some(k) && s.instances.val_at_view(i) is .Some(v) {
@@ -483,7 +490,6 @@ pub fn SceneDoc.to_json(s: SceneDoc) -> str {
     jb.push_raw(",\"schema\":")
     jb.push_u64(s.schema.to_u64())
     jb.push_byte(125u8)
-    jb.into_str()
 }
 
 /// The project as the history keeps it: the text of every file under its path. `game.lock` is left
@@ -672,6 +678,46 @@ pub fn Project.fingerprint(p: Project) -> str {
 /// recording.
 pub fn Project.simulation_id(p: Project) -> str {
     let h = pe_codec.Blake3Hasher.new()
+    p.add_rules(mut h)
+    h.update_str(p.scene.to_json())
+    h.finish_hex()
+}
+
+/// Whether both have the same `simulation_id`. A large scene takes long to write out, so this ends at the first thing
+/// that differs.
+pub fn Project.same_simulation(a: Project, b: Project) -> bool {
+    let (x, y) = (pe_codec.Blake3Hasher.new(), pe_codec.Blake3Hasher.new())
+    a.add_rules(mut x); b.add_rules(mut y)
+    if x.finish_hex() != y.finish_hex() || a.scene.entities.len() != b.scene.entities.len() { return false }
+    for i in 0u64..a.scene.entities.len() { if !same_thing(a.scene.entities[i], b.scene.entities[i]) { return false } }
+    let (rest, other) = (JsonOut.with_capacity(1024u64), JsonOut.with_capacity(1024u64))
+    a.scene.push_rest(mut rest); b.scene.push_rest(mut other)
+    rest.into_str() == other.into_str()
+}
+
+/// Whether two things are the same in `SceneDoc.to_json`. Their texts mostly are, and then nothing has to be written.
+priv fn same_thing(a: EntityDoc, b: EntityDoc) -> bool {
+    let (x, y) = (a.transform, b.transform)
+    let same = a.id == b.id && a.name == b.name && a.parent == b.parent && a.tags == b.tags && a.components.len() == b.components.len()
+    if same {
+        let alike = same_bits(x.translation, y.translation) && same_bits(x.scale, y.scale) && same_bits(x.rotation, y.rotation)
+        for i in 0u64..a.components.len() {
+            if a.components.key_at(i) != b.components.key_at(i) || a.components.val_at_view(i) != b.components.val_at_view(i) { alike = false; break }
+        }
+        if alike { return true }
+    }
+    let (p, q) = (JsonOut.with_capacity(512u64), JsonOut.with_capacity(512u64))
+    push_entity_json(mut p, a); push_entity_json(mut q, b)
+    p.into_str() == q.into_str()
+}
+
+priv fn same_bits(a: [f32], b: [f32]) -> bool {
+    for i in 0u64..a.len() { if a[i].to_bits() != b[i].to_bits() { return false } }
+    true
+}
+
+/// Everything of `simulation_id` but the scene.
+priv fn Project.add_rules(p: Project, mut h: pe_codec.Blake3Hasher) {
     h.update_str(p.game.id)
     h.update_u32_le(p.game.seed)
     h.update_u32_le(p.game.tick_limit)
@@ -692,6 +738,4 @@ pub fn Project.simulation_id(p: Project) -> str {
             h.update_str(pe_codec.canonicalize_json(raw) catch { std.json.Bad { .. } => raw })
         }
     }
-    h.update_str(p.scene.to_json())
-    h.finish_hex()
 }

@@ -1,0 +1,113 @@
+/// Reads the bodies of a scene straight from its text, and the parts of an entity that few have.
+namespace world
+
+/// The shapes that a scene has had so far, by their text. The copies of a thing have the same ones, and to check a
+/// solid takes far longer than to read it.
+struct KnownShapes { by_text: Map<str, KnownShape> }
+
+priv const MAX_KNOWN_SHAPE: u64 = 65536u64
+
+priv struct KnownShape { shape: Shape, built: Built }
+
+fn KnownShapes.new() -> KnownShapes { KnownShapes { by_text: Map.new<str, KnownShape>() } }
+
+/// The parts of an entity that `read_components` reads. What is wrong with them is found again with the whole entity,
+/// which says where it is.
+fn pull_rare_components(move names: Vec<str>, move values: Vec<std.json.Value>, mut e: Entity) fails { std.json.Bad } {
+    let found = Vec.new<Issue>()
+    let all = std.json.Value.Object { keys: move names.items, values: move values.items }
+    let .Some(c) = Fields.of(move all, "", mut found) else { fail pull_fallback() }
+    read_components(move c, mut e, mut found)
+    if !found.is_empty() { fail pull_fallback() }
+}
+
+/// A body as `Body.from_json` reads it. It leaves everything that is rare or wrong to that function.
+@inline(never)
+fn pull_body(mut p: std.json.Pull, mut known: KnownShapes) -> Body fails { std.json.Bad } {
+    p.enter_object()?
+    let b = Body.default()
+    let seen: u32 = 0u32
+    let shape_text = ""
+    loop {
+        let tag: u32 = match p.next_field_key()? {
+            .None => break
+            .Some(key) => body_field(key)
+        }
+        if tag == 0u32 || (seen & (1u32 << tag)) != 0u32 { fail pull_fallback() }
+        seen |= 1u32 << tag
+        match tag {
+            1u32 => b.kind = match p.read_str()? { "static" => .Static, "dynamic" => .Dynamic, "kinematic" => .Kinematic, _ => fail pull_fallback() }
+            2u32 => shape_text = std.text.from_utf8_lossy(p.read_raw()?)
+            3u32 => b.enabled = p.read_bool()?
+            4u32 => b.sensor = p.read_bool()?
+            5u32 => b.layer = pull_u32(mut p)?
+            6u32 => b.mask = pull_u32(mut p)?
+            7u32 => b.group = pull_u32(mut p)?
+            8u32 => b.terrain = p.read_bool()?
+            9u32 => b.mass = pull_f32(mut p)?
+            10u32 => b.inertia = .Some(pull_f32_3(mut p)?)
+            11u32 => b.center_of_mass = pull_f32_3(mut p)?
+            12u32 => b.friction = pull_f32(mut p)?
+            13u32 => b.restitution = pull_f32(mut p)?
+            14u32 => b.gravity_scale = pull_f32(mut p)?
+            15u32 => b.linear_damping = pull_f32(mut p)?
+            16u32 => b.angular_damping = pull_f32(mut p)?
+            17u32 => b.velocity = pull_f32_3(mut p)?
+            18u32 => b.angular_velocity = pull_f32_3(mut p)?
+            19u32 => b.lock_rotation = p.read_bool()?
+            20u32 => b.ccd = p.read_bool()?
+            21u32 => b.can_sleep = p.read_bool()?
+            22u32 => b.buoyancy = pull_f32(mut p)?
+            _ => b.surface = .Some(p.read_str()?)
+        }
+    }
+    if b.check_around() is .Err(_) { fail pull_fallback() }
+    if shape_text.is_empty() { return move b }
+    // The ground of a level has a text of megabytes, and only once
+    let text = if shape_text.len() > MAX_KNOWN_SHAPE { "ground" } else { shape_text.clone() }
+    if shape_text.len() > MAX_KNOWN_SHAPE || !known.by_text.contains(text) {
+        let found = Vec.new<Issue>()
+        let .Some(shape) = Shape.from_json(std.json.Value.parse(shape_text)?, "", mut found) else { fail pull_fallback() }
+        let built = if shape.is_solid() { match shape.build() { .Ok(made) => move made, .Err(_) => fail pull_fallback() } } else { Built.None }
+        known.by_text.insert(text.clone(), KnownShape { shape: move shape, built: move built })
+    }
+    let .Some(k) = known.by_text.get_view(text) else { fail pull_fallback() }
+    b.shape = k.shape.clone_shape()
+    if b.shape is .Mesh { .. } && b.kind is .Dynamic { fail pull_fallback() }
+    if b.check_solids(k.built) is .Err(_) { fail pull_fallback() }
+    move b
+}
+
+@inline
+priv fn pull_u32(mut p: std.json.Pull) -> u32 fails { std.json.Bad } {
+    let n = p.read_i64()?
+    if n < 0i64 || n > 4294967295i64 { fail pull_fallback() }
+    n.to_u32()
+}
+
+priv fn body_field(key: [u8]) -> u32 {
+    if std.json.key_eq(key, "kind") { return 1u32 }
+    if std.json.key_eq(key, "shape") { return 2u32 }
+    if std.json.key_eq(key, "enabled") { return 3u32 }
+    if std.json.key_eq(key, "sensor") { return 4u32 }
+    if std.json.key_eq(key, "layer") { return 5u32 }
+    if std.json.key_eq(key, "mask") { return 6u32 }
+    if std.json.key_eq(key, "group") { return 7u32 }
+    if std.json.key_eq(key, "terrain") { return 8u32 }
+    if std.json.key_eq(key, "mass") { return 9u32 }
+    if std.json.key_eq(key, "inertia") { return 10u32 }
+    if std.json.key_eq(key, "centerOfMass") { return 11u32 }
+    if std.json.key_eq(key, "friction") { return 12u32 }
+    if std.json.key_eq(key, "restitution") { return 13u32 }
+    if std.json.key_eq(key, "gravityScale") { return 14u32 }
+    if std.json.key_eq(key, "linearDamping") { return 15u32 }
+    if std.json.key_eq(key, "angularDamping") { return 16u32 }
+    if std.json.key_eq(key, "velocity") { return 17u32 }
+    if std.json.key_eq(key, "angularVelocity") { return 18u32 }
+    if std.json.key_eq(key, "lockRotation") { return 19u32 }
+    if std.json.key_eq(key, "ccd") { return 20u32 }
+    if std.json.key_eq(key, "canSleep") { return 21u32 }
+    if std.json.key_eq(key, "buoyancy") { return 22u32 }
+    if std.json.key_eq(key, "surface") { return 23u32 }
+    0u32
+}

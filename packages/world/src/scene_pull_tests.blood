@@ -3,13 +3,13 @@
 /// (`Run.recording_bytes_into`) maintain 100% parity with DOM/fallback paths.
 namespace world
 
-priv fn read_scene_dom_reference(src: str, path: str, legacy_advisories: bool) -> (SceneData, Vec<Issue>) {
+priv fn read_scene_dom_reference(src: str, path: str) -> (SceneData, Vec<Issue>) {
     let issues = Vec.new<Issue>()
     let b: [u8] = src
     let .Some(f) = Fields.of_bytes(b, path, mut issues) else {
         return (SceneData.new(""), move issues)
     }
-    let s = read_scene_mode(move f, legacy_advisories, mut issues)
+    let s = read_scene(move f, mut issues)
     (move s, move issues)
 }
 
@@ -29,8 +29,8 @@ test "scene_pull fast path matches DOM reader across components and variants" {
     let text = "{\"schema\":1,\"scene\":\"main\",\"entities\":[${e0},${e1},${e2},${e3}]}"
     let b: [u8] = text
     let fast_issues = Vec.new<Issue>()
-    let fast_scene = read_scene_bytes(b, "scenes/main.json", "main", false, mut fast_issues)
-    let (dom_scene, dom_issues) = read_scene_dom_reference(text, "scenes/main.json", false)
+    let fast_scene = read_scene_bytes(b, "scenes/main.json", "main", mut fast_issues)
+    let (dom_scene, dom_issues) = read_scene_dom_reference(text, "scenes/main.json")
     assert_issues_eq("valid_issues", fast_issues.view_of(), dom_issues.view_of())
     if !fast_issues.is_empty() {
         std.test.assert_eq("${fast_issues[0u64].path}: ${fast_issues[0u64].message}", "non-empty", "empty")
@@ -67,11 +67,94 @@ test "scene_pull fallback preserves exact issues on malformed and invalid entiti
     for ci in 0u64..6u64 {
         let b: [u8] = cases[ci]
         let fast_issues = Vec.new<Issue>()
-        let fast_scene = read_scene_bytes(b, "scenes/main.json", "main", false, mut fast_issues)
-        let (dom_scene, dom_issues) = read_scene_dom_reference(cases[ci], "scenes/main.json", false)
+        let fast_scene = read_scene_bytes(b, "scenes/main.json", "main", mut fast_issues)
+        let (dom_scene, dom_issues) = read_scene_dom_reference(cases[ci], "scenes/main.json")
         assert_issues_eq("case_${ci}", fast_issues.view_of(), dom_issues.view_of())
         assert fast_scene.entities.len() == dom_scene.entities.len()
     }
+}
+
+test "bodies and rare components come out of the text as out of the DOM, and wrong ones are told the same" {
+    let corners = "\"vertices\":[[0,0,0],[1,0,0],[0,1,0],[0,0,1]],\"triangles\":[[0,2,1],[0,1,3],[0,3,2],[1,2,3]]"
+    let wedge = "{\"type\":\"convex\",${corners}}"
+    let bodies: Vec<str> = [
+        "{}"
+        "null"
+        "{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[1,2,3]}}"
+        "{\"shape\":{\"type\":\"sphere\",\"radius\":0.25},\"mass\":3.5,\"friction\":0.2,\"restitution\":0.4,\"gravityScale\":0.5,\"linearDamping\":0.1,\"angularDamping\":1.5,\"velocity\":[1,2,3],\"angularVelocity\":[0,1,0]}"
+        "{\"shape\":{\"type\":\"capsule\",\"radius\":0.3,\"halfHeight\":0.5},\"enabled\":false,\"sensor\":true,\"layer\":4,\"mask\":4294967295,\"group\":7,\"terrain\":false,\"ccd\":true,\"canSleep\":false,\"buoyancy\":2,\"surface\":\"wood\"}"
+        "{\"shape\":${wedge},\"inertia\":[1,1,1],\"centerOfMass\":[0.1,0.2,0.3],\"lockRotation\":false}"
+        "{\"shape\":${wedge},\"kind\":\"kinematic\",\"mass\":2}"
+        "{\"shape\":{\"type\":\"compound\",\"parts\":[${wedge},{\"type\":\"cylinder\",\"radius\":0.2,\"halfHeight\":1,\"center\":[2,0,0]}]},\"partSurfaces\":[\"wood\",null]}"
+        "{\"shape\":{\"type\":\"compound\",\"parts\":[${wedge},{\"type\":\"cone\",\"radius\":0.2,\"halfHeight\":1}]}}"
+        "{\"kind\":\"static\",\"shape\":{\"type\":\"mesh\",${corners}},\"triangleSections\":[0,0,1,1]}"
+        "{\"inertiaOrientation\":[0,0,0,1],\"inertia\":[1,1,1],\"frame\":\"ship\"}"
+        // Each of these is wrong
+        "{\"kind\":\"wood\"}"
+        "{\"kind\":\"dynamic\",\"shape\":{\"type\":\"mesh\",${corners}}}"
+        "{\"shape\":{\"type\":\"convex\",\"vertices\":[[0,0,0],[1,0,0],[0,1,0],[0,0,1]],\"triangles\":[[0,1,2],[0,1,3],[0,3,2],[1,2,3]]}}"
+        "{\"shape\":{\"type\":\"compound\",\"parts\":[]}}"
+        "{\"shape\":{\"type\":\"box\",\"halfExtents\":[1,0,3]}}"
+        "{\"shape\":{\"type\":\"box\",\"halfExtents\":[1,2,3],\"center\":[1,0,0]}}"
+        "{\"shape\":null}"
+        "{\"mass\":0}"
+        "{\"mass\":\"2\"}"
+        "{\"mass\":1,\"mass\":2}"
+        "{\"layer\":0}"
+        "{\"layer\":-1}"
+        "{\"mask\":4294967296}"
+        "{\"enabled\":null}"
+        "{\"friction\":9}"
+        "{\"centerOfMass\":[1,2]}"
+        "{\"kind\":\"static\",\"velocity\":[1,0,0]}"
+        "{\"kind\":\"static\",\"inertia\":[1,1,1]}"
+        "{\"surface\":\"\"}"
+        "{\"weight\":3}"
+        "7"
+    ]
+    let others: Vec<str> = [
+        "\"Light\":{\"color\":\"#ffd493\",\"lumens\":300,\"radius\":6}"
+        "\"Light\":{\"color\":\"red\",\"lumens\":300,\"radius\":6}"
+        "\"Emitter\":{\"kind\":\"embers\",\"rate\":70,\"color\":\"#7ce2f6\"}"
+        "\"Emitter\":{\"kind\":\"embers\"}"
+        "\"Decal\":{\"size\":[1,1,0.2],\"color\":\"#402010\"}"
+        "\"Decal\":{\"size\":[1,1,0],\"color\":\"#402010\"}"
+        "\"BendVolume\":{\"radius\":1},\"Body\":{\"kind\":\"static\"}"
+        "\"BendVolume\":7"
+        "\"PluginData\":{\"a\":{\"b\":1.50}},\"Custom\":{\"door\":{\"open\":true}}"
+        "\"Driver\":{\"data\":{\"hp\":3},\"hidden\":true}"
+        "\"Driver\":{\"receive\":false},\"Policy\":{\"kind\":\"guard\"},\"Spot\":{}"
+        "\"Prop\":{\"kind\":\"torch\"},\"Clearing\":{\"areas\":[{\"size\":[2,3]}]}"
+        "\"Visibility\":{},\"Ragdoll\":{},\"Collider\":{},\"RenderTarget\":{}"
+        "\"Wings\":{}"
+        "\"Light\":null,\"Light\":null"
+        "\"Mover\":{},\"Gas\":{}"
+    ]
+    for b in bodies { others.push("\"Transform\":{\"translation\":[1,2,3]},\"Body\":$b") }
+    let (read, refused) = (0u64, 0u64)
+    for parts in others {
+        // Twice, so that the second one finds its shape known
+        let scene = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"a\",\"name\":\"A\",\"components\":{$parts}},{\"id\":\"b\",\"name\":\"B\",\"components\":{$parts}}]}"
+        let found = Vec.new<Issue>()
+        let fast = read_scene_bytes(scene, "scenes/main", "main", mut found)
+        let (slow, wanted) = read_scene_dom_reference(scene, "scenes/main")
+        assert_issues_eq(parts, found.view_of(), wanted.view_of())
+        assert fast.entities.len() == 2u64 && slow.entities.len() == 2u64
+        if found.is_empty() { read += 1u64 } else { refused += 1u64 }
+        for i in 0u64..2u64 {
+            let x = fast.entities[i]
+            let y = slow.entities[i]
+            std.test.assert_eq("$parts: the body", x.body == y.body, true)
+            std.test.assert_eq("$parts: the rest", x.transform == y.transform && x.driver == y.driver && x.visual == y.visual && x.camera == y.camera
+                && x.soft_body == y.soft_body && (x.light is .Some(_)) == (y.light is .Some(_)) && (x.emitter is .Some(_)) == (y.emitter is .Some(_)) && (x.gas is .Some(_)) == (y.gas is .Some(_)), true)
+            std.test.assert_eq("$parts: what it has", [x.has_prop, x.has_torch, x.has_water, x.has_clearing, x.has_render_target, x.has_emitter, x.has_decal, x.has_bend_volume],
+                [y.has_prop, y.has_torch, y.has_water, y.has_clearing, y.has_render_target, y.has_emitter, y.has_decal, y.has_bend_volume])
+            std.test.assert_eq("$parts: the data of plugins", "${x.plugin_data.keys_cloned()} ${[x.plugin_data.get_cloned(k) ?? "" for k in x.plugin_data.keys_cloned()]} ${x.custom_json.keys_cloned()}",
+                "${y.plugin_data.keys_cloned()} ${[y.plugin_data.get_cloned(k) ?? "" for k in y.plugin_data.keys_cloned()]} ${y.custom_json.keys_cloned()}")
+        }
+    }
+    // The fast reader has to have taken most of the right ones itself
+    std.test.assert_eq("read and refused: $read, $refused", read >= 20u64 && refused >= 20u64, true)
 }
 
 test "read_web_world_fast handles scene-before-game order and rejects malformed bundles cleanly" {

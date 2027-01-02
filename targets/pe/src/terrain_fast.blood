@@ -581,20 +581,6 @@ priv fn tf_entities_equal(a: engine.EntityDoc, b: engine.EntityDoc) -> bool {
         && tf_str_maps_equal(a.components, b.components)
 }
 
-priv fn tf_scenes_equal(a: engine.SceneDoc, b: engine.SceneDoc) -> bool {
-    if a.schema != b.schema || a.scene != b.scene || a.entities.len() != b.entities.len() { return false }
-    if !tf_str_maps_equal(a.prefabs, b.prefabs)
-        || !tf_str_maps_equal(a.recipes, b.recipes)
-        || !tf_instances_equal(a.instances, b.instances)
-    {
-        return false
-    }
-    for i in 0u64..a.entities.len() {
-        if !tf_entities_equal(a.entities[i], b.entities[i]) { return false }
-    }
-    true
-}
-
 /// Fast `diff_projects` for `terrain.build` emitting exact `ChangeRow` count and paths
 /// without parsing the megabyte primary scene JSON into millions of AST nodes.
 /// Falls back seamlessly to `engine.diff_projects` for any non-standard change.
@@ -700,70 +686,4 @@ fn diff_projects_terrain_build(old: engine.Project, next: engine.Project) -> Res
         }
     }
     .Ok(move rows)
-}
-
-priv fn tf_push_unique(mut xs: Vec<str>, tag: str) {
-    for i in 0u64..xs.len() { if xs[i] == tag { return } }
-    xs.push(tag.clone())
-}
-
-/// Fast `invalidated_subsystems` for `terrain.build` avoiding `Project.simulation_id()` ->
-/// `SceneDoc.to_json()` -> `pe_codec.canonicalize_json(8 MiB Body)`.
-fn invalidated_subsystems_terrain_build(
-    old: engine.Project,
-    next: engine.Project,
-    rows: [engine.ChangeRow],
-) -> Vec<str> {
-    let out = Vec.new<str>()
-    let sim_changed = !tf_scenes_equal(old.scene, next.scene)
-        || old.game.id != next.game.id
-        || old.game.seed != next.game.seed
-        || old.game.tick_limit != next.game.tick_limit
-        || old.game.rules != next.game.rules
-        || !tf_str_maps_equal(old.scripts, next.scripts)
-    if !sim_changed {
-        // Scenes & scripts identical: check `game.json` play/terrain/budgets via exact `simulation_id`.
-        sim_changed = old.simulation_id() != next.simulation_id()
-    }
-    if sim_changed {
-        tf_push_unique(mut out, "rules")
-        tf_push_unique(mut out, "navigation")
-        tf_push_unique(mut out, "recordings")
-    }
-    for i in 0u64..rows.len() {
-        let p = rows[i].path
-        if p.starts_with("/routes/") {
-            tf_push_unique(mut out, "test")
-            continue
-        }
-        if p.starts_with("/game/pluginConfigs/ocean") || p == "/game/environment" || p.starts_with("/game/environment/") {
-            tf_push_unique(mut out, "landscape")
-            tf_push_unique(mut out, "light")
-            tf_push_unique(mut out, "history")
-        }
-        if p.contains("/Light/") || p.ends_with("/Light") {
-            tf_push_unique(mut out, "light")
-            tf_push_unique(mut out, "history")
-        } else if p.starts_with("/scene/") || p.starts_with("/assets/") {
-            tf_push_unique(mut out, "geometry")
-            tf_push_unique(mut out, "light")
-            tf_push_unique(mut out, "history")
-        }
-        if p.starts_with("/materials/") || p.starts_with("/materialInstances/") || p.starts_with("/materialFunctions/") {
-            tf_push_unique(mut out, "materials")
-            tf_push_unique(mut out, "light")
-            tf_push_unique(mut out, "history")
-        }
-        if p == "/ui" || p.starts_with("/ui/") {
-            tf_push_unique(mut out, "interface")
-        }
-        if p.starts_with("/kits/") {
-            tf_push_unique(mut out, "registry")
-        }
-        if !p.starts_with("/scene/prefabs/") {
-            tf_push_unique(mut out, "package")
-        }
-    }
-    pe_codec.sort_strings(mut out)
-    out
 }

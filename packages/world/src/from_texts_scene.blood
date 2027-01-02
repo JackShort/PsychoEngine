@@ -312,12 +312,12 @@ priv fn read_terrain(move f: Fields, mut issues: Vec<Issue>) -> Terrain {
     t
 }
 
-priv fn read_scene_file(text: str, path: str, scene: str, legacy_advisories: bool, mut issues: Vec<Issue>) -> SceneData {
+priv fn read_scene_file(text: str, path: str, scene: str, mut issues: Vec<Issue>) -> SceneData {
     let bytes: [u8] = text
-    read_scene_bytes(bytes, path, scene, legacy_advisories, mut issues)
+    read_scene_bytes(bytes, path, scene, mut issues)
 }
 
-fn read_scene_mode(move f: Fields, legacy_advisories: bool, mut issues: Vec<Issue>, move entities: Vec<Entity> = [], move found: Vec<Issue> = []) -> SceneData {
+fn read_scene(move f: Fields, mut issues: Vec<Issue>, move entities: Vec<Entity> = [], move found: Vec<Issue> = []) -> SceneData {
     f.needs(["schema", "scene", "entities"])
     let s = SceneData.new(f.text("scene", ""))
     s.schema = f.count("schema", ENGINE_API)
@@ -330,7 +330,7 @@ fn read_scene_mode(move f: Fields, legacy_advisories: bool, mut issues: Vec<Issu
     for i in 0u64..items.len() {
         let v = std.mem.replace(mut items[i], std.json.Value.Null)
         if Fields.of(move v, "${f.path}[${i}]", mut f.found) is .Some(e) {
-            s.entities.push(read_entity_mode(move e, f.path, legacy_advisories, mut f.found))
+            s.entities.push(read_entity(move e, f.path, mut f.found))
         }
     }
     check_parents(s, f.path, mut f.found)
@@ -344,7 +344,7 @@ fn read_scene_mode(move f: Fields, legacy_advisories: bool, mut issues: Vec<Issu
     s
 }
 
-fn read_entity_mode(move f: Fields, list: str, legacy_advisories: bool, mut issues: Vec<Issue>) -> Entity {
+fn read_entity(move f: Fields, list: str, mut issues: Vec<Issue>) -> Entity {
     f.needs(["id", "name", "components"])
     let named = f.has("id")
     let id = f.text("id", "")
@@ -353,16 +353,12 @@ fn read_entity_mode(move f: Fields, list: str, legacy_advisories: bool, mut issu
     let e = Entity.new(id, f.text("name", ""))
     e.parent = f.maybe_text("parent")
     e.tags = f.texts("tags")
-    if f.object("components") is .Some(c) { read_components_mode(move c, legacy_advisories, mut e, mut f.found) }
+    if f.object("components") is .Some(c) { read_components(move c, mut e, mut f.found) }
     f.end([], mut issues)
     e
 }
 
 fn read_components(move c: Fields, mut e: Entity, mut issues: Vec<Issue>) {
-    read_components_mode(move c, true, mut e, mut issues)
-}
-
-priv fn read_components_mode(move c: Fields, legacy_advisories: bool, mut e: Entity, mut issues: Vec<Issue>) {
     if c.object("Transform") is .Some(t) {
         e.transform.translation = t.triple("translation", e.transform.translation)
         e.transform.rotation = t.unit("rotation", e.transform.rotation, 0.001f32)
@@ -423,74 +419,62 @@ priv fn read_components_mode(move c: Fields, legacy_advisories: bool, mut e: Ent
     if c.object("Gas") is .Some(v) { e.gas = .Some(read_gas(move v, mut c.found)) }
     e.has_decal = c.has("Decal")
     e.has_bend_volume = c.has("BendVolume")
-    if legacy_advisories {
-        for cname in ["Prop", "RenderTarget", "Decal", "BendVolume"] {
-            if c.peek_object_json(cname) is .Some(raw_obj) {
-                let _ = e.plugin_data.insert("world.${cname}", raw_obj)
-            }
-        }
-        c.end([
-            "Prop", "RenderTarget", "Decal", "BendVolume",
-            "Ragdoll", "Collider", "Visibility", "visibility",
-        ], mut issues)
-    } else {
-        if c.maybe("Decal") is .Some(dv) {
-            if dv.is_object() {
-                let _ = e.plugin_data.insert("world.Decal", dv.encode())
-                if Fields.of(move dv, "${c.path}.Decal", mut c.found) is .Some(df) {
-                    df.needs(["size", "color"])
-                    let sz = df.triple("size", [1.0f32, 1.0f32, 1.0f32])
-                    for si in 0u64..3u64 {
-                        if !(sz[si] >= 0.01f32 && sz[si] <= 64.0f32) {
-                            df.issue("size", "needs 3 numbers from 0.01 to 64.0")
-                            break
-                        }
+    if c.maybe("Decal") is .Some(dv) {
+        if dv.is_object() {
+            let _ = e.plugin_data.insert("world.Decal", dv.encode())
+            if Fields.of(move dv, "${c.path}.Decal", mut c.found) is .Some(df) {
+                df.needs(["size", "color"])
+                let sz = df.triple("size", [1.0f32, 1.0f32, 1.0f32])
+                for si in 0u64..3u64 {
+                    if !(sz[si] >= 0.01f32 && sz[si] <= 64.0f32) {
+                        df.issue("size", "needs 3 numbers from 0.01 to 64.0")
+                        break
                     }
-                    let _ = df.color_text("color", "#ffffff")
-                    let _ = df.within("opacity", 1.0f32, 0.0f32, 1.0f32)
-                    let _ = df.choice("shape", ["box", "disc"], 0u64)
-                    let _ = df.flag("oneSided", false)
-                    let _ = df.flag("pooled", false)
-                    let _ = df.within("edge", 0.1f32, 0.0f32, 1.0f32)
-                    if df.has("roughness") { let _ = df.within("roughness", 0.5f32, 0.0f32, 1.0f32) }
-                    if df.has("metallic") { let _ = df.within("metallic", 0.0f32, 0.0f32, 1.0f32) }
-                    let _ = df.within("normal", 1.0f32, 0.0f32, 2.0f32)
-                    let _ = df.within("emission", 0.0f32, 0.0f32, 128.0f32)
-                    let _ = df.maybe_text("texture")
-                    let _ = df.maybe_text("emissive")
-                    df.end([], mut c.found)
                 }
-            } else {
-                c.issue("Decal", "needs an object")
+                let _ = df.color_text("color", "#ffffff")
+                let _ = df.within("opacity", 1.0f32, 0.0f32, 1.0f32)
+                let _ = df.choice("shape", ["box", "disc"], 0u64)
+                let _ = df.flag("oneSided", false)
+                let _ = df.flag("pooled", false)
+                let _ = df.within("edge", 0.1f32, 0.0f32, 1.0f32)
+                if df.has("roughness") { let _ = df.within("roughness", 0.5f32, 0.0f32, 1.0f32) }
+                if df.has("metallic") { let _ = df.within("metallic", 0.0f32, 0.0f32, 1.0f32) }
+                let _ = df.within("normal", 1.0f32, 0.0f32, 2.0f32)
+                let _ = df.within("emission", 0.0f32, 0.0f32, 128.0f32)
+                let _ = df.maybe_text("texture")
+                let _ = df.maybe_text("emissive")
+                df.end([], mut c.found)
             }
+        } else {
+            c.issue("Decal", "needs an object")
         }
-        if c.maybe("Prop") is .Some(pv) {
-            if pv.is_object() {
-                let _ = e.plugin_data.insert("world.Prop", pv.encode())
-                if Fields.of(move pv, "${c.path}.Prop", mut c.found) is .Some(pf) {
-                    let _ = pf.text("kind", "box")
-                    let _ = pf.color_text("tint", "#ffffff")
-                    let _ = pf.within("roughness", 0.72f32, 0.0f32, 1.0f32)
-                    let _ = pf.within("metallic", 0.0f32, 0.0f32, 1.0f32)
-                    let _ = pf.flag("castsShadow", true)
-                    let _ = pf.maybe_text("asset")
-                    let _ = pf.triple("size", [1.0f32, 1.0f32, 1.0f32])
-                    let _ = pf.count("variant", 0u32)
-                    pf.end([], mut c.found)
-                }
-            } else {
-                c.issue("Prop", "needs an object")
-            }
-        }
-        for cname in ["RenderTarget", "BendVolume", "Ragdoll", "Collider", "Visibility", "visibility"] {
-            if c.maybe(cname) is .Some(cv) {
-                if cv.is_object() {
-                    let _ = e.plugin_data.insert("world.${cname}", cv.encode())
-                } else {
-                    c.issue(cname, "needs an object")
-                }
-            }
-        }
-        c.end([], mut issues)
     }
+    if c.maybe("Prop") is .Some(pv) {
+        if pv.is_object() {
+            let _ = e.plugin_data.insert("world.Prop", pv.encode())
+            if Fields.of(move pv, "${c.path}.Prop", mut c.found) is .Some(pf) {
+                let _ = pf.text("kind", "box")
+                let _ = pf.color_text("tint", "#ffffff")
+                let _ = pf.within("roughness", 0.72f32, 0.0f32, 1.0f32)
+                let _ = pf.within("metallic", 0.0f32, 0.0f32, 1.0f32)
+                let _ = pf.flag("castsShadow", true)
+                let _ = pf.maybe_text("asset")
+                let _ = pf.triple("size", [1.0f32, 1.0f32, 1.0f32])
+                let _ = pf.count("variant", 0u32)
+                pf.end([], mut c.found)
+            }
+        } else {
+            c.issue("Prop", "needs an object")
+        }
+    }
+    for cname in ["RenderTarget", "BendVolume", "Ragdoll", "Collider", "Visibility", "visibility"] {
+        if c.maybe(cname) is .Some(cv) {
+            if cv.is_object() {
+                let _ = e.plugin_data.insert("world.${cname}", cv.encode())
+            } else {
+                c.issue(cname, "needs an object")
+            }
+        }
+    }
+    c.end([], mut issues)
 }

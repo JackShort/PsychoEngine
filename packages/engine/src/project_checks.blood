@@ -7,9 +7,11 @@ namespace engine
 
 /// Everything that is wrong with the project, each with the place where it is. What only this version
 /// cannot do yet is left out.
-pub fn Project.validate_issues(p: Project) -> Vec<str> {
+pub fn Project.validate_issues(p: Project) -> Vec<str> { p.issues_in(pe_project.game_project(p.files)) }
+
+/// The same for a project that was read already.
+priv fn Project.issues_in(p: Project, read: world.Reading) -> Vec<str> {
     let issues = Vec.new<str>()
-    let read = pe_project.game_project(p.files)
     for i in 0u64..read.issues.len() {
         if !read.issues[i].is_later() { issues.push("${read.issues[i].path} ${read.issues[i].message}") }
     }
@@ -68,7 +70,11 @@ pub fn Project.validate_since(p: Project, before: Project) -> Result<(), EngineF
         let prev = validate_issues_with_stub_scene(before, stub_scene)
         return refuse_issues(new_lines(now, prev))
     }
-    let now = p.validate_issues()
+    p.no_new_issues(pe_project.game_project(p.files), before)
+}
+
+priv fn Project.no_new_issues(p: Project, read: world.Reading, before: Project) -> Result<(), EngineFault> {
+    let now = p.issues_in(read)
     if now.is_empty() { return .Ok(()) }
     refuse_issues(new_lines(now, before.validate_issues()))
 }
@@ -76,9 +82,15 @@ pub fn Project.validate_since(p: Project, before: Project) -> Result<(), EngineF
 /// Validates `p` against `before` including host-registered `WorldPlugin.validate_project` hooks
 /// (preserving step-by-step repair by only refusing issues introduced since `before`).
 pub fn Project.validate_since_with_host(p: Project, before: Project, host: EnginePluginHost) -> Result<(), EngineFault> {
-    p.validate_since(before)?
+    // To read a large scene takes longer than everything else here, so the plugins get the same reading
+    let played: Option<world.Project> = .None
+    if p.can_validate_without_scene_reparse(before) { p.validate_since(before)? } else {
+        let read = pe_project.game_project(p.files)
+        p.no_new_issues(read, before)?
+        played = .Some((move read).project)
+    }
     if sound_mistake(before, p, host.dsp_library)? is .Some(why) { return .Err(sound_fault(why)) }
-    let host_now = host.validate_world_plugins(p)
+    let host_now = host.validate_world_plugins(p, move played)
     if host_now.is_empty() { return .Ok(()) }
     let now_lines = Vec.with_capacity<str>(host_now.len())
     for i in 0u64..host_now.len() {
@@ -434,7 +446,7 @@ fn project_validation_with_hooks(
 ) -> Result<str, EngineFault> needs { Errands } {
     let issues = Vec.new<std.json.Value>()
     let seen_plugin = std.Set.new<str>()
-    let read = pe_project.game_project_playable(p.files)
+    let read = pe_project.game_project(p.files)
     for issue in read.issues {
         if issue.is_later() { continue }
         let row = empty_object()
@@ -454,7 +466,7 @@ fn project_validation_with_hooks(
             issues.push(move row)
         }
     }
-    for wi in validate_world_plugins_with_hooks(p, validate_hook, world_hooks) {
+    for wi in validate_world_plugins_with_hooks(p, validate_hook, world_hooks, .Some((move read).project)) {
         let key = "${wi.path}|${wi.message}"
         if !seen_plugin.contains(key) {
             let _ = seen_plugin.insert(move key)
