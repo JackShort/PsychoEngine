@@ -10,7 +10,7 @@ priv fn lp_plain(c: [u8; 4]) -> Vec<u8> { opt_png(8u64, |_: u64, _: u64| -> [u8;
 /// Brings files as a host does, and says which ones the import asked for and did not get.
 priv fn lp_scene(file: str, bytes: [u8], files: [(str, Vec<u8>)], settings: str, mut asked: Vec<str>) -> ImportedScene fails { ImportError } {
     let brought = pe_codec.SortedMap.new<Vec<u8>>()
-    for round in 0u64..4u64 {
+    for round in 0u64..6u64 {
         let scene = import_selected_scene(file, bytes, settings, ImportLimits.default(), if round == 0u64 { .None } else { .Some(brought) }, true)?
         if scene.wants.is_empty() { return move scene }
         for want in scene.wants {
@@ -119,4 +119,63 @@ test "a glTF takes its geometry and its pictures from beside it" {
         .Ok(_) => { assert false }
         .Err(e) => { assert e.message().contains("neither beside it nor in its archive: my model.bin") }
     }
+}
+
+/// A plate of two materials whose library names its pictures by a path of another computer, or not at all.
+priv fn lp_foreign(library: str) -> Vec<(str, Vec<u8>)> { [("kit.mtl", lp_raw(library))] }
+
+test "a picture that a model names by a path of another computer is found in the project" {
+    let model = lp_raw("mtllib kit.mtl\nusemtl Coat\nv 0 0 0\nv 1 0 0\nv 1 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nf 1/1 2/2 3/3\n")
+    let files = lp_foreign("newmtl Coat\nKd 1 1 1\nmap_Kd D:\\Work\\Set\\Textures\\Coat\\Coat_Albedo.tga\nmap_Ns C:\\Work\\rough.psd\nmap_Ka /home/me/Maps/occ_ao.png\nmap_Ke lamp.png\nmap_bump twice.png\nnewmtl Unworn\nmap_Kd other.png\n")
+    files.push((PICTURES_WANTED.clone(), lp_raw("assets/in/set/model\nassets/in/set/Textures/Coat/Coat_Albedo.png\nassets/other/Coat_Albedo.png\nassets/in/set/rough.PSD\nassets/a/Maps/occ_ao.png\nassets/in/set/model/old/occ_ao.png\nassets/b/twice.png\nassets/c/twice.png")))
+    for name in ["assets/in/set/Textures/Coat/Coat_Albedo.png", "assets/a/Maps/occ_ao.png"] { files.push((name.clone(), lp_plain([9u8, 9u8, 9u8, 255u8]))) }
+    let asked = Vec.new<str>()
+    let s = lp_scene("coat.obj", model.view_of(), files.view_of(), "{}", mut asked)?
+    std.test.assert_eq("coat ${std.text.join(s.warnings, " / ")}", lp_shown(s, "Coat"), "color:assets/in/set/Textures/Coat/Coat_Albedo.png occlusion:assets/a/Maps/occ_ao.png")
+    assert lp_warned(s, "Coat names the roughness picture C:\\Work\\rough.psd, and assets/in/set/rough.PSD is of a kind that is not read. Save it as PNG")
+    assert lp_warned(s, "lamp.png, which is neither in the model nor in the project")
+    assert lp_warned(s, "twice.png, of which the project has 2 that fit equally well: assets/b/twice.png, assets/c/twice.png. Name the right one in settings.materials.Coat.normal")
+    // Nobody looks for the pictures of a material that no mesh has
+    for name in asked { assert !name.contains("other.png") }
+    std.test.assert_eq("asked for the list once", (for name in asked { if name == PICTURES_WANTED { break 1u64 } } else { 0u64 }), 1u64)
+}
+
+test "a model without pictures takes those near it that are called like its materials" {
+    let list = ["assets/in/set/model"]
+    let all = |paths: Vec<str>| -> ProjectPictures { ProjectPictures { folder: folders_of("assets/in/set/Model"), paths: paths.clone() } }
+    let set = all([
+        "assets/in/set/Textures/Coat/Coat_Albedo.tga", "assets/in/set/Textures/Coat/Coat_Red_Albedo.tga", "assets/in/set/Textures/Coat/Coat_Normal.tga", "assets/in/set/Textures/Coat/Coat_Mask.png"
+        "assets/in/set/Textures/Boot02/LeatherBoots_Albedo.tga", "assets/in/set/Textures/Boot02/LeatherBoots_Metallic.tga"
+        "assets/in/set/Textures/Head01/Head01_Albedo.tga", "assets/in/set/Textures/Head01/Head01_Dirt_Albedo.tga", "assets/in/set/Textures/Head01/Head01_Normal.tga"
+        "assets/in/set/Textures/Hair/Hair_Blond_Albedo.tga", "assets/in/set/Textures/Hair/Hair_Black_Albedo.tga"
+        "assets/in/set/Textures/T_Rope_BaseColor_1k.png", "assets/in/set/Textures/T_Rope_BaseColor_4k.png", "assets/in/other/Wood_Albedo.png"
+        "assets/in/set/Model/Iron_roughness.png", "assets/in/Textures/Cloth_Albedo.psd"
+    ])
+    for (material, slot, wanted) in [
+        ("Coat", "color", "Textures/Coat/Coat_Albedo.tga"), ("Coat", "normal", "Textures/Coat/Coat_Normal.tga"), ("Coat", "alpha", ""), ("Coat", "roughness", ""),
+        // By its folder, when that has only one set
+        ("Boot02", "color", "Textures/Boot02/LeatherBoots_Albedo.tga"), ("Boot02", "metallic", "Textures/Boot02/LeatherBoots_Metallic.tga"), ("Hair", "color", ""),
+        // The longest name that stands in that of the material
+        ("Soldier_Head01_Dirt", "color", "Textures/Head01/Head01_Dirt_Albedo.tga"), ("Soldier_Head01_Dirt", "normal", "Textures/Head01/Head01_Normal.tga"), ("Head01.001", "color", "Textures/Head01/Head01_Albedo.tga"),
+        ("M_Rope", "color", "Textures/T_Rope_BaseColor_4k.png"), ("Iron", "roughness", "Model/Iron_roughness.png"),
+        // Of another set, of a kind that is not read, and a name that says nothing
+        ("Wood", "color", ""), ("Cloth", "color", ""), ("a", "color", ""),
+    ] { std.test.assert_eq("$material $slot", (set.called(material, slot) ?? "").replace("assets/in/set/", ""), wanted) }
+    // A model right in assets/ does not take from every set
+    let root = ProjectPictures { folder: folders_of("assets"), paths: ["assets/set/Coat_Albedo.png", "assets/Iron_Albedo.png", "assets/textures/a/Rope_Albedo.png"] }
+    std.test.assert_eq("root", "${root.called("Coat", "color") ?? "none"} ${root.called("Iron", "color") ?? "none"} ${root.called("Rope", "color") ?? "none"}", "none assets/Iron_Albedo.png assets/textures/a/Rope_Albedo.png")
+
+    // From the file to the material. The alpha of the metallic picture says how smooth it is
+    let model = lp_raw("usemtl Coat\nv 0 0 0\nv 1 0 0\nv 1 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nf 1/1 2/2 3/3\n")
+    let files: Vec<(str, Vec<u8>)> = [
+        (PICTURES_WANTED.clone(), lp_raw("${list[0u64]}\nassets/in/set/Textures/Coat_Albedo.png\nassets/in/set/Textures/Coat_Metallic.png"))
+        ("assets/in/set/Textures/Coat_Albedo.png", lp_plain([9u8, 9u8, 9u8, 255u8])), ("assets/in/set/Textures/Coat_Metallic.png", lp_plain([200u8, 0u8, 0u8, 60u8]))
+    ]
+    let asked = Vec.new<str>()
+    let s = lp_scene("coat.obj", model.view_of(), files.view_of(), "{}", mut asked)?
+    std.test.assert_eq("taken", lp_shown(s, "Coat"), "color:assets/in/set/Textures/Coat_Albedo.png roughness:assets/in/set/Textures/Coat_Metallic.png.3- metallic:assets/in/set/Textures/Coat_Metallic.png")
+    assert lp_warned(s, "These pictures were taken because they are called like the material: Coat color Coat_Albedo.png, Coat metallic Coat_Metallic.png")
+    // What the settings say comes first
+    let plain = lp_scene("coat.obj", model.view_of(), files.view_of(), "{\"materials\":{\"Coat\":{\"color\":null,\"metallic\":0.5}}}", mut asked)?
+    std.test.assert_eq("told", lp_shown(plain, "Coat"), "")
 }

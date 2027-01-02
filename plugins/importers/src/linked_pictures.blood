@@ -2,7 +2,7 @@
 /// that nobody finds gives a warning with its name, and the material keeps its plain values.
 namespace pe_importers
 
-priv const PICTURE_ENDINGS: str = " jpg jpeg png webp tga ktx2 "
+const PICTURE_ENDINGS: str = " jpg jpeg png webp tga ktx2 "
 /// How a normal map says that its green points down
 priv const GREEN_DOWN: str = "dx normaldx directx"
 /// A rise of the whole range of a height picture, over the width of it
@@ -86,27 +86,68 @@ priv fn PictureShelf.linked(
         if companion_view(file, place, .None, brought) is .Some(raw) { return .Some(shelf.put(key, EmbeddedImage.from_raw(called, "", raw.view_of()))) }
         if shelf.unasked(place, brought) { open = true }
     }
-    if open { for place in places { if shelf.unasked(place, brought) { want_companion(mut shelf.wants, place) } } }
+    if open { for place in places { if shelf.unasked(place, brought) { want_companion(mut shelf.wants, place) } }; return .None }
+    let found = shelf.in_project(l.names.view_of())
+    if found.len() == 1u64 { shelf.taken(found[0u64], .None, brought) } else { .None }
+}
+
+/// Where a picture of one of these names lies in the project. More than one when they are equally good.
+priv fn PictureShelf.in_project(mut shelf: PictureShelf, names: [str]) -> Vec<str> {
+    let .Some(all) = shelf.project else { if shelf.asks { want_companion(mut shelf.wants, PICTURES_WANTED) }; return [] }
+    for name in names {
+        let found = all.named(name.replace("%20", " ").replace("<UDIM>", "1001").replace("<udim>", "1001"))
+        if !found.is_empty() { return move found }
+    }
+    []
+}
+
+/// A picture of the ZIP or the project by its own path.
+priv fn PictureShelf.taken(mut shelf: PictureShelf, path: str, archive: Option<view ArchiveMap>, brought: Option<view pe_codec.SortedMap<Vec<u8>>>) -> Option<u32> {
+    let key = "link:$path"
+    if shelf.at.get_cloned(key) is .Some(known) { return .Some(known) }
+    let raw: Option<view Vec<u8>> = match archive { .Some(zip) => zip.files.get_view(path), .None => companion_view("", path, .None, brought) }
+    if raw is .Some(bytes) { return .Some(shelf.put(key, EmbeddedImage.from_raw(path, "", bytes.view_of()))) }
+    if archive is .None && shelf.unasked(path, brought) { want_companion(mut shelf.wants, path) }
+    .None
+}
+
+/// The picture that is called like a material, in the ZIP of the model or else near it in the project.
+priv fn PictureShelf.guessed(mut shelf: PictureShelf, archive: Option<view ArchiveMap>, materials: [PbrMaterial], at: u64, slot: str) -> Option<str> {
+    if archive is .Some(zip) { return named_picture(zip, materials, at, slot) }
+    let .Some(all) = shelf.project else { if shelf.asks { want_companion(mut shelf.wants, PICTURES_WANTED) }; return .None }
+    all.called(materials[at].name, slot)
+}
+
+/// What is wrong with a picture that a material names.
+priv fn PictureShelf.lost(mut shelf: PictureShelf, name: str) -> str {
+    let found = shelf.in_project([name.clone()])
+    if found.len() > 1u64 { return "of which the project has ${found.len()} that fit equally well: ${std.text.join(found, ", ")}. Name the right one" }
+    if shelf.project is .Some(all) && all.unread(name) is .Some(other) { return "and $other is of a kind that is not read. Save it as PNG, or name another one" }
+    "which is neither in the model nor in the project. Put it beside the model, or name one"
+}
+
+/// What the name of a picture says when it is one for this `slot`: how good its ending is, and the name of its set.
+fn set_of(name: str, slot: str) -> Option<(u64, str)> {
+    let endings = for (key, all) in NAMED_FOR { if key == slot { break all } } else { return .None }
+    let stem = picture_stem(name)
+    for size in [".1001", "_1001", "_8k", "_4k", "_2k", "_1k", "-8k", "-4k", "-2k", "-1k"] { if stem.ends_with(size) { stem = str_slice(stem, 0u64, stem.len() - size.len()) } }
+    let place = 0u64
+    for ending in endings.split(" ") {
+        if stem.ends_with(ending) { return .Some((place, str_slice(stem, 0u64, stem.len() - ending.len()))) }
+        place += 1u64
+    }
     .None
 }
 
 /// A picture of the archive whose name says that it is the `slot` of this material. Nothing when two fit as well.
 priv fn named_picture(archive: ArchiveMap, materials: [PbrMaterial], at: u64, slot: str) -> Option<str> {
-    let endings = for (key, all) in NAMED_FOR { if key == slot { break all } } else { return .None }
     let own = letters_of(materials[at].name)
     let best: Option<(u64, u64, u64, str)> = .None
     let (chosen, twice) = ("", false)
     for name in archive.files.keys_view() {
         if !name.contains(".") || !PICTURE_ENDINGS.contains(" ${file_ending(ascii_lower(name))} ") { continue }
-        let stem = picture_stem(name)
-        for size in [".1001", "_1001", "_8k", "_4k", "_2k", "_1k", "-8k", "-4k", "-2k", "-1k"] { if stem.ends_with(size) { stem = str_slice(stem, 0u64, stem.len() - size.len()) } }
-        let (place, found) = (0u64, false)
-        let set = ""
-        for ending in endings.split(" ") {
-            if stem.ends_with(ending) { set = letters_of(str_slice(stem, 0u64, stem.len() - ending.len())); found = true; break }
-            place += 1u64
-        }
-        if !found { continue }
+        let .Some((place, told)) = set_of(name, slot) else { continue }
+        let set = letters_of(told)
         let rank = fitting(own, set)
         // It may belong to another material, and a mask would cut holes into everything
         if rank == 0u64 {
@@ -160,6 +201,8 @@ priv enum PictureTurn {
     Bump { strength: f32 }
     /// A normal map whose green points down
     Green
+    /// How smooth it is may lie in the alpha of how metallic it is
+    Smooth
 }
 
 /// Gives the materials the pictures that the file of the model names, where the settings say nothing.
@@ -176,16 +219,19 @@ fn PictureShelf.follow_links(
     let filled = Vec.new<(u64, str)>()
     let flips = mo_json_bool(settings, "flipGreen", false)
     let lies = Vec.filled<Option<PictureLie>>(materials.len(), .None)
+    // These files say nothing of what the alpha of a picture is
+    let plain = scene.format is .FbxBinary || scene.format is .FbxAscii || scene.format is .Obj
+    let worn = Vec.filled<bool>(materials.len(), false)
+    for m in scene.meshes { if m.material_index is .Some(i) && i.to_u64() < worn.len() { worn[i.to_u64()] = true } }
     for l in links {
         let at = l.material.to_u64()
-        if at >= materials.len() { continue }
+        if at >= materials.len() || !worn[at] { continue }
         let name = materials[at].name.clone()
         let slot = if l.slot == "bump" { "normal" } else { l.slot }
         if slot_is_given(settings, name, slot) { continue }
         let .Some(image) = shelf.linked(l, file, archive, brought) else {
-            let guess: Option<str> = match archive { .Some(zip) => named_picture(zip, materials.view_of(), at, slot), .None => .None }
-            if guess is .None && shelf.wants.is_empty() {
-                scene.add_warning("${name} names the $slot picture ${if l.names.is_empty() { "without a name" } else { l.names[0u64] }}, which is neither beside the model nor in it. Put it there, or name one in settings.materials.${name}.$slot")
+            if shelf.guessed(archive, materials.view_of(), at, slot) is .None && shelf.wants.is_empty() {
+                scene.add_warning("${name} names the $slot picture ${if l.names.is_empty() { "without a name" } else { l.names[0u64] }}, ${shelf.lost(if l.names.is_empty() { "" } else { l.names[0u64] })} in settings.materials.${name}.$slot")
             }
             continue
         }
@@ -197,23 +243,29 @@ fn PictureShelf.follow_links(
         } else { lies[at] = .Some(l.lie) }
         if l.slot == "bump" { turns.push((at, image, .Bump { strength: l.level })) }
         else if slot == "normal" && !flips && points_down(l.names.view_of()) { turns.push((at, image, .Green)) }
-        else if slot == "color" && (scene.format is .FbxBinary || scene.format is .FbxAscii || scene.format is .Obj) { turns.push((at, image, .Holes)) }
+        else if plain && slot == "metallic" && l.channel == 0u32 { turns.push((at, image, .Smooth)) }
+        else if plain && slot == "color" { turns.push((at, image, .Holes)) }
     }
-    if archive is .Some(zip) { for at32 in scene.guess_pictures {
+    let named = Vec.new<str>()
+    for at32 in scene.guess_pictures {
         let at = at32.to_u64()
+        if !worn[at] { continue }
         let name = materials[at].name.clone()
         for (slot, _) in NAMED_FOR {
+            // A number is an answer too
+            if archive is .None && given_in(settings, name) is .Some(own) && own.get_view(slot) is .Some(_) { continue }
             if slot_is_given(settings, name, slot) || for (who, what) in filled { if who == at && (what == slot || (slot == "orm" && (what == "roughness" || what == "metallic"))) { break true } } else { false } { continue }
             if (slot == "roughness" || slot == "metallic" || slot == "occlusion") && materials[at].metallic_roughness_tex is .Some(_) { continue }
-            let .Some(found) = named_picture(zip, materials.view_of(), at, slot) else { continue }
-            let .Some(raw) = zip.files.get_view(found) else { continue }
-            let key = "link:$found"
-            let image = match shelf.at.get_cloned(key) { .Some(known) => known, .None => shelf.put(key, EmbeddedImage.from_raw(found, "", raw.view_of())) }
+            let .Some(found) = shelf.guessed(archive, materials.view_of(), at, slot) else { continue }
+            let .Some(image) = shelf.taken(found, archive, brought) else { continue }
+            if archive is .None { named.push("$name $slot ${file_basename(found)}") }
             materials[at].show(PictureLink { material: at32, slot: slot.clone(), names: [], level: if slot == "alpha" { 0.5f32 } else { 1.0f32 } }, image)
             if slot == "normal" && !flips && picture_is(found, GREEN_DOWN) { turns.push((at, image, .Green)) }
             if slot == "color" { turns.push((at, image, .Holes)) }
+            if slot == "metallic" { turns.push((at, image, .Smooth)) }
         }
-    } }
+    }
+    if !named.is_empty() && shelf.wants.is_empty() { scene.add_warning("These pictures were taken because they are called like the material: ${said_names(named.view_of())}") }
     for at in 0u64..lies.len() { if lies[at] is .Some(lie) && lie.moves() { lay_pictures(mut scene, at.to_u32(), lie) } }
     // The rest needs the texels, which are worth reading only once everything is there
     if !shelf.wants.is_empty() { return }
@@ -230,6 +282,14 @@ priv fn PictureShelf.turn_picture(mut shelf: PictureShelf, mut m: PbrMaterial, m
             let (low, high) = (false, false)
             for i in 0u64..(p.rgba.len() / 4u64) { let a = p.rgba[4u64 * i + 3u64]; if a < 64u8 { low = true }; if a > 192u8 { high = true } }
             if low && high { m.alpha_mode = .Mask; m.alpha_cutoff = 0.5f32; m.base_color[3u64] = 1.0f32 }
+        }
+        .Smooth => {
+            if m.roughness_tex is .Some(_) || m.metallic_roughness_tex is .Some(_) || !may_hold_alpha(shelf.images[at].encoded_bytes.view_of()) { return }
+            let .Some(metal) = m.metallic_tex else { return }
+            let p = decode_embedded_image(shelf.images[at])?
+            if (for i in 0u64..(p.rgba.len() / 4u64) { if p.rgba[4u64 * i + 3u64] < 250u8 { break false } } else { true }) { return }
+            m.roughness_tex = .Some(TextureRef { image_index: image, tex_coord: metal.tex_coord, scale: 1.0f32, transform: metal.transform, channel: 3u32, invert: true })
+            m.roughness = 1.0f32
         }
         .Green => {
             let key = "down:$image"
@@ -309,9 +369,15 @@ fn PictureShelf.fill_hollow(
             for place in places { if shelf.unasked(place, brought) { want_companion(mut shelf.wants, place); open = true } }
             if open { continue }
         }
+        let known: Vec<str> = if uri.is_empty() { [shelf.images[i].name.clone()] } else { [uri.clone()] }
+        let elsewhere = shelf.in_project(known.view_of())
+        if elsewhere.len() == 1u64 {
+            if companion_view("", elsewhere[0u64], .None, brought) is .Some(raw) { shelf.images[i] = EmbeddedImage.from_raw(shelf.images[i].name, shelf.images[i].mime, raw.view_of()); continue }
+            if shelf.unasked(elsewhere[0u64], brought) { want_companion(mut shelf.wants, elsewhere[0u64]); continue }
+        }
         for m in 0u64..materials.len() {
             for slot in materials[m].forget_image(i.to_u32()) {
-                scene.add_warning("${materials[m].name} names the $slot picture ${if uri.is_empty() { shelf.images[i].name } else { uri }}, which is neither beside the model nor in it. Put it there, or name one in settings.materials.${materials[m].name}.$slot")
+                scene.add_warning("${materials[m].name} names the $slot picture ${if uri.is_empty() { shelf.images[i].name } else { uri }}, ${shelf.lost(known[0u64])} in settings.materials.${materials[m].name}.$slot")
             }
         }
     }

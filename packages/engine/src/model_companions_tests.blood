@@ -179,3 +179,41 @@ fn imports_once() -> Result<(), EngineFault> needs { std.sys.Env, Errands, std.s
     std.test.assert_eq("both damaged", match read_stored(root, digest, "model") { .Ok(_) => "", .Err(e) => e.code.clone() }, "damaged_file")
     end_service(mut svc, db)
 }
+
+test "an import learns where the pictures of the project are" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, ShaderCompiler.Unavailable, Errands.Folder(words()) } {
+        ended_well(lists_the_pictures())
+    }
+}
+
+/// Imports a hat that takes the first picture of the project. Gives the files of its report, and the list that it got.
+fn hat_once(mut svc: EngineService, sid: str, key: str, mut list: str, mut cooked: u64) -> Result<str, EngineFault> needs { Errands } {
+    let ask = "{\"session\":\"$sid\",\"base\":\"${head_of(svc)}\",\"id\":\"hat\",\"path\":\"assets/in/set/hat.obj\",\"author\":\"Art\",\"license\":\"CC0-1.0\",\"distribute\":true,\"requestKey\":\"$key\"}"
+    svc.import_asset_with(ask, |file: str, _raw: [u8], _settings: str, brought: Option<view pe_codec.SortedMap<Vec<u8>>>| -> Result<CookedModelAsset, EngineFault> {
+        let .Some(files) = brought else { return .Ok(CookedModelAsset { vmd1_bytes: [], digest: "", report_json: "", wants: [WANTED_PICTURES.clone()] }) }
+        if files.get_view(WANTED_PICTURES) is .Some(raw) { list = std.text.from_utf8_lossy(raw.view_of()) }
+        let lines = list.split("\n")
+        if lines.len() > 1u64 && files.get_view(lines[1u64]) is .None { return .Ok(CookedModelAsset { vmd1_bytes: [], digest: "", report_json: "", wants: [lines[1u64].clone()] }) }
+        cooked += 1u64
+        let bytes = make_test_vmd1_quad(file)
+        .Ok(CookedModelAsset { digest: pe_codec.digest(bytes.view_of()), vmd1_bytes: move bytes, report_json: "{\"triangles\":2}" })
+    })
+}
+
+fn lists_the_pictures() -> Result<(), EngineFault> needs { std.sys.Env, Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, sid) = service_with_folder("pictures")?
+    for folder in ["assets/in/set", "assets/maps/Hat", "assets/data", "assets/maps/.old"] { assert (try std.sys.Fs.make_dir_all("${db.root}/$folder")).is_ok() }
+    write_text(db.root, "assets/in/set/hat.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")
+    for file in ["assets/maps/Hat/Hat_Albedo.TGA", "assets/maps/hat.psd", "assets/maps/hat.txt", "assets/data/ab.png", "assets/maps/.old/hat.png", "hat.png"] { write_text(db.root, file, file) }
+    let (list, cooked) = ("", 0u64)
+    let made = hat_once(mut svc, sid, "first", mut list, mut cooked)?
+    std.test.assert_eq("list", list, "assets/in/set\nassets/maps/Hat/Hat_Albedo.TGA\nassets/maps/hat.psd")
+    // The report says what was taken, and not what else there is
+    assert made.contains("\"files\":{\"assets/maps/Hat/Hat_Albedo.TGA\":\"${pe_codec.digest("assets/maps/Hat/Hat_Albedo.TGA")}\"}")
+    let _ = hat_once(mut svc, sid, "again", mut list, mut cooked)?
+    std.test.assert_eq("nothing changed", cooked, 1u64)
+    write_text(db.root, "assets/maps/boot.png", "boot")
+    let _ = hat_once(mut svc, sid, "one more", mut list, mut cooked)?
+    std.test.assert_eq("another picture may fit better", cooked, 2u64)
+    end_service(mut svc, db)
+}
