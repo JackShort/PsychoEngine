@@ -1,0 +1,35 @@
+/// The game reads the normals of a texture along the direction that each vertex stores.
+namespace pe_modeler
+
+test "every face of a model stores the direction in which its texture runs" {
+    let rep = recipe.Report {}
+    provide { recipe.Recipe.Live(recipe.params_of("{}")) } {
+        let brick = recipe.material("brick", .Brick, recipe.MaterialMore { color: "#9a5a44" })
+        recipe.part("block", recipe.box(0.2, 0.1, 0.12).shift([0.0, 0.05, 0.0]), recipe.PartMore { material: brick })
+        recipe.part("ball", recipe.sphere(0.06).shift([0.3, 0.06, 0.0]), recipe.PartMore { material: brick })
+        rep = recipe.report()
+    }
+    let .Some(doc) = rep.document else { assert false; return }
+    let cache = kernel.eval.Cache.new()
+    let .Ok((model, _)) = (try kernel.eval.evaluate(doc, mut cache)) else { assert false; return }
+    let made = move model
+    if (try finish_model(mut made, doc.finish, 512u32, std.BTreeMap.new(), .None)) is .Err(_) { assert false; return }
+    let .Some(draft) = Quality.of("draft") else { assert false; return }
+    let .Ok(cooked) = (try cook_kernel_model("brick", made, draft)) else { assert false; return }
+    let (list, all) = (cooked.file.stream.vertices.view_of(), cooked.file.stream.indices.view_of())
+    // Faces whose texture runs along X, and all others. A placeholder would suit the first alone.
+    let seen = [0u64, 0u64]
+    for t in 0..all.len() / 3 {
+        let (a, b, c) = (list[all[t * 3].to_u64()], list[all[t * 3 + 1].to_u64()], list[all[t * 3 + 2].to_u64()])
+        let (e1, e2) = (Vec3.from_array(b.pos) - Vec3.from_array(a.pos), Vec3.from_array(c.pos) - Vec3.from_array(a.pos))
+        let (u1, v1, u2, v2) = (b.uv[0] - a.uv[0], b.uv[1] - a.uv[1], c.uv[0] - a.uv[0], c.uv[1] - a.uv[1])
+        let det = u1 * v2 - u2 * v1
+        if std.f32.abs(det) < 1.0e-9 { continue }
+        let right = kernel.single.normalize_or((e1 * v2 - e2 * v1) * (1.0 / det), Vec3.ZERO)
+        let .Some((way, _)) = art.tangent_decode(a.tangent) else { assert false; return }
+        // A ball bends between its corners.
+        assert Vec3.new(way.x, way.y, way.z).dot(right) > 0.9
+        seen[if std.f32.abs(right.x) > 0.9 { 0u64 } else { 1u64 }] += 1
+    }
+    assert seen[1] >= 12
+}
