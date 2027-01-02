@@ -46,6 +46,32 @@ test "scene_lint_compares_native_map_density_to_portable_export" {
     assert std.f64.abs(share-1.0) < 0.02 || std.f64.abs(share*2.0-1.0) < 0.02 || std.f64.abs(share*4.0-1.0) < 0.02
 }
 
+test "scene_lint_tells_of_a_texture_that_it_cannot_read" {
+    let lab = ModelerLab.new()
+    let _ = lab.call_json("model.build", r#"{"id":"crate","source":"BRICK_WALL","views":[]}"#)
+    let .Some(files) = lab.revisions.get_cloned(lab.head) else { assert false; return }
+    let .Some(asset) = files.get_cloned("assets/crate.asset.json") else { assert false; return }
+    let .Ok(record) = try place_value(asset) else { assert false; return }
+    let digest = text_arg(record,"digest") ?? ""
+    let format = text_arg(record,"format") ?? "model"
+    let .Some(bytes) = lab.blobs.get_cloned("${digest}.${format}") else { assert false; return }
+    let .Ok(file) = try art.ModelFile.read(bytes) else { assert false; return }
+    assert file.maps.len() == 1
+    file.maps[0][0] = 0u8
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(),lab.head)
+    ctx.answer(.Record{path:"assets/crate.asset.json"},.Text{text:asset})
+    ctx.answer(.Stored{digest,format},.Bytes{bytes:file.write()})
+    let p = lint_test_scene(r#"{"schema":1,"scene":"main","entities":[
+        {"id":"own","components":{"Visual":{"kind":"model","asset":"crate"}}},
+        {"id":"painted","components":{"Transform":{"translation":[5,0,0]},"Visual":{"kind":"model","asset":"crate","material":"metal"}}}
+    ]}"#)
+    let .Ok(few) = try lint_gather(mut ctx,p,false,false,kernel.lint.TRIANGLES) else { assert false; return }
+    // Its shape is measured all the same. The second one wears a material of the scene, so it misses nothing.
+    assert few.things.len() == 2 && few.things[0].skin is .None
+    assert few.left.len() == 1 && few.left[0].0 == "own"
+    assert few.left[0].1.contains("texture 0 of its model can't be read")
+}
+
 test "scene_lint_scopes_the_active_level_with_shared_entities_and_children" {
     let lab = ModelerLab.new()
     lab.write_record("game.json",r#"{"schema":1,"id":"levels","name":"Levels","scene":"main","rules":"game","terrain":{"form":"flat"},"play":{

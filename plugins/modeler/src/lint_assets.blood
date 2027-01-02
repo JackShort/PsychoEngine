@@ -9,13 +9,24 @@ struct LintSource {
     skin: Option<LintSkin> = .None
     skinned: bool = false
     why: str = ""
+    /// Why its texels are not all measured, although its shape is.
+    blind: str = ""
 }
 
-priv fn lint_skin(set: MeshSet) -> Option<LintSkin> {
+/// The side of the largest picture in one of a model's textures.
+priv fn lint_edge(raw: [u8], slot: u32) -> f64 fails { art.ArtError } {
+    model_map_span(raw, slot)?.edge.to_f64()
+}
+
+/// What its own textures look like on a model. A texture that can't be read is left out and named in `blind`.
+fn lint_skin(set: MeshSet, mut blind: str) -> Option<LintSkin> {
     let edges = Map.new<u32,f64>()
     for i in 0..set.maps.len() {
-        let best=model_map_span(set.maps[i].view_of(),i.to_u32()) catch { _ => continue }
-        edges.insert(best.slot,best.edge.to_f64())
+        let edge = lint_edge(set.maps[i].view_of(), i.to_u32()) catch { e => {
+            if blind.is_empty() { blind = "texture $i of its model can't be read, so its texels are not measured: $e" }
+            continue
+        } }
+        edges.insert(i.to_u32(), edge)
     }
     let (all, bare, pulled) = (0.0f64,0.0f64,0.0f64)
     let dense = Vec.new<(f64,f64)>()
@@ -64,7 +75,9 @@ priv fn lint_model(mut ctx: pe_plugin.AuthorCtx, id: str) -> LintSource fails { 
         .Err(.Refused { message, .. }) => return LintSource { why: message.clone() }
         .Err(_) => return LintSource { why: "the model `$id` is missing" }
     }
-    let source = LintSource { skin: lint_skin(model), count: model.triangle_count() }
+    let blind = ""
+    let skin = lint_skin(model, mut blind)
+    let source = LintSource { skin, blind: move blind, count: model.triangle_count() }
     for piece in model.pieces {
         if piece.skin is .Some(_) { source.skinned = true }
         let solid = kernel.Solid.empty()

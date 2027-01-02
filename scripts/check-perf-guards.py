@@ -178,7 +178,7 @@ SWALLOWED_ERRORS_BY_PKG: dict[str, int] = {
     "plugins/fluid-studio": 11,
     "plugins/fluids": 3,
     "plugins/importers": 23,
-    "plugins/modeler": 11,
+    "plugins/modeler": 10,
     "plugins/navigation": 1,
     "plugins/network": 64,
     "plugins/npc": 28,
