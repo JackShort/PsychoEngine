@@ -237,3 +237,23 @@ test "a glTF takes its geometry and its pictures from beside it" {
         .Err(e) => { assert e.message().contains("neither beside it nor in its archive: my model.bin") }
     }
 }
+
+test "a model takes its pictures in every format that the guide names" {
+    let more = |name: str| -> str { " Texture: 400, \"Texture::a\", \"\" { RelativeFilename: \"$name\" }" }
+    // Eight by eight texels of one colour, the TGA with an alpha that its tool left empty
+    let tga: Vec<u8> = [0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 8u8, 0u8, 8u8, 0u8, 32u8, 8u8]
+    for _ in 0u64..64u64 { for v in [40u8, 90u8, 160u8, 0u8] { tga.push(v) } }
+    let webp = std.enc.hex_decode_vec("524946466000000057454250565038580a00000010000000000000000000414c50480a00000001cd552022025d888804565038202f000000f000009d012a010001000ff85a00000dc0fef7c45ffffd8cdfffd19bfffa337f600ffffb19bfffa337fff466feb28000") catch { e => { std.test.assert_eq("$e", false, true); return } }
+    let seen = art.webp_decode_rgba(webp.view_of()) catch { e => { std.test.assert_eq("$e", false, true); return } }
+    for (name, raw, wanted) in [("wood.png", lp_plain([160u8, 90u8, 40u8, 255u8]), [160u8, 90u8, 40u8]), ("wood.tga", tga.clone(), [160u8, 90u8, 40u8]), ("wood.webp", webp.clone(), [seen.rgba[0u64], seen.rgba[1u64], seen.rgba[2u64]])] {
+        let files = pe_codec.SortedMap.new<Vec<u8>>()
+        let _ = files.insert(name.clone(), raw.clone())
+        let got = try import_model_with_files("panel.fbx", lp_fbx(LP_TWO, more(name), " C: \"OP\",400,300,\"DiffuseColor\"").view_of(), "{}", ImportLimits.default(), .Some(files))
+        let why = match got { .Ok(_) => "", .Err(e) => e.message() }
+        std.test.assert_eq("$name $why", why.is_empty(), true)
+        let .Ok(.Cooked(out)) = got else { return }
+        let t = opt_tile(out, out.model_file.model.pieces[0u64].material.texture)?
+        let texel = opt_at(t, t.color.view_of(), 0.5f32, 0.5f32)
+        for c in 0u64..3u64 { std.test.assert_eq("$name channel $c is ${texel[c]}", std.i64.abs(texel[c] - wanted[c].to_i64()) <= 3i64, true) }
+    }
+}
