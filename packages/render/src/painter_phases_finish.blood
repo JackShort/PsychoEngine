@@ -121,20 +121,6 @@ fn Painter.draw_phase_post_forward(
     if !ds.q.offline && !ds.secondary && t.feedback_view is .Some(fb) {
         if t.wear.has_tiles() { t.wear.tiles.encode(mut k, mut ds.e, fb, t.drawn)? }
     }
-    let before_glow = ds.e.stream.cmd_count
-    if !ds.q.offline && !ds.secondary && t.smooth.is_temporal() && !ds.ext_wants_bloom {
-        // A translating eye reveals background whose motion can point back
-        // into a bright foreground. The early pyramid has no depth check.
-        // Use the resolved picture in Finish.develop on those frames, even
-        // below the threshold for invalidating the scene's depth history.
-        // The old eye has already been rebased. Neither eye includes jitter.
-        if ds.f.row_at(OFF_FRAME_EYE).truncate() == t.last.row_at(OFF_FRAME_EYE).truncate() {
-            t.finish.glow(mut k, mut ds.e, ds.f, ds.turn, t.shown_before())?
-        } else {
-            t.finish.bloom.ready = false
-        }
-    }
-    if before_glow != ds.e.stream.cmd_count { t.journal.add(.Glow) }
     let before_glossy = ds.e.stream.cmd_count
     let before_glossy_disp = ds.e.stream.compute_dispatches
     if ds.glossy && ds.toggles.traces { if t.glossy is .Some(both) { both.1.record(mut ds.e, both.0, ds.turn, t.canvas.color) } }
@@ -271,6 +257,21 @@ fn Painter.draw_phase_post_linear(
     else if !t.aloft.is_empty() { t.aloft[0u64].rest() }
     if laid { t.journal.add(.ParticleLayer) }
     ds.laid = laid
+    // The light of the last picture glows where its surfaces are now, and the particles of this one where they were just drawn.
+    let before_glow = ds.e.stream.cmd_count
+    if !ds.q.offline && !ds.secondary && t.smooth.is_temporal() && !ds.ext_wants_bloom {
+        // A translating eye reveals background whose motion can point back
+        // into a bright foreground. The early pyramid has no depth check.
+        // Use the resolved picture in Finish.develop on those frames, even
+        // below the threshold for invalidating the scene's depth history.
+        // The old eye has already been rebased. Neither eye includes jitter.
+        if ds.f.row_at(OFF_FRAME_EYE).truncate() == t.last.row_at(OFF_FRAME_EYE).truncate() {
+            t.finish.glow(mut k, mut ds.e, ds.f, ds.turn, if laid { .Some(t.aloft[0u64].image) } else { .None })?
+        } else {
+            t.finish.bloom.ready = false
+        }
+    }
+    if before_glow != ds.e.stream.cmd_count { t.journal.add(.Glow) }
     if t.present_to_swapchain && !ds.secondary && t.seats.active is .None && !ds.q.offline && p.debug == 0u32 {
         ds.e.scene_ready()
     }

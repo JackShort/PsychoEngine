@@ -63,6 +63,16 @@ priv fn w10b_drain_timings(ctx: u64) -> Vec<W10bGpuTimings> needs { WgpuRaw } {
     out
 }
 
+/// So many turns that one of them has the card to itself, also on a busy computer.
+const W10B_TURNS: u32 = 32u32
+
+/// The fastest turn. Work of other programs on the card only ever adds to a turn, so this is the one to compare.
+fn w10b_fastest(vals: [f64]) -> f64 {
+    let least = std.f64.INFINITY
+    for v in vals { if v < least { least = v } }
+    least
+}
+
 priv fn w10b_median(mut vals: Vec<f64>) -> f64 {
     if vals.is_empty() { return 0.0f64 }
     let n = vals.len()
@@ -308,7 +318,7 @@ test "W10B-SPINE-METAL-1: Specialized strip_lamps=true compiles cleanly on Metal
         }
 
         // By turns, because the card is slow when it wakes, and gets faster while it works.
-        for round in 0u32..8u32 {
+        for round in 0u32..W10B_TURNS {
             let onset = pe_render.Onset { cut: round == 0u32, jitter: false, read: false }
             mono.draw(onset, round >= 2u32)
             spec.draw(onset, round >= 2u32)
@@ -321,6 +331,7 @@ test "W10B-SPINE-METAL-1: Specialized strip_lamps=true compiles cleanly on Metal
         assert mono.close()? == 0u64
         assert spec.close()? == 0u64
 
+        let (spec_best, mono_best) = (w10b_fastest(spec.forward.view_of()), w10b_fastest(mono.forward.view_of()))
         let mono_fwd_m = w10b_median(mut mono.forward)
         let spec_fwd_m = w10b_median(mut spec.forward)
         let mono_whole_m = w10b_median(mut mono.whole)
@@ -329,10 +340,11 @@ test "W10B-SPINE-METAL-1: Specialized strip_lamps=true compiles cleanly on Metal
         let fwd_delta = spec_fwd_m - mono_fwd_m
         let whole_delta = spec_whole_m - mono_whole_m
         w10b_append_report(
-            "[METAL-1 2560x1440 0-LAMP] mono_fwd=${w10b_fmt_ms(mono_fwd_m)}ms spec_fwd=${w10b_fmt_ms(spec_fwd_m)}ms (delta=${w10b_fmt_ms(fwd_delta)}ms) | mono_whole=${w10b_fmt_ms(mono_whole_m)}ms spec_whole=${w10b_fmt_ms(spec_whole_m)}ms (delta=${w10b_fmt_ms(whole_delta)}ms) | PSNR=${w10b_fmt_ms(psnr)}dB",
+            "[METAL-1 2560x1440 0-LAMP] mono_fwd=${w10b_fmt_ms(mono_fwd_m)}ms spec_fwd=${w10b_fmt_ms(spec_fwd_m)}ms (delta=${w10b_fmt_ms(fwd_delta)}ms) | mono_whole=${w10b_fmt_ms(mono_whole_m)}ms spec_whole=${w10b_fmt_ms(spec_whole_m)}ms (delta=${w10b_fmt_ms(whole_delta)}ms) | fastest turns ${w10b_fmt_ms(spec_best)}ms vs ${w10b_fmt_ms(mono_best)}ms | PSNR=${w10b_fmt_ms(psnr)}dB",
         )
         assert mono_fwd_m > 0.0f64 && spec_fwd_m > 0.0f64
-        assert spec_fwd_m < mono_fwd_m
+        // A card of its own gains a fifth. Two equal shaders differ by a hundredth.
+        assert spec_best < mono_best * 0.95f64
         assert psnr > 55.0f64
     }
 }

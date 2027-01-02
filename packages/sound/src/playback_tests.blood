@@ -87,6 +87,36 @@ test "Playback routes early obstruction through the device sound bank" {
     assert behind > 0.0f32
 }
 
+/// Plays a game with a wall between the listener and a sound, and gives the energy of what is heard.
+/// `more` are further settings of the walls.
+priv fn heard_behind_wall(more: str) -> Option<f64> {
+    let spec = r#"{"base":{"reverb":0,"graphs":{"note":{"duration":0.3,"gain":0.5,"fade":0,"nodes":[{"type":"oscillator","hz":300,"id":"n"}]}},
+        "graphMix":{"spatial":{"occlusion":{"smoothMs":0,"default":{"transmission":0.02,"lowpass":400}MORE}}}},"clip":{"tick":0,"samples":9600}}"#
+    let .Ok(p) = Playback.open(spec.replace("MORE", more)) else { return .None }
+    if p.begin() is .Err(_) { return .None }
+    let game = acoustic_fixture()
+    let events = [world.SimEvent.new(0u32, "audio", r#"{"cue":"note","at":[6,2,0]}"#)]
+    let out = Vec.filled<u8>(16384u64, 0u8)
+    let energy = 0.0f64
+    for tick in 0u32..12u32 {
+        let .Ok(bytes) = p.record_game(game, tick, events, "{}", r#"{"eye":[0,2,0],"target":[1,2,0]}"#, mut out.view_of_mut()) else { return .None }
+        for i in 0u64..bytes / 2u64 {
+            let low = out[i * 2u64].to_u32() | (out[i * 2u64 + 1u64].to_u32() << 8u32)
+            let v = if low > 32767u32 { low.to_f64() - 65536.0 } else { low.to_f64() }
+            energy += v * v
+        }
+    }
+    .Some(energy)
+}
+
+test "Playback lets a game hear a sound around the corner of a wall" {
+    let .Some(through) = heard_behind_wall(r#","diffraction":{"enabled":false}"#) else { assert false; return }
+    let .Some(around) = heard_behind_wall("") else { assert false; return }
+    assert through > 0.0
+    // The wall lets a little through. With the way over its edge the same sound is 4 dB louder.
+    assert around > through * 2.0
+}
+
 test "Playback game clip keeps the streaming listener on the guarded sample" {
     let spec = r#"{"base":{"graphs":{"hum":{"continuous":true,"nodes":[{"type":"oscillator","id":"n","hz":450}]}},"graphMix":{"spatial":{"panning":"pan"}}},"clip":{"tick":0,"samples":4800}}"#
     let .Ok(p) = Playback.open(spec) else { assert false; return }

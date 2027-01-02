@@ -1,0 +1,94 @@
+/// `qa.check` opens a menu that is a package of its own like one in `ui/game.jsx`, with what the rules show after a
+/// second of play.
+namespace engine
+
+priv const INN_GAME: str = r##"{"schema":1,"id":"inn-game","name":"Inn","scene":"main","seed":7,"tickLimit":200,"rules":"game","terrain":{"form":"flat"},"environment":{"waterY":-10},"play":{"state":{},"sdk":{"version":1}}}"##
+priv const INN_SCENE: str = r##"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,5,10]},"Camera":{"target":[0,0,0],"fov":50}}}]}"##
+priv const INN_RULES: str = r##"namespace inn
+@derive(std.Json)
+pub struct Seen { pub guests: u32 }
+pub struct State { pub guests: u32 = 0u32 }
+pub fn start() -> State { State {} }
+pub fn step(mut s: State, mut f: pe.Frame) {
+    s.guests += 1u32
+    f.ui(Seen { guests: s.guests })
+}
+pub fn report(s: State) -> str { "{\"guests\":${s.guests}}" }
+"##
+/// Before the game there is a button that starts it and one that nobody hears. In the game a second of that kind is
+/// there as soon as guests have come.
+priv const INN_MENU: str = r##"namespace inn_menu
+priv fn button(id: str, action: str, text: str) -> interface.Piece {
+    interface.Piece.element("button", interface.j_obj_kv([("id", interface.j_str(id)), ("onPress", interface.j_str(action))]), text, Vec.new<interface.Piece>())
+}
+pub fn view(game: std.json.Value, _frame: std.json.Value, _state: std.json.Value) -> Vec<interface.Piece> {
+    let phase = interface.j_get_str(game, "phase") ?? "menu"
+    let kids = Vec.new<interface.Piece>()
+    if phase == "menu" {
+        kids.push(button("enter", "enter", "Enter"))
+        kids.push(button("cellar", "cellar", "Cellar"))
+    }
+    if phase == "playing" {
+        let guests = interface.j_get_u64(interface.j_get(game, "hud"), "guests") ?? 0u64
+        let known = interface.j_get_u64(interface.j_get(game, "state"), "guests") ?? 0u64
+        if guests >= 60u64 && known >= 60u64 { kids.push(button("serve", "serve", "Serve")) }
+    }
+    [interface.Piece.element("screen", interface.j_empty_obj(), "", move kids)]
+}
+pub fn handle(event: std.json.Value, _game: std.json.Value, _frame: std.json.Value, mut state: std.json.Value) -> Vec<std.json.Value> {
+    if (interface.j_get_str(event, "action") ?? "") != "enter" { return [] }
+    state = interface.j_set(state, "entered", interface.j_bool(true))
+    [interface.j_obj_kv([("kind", interface.j_str("platform")), ("name", interface.j_str("start")), ("version", interface.j_u64(1u64))])]
+}
+"##
+
+priv fn put_inn_file(path: str, text: str) needs { std.sys.Fs, std.test.Asserts } {
+    let folder = parent_dir(path) ?? "."
+    assert (try std.sys.Fs.make_dir_all(folder)).is_ok()
+    assert (try std.sys.Fs.write(path, std.bytes.of_str(text))).is_ok()
+}
+
+/// What `qa.check` says about a game whose rules and menu lie in `root`.
+priv fn inn_checked(root: str, entry: str) -> str
+needs { std.test.Asserts, Errands, std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let p = Project.blank("inn-game", "Inn")
+    assert p.put_record("game.json", .Some(INN_GAME)) is .Ok(_)
+    assert p.put_record("scenes/main.scene.json", .Some(INN_SCENE)) is .Ok(_)
+    assert p.put_record("scripts/game.venom", .Some("// @linked inn ${std.text.repeat("0", 64u64)}\n// @menu ${entry}\npub fn step(mut _f: pe.Frame) {}\n")) is .Ok(_)
+    // The blank interface has code of its own, and only one of the two can be there
+    assert p.put_record("ui/game.jsx", .None) is .Ok(_)
+    assert p.put_record("ui/config.json", .Some("{\"version\":1,\"entry\":\"${entry}\"}")) is .Ok(_)
+    let svc = EngineService.local("inn-game", p)
+    svc.package_root = root.clone()
+    let sid = match svc.call("session.open", "{}") { .Ok(answer) => value_in(answer, "session"), .Err(_) => "" }
+    match svc.run_compiled_op_with_host("", "qa.check", "{\"session\":\"${sid}\"}") {
+        .Ok(answer) => answer
+        .Err(f) => "${f.code}: ${f.message}"
+    }
+}
+
+test "a menu in a package is opened, before the game and with what a second of it shows" {
+    provide { Errands.Folderless, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe } {
+        let root = test_folder.fresh("game-screens")
+        put_inn_file("${root}/link.json", "{\"game\":\"inn-game\",\"rules\":\"game\",\"package\":\"inn\",\"namespace\":\"inn\",\"menu\":{\"package\":\"inn-menu\",\"namespace\":\"inn_menu\"},\"packages\":{\"inn\":\"inn\",\"inn-menu\":\"menu\"}}")
+        put_inn_file("${root}/inn/package.blood", "Package { name: \"inn\", caps: [], deps: [Dep { name: \"pe-play\", caps: [] }] }\n")
+        put_inn_file("${root}/inn/src/game.blood", INN_RULES)
+        put_inn_file("${root}/menu/package.blood", "Package { name: \"inn-menu\", caps: [], deps: [Dep { name: \"interface\", caps: [] }] }\n")
+        put_inn_file("${root}/menu/src/menu.blood", INN_MENU)
+
+        let answer = inn_checked(root, "venom:inn-menu")
+        told(answer, ["error dead_ui_control ui/cellar", "error dead_ui_control ui/serve"])
+        for right in ["ui/enter", "interface_unchecked", "ui_runtime_error"] { assert !answer.contains(right) }
+        assert !answer.contains("\"unopened\"")
+
+        // Without the package nobody has seen the menu, and that is no pass
+        let without = inn_checked(root, "venom:another-menu")
+        told(without, ["warning interface_unchecked ui/config.json"])
+        assert part_of(without, "verdict") == "warn"
+
+        put_inn_file("${root}/menu/src/menu.blood", INN_MENU.replace("let phase =", "let phase: u32 ="))
+        let broken = inn_checked(root, "venom:inn-menu")
+        told(broken, ["error ui_compile_error ui/config.json"])
+        assert broken.contains("menu.blood")
+    }
+}

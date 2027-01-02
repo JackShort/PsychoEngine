@@ -1,0 +1,72 @@
+/// What a film hears of the walls and of the rooms that move along. The host plays the take again and
+/// measures them with the probe of live play.
+namespace pe_cinema
+
+/// The tick of the take that is heard at `sample` of the film.
+@deterministic
+priv fn Director.heard(d: Director, shot: Shot, sample: u64) -> u32 {
+    let frame = sample.to_f64() * d.seq.fps[0u64].to_f64() / (AUDIO_RATE.to_f64() * d.seq.fps[1u64].to_f64())
+    pe_math.f64_clamp(std.f64.floor(shot.time(d.seq, frame) + 1e-6), 0.0, d.take.ticks.to_f64()).to_u32()
+}
+
+/// Where each shot listens every 1/60 s, as `{"end":sample,"ears":[[tick,sample,pace,x,y,z],...]}`.
+/// `eyes` has the listener of each frame, in the frame in which the level opened. The second value
+/// is the last tick of the take that is heard.
+@deterministic
+fn Director.ears(d: Director, windows: [ShotWindow], eyes: [pe_math.DVec3]) -> (std.json.Value, u32) {
+    let step = AUDIO_TICK_SAMPLES.to_u64()
+    let last = 0u32
+    let shots = Vec.with_capacity<std.json.Value>(windows.len())
+    for w in windows {
+        let shot = d.seq.shots[w.shot_index]
+        let end = d.seq.sample(w.right)
+        let at = d.seq.sample(w.left)
+        let frame = w.left
+        let ears = Vec.with_capacity<std.json.Value>((end - at) / step + 1u64)
+        while at < end {
+            while frame + 1u32 < w.right && d.seq.sample(frame + 1u32) <= at { frame += 1u32 }
+            let tick = d.heard(shot, at)
+            last = std.num.max(last, tick)
+            let pace = d.heard(shot, at + step).to_f64() - tick.to_f64()
+            let eye = eyes[frame.to_u64()]
+            ears.push(jlist([ju32(tick), ju64(at), jf64(pace), jf64(eye.x), jf64(eye.y), jf64(eye.z)]))
+            at += step
+        }
+        let o = JObj.new()
+        o.put("end", ju64(end))
+        o.put("ears", jlist(move ears))
+        shots.push(o.build())
+    }
+    (jlist(move shots), last)
+}
+
+/// The schedule of the sounds of a film. Where the game has walls or moving rooms to hear, `hearing`
+/// says what to measure and in which game.
+fn film_schedule(ctx: pe_plugin.AuthorCtx, plan: PlanRecord, mut d: Director, cfg: PlanSettings) -> std.json.Value fails { pe_plugin.PluginError } {
+    let hears = match sound.film_hears(d.scene.play_audio_json, ctx.dsp_library) {
+        .Ok(v) => v
+        .Err(why) => fail pe_plugin.PluginError.ValidationFailed { reason: "film sound: ${why}" }
+    }
+    let schedule = d.audio_full(cfg, hears) catch { e => fail to_plugin_err(e) }
+    if jget(schedule, "hearing") is .Some(what) {
+        jset(mut what, "build", jstr(plan.build))
+        jset(mut what, "buildRevision", jstr(plan.build_revision))
+        jset(mut what, "seed", ju32(d.scene.seed))
+        jset(mut what, "recording", if plan.recording_source_json.is_empty() { jnull() }
+            else { parse_json_str(plan.recording_source_json) catch { e => fail to_plugin_err(e) } })
+        // The host compares the state of the game at the last tick with the one in the plan.
+        let last = jread_u32(what, "last", 0u32, "hearing") catch { e => fail to_plugin_err(e) }
+        if last.to_u64() < plan.take_hashes.len() { jset(mut what, "state", jstr(plan.take_hashes[last.to_u64()])) }
+        jset(mut schedule, "hearing", move what)
+    }
+    schedule
+}
+
+/// Has the host measure what `schedule` asks for: `acoustics` and `rooms` for the player, and a report.
+fn film_paths(mut ctx: pe_plugin.AuthorCtx, scene: CinemaScene, schedule: std.json.Value) -> std.json.Value fails { pe_plugin.PluginError } {
+    let .Some(what) = jget(schedule, "hearing") else { return jnull() }
+    jset(mut what, "audio", parse_json_str(scene.play_audio_json) catch { e => fail to_plugin_err(e) })
+    jset(mut what, "events", jget(schedule, "events") ?? jnull())
+    let told = ctx.script("cinema.hearing", "take", jencode_canonical(what))?
+    parse_json_str(told) catch { e => fail to_plugin_err(e) }
+}

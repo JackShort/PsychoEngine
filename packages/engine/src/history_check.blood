@@ -1,0 +1,56 @@
+/// Whether the saved states of a project still are what was saved. Opening a project looks at each piece of its history
+/// and at the length of each state. What a state is as a whole is checked when somebody reads it, as the checksum
+/// of every old state for every command would make each command slower with each revision. `revision.check` looks at all.
+namespace engine
+
+/// Whether the pieces of a saved state still make what was saved.
+pub fn PieceStore.is_whole(ps: PieceStore, digest: str) -> bool {
+    let .Some(keys) = ps.manifests.get_view(digest) else { return false }
+    let (hash, length) = (pe_codec.Blake3Hasher.new(), 0u64)
+    for key in keys.view_of() {
+        let .Some(piece) = ps.chunks.get_view(key) else { return false }
+        length += piece.len()
+        hash.update(piece.view_of())
+    }
+    ps.sizes.get_cloned(digest) == .Some(length) && hash.finish_hex() == digest
+}
+
+fn damaged_revision(id: str) -> EngineFault {
+    EngineFault.with_detail("store_corrupt", "Revision $id is damaged in the history of this project, so nobody can read it, compare it or go back to it.",
+        "{\"revision\":${std.json.encode(id)},\"fix\":\"Call revision.check, which names every damaged revision, and go on from another one. The files in the project folder are not part of the history.\"}")
+}
+
+/// For a branch that is to stand at a revision which nobody has read on the way there.
+fn ProjectStore.need_whole(st: ProjectStore, id: str) -> Result<(), EngineFault> {
+    let .Some(r) = st.revisions.get_view(id) else { return .Err(EngineFault.new("unknown_revision", "unknown revision '$id'")) }
+    if st.pieces.is_whole(r.tree) { .Ok(()) } else { .Err(damaged_revision(id)) }
+}
+
+/// The answer of `revision.check`: how many states there are, and which revisions and stages are damaged.
+pub fn ProjectStore.check_history(st: ProjectStore) -> str {
+    let damaged = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..st.pieces.manifests.len() {
+        if st.pieces.manifests.key_at(i) is .Some(digest) && !st.pieces.is_whole(digest) { let _ = damaged.insert(digest.to_owned(), true) }
+    }
+    let out = JsonOut.with_capacity(256u64)
+    out.push_raw("{\"states\":${st.pieces.manifests.len()},\"revisions\":${st.revisions.len()},\"damaged\":[")
+    let first = true
+    for id in st.revision_order {
+        let .Some(r) = st.revisions.get_view(id) else { continue }
+        if !damaged.contains(r.tree) { continue }
+        if !first { out.push_raw(",") }
+        first = false
+        out.push_raw(r.to_json())
+    }
+    out.push_raw("],\"damagedStages\":[")
+    first = true
+    for i in 0u64..st.stages.len() {
+        if st.stages.val_at_view(i) is .Some(s) && damaged.contains(s.tree) {
+            if !first { out.push_raw(",") }
+            first = false
+            out.push_str(s.id)
+        }
+    }
+    out.push_raw("]}")
+    out.into_str()
+}

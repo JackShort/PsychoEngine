@@ -10,6 +10,7 @@ priv fn pwe_apply_camera_rig(
     eval_frame: f32,
     shot_r0: f32,
     shot_r1: f32,
+    fps: f32,
     eye_in: pe_math.Vec3,
     target_in: pe_math.Vec3,
     fov_in: f32,
@@ -24,7 +25,7 @@ priv fn pwe_apply_camera_rig(
     let roll_rad = roll_in
     let span = pe_math.f32_max(shot_r1 - shot_r0, 1.0f32)
     let u = pe_math.f32_clamp((eval_frame - shot_r0) / span, 0.0f32, 1.0f32)
-    let rig_time_s = (eval_frame - shot_r0) / 60.0f32
+    let rig_time_s = (eval_frame - shot_r0) / fps
 
     // 1. Dolly Rail (`rig.dolly`)
     if pwe_j_get(rig, "dolly") is .Some(dolly) && dolly.is_object() {
@@ -144,15 +145,18 @@ priv fn pwe_apply_camera_rig(
     (eye, target, fov, roll_rad, rig_focus_opt, rig_ap_opt)
 }
 
+/// What the shot of a cutscene sets of an actor.
+struct PweShotActor { id: str, translation: Option<[f32; 3]>, scale: Option<[f32; 3]> }
+
 /// Evaluates `version: 1` authored cutscene sequences (`range`, `tracks`, `actors`, `lights`,
 /// `follow`/`lookAt`/`focusOn`, `rig`, `stabilization: transport`, `framing`, `blendIn`/`blendOut`).
-/// Returns `(roll_rad, applied)`.
+/// `seen` is where the game itself was in the cutscene, `since` ticks ago.
+/// Returns the camera of the shot, and adds to `moved` what it has set of the actors.
 fn pwe_apply_v1_cutscene(
     mut proj: world.Project,
     seqs_v: std.json.Value,
-    seq_id: str,
-    start_tick: u32,
-    tick: u32,
+    seen: world.ShownSequence,
+    since: u32,
     blend_in: u32,
     blend_out: u32,
     game_eye: pe_math.Vec3,
@@ -160,9 +164,9 @@ fn pwe_apply_v1_cutscene(
     game_fov: f32,
     width: u32,
     height: u32,
+    mut moved: Vec<PweShotActor>,
 ) -> Option<pe_render.OpeningCamera> {
-    if tick < start_tick { return .None }
-    let .Some(seq_v) = pwe_j_get(seqs_v, seq_id) else { return .None }
+    let .Some(seq_v) = pwe_j_get(seqs_v, seen.id) else { return .None }
     let .Some(.List { items: shots }) = pwe_j_get(seq_v, "shots") else { return .None }
     if shots.len() == 0u64 { return .None }
 
@@ -175,13 +179,9 @@ fn pwe_apply_v1_cutscene(
     }
     if duration <= 0.0f32 { return .None }
 
-    let seq_frame = (tick - start_tick).to_f32()
-    if seq_frame >= duration + blend_out.to_f32() {
-        return .None
-    }
-
-    let in_blend_out = seq_frame >= duration
-    let eval_frame = if in_blend_out { duration } else { seq_frame }
+    let in_blend_out = since > 0u32
+    if in_blend_out && since > blend_out { return .None }
+    let eval_frame = if in_blend_out { duration } else { pe_math.f32_min(seen.frame.to_f32(), duration) }
 
     // Find active shot (`r0 <= eval_frame < r1`, or last shot for `blendOut`)
     let active_idx: Option<u64> = .None
@@ -208,19 +208,23 @@ fn pwe_apply_v1_cutscene(
             let aid = akeys[ai]
             let av = avals[ai]
             if pwe_j_get(av, "tracks") is .Some(atr) {
+                let set = PweShotActor { id: aid.clone(), translation: .None, scale: .None }
                 for ei in 0u64..proj.scene.entities.len() {
                     if proj.scene.entities[ei].id == aid {
                         if pwe_j_get(atr, "translation") is .Some(tv) {
                             let cur = pe_math.Vec3.from_array(proj.scene.entities[ei].transform.translation)
                             proj.scene.entities[ei].transform.translation = pwe_eval_track_vec3(tv, eval_frame, cur).to_array()
+                            set.translation = .Some(proj.scene.entities[ei].transform.translation)
                         }
                         if pwe_j_get(atr, "scale") is .Some(sv) {
                             let cur = pe_math.Vec3.from_array(proj.scene.entities[ei].transform.scale)
                             proj.scene.entities[ei].transform.scale = pwe_eval_track_vec3(sv, eval_frame, cur).to_array()
+                            set.scale = .Some(proj.scene.entities[ei].transform.scale)
                         }
                         break
                     }
                 }
+                moved.push(move set)
             }
         }
     }
@@ -230,7 +234,7 @@ fn pwe_apply_v1_cutscene(
 
     // 2b. Declarative CameraRig evaluation (`shot.rig`: dolly rail, crane jib, focus puller, trauma shake)
     let (rig_eye, rig_tgt, rig_fov, rig_roll, rig_focus_opt, rig_ap_opt) = pwe_apply_camera_rig(
-        proj, sh, eval_frame, shot_r0, shot_r1, eye, target, fov, 0.0f32,
+        proj, sh, eval_frame, shot_r0, shot_r1, seen.fps.to_f32(), eye, target, fov, 0.0f32,
     )
     eye = rig_eye
     target = rig_tgt
@@ -289,15 +293,15 @@ fn pwe_apply_v1_cutscene(
     }
 
     // 5. Blend-in / Blend-out against game camera
-    if blend_in > 0u32 && seq_frame < blend_in.to_f32() {
-        let u = pe_math.f32_clamp(seq_frame / blend_in.to_f32(), 0.0f32, 1.0f32)
+    if !in_blend_out && seen.ticks < blend_in {
+        let u = seen.ticks.to_f32() / blend_in.to_f32()
         let s = u * u * (3.0f32 - 2.0f32 * u)
         eye = game_eye.lerp(eye, s)
         target = game_tgt.lerp(target, s)
         fov = game_fov + (fov - game_fov) * s
         roll_rad = roll_rad * s
     } else if in_blend_out && blend_out > 0u32 {
-        let u = pe_math.f32_clamp((seq_frame - duration) / blend_out.to_f32(), 0.0f32, 1.0f32)
+        let u = (since - 1u32).to_f32() / blend_out.to_f32()
         let s = u * u * (3.0f32 - 2.0f32 * u)
         eye = eye.lerp(game_eye, s)
         target = target.lerp(game_tgt, s)
@@ -409,22 +413,16 @@ fn pwe_apply_v1_cutscene(
     .Some(pe_render.OpeningCamera { lens, optics: optics_opt })
 }
 
-fn pwe_commands_skip_at(commands_opt: Option<std.json.Value>, skip_ctrl: str, max_tick: u32) -> Option<u32> {
-    let .Some(.List { items }) = commands_opt else { return .None }
-    for ci in 0u64..items.len() {
-        let c_tick = pwe_j_u32(items[ci], "tick", 0u32)
-        if c_tick > max_tick { continue }
-        if pwe_j_get(items[ci], "input") is .Some(iv) {
-            if pwe_j_get(iv, skip_ctrl) is .Some(sv) {
-                let pressed = match sv {
-                    .Bool { value } => value
-                    _ => (sv.as_f64() ?? 0.0) >= 0.5
-                }
-                if pressed { return .Some(c_tick) }
-            }
-        }
+/// Puts what a shot moves over the poses of the game. Everything else stays as the game shows it.
+fn pwe_put_shot_actors(mut state: world.SimState, moved: [PweShotActor]) {
+    for a in moved {
+        let .Some(who) = state.play.poses.id_of(a.id) else { continue }
+        let .Some(pose) = state.play.poses.at(who) else { continue }
+        let at = world.Presentation { translation: a.translation ?? pose.at.translation, rotation: pose.at.rotation, scale: a.scale ?? pose.at.scale }
+        let _ = state.play.poses.put(who, at)
+        // A picture between two ticks has it there too
+        state.play.poses.jump(a.id)
     }
-    .None
 }
 
 /// The desktop protocol accepts input rows as objects or encoded objects.

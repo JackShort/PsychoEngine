@@ -241,8 +241,9 @@ export function installStudio() {
           if (res.outdated) callBroker({ op: 'showNewest' })
           return res
         }
-        if (res?.ok && (res.revision || res.build)) edit.setMeta(res)
-        if (res?.ok && CHANGES.includes(payload?.op) && payload.op !== 'revertRevision') {
+        // What another command answers about a revision, such as a comparison, is not what the picture shows.
+        if (res?.ok && changes && (res.revision || res.build)) edit.setMeta(res)
+        if (res?.ok && changes && payload.op !== 'revertRevision') {
           diffCache.clear()
           if (edit.state().historyOpen) refreshFeed()
         }

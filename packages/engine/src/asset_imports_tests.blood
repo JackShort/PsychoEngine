@@ -317,6 +317,32 @@ fn imports_a_lamp() -> Result<(), EngineFault> needs { std.sys.Env, Errands, std
     end_service(mut svc, db)
 }
 
+test "a finished model file that is imported tells the rules how long its clips are" {
+    provide { std.sys.SystemFs } {
+        let still = make_test_vmd1_quad("stone")
+        let moving = art.ModelFile.read(swinging_quad().view_of()) catch { _ => { assert false; return } }
+        let jump = moving.model.rig.clips[0u64].clone()
+        jump.name = "Jump"
+        jump.length = 1.25f32
+        moving.model.rig.clips.push(move jump)
+        let bytes = art.ModelFile.write(moving)
+        let motion = |given: str| -> str {
+            match read_asset_file("knight.model", "model", bytes.view_of(), object_value(given)) {
+                .Ok(file) => match file.settings.get_view("motion") { .Some(v) => std.json.encode<std.json.Value>(v), .None => "none" }
+                .Err(why) => why.message
+            }
+        }
+        let fresh = motion("{}")
+        std.test.assert_eq("without a record: ${fresh}", fresh, "{\"swing\":{\"seconds\":1.0},\"Jump\":{\"seconds\":1.25}}")
+        // What the record tells about a clip stays, except how long it was before. A clip that is gone goes
+        let kept = motion(r#"{"motion":{"Jump":{"seconds":2,"markers":[{"at":0.1,"name":"off"}]},"Swim":{"seconds":1}}}"#)
+        std.test.assert_eq("with one: ${kept}", kept,
+            r#"{"swing":{"seconds":1.0},"Jump":{"seconds":1.25,"markers":[{"at":0.1,"name":"off"}]}}"#)
+        let .Ok(file) = move read_asset_file("stone.model", "model", still.view_of(), object_value(r#"{"motion":{"Swim":{"seconds":1}}}"#)) else { assert false; return }
+        assert file.settings.get_view("motion") is .None
+    }
+}
+
 test "asset.import end-to-end imports SVG, multi-map ZIP surface, streamed audio, VMD1 and AssetCooker model seam" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, ShaderCompiler.Unavailable, Errands.Folder(words()), TestQuadModelCooker } {
         ended_well(imports_all_asset_kinds())

@@ -1,0 +1,114 @@
+/// A cutscene is as far in a picture as in the running game, also with a clock of its own, in a clip and in a film.
+namespace pe_player_desktop
+
+priv const WIDTH: u32 = 320u32
+priv const HEIGHT: u32 = 180u32
+
+
+/// Two shots with 24 pictures a second: the first for one and a half seconds, the second until the fourth second. It starts in
+/// tick 10, so the second shot begins in tick 100 and the cutscene ends in tick 250. The game hides one of the two green boxes.
+priv fn write_film(root: str) needs { std.sys.Fs, std.test.Asserts } {
+    let film = r#"{"version":1,"fps":[24,1],"shots":[{"id":"first","range":[0,36],"tracks":{"eye":[9,6,9],"target":[-1,1,-1],"fov":40},"actors":{"mover":{"tracks":{"translation":[-4,1,0]}}}},{"id":"second","range":[36,96],"tracks":{"eye":[0,1.6,6],"target":[0,1.2,0],"fov":50},"actors":{"mover":{"tracks":{"translation":[0,1,0]}}}}]}"#
+    let game = r##"{"schema":1,"id":"clock","name":"Clock","scene":"main","seed":1,"rules":"game","tickLimit":600,"environment":{"sun":[0.3,0.8,0.5],"sunStrength":2.4,"clouds":0.2,"fog":0.1,"exposure":1.0},"terrain":{"form":"flat","water":"dry","turf":"#5b6b52"},"play":{"state":{},"sequences":{"film":$FILM},"controls":{"move":false,"actions":[{"id":"skip","key":"Space"}]}}}"##
+    let scene = r##"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,5,14]},"Camera":{"target":[0,1,0],"fov":45}}},{"id":"mover","name":"mover","components":{"Transform":{"translation":[-4,1,0]},"Visual":{"kind":"box","size":[1.2,2,1.2],"color":"#2fa84f","roughness":0.6},"Driver":{}}},{"id":"gone","name":"gone","components":{"Transform":{"translation":[2.2,1,0]},"Visual":{"kind":"box","size":[1.2,2,1.2],"color":"#2fa84f","roughness":0.6},"Driver":{}}}]}"##
+    let rules = r#"@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    if tick == 10u64 {
+        return .Ok("{\"state\":${state},\"actors\":{\"gone\":{\"visible\":false}},\"camera\":{\"eye\":[0,5,14],\"target\":[0,1,0],\"fov\":45},\"sequence\":{\"play\":\"film\",\"skip\":\"skip\"}}")
+    }
+    .Ok("{\"state\":${state},\"camera\":{\"eye\":[0,5,14],\"target\":[0,1,0],\"fov\":45}}")
+}
+"#
+    let files = [("game.json", game.replace("$$FILM", film)), ("scenes/main.scene.json", scene), ("scripts/game.venom", rules)]
+    for folder in ["scenes", "scripts"] { std.sys.Fs.make_dir_all("$root/$folder") catch { _ => { assert false } } }
+    for (name, text) in files {
+        let path = "$root/$name"
+        std.sys.Fs.write(path, std.bytes.of_str(text)) catch { _ => { assert false } }
+    }
+}
+
+test "a cutscene is as far in a picture, a clip and a film as in the game" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, pe.ffi.wgpu.WgpuRaw, card_turn.Shared,
+        pe.ffi.wgpu.MetalVramObjc, objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        let folder = test_folder.fresh("cutscene-times")
+        let root = "$folder/project"
+        write_film(root)
+        let session = PreviewWorkerSession.open(folder, WIDTH, HEIGHT, .None)
+        defer { session.close() }
+
+        let game = |tick: u32, more: str| -> world.Lens {
+            let (read, _) = pwe_read_project_with_texts(root, .None)
+            let asked = std.json.Value.parse("{${more}}") catch { _ => std.json.Value.Null }
+            let at = world.Lens.opening([0.0f32; 3], [0.0f32; 3], 1.0f32)
+            match PweRun.open(read.project, 1u32, asked, .None, tick, root) {
+                .Ok(run) => {
+                    let played = run.play(tick)
+                    at = run.state().play.camera
+                    run.close()
+                    let why = played.err() ?? ""
+                    std.test.assert_eq("the game plays to tick $tick: $why", why, "")
+                }
+                .Err(why) => std.test.assert_eq("the game does not start: $why", true, false)
+            }
+            at
+        }
+        let picture = |mut s: PreviewWorkerSession, tick: u32, name: str, more: str| -> (std.json.Value, Vec<u8>) {
+            let file = "$folder/$name.png"
+            let (reply, _) = pwe_dispatch_request(mut s, "{\"op\":\"capture\",\"project\":${std.json.encode<str>(root)},\"resolution\":[$WIDTH,$HEIGHT],\"tick\":$tick,\"warmup\":2,\"outputPng\":${std.json.encode<str>(file)}$more}")
+            std.test.assert_eq("$name: ${reply[..std.num.min(reply.len(), 300u64)]}", reply.contains("\"ok\":true"), true)
+            let bytes = std.sys.Fs.read(file) catch { _ => Vec.new<u8>() }
+            let image = try { art.png_decode_rgba(bytes.view_of())? } catch { _ => return (std.json.Value.parse(reply) catch { _ => std.json.Value.Null }, Vec.new<u8>()) }
+            (std.json.Value.parse(reply) catch { _ => std.json.Value.Null }, move image.rgba)
+        }
+        let eye_of = |reply: std.json.Value| -> [f32; 3] {
+            let .Some(.List { items }) = reply.get_view("lenses") else { return [-1.0f32; 3] }
+            if items.len() == 0u64 { return [-1.0f32; 3] }
+            match pwe_j_vec3_opt(items[0u64], "eye") { .Some(eye) => eye.to_array(), .None => [-1.0f32; 3] }
+        }
+        let apart = |a: [u8], b: [u8]| -> f32 {
+            let sum = 0.0f32
+            for i in 0u64..std.num.min(a.len(), b.len()) { sum += std.f32.abs(a[i].to_f32() - b[i].to_f32()) }
+            if a.len() == b.len() && !a.is_empty() { sum / a.len().to_f32() } else { 255.0f32 }
+        }
+        let green = |image: [u8]| -> u32 {
+            let n = 0u32
+            for i in 0u64..image.len() / 4u64 {
+                let (r, g, b) = (image[i * 4u64].to_u32(), image[i * 4u64 + 1u64].to_u32(), image[i * 4u64 + 2u64].to_u32())
+                if g * 5u32 > r * 7u32 && g * 5u32 > b * 7u32 { n += 1u32 }
+            }
+            n
+        }
+
+        // Second 2 of the cutscene is tick 130. Around the ticks 100 and 250 the second shot begins and the cutscene ends.
+        let (first, second, own) = ([9.0f32, 6.0f32, 9.0f32], [0.0f32, 1.6f32, 6.0f32], [0.0f32, 5.0f32, 14.0f32])
+        for (tick, eye) in [(50u32, first), (98u32, first), (103u32, second), (130u32, second), (247u32, second), (253u32, own)] {
+            let seen = game(tick, "").eye
+            std.test.assert_eq("the game in tick $tick: ${seen[0u64]} ${seen[1u64]} ${seen[2u64]}", seen, eye)
+        }
+        for tick in [98u32, 99u32, 100u32, 101u32, 102u32, 130u32, 249u32, 250u32, 251u32, 252u32] {
+            let (reply, _) = picture(mut session, tick, "one$tick", "")
+            let (seen, want) = (eye_of(reply), game(tick, "").eye)
+            std.test.assert_eq("the picture of tick $tick: ${seen[0u64]} ${seen[1u64]} ${seen[2u64]} and not ${want[0u64]} ${want[1u64]} ${want[2u64]}", seen, want)
+        }
+
+        // A clip over the cut, with its pictures in the ticks 70, 100 and 130
+        let (_, still) = picture(mut session, 130u32, "still", "")
+        let (_, first) = picture(mut session, 70u32, "clip", ",\"frames\":3,\"fps\":2,\"outDir\":${std.json.encode<str>(folder)},\"framesDir\":${std.json.encode<str>("$folder/clip")}")
+        let last = art.png_decode_rgba(std.sys.Fs.read("$folder/clip/${pwe_frame_filename(2u32)}")?.view_of())?
+        let (before, after) = (apart(first.view_of(), still.view_of()), apart(last.rgba.view_of(), still.view_of()))
+        std.test.assert_eq("the clip: first $before, last $after", before > 8.0f32 && after < 2.0f32, true)
+
+        // A film brings the game's camera along. What the cutscene moves has to fit it.
+        let (_, film) = picture(mut session, 130u32, "film", ",\"filmLinear\":true,\"camera\":{\"eye\":[0,1.6,6],\"target\":[0,1.2,0],\"fov\":50}")
+        let (near, far) = (green(still.view_of()), green(film.view_of()))
+        std.test.assert_eq("one green box, where the cutscene has it: $near and $far", near > 1500u32 && near < 3400u32 && far > near * 9u32 / 10u32 && far < near * 11u32 / 10u32, true)
+
+        // Skipped in tick 60: the game's own camera is back at once
+        let skip = "\"commands\":[{\"tick\":60,\"input\":{\"skip\":1}}]"
+        let want = game(70u32, skip)
+        let (skipped, _) = picture(mut session, 70u32, "skipped", ",$skip")
+        std.test.assert_eq("skipped", (want.eye, eye_of(skipped)), ([0.0f32, 5.0f32, 14.0f32], [0.0f32, 5.0f32, 14.0f32]))
+    }
+}
