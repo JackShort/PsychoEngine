@@ -93,7 +93,7 @@ pub fn blend(pool: [kernel.Shape], items: [u32], minus: [u32], ask: Melting) -> 
         if !(minus.len() == 0) { fail kernel.Fault.new("blend_removed_everything", "The `minus` shapes cover everything, so nothing is left.").with_fix("Make them smaller.") }
         let thinnest_item = 0u64
         for i in 1..samples.len() { if unwrap.f64_total_cmp(thinnest(samples[i]), thinnest(samples[thinnest_item])) == Ordering.Less { thinnest_item = i } }
-        fail too_thin(name(thinnest_item, 0), thinnest(samples[thinnest_item]), false, size, area)
+        fail too_thin(name(thinnest_item, 0), .None, thinnest(samples[thinnest_item]), false, size, area)
     }
     let .Some(web) = Web.new(points.clone(), triangles.clone()) else {
         let place = if open_place(points.view_of(), triangles.view_of()) is .Some(p) { " near ${kernel.short(p.x)}, ${kernel.short(p.y)}, ${kernel.short(p.z)}" } else { "" }
@@ -122,7 +122,7 @@ pub fn blend(pool: [kernel.Shape], items: [u32], minus: [u32], ask: Melting) -> 
         for p in gone[i] { if unwrap.f64_total_cmp(p.left, at.left) == Ordering.Less { at = p } }
         // Most of the shape is gone there, so its own thickness says nothing.
         if left < 0.9 * median([p.thickness for p in gone[i]]) { fail thin_wall(name(i, at.triangle), at, left, i >= items.len(), size, area) }
-        fail too_thin(name(i, at.triangle), left, i >= items.len(), size, area)
+        fail missing(name(i, at.triangle), at, left, i >= items.len(), size, area)
     }
     out
 }
@@ -182,20 +182,29 @@ priv fn automatic(samples: [Vec<Probe>], radius: f64, area: f64, bounds: kernel.
     kernel.max(size, std.f64.sqrt(area / EASY_CELLS))
 }
 
+/// A part that is not on the surface. One of many cells is never too thin. Where it is missing all the same, the
+/// recipe did nothing wrong.
 @deterministic
-priv fn too_thin(name: str, thick: f64, tool: bool, size: f64, area: f64) -> kernel.Fault {
+priv fn missing(name: str, at: Probe, left: f64, tool: bool, size: f64, area: f64) -> kernel.Fault {
+    if left <= 6.0 * size { return too_thin(name, .Some(at), left, tool, size, area) }
+    kernel.Fault.new("blend_broken", "Near ${place_text(at.point)} the blend lost a part of `$name` that is ${length_text(left)} thick. This is a fault in the modeler, not in the recipe.").with_fix("Change `cell` slightly.")
+}
+@deterministic
+priv fn place_text(p: DVec3) -> str { "[${kernel.fixed(p.x, 4)}, ${kernel.fixed(p.y, 4)}, ${kernel.fixed(p.z, 4)}]" }
+@deterministic
+priv fn too_thin(name: str, at: Option<Probe>, thick: f64, tool: bool, size: f64, area: f64) -> kernel.Fault {
     let need = thick / 2.0
     let what = if tool { "The hole made by" } else { "The part made by" }
+    let where_ = if at is .Some(p) { " near ${place_text(p.point)}" } else { "" }
     let finest = std.f64.sqrt(area / MOST_CELLS) * 1.05
     let fix = if need >= finest { "cell: ${neat(need)}" } else { "Make it at least ${length_text(finest * 2.0)} thick with `cell: ${neat(finest)}`, or add it as its own part instead." }
-    kernel.Fault.new("blend_too_thin", "$what `$name` is only ${length_text(thick)} thick, and cells of ${length_text(size)} are too coarse to keep it.").with_fix(fix)
+    kernel.Fault.new("blend_too_thin", "$what `$name` is only ${length_text(thick)} thick$where_, and cells of ${length_text(size)} are too coarse to keep it.").with_fix(fix)
 }
 
 /// What is left beside something removed is thinner than a cell can hold.
 @deterministic
 priv fn thin_wall(name: str, at: Probe, left: f64, tool: bool, size: f64, area: f64) -> kernel.Fault {
-    let p = at.point
-    let place = "[${kernel.fixed(p.x, 4)}, ${kernel.fixed(p.y, 4)}, ${kernel.fixed(p.z, 4)}]"
+    let place = place_text(at.point)
     let what = if tool { "beside the hole made by `$name`" } else { "of `$name` beside what `minus` removes" }
     let need = left / 2.0
     let finer = if need >= std.f64.sqrt(area / MOST_CELLS) * 1.05 { ", or keep it with `cell: ${neat(need)}`" } else { "" }
