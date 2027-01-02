@@ -1,6 +1,6 @@
-/// What can be said about the interface of a game without running it: its settings, its style, and the
-/// elements that its code writes down. Nothing here knows what the code does, so a button that is
-/// made in a loop or gets its action from a value is left alone.
+/// What is wrong with the interface of a game: its settings, its style, and its screens, which are opened and used as
+/// a player would (`pe_menu.Trial.walk_screens`). Controls that are on none of those screens are only read in the code.
+/// Nothing knows what the code does with them, so one that gets its action from a value is left alone.
 namespace engine
 
 /// An element in the code of the interface.
@@ -25,55 +25,116 @@ priv const USE_PROPS: [str; 16] = [
     "onKey", "optionOf", "listOf", "draggable", "dropTarget",
 ]
 
-/// Answers with how many elements it found that a player can use. Evaluates JSX lowering,
-/// CSS cascade & PUI encoding, duplicate IDs, focusability, zero-area/hidden styling, and
-/// interactive handler reachability against `handle(...)`.
-fn check_interface(p: Project, mut f: GameFaults) -> u64 {
-    if p.ui_json.trim().is_empty() || p.ui_json == "null" { return 0u64 }
+/// Answers with how many controls and how many screens it looked at. `packed` is the interface with the fonts and
+/// pictures of the project's folder (`HostChecks.screens`). Without them an interface that has files of its own is only read.
+fn check_interface(p: Project, move packed: Result<Option<CookedUiResult>, str>, mut f: GameFaults) -> (u64, u64) {
+    if p.ui_json.trim().is_empty() || p.ui_json == "null" { return (0u64, 0u64) }
+    let before = f.len()
     let config = object_value(p.ui_json)
     check_view_settings(p, config, mut f)
     let css = j_opt_str(config, "css") ?? ""
-    let css_ok = match move sheet_fault(css) {
-        .Some(why) => {
-            f.error("ui_compile_error", "ui/game.css", "The style of the interface cannot be read: ${why}", "Fix the CSS with ui.set.")
-            false
-        }
-        .None => true
-    }
-    if css_ok {
-        // Verify portable UI binary package (.pui) cooking succeeds cleanly
-        let pui_ok = match try interface.Package.empty().encode_pui(css) {
-            .Ok(_) => true
-            .Err(err) => {
-                f.error("ui_compile_error", "ui/game.css", "Portable UI package encoding failed: ${err.message()}", "Repair invalid styles or package metadata with ui.set.")
-                false
-            }
-        }
-        let _ = pui_ok
-    }
+    if move sheet_fault(css) is .Some(why) { f.error("ui_compile_error", "ui/game.css", "The style of the interface cannot be read: ${why}", "Fix the CSS with ui.set.") }
     if (j_opt_str(config,"entry") ?? "").starts_with("venom:") {
         if linked_menu(p,config) is .Err(fault) {
             f.error("ui_compile_error","ui/config.json",fault.message,"Check the menu package in the linked game manifest")
         }
-        return 0u64
+        f.warning("interface_unchecked", "ui/config.json", "The screens of a menu that is compiled into the player can only be opened in the player", "Open them with `pe play` and look at runtime.ui.")
+        return (0u64, 0u64)
     }
     let source = j_opt_str(config, "jsx") ?? ""
-    let used = 0u64
-    let has_handle = names_word(source, "handle")
-    match move lowered(source) {
-        .Ok(code) => {
-            used = check_elements(code, source, css, has_handle, mut f)
-            let script = pe_menu.UiScript.parse(code)
-            for i in 0u64..script.faults.len() {
-                f.error("ui_compile_error", "ui/game.jsx:${script.faults[i].line}", "The code of the interface cannot run: ${script.faults[i].why}", "Change that line with ui.set. docs/portable-ui.md tells what the code can use.")
-            }
+    let code = match move lowered(source) {
+        .Ok(it) => move it
+        .Err(why) => {
+            f.error("ui_compile_error", "ui/game.jsx", "The code of the interface cannot be read: ${why}", "Fix the JSX with ui.set.")
+            ""
         }
-        .Err(why) => f.error("ui_compile_error", "ui/game.jsx", "The code of the interface cannot be read: ${why}", "Fix the JSX with ui.set.")
+    }
+    let script = pe_menu.UiScript.parse(code)
+    for i in 0u64..script.faults.len() {
+        f.error("ui_compile_error", "ui/game.jsx:${script.faults[i].line}", "The code of the interface cannot run: ${script.faults[i].why}", "Change that line with ui.set. docs/portable-ui.md tells what the code can use.")
     }
     if !names_word(source, "view") {
         f.error("ui_compile_error", "ui/game.jsx", "The code has no function view(ui), so there is nothing to show", "Add function view(ui) that returns a <screen>.")
     }
-    used
+    let controls = 0u64
+    let screens = 0u64
+    let seen = std.Set.new<str>()
+    if f.len() == before {
+        match move screens_of(p, config, move packed) {
+            .Ok(walk) => {
+                controls = walk.controls
+                screens = walk.screens
+                for i in 0u64..walk.faults.len() {
+                    let one = walk.faults[i]
+                    if one.severity == "error" { f.error(one.kind, one.target, one.message, one.hint) } else { f.warning(one.kind, one.target, one.message, one.hint) }
+                }
+                let cause = lost_text_cause(walk.lost.view_of())
+                for i in 0u64..std.num.min(walk.lost.len(), LOST_LISTED) {
+                    f.warning("ui_dropped_draws", "ui/${walk.lost[i].phase}/${walk.lost[i].screen}", "${lost_sentence(walk.lost[i])}. ${cause}", LOST_TEXT_HINT)
+                }
+                seen = std.mem.replace(mut walk.seen, std.Set.new<str>())
+            }
+            .Err(why) => f.warning("interface_unchecked", "ui/game.jsx", "Nobody has opened the screens of the interface. ${why}", "Try them with ui.test.")
+        }
+    }
+    controls += check_elements(code, source, css, names_word(source, "handle"), seen, mut f)
+    (controls, screens)
+}
+
+/// Opens the screens with what the project opens with.
+priv fn screens_of(p: Project, config: std.json.Value, move packed: Result<Option<CookedUiResult>, str>) -> Result<pe_menu.ScreenWalk, str> {
+    let cooked = match move packed {
+        .Ok(.Some(it)) => move it
+        .Err(why) => return .Err("It cannot be packed: ${why}.")
+        .Ok(.None) => {
+            if has_own_files(config) { return .Err("It has fonts or pictures of its own, and this service has no folder to read them from.") }
+            match cook_project_interface_pui_mem(p, pe_codec.SortedMap.new<Vec<u8>>(), false) {
+                .Ok(.Some(it)) => move it
+                .Ok(.None) => return .Err("There is none.")
+                .Err(why) => return .Err(why.message.clone())
+            }
+        }
+    }
+    let pkg = interface.Package.open_pui(cooked.pui_bytes.view_of()) catch { e => return .Err(e.message()) }
+    opening_trial(p)?.walk_screens(pkg)
+}
+
+/// What a build says about text that its interface would lose. A menu that is compiled into the player says nothing.
+fn lost_text_of_build(p: Project, packed: [u8]) -> Option<str> {
+    let walked: Result<pe_menu.ScreenWalk, str> = match try interface.Package.open_pui(packed) {
+        .Ok(pkg) => {
+            if pkg.code.is_empty() { return .None }
+            match opening_trial(p) { .Ok(trial) => trial.walk_screens(pkg), .Err(why) => .Err(why) }
+        }
+        .Err(e) => .Err(e.message())
+    }
+    match walked {
+        .Ok(walk) => lost_text_warning(walk.lost.view_of())
+        .Err(why) => .Some("Nobody has opened the screens of the interface. ${why}")
+    }
+}
+
+/// The interface as it is before anybody has played
+priv fn opening_trial(p: Project) -> Result<pe_menu.Trial, str> {
+    let game = PlayedProject.of_playable(p).reading.project
+    let (state, hud) = match game.game.play { .Some(play) => (play.state_json.clone(), play.ui_json.clone()), .None => ("null", "null") }
+    let bound = empty_object()
+    set_member(mut bound, "hud", match parse_json_any(hud) { .Ok(it) => move it, .Err(e) => return .Err(e.message.clone()) })
+    let initial = match parse_json_any(state) { .Ok(it) => move it, .Err(e) => return .Err(e.message.clone()) }
+    .Ok(pe_menu.Trial {
+        revision: "", title: game.game.name.clone(), description: game.game.description.clone()
+        initial_state: move initial
+        bindings: object_value(world.resolve_project_controls(game, "{}")?.mapping_json())
+        world: move bound
+    })
+}
+
+priv fn has_own_files(config: std.json.Value) -> bool {
+    for part in ["fonts", "images"] {
+        let names = value_below(config, [part.clone()])
+        for key in member_names(names) { if j_opt_str(names, key) != .Some("builtin:mono") { return true } }
+    }
+    false
 }
 
 priv fn sheet_fault(css: str) -> Option<str> {
@@ -143,7 +204,8 @@ priv fn ui_css_hides_id(css: str, id: str) -> bool {
     body.contains("width:0;") || body.contains("width:0px") || body.contains("height:0;") || body.contains("height:0px")
 }
 
-priv fn check_elements(code: str, source: str, css: str, has_handle: bool, mut f: GameFaults) -> u64 {
+/// Looks at the elements that the code writes down, except for those that `seen` has the place of.
+priv fn check_elements(code: str, source: str, css: str, has_handle: bool, seen: std.Set<str>, mut f: GameFaults) -> u64 {
     let all = Vec.new<ViewElement>()
     collect_elements(code, mut all, 0u64)
     let used = 0u64
@@ -154,6 +216,7 @@ priv fn check_elements(code: str, source: str, css: str, has_handle: bool, mut f
         if !id.is_empty() && !seen_ids.insert(id.clone()) {
             f.warning("duplicate_ui_id", "ui/${id}", "UI element id '${id}' appears more than once in ui/game.jsx", "Give each screen element a distinct id for focus and automation.")
         }
+        if seen.contains(e.place) { continue }
         let does = e.spread || is_one_of(e.tag, OWN_USE) || has_any(e.props, USE_PROPS)
         if !is_one_of(e.tag, USED_TAGS) && !has_any(e.props, ["action", "onPress"]) { continue }
         used += 1u64

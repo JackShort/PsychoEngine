@@ -22,28 +22,36 @@ Both operations are exposed through the `pe` CLI, authoring scripts, and the MCP
    - Missing or invalid audio cues, procedural graphs, WAV sample references, `play.audio.events` mappings, and cue names in scripts. A name built at run time, such as `"step-${surface}"` or `"${kind}-hit"`, is an error only when no declared cue has that start and end. It is reported as `step-*` or `*-hit`.
    - Missing gameplay/library/behavior scripts, scripts that do not compile or load (each is loaded as the runtime loads it, unused ones too, and only the game script must have a `step`), unknown SDK behavior modules, and uninstalled plugin references.
    - A game that stores [progress](progress.md) and never reads it (`progress_never_read`, a warning).
-2. **Navigation Reachability (`checks.navigation`)**:
-   - When `play.navigation` is configured (or planar battle navigation is active), bakes the navigation mesh and checks for empty meshes (`navigation_empty`), disconnected walkable islands (`disconnected_nav_region`), one-way traps (`one_way_nav_trap`), and spawns/actors placed off the walkable mesh or unable to reach other regions (`unreachable_spawn`, `unreachable_nav_region`).
+2. **The floor (`checks.navigation`)**:
+   - When `play.navigation` is there, looks at the walking mesh that the run walks on, with floors above each other, stairs, drops, jumps and links. Who walks is everybody with a `Driver` and every agent of `play.npc`.
+   - `navigation_bake_failed`: the mesh cannot be made. `navigation_empty`: a profile finds no floor. `broken_nav_link`: no profile can use an entry of `play.navigation.links`, with the reason.
+   - `unreachable_spawn`: somebody who walks stands on no floor. Only the profiles count that fit the body.
+   - `disconnected_nav_region`: no way leads to a part of the floor. It is an error if somebody stands there, and else a warning, since the top of a crate may be meant to stay out of reach.
+   - `one_way_nav_trap`: one gets there and never away. `unreachable_nav_region`: one only gets away from there. Both are warnings.
+   - Bodies that move do not count as walls, and neither does the closed door of a link or a lift that is somewhere else. For each profile the answer has `freeCells`, `regions`, `islands` and `unreachedCells`. The eight largest parts are listed.
 3. **Control Bindings (`checks.controls`)**:
-   - Resolves `play.controls` / `ui.presentation.controls` and catches conflicting or invalid bindings (`control_binding_error`), declared actions/axes with zero bound keys/buttons/mouse/axes (`unmapped_control_action`), and gameplay scripts reading inputs that are not mapped in declared controls.
+   - Resolves the controls as the players do: `ui.presentation.controls`, or else `play.controls`. If both are there, `unread_controls` warns that nobody reads the second.
+   - Catches conflicting or invalid bindings (`control_binding_error`), fields that no player knows (`unread_control_field`), declared actions/axes with zero bound keys/buttons/mouse/axes (`unmapped_control_action`), and gameplay scripts reading inputs that are not mapped in declared controls.
 4. **Portable UI Interactive Nodes (`checks.ui`)**:
-   - Compiles and mounts the [portable interface](portable-ui.md) across `menu` and `playing` phases.
-   - Detects interactive nodes lacking handlers (`dead_ui_control`), enabled buttons/controls whose activation produces zero commands, state changes, or screen transitions (`dead_ui_control`), non-focusable interactive nodes (`unfocusable_ui_node`), zero-area/fully-clipped controls (`unfocusable_ui_node`), occluded controls with no reachable hit point (`occluded_ui_node`), and missing accessible labels (`ui_missing_label`).
-   - Opens the screens reachable from each phase at pixel ratios 1, 2 and 3 and warns about those that lose text (`ui_dropped_draws`). See [text lost to full pages](portable-ui.md#text-lost-to-full-pages).
+   - Opens the [portable interface](portable-ui.md) with its own fonts and pictures in the phases `menu`, `loading`, `playing`, `paused` and `result`, with the state that the project opens with, and presses up to 64 controls in each, at most four one after another. `screens` has the number of screens that it saw.
+   - `dead_ui_control`: a control has no handler, or a press gives no command and changes nothing in any phase. `ui_runtime_error`: the code fails on a first screen or after a press.
+   - `occluded_ui_node`, `zero_area_ui_node`, `unfocusable_ui_node`: something covers a control, it takes no room, or the keyboard does not get to it. A control that is right on one of the screens is not told.
+   - `ui_missing_label`: a control has no text and no `aria-label`.
+   - Draws each screen at pixel ratios 1, 2 and 3 and warns about those that lose text (`ui_dropped_draws`, at `ui/PHASE/SCREEN`). See [text lost to full pages](portable-ui.md#text-lost-to-full-pages).
+   - Controls on screens that it does not get to are only read in the code.
 
 ### What a warning stands for
 
 Some parts are not checked yet. Each of them is a warning, so a project with one never gets `"pass"`:
 
-- `interface_unchecked`: the code of the interface was read and not run. Buttons without a handler, out of reach of the keyboard or without a label are found where the code writes them down. Buttons that a loop or a value makes are not.
+- `interface_unchecked`: the code of the interface was read and not run, because its fonts or pictures cannot be read or its menu is compiled into the player. Buttons without a handler, out of reach of the keyboard or without a label are found where the code writes them down. Buttons that a loop or a value makes are not.
+- `navigation_unchecked`: the levels are streamed, and each gets its floor while somebody plays. Check one at a time with `level`.
 - `script_unchecked`: nobody has compiled the script, because this host has no compiler, or it is no `.venom` script.
 - `sound_unchecked`: a sound graph or sound event. The recordings that a graph names are checked.
 - `sequence_unchecked`: of a sequence only the clips and sounds are checked.
-- `scene_unchecked`, `controls_unchecked`, `play_unchecked`: a scene that the game does not start with, controls in `ui.presentation`, and `play.params` or `play.triggers`.
+- `scene_unchecked`, `play_unchecked`: a scene that the game does not start with, and `play.params` or `play.triggers`.
 
 Scripts whose world script is `step(mut s: State, mut f: pe.Frame)`, and those of a game with behaviors or libraries, are compiled together, since they use each other. A mistake is `script_compile_error` at `script/ID:LINE`. Older scripts, which turn the text of a state into another one, are compiled one by one.
-
-The walking mesh is not baked yet, so nothing says whether every place can be reached: `play.navigation` is `not_playable_yet`. `progress_never_read` and `level` are missing.
 
 A part that this version cannot play is the error `not_playable_yet`, apart from `schema_validation` for a value that is wrong. `checks.play` has the ticks that were played and the digest of the end. It plays the scene without its scripts: `qa.playtest` plays those. With `includeWarnings: false` the answer lists errors only. The verdict and the counts stay the same.
 
@@ -69,7 +77,7 @@ The input follows from the seed alone. Every `actionEvery` ticks (default `15`) 
 | --- | --- |
 | `script_fault` | A tick failed. Every run with the same input stops there. |
 | `soft_lock` | The state, the actors, the interface and the level did not change for `stagnationWindow` ticks (default `90`, `0` turns it off). Only for games with input. |
-| `dead_ui_control` | A button of the interface has no handler. This reads the code of the interface and does not press it. |
+| `dead_ui_control` | A button of the interface has no handler, or nothing happens when it is pressed. |
 | `audio_voice_overflow`, `audio_invalid_trigger` | A tick failed because of too many sounds or a wrong one. |
 
 `coverage` lists the controls that were used and the sounds that were heard, next to those that the game declares.

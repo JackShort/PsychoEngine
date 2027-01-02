@@ -1,0 +1,104 @@
+/// `qa.check` looks at the floor that the game walks on.
+namespace engine
+
+priv fn a_body(id: str, kind: str, shape: str, at: str, more: str) -> str {
+    "{\"id\":\"${id}\",\"name\":\"${id}\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":${at},\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Body\":{\"kind\":\"${kind}\",\"shape\":${shape}}${more}}}"
+}
+
+priv fn a_walker(id: str, at: str) -> str { a_body(id, "kinematic", "{\"type\":\"capsule\",\"radius\":0.3,\"halfHeight\":0.6}", at, ",\"Driver\":{}") }
+
+/// The floor of the first game is 10 m wide and its top is at 1 m. The deck lies 3 m above its left part.
+priv fn a_deck() -> str { a_body("deck", "static", "{\"type\":\"box\",\"halfExtents\":[1.5,0.1,3]}", "[-2.5,3.9,0]", "") }
+
+priv fn about_floor(links: str, entities: [str]) -> std.json.Value needs { std.sys.Fs, std.test.Asserts } {
+    // Who can drop gets down from the deck by themselves
+    let drops = if links.contains("drop") { ",\"traversal\":{\"dropHeight\":4}" } else { "" }
+    let profile = "{\"radius\":0.3,\"height\":1.8${drops}}"
+    let p = game_with("\"navigation\":{\"bounds\":[-4.5,-4.5,4.5,4.5],\"cell\":0.5,\"profiles\":{\"walk\":${profile}},\"links\":[${links}]}", [])
+    let scene = object_value(p.record("scenes/main.scene.json") ?? "")
+    let all = Vec.new<std.json.Value>()
+    if scene.get_view("entities") is .Some(.List { items }) { for i in 0u64..items.len() { all.push(items[i].clone()) } }
+    for i in 0u64..entities.len() { all.push(object_value(entities[i])) }
+    set_member(mut scene, "entities", list_value(move all))
+    assert p.put_record("scenes/main.scene.json", .Some(std.json.encode<std.json.Value>(scene))) is .Ok(_)
+    object_value(checked(p, ""))
+}
+
+/// Each finding about the floor, as `severity kind`
+priv fn floor_kinds(answer: std.json.Value) -> str {
+    let out = Vec.new<str>()
+    if answer.get_view("issues") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let kind = j_opt_str(items[i], "kind") ?? ""
+            if kind.contains("nav") || kind == "unreachable_spawn" { out.push("${j_opt_str(items[i], "severity") ?? ""} ${kind}") }
+        }
+    }
+    std.text.join(out, ", ")
+}
+
+priv fn same(what: str, answer: std.json.Value, wanted: str) needs { std.test.Asserts } {
+    let found = floor_kinds(answer)
+    std.test.assert_eq("${what}: ${found}", found, wanted)
+}
+
+test "two floors above each other belong together only with a way between them" {
+    provide { std.sys.SystemFs } {
+        let below = a_walker("leader", "[2,1.9,2]")
+        let above = a_walker("watcher", "[-2.5,4.9,0]")
+        let apart = about_floor("", [a_deck(), below.clone(), above.clone()])
+        same("apart", apart, "error disconnected_nav_region")
+        // Nobody on the deck: it may be meant to be empty
+        same("empty deck", about_floor("", [a_deck(), below.clone()]), "warning disconnected_nav_region")
+
+        let ladder = "{\"id\":\"rungs\",\"kind\":\"ladder\",\"from\":[-0.25,1,0.25],\"to\":[-1.25,4,0.25]}"
+        let joined = about_floor(ladder, [a_deck(), below.clone(), above.clone()])
+        same("ladder", joined, "")
+        let report = value_below(joined, ["checks", "navigation"])
+        assert j_opt_u64(report, "walkers", 0u64) == .Ok(2u64)
+        assert j_opt_u64(value_below(report, ["profiles", "walk"]), "islands", 0u64) == .Ok(1u64)
+    }
+}
+
+test "a floor that one only leaves or only gets to is told" {
+    provide { std.sys.SystemFs } {
+        let ledge = "{\"id\":\"ledge\",\"kind\":\"drop\",\"from\":[-1.25,4,0.25],\"to\":[-0.25,1,0.25],\"bidirectional\":false}"
+        same("up there", about_floor(ledge, [a_deck(), a_walker("leader", "[2,1.9,2]")]), "warning unreachable_nav_region")
+        same("down there", about_floor(ledge, [a_deck(), a_walker("watcher", "[-2.5,4.9,0]")]), "warning one_way_nav_trap")
+    }
+}
+
+test "who stands on no floor is told, and a closed door is no wall" {
+    provide { std.sys.SystemFs } {
+        let lost = about_floor("", [a_walker("leader", "[2,1.9,2]"), a_walker("bird", "[2,8,-2]")])
+        same("in the air", lost, "error unreachable_spawn")
+        assert std.json.encode<std.json.Value>(lost).contains("entity/bird")
+
+        let wall = |id: str, z: str| -> str { a_body(id, "static", "{\"type\":\"box\",\"halfExtents\":[0.1,1.5,1.75]}", "[0,2.5,${z}]", "") }
+        let gate = a_body("gate", "kinematic", "{\"type\":\"box\",\"halfExtents\":[0.1,1.5,1]}", "[0,2.5,0]", "")
+        let all = [wall("north", "-2.75"), wall("south", "2.75"), gate, a_walker("leader", "[2,1.9,2]"), a_walker("guest", "[-2,1.9,2]")]
+        let door = "{\"id\":\"door\",\"kind\":\"door\",\"from\":[-0.75,1,0.25],\"to\":[0.75,1,0.25],\"body\":\"gate\"}"
+        same("door", about_floor(door, all), "")
+        // Without the link the gate still moves
+        same("gate", about_floor("", all), "")
+        all[2u64] = all[2u64].replace("kinematic", "static")
+        same("wall", about_floor("", all), "error disconnected_nav_region")
+    }
+}
+
+test "a link that nobody can use is told" {
+    provide { std.sys.SystemFs } {
+        let high = "{\"id\":\"rungs\",\"kind\":\"ladder\",\"from\":[-0.25,1,0.25],\"to\":[-1.25,7,0.25]}"
+        let answer = about_floor(high, [a_walker("leader", "[2,1.9,2]")])
+        same("too high", answer, "error broken_nav_link")
+        assert std.json.encode<std.json.Value>(answer).contains("walk: missingToLanding")
+    }
+}
+
+test "a floor that cannot be made is told at its settings" {
+    provide { std.sys.SystemFs } {
+        let p = game_with("\"navigation\":{\"bounds\":[4,4,-4,-4],\"cell\":0.5}", [])
+        let answer = checked(p, "")
+        assert answer.contains("\"kind\":\"navigation_bake_failed\",\"target\":\"game.play.navigation") || answer.contains("navigation_bake_failed")
+        assert answer.contains("\"navigation\":{\"configured\":true,\"issues\":1}")
+    }
+}

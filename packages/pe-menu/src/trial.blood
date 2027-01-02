@@ -16,7 +16,7 @@ pub struct Trial {
     pub alpha: f32 = 1.0f32
 }
 
-priv fn Trial.bind(scene: Trial, model: std.json.Value) -> Result<std.json.Value,str> {
+fn Trial.bind(scene: Trial, model: std.json.Value) -> Result<std.json.Value,str> {
     if !model.is_object() { return .Err("UI model needs to be an object") }
     let out = model.clone()
     if scene.world is .Object { keys, values } {
@@ -25,7 +25,23 @@ priv fn Trial.bind(scene: Trial, model: std.json.Value) -> Result<std.json.Value
     .Ok(move out)
 }
 
-priv fn Trial.layer(
+/// What the screens of a phase read before anybody has played
+fn Trial.opening_model(scene: Trial, phase: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("phase",interface.j_str(phase))
+    o.push("tick",interface.j_u64(0u64))
+    o.push("state",scene.initial_state)
+    o.push("title",interface.j_str(scene.title))
+    o.push("description",interface.j_str(scene.description))
+    o.push("input",scene.bindings)
+    o.push("settings",interface.j_set(interface.j_empty_obj(),"sound",interface.j_bool(true)))
+    if phase=="loading" {
+        o.push("loading",interface.j_set(interface.j_set(interface.j_empty_obj(),"ready",interface.j_u64(0u64)),"total",interface.j_u64(1u64)))
+    }
+    o.finish()
+}
+
+fn Trial.layer(
     scene: Trial, mut surf: interface.Surface, view: interface.Viewport,
 ) -> Result<Option<interface.PlaneBatch>,str> {
     let .Some(plane) = surf.package.config.plane else { return .Ok(.None) }
@@ -66,14 +82,7 @@ pub fn Trial.play(
     let hidden = interface.j_get_flag(args,"hidden")
     let model = match args.get_view("model") {
         .Some(value) => value.to_owned()
-        .None => {
-            let o = std.json.object()
-            o.push("phase",interface.j_str("menu"))
-            o.push("tick",interface.j_u64(0u64))
-            o.push("state",scene.initial_state)
-            o.push("title",interface.j_str(scene.title))
-            o.finish()
-        }
+        .None => scene.opening_model("menu")
     }
     if model.is_object() && !interface.j_has(model,"input") { model = interface.j_set(model,"input",scene.bindings) }
     let ms = (interface.j_get_f64(args,"timeMs") ?? 0.0).to_f32()
@@ -91,12 +100,9 @@ pub fn Trial.play(
         surf.last_matrix = interface.projection_from_json(matrix) catch { e => return .Err(e.message()) }
     }
     model = scene.bind(model)?
-    if !interface.j_has(model,"settings") {
-        let settings = interface.j_set(interface.j_empty_obj(),"sound",interface.j_bool(true))
-        model = interface.j_set(model,"settings",settings)
+    for name in ["settings","description","title"] {
+        if !interface.j_has(model,name) { model = interface.j_set(model,name,interface.j_get(scene.opening_model("menu"),name)) }
     }
-    if !interface.j_has(model,"description") { model = interface.j_set(model,"description",interface.j_str(scene.description)) }
-    if !interface.j_has(model,"title") { model = interface.j_set(model,"title",interface.j_str(scene.title)) }
     let batch = scene.layer(mut surf,view)?
     let initial = std.mem.replace(mut surf.router.events,Vec.new<std.json.Value>())
     program.render_events(mut surf,model,view,ms,initial.view_of(),false)?
