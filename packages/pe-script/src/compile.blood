@@ -530,7 +530,7 @@ priv fn CompilePlan.build(
 ) -> Result<CompiledArtifact, CompileError> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     // Another program may have built it in the meantime.
     if plan.found()? is .Some(a) { return .Ok(a) }
-    if opts.library is .Some(l) { write_library(build_root, l)? }
+    if opts.library is .Some(l) && !l.files.is_empty() { write_library(build_root, l)? }
     // Stage zero-dependency `pe-kits` (`caps: []`) alongside `pe-user-script` so standalone
     // `pe run *.venom` scripts can use `pe_kits.AbilitySystem`, `GameplayTag`, `AttributeSet`, etc.
     if (try std.sys.Fs.make_dir_all("${build_root}/packages/pe-kits/src")).is_err() {
@@ -543,7 +543,8 @@ priv fn CompilePlan.build(
     }
     // The script runs as `caps: []`, without FFI and with only pure-Venom `pe-kits`.
     let pkg_src_dir = "${build_root}/script/src"
-    let words = opts.library is .Some(_)
+    // A library may be without words, and the compiler refuses a package without files.
+    let words = match opts.library { .Some(l) => !l.files.is_empty(), .None => false }
     let ws_manifest = "Workspace {\n    members: [\"packages/pe-kits\", ${if words { "\"packages/$WORDS\", " } else { "" }}\"script\"]\n}\n"
     let pkg_manifest = "Package {\n    name: \"pe-user-script\"\n    caps: []\n    deps: [\n        Dep { name: \"pe-kits\", caps: [] }\n${if words { "        Dep { name: \"$WORDS\", caps: [] }\n" } else { "" }}    ]\n    ffi: Ffi {\n        symbols: [\"pe_script_abi_tag\", \"pe_script_run\"]\n    }\n}\n"
     let wrapper_src = generate_wrapper_source(opts, script_source, plan.entry_kind, plan.abi_tag)

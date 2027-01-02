@@ -1,0 +1,74 @@
+/// What the game's own camera brings along shows in a captured picture: its focus and its film look.
+namespace pe_player_desktop
+
+priv const LOOKS_GAME: str = "{\"schema\":1,\"id\":\"looks\",\"name\":\"Looks\",\"scene\":\"main\",\"seed\":1,\"rules\":\"game\",\"terrain\":{\"form\":\"flat\",\"water\":\"dry\",\"turf\":\"#5b6b52\"},\"play\":{\"state\":{}}}"
+
+/// A plain camera up to tick 9, then one that focuses close by, then one without color.
+priv const LOOKS_SCRIPT: str = r###"
+@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    let more = if tick < 10u64 { "" }
+        else if tick < 20u64 { ",\"optics\":{\"focusMeters\":1.0,\"aperture\":1.2}" }
+        else { ",\"grade\":{\"saturation\":0.0}" }
+    .Ok("{\"state\":{},\"camera\":{\"eye\":[0,1.5,6],\"target\":[0,1.5,0],\"fov\":45$more}}")
+}
+"###
+
+/// How much one dot differs from the next, and how much of the picture is color, in the middle
+priv fn edges_and_color(path: str) -> (f64, f64) needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch { _ => return (-1.0, -1.0) }
+    let img = try { art.png_decode_rgba(raw.view_of())? } catch { _ => return (-1.0, -1.0) }
+    let (edges, color, n) = (0.0f64, 0.0f64, 0.0f64)
+    let wide = img.width.to_u64()
+    for y in 60u64..120u64 {
+        for x in 100u64..220u64 {
+            let at = (y * wide + x) * 4u64
+            let (r, g, b) = (img.rgba[at].to_f64(), img.rgba[at + 1u64].to_f64(), img.rgba[at + 2u64].to_f64())
+            let next = img.rgba[at + 4u64].to_f64()
+            edges += (r - next) * (r - next)
+            color += std.num.max(r, std.num.max(g, b)) - std.num.min(r, std.num.min(g, b))
+            n += 1.0
+        }
+    }
+    (edges / n, color / n)
+}
+
+test "a captured picture has the focus and the film look of the game's camera" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe,
+        pe.ffi.wgpu.WgpuRaw, card_turn.Shared, pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc,
+    } {
+        let dir = test_folder.fresh("camera-looks")
+        let project = "$dir/project"
+        std.sys.Fs.make_dir_all("$project/scenes")?
+        std.sys.Fs.make_dir_all("$project/scripts")?
+        let scene = std.bytes.Bytes.with_capacity(4096u64)
+        scene.push_str("{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"camera\",\"components\":{\"Transform\":{\"translation\":[0,1.5,6]},\"Camera\":{\"target\":[0,1.5,0],\"fov\":45}}},{\"id\":\"wall\",\"name\":\"wall\",\"components\":{\"Transform\":{\"translation\":[0,1.5,0]},\"Visual\":{\"kind\":\"box\",\"size\":[8,4,0.2],\"color\":\"#c23b2e\"}}}")
+        for i in 0i32..16i32 {
+            scene.push_str(",{\"id\":\"bar$i\",\"name\":\"bar$i\",\"components\":{\"Transform\":{\"translation\":[${i.to_f32() * 0.25f32 - 2.0f32},1.5,0.15]},\"Visual\":{\"kind\":\"box\",\"size\":[0.1,4,0.1],\"color\":\"#2f5fc2\"}}}")
+        }
+        scene.push_str("]}")
+        std.sys.Fs.write("$project/game.json", std.bytes.of_str(LOOKS_GAME))?
+        std.sys.Fs.write("$project/scenes/main.scene.json", std.bytes.of_str(scene.into_str_lossy()))?
+        std.sys.Fs.write("$project/scripts/game.venom", std.bytes.of_str(LOOKS_SCRIPT))?
+        let worker = PreviewWorkerSession.open(dir, 320u32, 180u32, .None)
+        defer { worker.close() }
+        let take = |mut w: PreviewWorkerSession, name: str, tick: u32, more: str| -> (f64, f64) {
+            let out = "$dir/$name.png"
+            let (reply, _) = pwe_dispatch_request(mut w, "{\"op\":\"capture\",\"project\":${std.json.encode<str>(project)},\"resolution\":[320,180],\"tick\":$tick$more,\"outputPng\":${std.json.encode<str>(out)}}")
+            if !reply.contains("\"ok\":true") { std.test.assert_eq("$name: $reply", false, true) }
+            edges_and_color(out)
+        }
+        let plain = take(mut worker, "plain", 5u32, "")
+        let near = take(mut worker, "near", 15u32, "")
+        let grey = take(mut worker, "grey", 25u32, "")
+        // The same place, chosen by whoever asks: the game's focus is for its own camera.
+        let own = take(mut worker, "own", 15u32, ",\"camera\":{\"eye\":[0,1.5,6],\"target\":[0,1.5,0],\"fov\":45}")
+        std.test.assert_eq("sharp ${plain.0}, out of focus ${near.0}", near.0 >= 0.0 && near.0 * 3.0 < plain.0, true)
+        std.test.assert_eq("sharp ${plain.0}, own camera ${own.0}", own.0 > plain.0 * 0.8, true)
+        // The engine's own toning lies over the film look and leaves the shadows a little cool
+        std.test.assert_eq("color ${plain.1}, without ${grey.1}", plain.1 > 30.0 && grey.1 >= 0.0 && grey.1 * 3.0 < plain.1, true)
+    }
+}

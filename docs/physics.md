@@ -372,7 +372,28 @@ Pass this object as an item to `geometry.ragdoll` to receive `parts`, each with 
 
 ### Switch an animated character into its ragdoll
 
-Hold the parts as scene entities with disabled bodies, add the joints, and list the link under `ragdolls`.
+In the [code of the scene](scene-recipes.md) a person or an animal falls with the word `can_fall`. The build makes the bodies and joints with the assembly above, from the bones that the model has, and links them to the person.
+
+```venom
+place("guard", model("guard", clip: "stand"), [0.0, 0.0, 0.0], with: [
+    driver(), can_fall(weight: 82.0, hold: muscles(5.0, limbs: [("upperArm", 2.0)]), blend_out: 0.6)
+])
+```
+
+The bodies are things of the scene, such as `guard.Hips`, and off until somebody falls. `weight`, `family` (the `group` below), `layer`, `meets`, `through`, `friction`, `damping` and `forward` are the options of the table above, and `bones: [("b_07", "thigh")]` names the limbs of a skeleton whose names say nothing. The model needs its bones in the simulation, which [`plugin.animation.bind`](animation-bindings.md#bind-the-model) pins once. Without them the build stops at the line and says so. A thing with a scale of its own cannot fall, so import the model in the right size.
+
+A script starts the fall, and ends it with `active: false`:
+
+```venom
+@derive(std.Json)
+struct Fall { ragdoll: Limp }
+@derive(std.Json)
+struct Limp { active: bool }
+
+fn lets_fall(mut f: pe.Frame, who: str) { f.set_field(who, "animation", Fall { ragdoll: Limp { active: true } }) }
+```
+
+The engine keeps the bodies, `play.physics.joints` and a link for each person under `play.physics.ragdolls`. A tool that writes a link itself lists the parts like this:
 
 ```json
 {"joints":[], "ragdolls":[{"actor":"hero","parts":[
@@ -420,7 +441,18 @@ An animation system can drive the parts directly. It has `pose` for the simulate
 
 ### Active (powered) ragdolls, partial-body blending and impact triggers
 
-Springs, weights by region and bone, and a trigger for hits are either in `components.Ragdoll` of the entity or sent by a script in `animation.ragdoll`:
+Somebody who still tries to hold himself, whose arms alone hang, or who falls when something hits him:
+
+```venom
+place("drunk", model("guard", clip: "walk"), [3.0, 0.0, 0.0], with: [
+    driver(), can_fall(
+        hold: muscles(10.0, damping: 0.85, most: 80.0, limbs: [("upperArm", 2.0)])
+        shows: [("chest", 0.7), ("upperArm", 1.0)], others: 0.0
+        hit: falls_when(12.0, limbs: ["chest", "head"], blend_in: 0.05, push: 0.75))
+])
+```
+
+`hold` is the `drive` of the table below, `shows` and `others` are the `weights`, and `hit` is the `impactTrigger`. The entity keeps them in `components.Ragdoll`. A script can send the same fields in `animation.ragdoll`, and `bones` beside `regions` for a single bone:
 
 ```json
 {

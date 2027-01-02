@@ -249,20 +249,21 @@ priv fn examples_of(page: str) -> Vec<str> {
 
 test "every example in the guide to game code builds" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()) } {
-        let l = SceneLab.open(test_folder.fresh("scene-recipe-guide"))
-        let pages = 0u64
+        let l = SceneLab.on(test_folder.fresh("scene-recipe-guide"), project_with_guard())
+        let (pages, wrong) = (0u64, Vec.new<str>())
         for topic in pe_modeler.guide_topics() {
             if !topic.starts_with("scene ") { continue }
             let found = examples_of(pe_modeler.guide_topic(topic) ?? "")
-            if found.is_empty() { std.test.assert_eq("$topic has no example", false, true) }
+            if found.is_empty() { wrong.push("$topic has no example") }
             for code in found {
                 let source = if code.contains("pub fn scene()") { code.clone() } else { "pub fn scene() needs { Scene } {\n$code}\n" }
                 let told = l.run("scene.build", "{\"dryRun\":true,\"source\":${std.json.encode(source)}}")
-                if !told.contains("\"things\":") { std.test.assert_eq("$topic: $told", false, true) }
+                if !told.contains("\"things\":") { wrong.push("$topic: $told") }
             }
             pages += 1u64
         }
-        assert pages == 20u64
+        same("all pages", std.text.join(wrong, "\n"), "")
+        assert pages == 29u64
         for field in ["terrain", "play.controls"] {
             let line = text_of_answer(l.run("schema.describe", "{\"name\":\"$field\"}"), "example")
             let told = l.run("scene.build", "{\"dryRun\":true,\"source\":${std.json.encode("pub fn scene() needs { Scene } {\n$line\n}\n")}}")
@@ -271,14 +272,52 @@ test "every example in the guide to game code builds" {
     }
 }
 
-/// Pages of `docs` of which every piece of code for the scene builds without files of a project.
+/// Where the script of a page says that it is after some ticks with these inputs, or what went wrong.
+priv fn state_after(p: engine.Project, ticks: u32, inputs: [(u32, str)]) -> str
+needs { std.sys.Fs, std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, engine.Errands } {
+    let .Some((svc, sid)) = heard_service(p.clone_project()) else { return "the service did not start" }
+    let begun = svc.run_compiled_op_with_host("", "run.start", "{\"session\":\"$sid\",\"requestKey\":\"a\"}") catch { why => return "run.start: ${why.message}" }
+    let run = text_of_answer(begun, "run")
+    for (tick, held) in inputs {
+        let _ = svc.run_compiled_op_with_host("", "run.input", "{\"session\":\"$sid\",\"run\":\"$run\",\"id\":\"i$tick\",\"tick\":$tick,\"input\":$held,\"requestKey\":\"i$tick\"}") catch { why => return "run.input: ${why.message}" }
+    }
+    let stepped = svc.run_compiled_op_with_host("", "run.step", "{\"session\":\"$sid\",\"run\":\"$run\",\"ticks\":$ticks,\"requestKey\":\"b\"}") catch { why => return "run.step: ${why.message}" }
+    let stopped = text_of_answer(stepped, "error")
+    if !stopped.is_empty() { return stopped }
+    let seen = svc.run_compiled_op_with_host("", "play.inspect", "{\"session\":\"$sid\",\"run\":\"$run\"}") catch { why => return "play.inspect: ${why.message}" }
+    let .Ok(v) = try std.json.Value.parse(seen) else { return seen }
+    value_told(v, ["state"])
+}
+
+test "the page about animation graphs has a graph and a script that work" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, pe_script.GameDlRaw, std.Unsafe, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()) } {
+        let page = std.sys.Fs.read_text("docs/animation-graph.md") catch { _ => { assert false; return } }
+        let (graph, script) = ("", "")
+        for code in examples_of(page) {
+            if graph.is_empty() && code.contains("animation(\"hero\"") { graph = code.clone() }
+            if script.is_empty() && code.contains("pub fn step(") { script = code.clone() }
+        }
+        let p = engine.Project.blank("graph", "Graph")
+        let data = "assets/data/${pe_codec.digest_str("model")}.model"
+        assert p.put_record("assets/hero.asset.json", .Some("{\"digest\":\"${pe_codec.digest_str("model")}\",\"format\":\"model\",\"source\":\"$data\",\"license\":\"CC0-1.0\",\"author\":\"Somebody\",\"distribute\":true,\"bytes\":7,\"settings\":{\"motion\":{\"idle\":{\"seconds\":2},\"walk\":{\"seconds\":1},\"jump\":{\"seconds\":0.5}}}}")) is .Ok(_)
+        assert p.put_record("scripts/game.venom", .Some(script)) is .Ok(_)
+        let l = SceneLab.on(test_folder.fresh("animation-page"), p)
+        has(l.build("$graph\ncontrols([action(\"jump\", \"Jump\", \"Space\")], walk: true)\nplace(\"hero\", model(\"hero\", clip: \"idle\"), [0.0, 0.0, 0.0], with: [driver()])"), ["\"things\":"])
+        let pressed: [(u32, str); 4] = [(5u32, "{\"moveY\":1}"), (20u32, "{\"moveY\":1,\"jump\":1}"), (21u32, "{\"moveY\":1}"), (60u32, "{}")]
+        for (ticks, state) in [(4u32, "idle"), (10u32, "walk"), (25u32, "jump"), (58u32, "walk"), (64u32, "idle")] {
+            same("after $ticks", state_after(l.project(), ticks, pressed), "{\"state\":\"$state\"}")
+        }
+    }
+}
+
+/// Pages of `docs` of which every piece of code for the scene builds in a project that has a `guard` with bones and no other files.
 priv const PAGES_WITH_CODE: [str; 11] = [
     "audio", "continuous-audio", "levels", "local-shadows", "metahuman", "physics", "physics-planar", "scene-graph", "sound-graph-nodes", "terrain", "water"
 ]
 
 test "the code in the documents builds" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()) } {
-        let l = SceneLab.open(test_folder.fresh("scene-recipe-docs"))
+        let l = SceneLab.on(test_folder.fresh("scene-recipe-docs"), project_with_guard())
         for page in PAGES_WITH_CODE {
             let text = std.sys.Fs.read_text("docs/$page.md") catch { _ => { assert false; return } }
             let built = 0u64
@@ -503,6 +542,57 @@ test "a built model drives" {
         has(l.game(["play", "sdk"]), ["\"vehicle\""])
         assert saved(l, "scripts/vehicle.venom").contains("vehicles.call(")
         has(l.build("    place(\"cart\", built(\"cart\", top: 9.0), [0.0, 0.0, 0.0])"), ["missing_argument", "drive: true"])
+    }
+}
+
+/// The record of a model whose bones the simulation knows: hips, back, head and one leg.
+priv fn model_with_bones() -> str {
+    let rig = world.Rig.none()
+    let all: [(str, i64, [f32; 3]); 6] = [
+        ("Hips", -1i64, [0.0f32, 1.0f32, 0.0f32]), ("Spine", 0i64, [0.0f32, 0.15f32, 0.0f32]), ("Head", 1i64, [0.0f32, 0.45f32, 0.0f32])
+        ("LeftUpLeg", 0i64, [0.1f32, -0.05f32, 0.0f32]), ("LeftLeg", 3i64, [0.0f32, -0.45f32, 0.0f32]), ("LeftFoot", 4i64, [0.0f32, -0.42f32, 0.0f32])
+    ]
+    for (name, up, at) in all {
+        rig.nodes.push(world.RigNode { name: name.clone(), parent: if up < 0i64 { .None } else { .Some(up.to_u64()) }, rest: world.BoneTrs { translation: at, rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], scale: [1.0f32, 1.0f32, 1.0f32] }, matrix: .None })
+    }
+    let digest = pe_codec.digest_str("guard")
+    let pin = match world.encode_pose_binding_json(digest, digest, .None, rig, [], [], .None) { .Ok(p) => p, .Err(why) => "\"$why\"" }
+    "{\"digest\":\"$digest\",\"format\":\"model\",\"source\":\"assets/data/$digest.model\",\"license\":\"CC0-1.0\",\"author\":\"Somebody\",\"distribute\":true,\"bytes\":7,\"settings\":{\"motion\":{\"stand\":{\"seconds\":2},\"walk\":{\"seconds\":1}},\"poseBinding\":$pin}}"
+}
+
+priv fn project_with_guard() -> engine.Project {
+    let p = engine.Project.blank("woods", "Woods")
+    assert p.put_record("assets/guard.asset.json", .Some(model_with_bones())) is .Ok(_)
+    p
+}
+
+test "somebody who can fall gets a body for each limb, or is told what his model lacks" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()) } {
+        let p = engine.Project.blank("falls", "Falls")
+        for (name, text) in [("guard", model_with_bones()), ("statue", model_with_bones().replace("\"poseBinding\"", "\"others\""))] {
+            same(name, match p.put_record("assets/$name.asset.json", .Some(text.clone())) { .Ok(_) => "", .Err(f) => f.message }, "")
+        }
+        let l = SceneLab.on(test_folder.fresh("scene-recipe-falls"), p)
+        let told = l.build(r#"    place("guard", model("guard"), [2.0, 0.0, 0.0], with: [driver(), can_fall(weight: 82.0, hold: muscles(5.0))])
+    place("other", model("guard"), [4.0, 0.0, 0.0], with: [driver(), can_fall(), loose(capsule(0.3, 1.2), 80.0)])"#)
+        has(told, ["\"limbs\":[\"guard.Hips\",", "\"guard.LeftFoot\""])
+        // Off until he falls, and where the bone is
+        same("limp", l.thing("guard.Hips", ["components", "Body", "enabled"]), "false")
+        has(l.thing("guard.Hips", ["components", "Transform", "translation"]), ["[2.0,1."])
+        same("the way he holds himself", l.thing("guard", ["components", "Ragdoll"]), "{\"drive\":{\"frequency\":5.0}}")
+        // The body that he walks with and his limbs go through each other, and nobody else's do
+        let (own, limb, guard) = (l.thing("other", ["components", "Body", "group"]), l.thing("other.Hips", ["components", "Body", "group"]), l.thing("guard.Hips", ["components", "Body", "group"]))
+        assert own == limb && own != "none" && own != guard
+        let physics = l.game(["play", "physics"])
+        has(physics, ["\"ragdolls\":[{\"actor\":\"guard\"", "\"actor\":\"other\"", "\"guard.LeftLeg.joint\""])
+        // The same code again changes nothing, and what is gone takes its limbs along
+        has(l.run("scene.build", "{}"), ["\"unchanged\":true"])
+        has(l.build("    place(\"guard\", model(\"guard\"), [2.0, 0.0, 0.0], with: [driver()])"), ["guard.Hips"])
+        same("gone", l.thing("guard.Hips", []), "not there")
+        assert !l.game(["play"]).contains("ragdolls")
+        // What cannot fall is told with its line
+        has(l.build("    camera([0.0, 1.0, 5.0], [0.0, 1.0, 0.0])\n    place(\"statue\", model(\"statue\"), [0.0, 0.0, 0.0], with: [can_fall()])"), ["no_bones", "Line 3", "plugin.animation.bind"])
+        has(l.build("    place(\"big\", model(\"guard\"), [0.0, 0.0, 0.0], scale: 2.0, with: [can_fall()])"), ["bad_scale", "Line 2"])
     }
 }
 

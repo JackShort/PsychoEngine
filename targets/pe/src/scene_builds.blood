@@ -9,6 +9,9 @@ priv fn builds_by_itself(op: str) -> bool { op == "scene.build" || op == "projec
 /// Whether the text of a request holds a command whose answer depends on the scene.
 fn asks_about_scene(request: str) -> bool { !request.is_empty() && !request.contains("scene.build") && !request.contains("scene_build") }
 
+/// A scene that is built, with something to tell about it ([[engine.told_built_anew]]).
+priv const BUILT_ANEW: str = "scene_built_anew"
+
 /// Builds the scene in a folder from its recipe, if it has to be. A folder without a recipe is refused. A mistake in the recipe is given back if the
 /// scene from before is still there, and refused otherwise.
 fn bring_scene_up(folder: str, actor: str, op: str = "") -> Result<Option<engine.EngineFault>, engine.EngineFault>
@@ -19,23 +22,33 @@ needs {
     if folder.is_empty() || builds_by_itself(op) { return .Ok(.None) }
     if engine.code_missing_in(folder) is .Some(f) { return .Err(f) }
     if !engine.scene_waits_in(folder) { return .Ok(.None) }
+    if !PluginFilter.all_compiled().has(IDX_MODELER) { return if engine.scene_is_gone_in(folder) { .Err(no_scene_builder()) } else { .Ok(.Some(no_scene_builder())) } }
     let home = resolve_home_dir()
     let svc = engine.EngineService.with_actor_and_grants(actor, pe_plugin.GrantSet.all(), home, engine.Project.blank("pe-session", "PsychoEngine"))
     svc.library.home = user_state_folder(home)
-    let filter = PluginFilter.parse_csv("modeler,terrain", .Pe, true)?
+    // With what they need themselves, such as `pcg` for the roads
+    let filter = PluginFilter.parse_csv(if PluginFilter.all_compiled().has(IDX_TERRAIN) { "modeler,terrain" } else { "modeler" }, .Pe, true)?
     let _ = register_stock_plugins(mut svc.plugins, filter)?
     svc.jobs.seed = new_random_hex()?
     let db = open_project_database_waiting(folder, mut svc, 20_000u64)?
     tell_time(mut svc)
     // Another service has the project. It looks at the recipe by itself
+    let from = svc.store.branch_head("main")?
     let done = if svc.jobs.hold.ours { build_open_scene(mut svc, StockPluginBundle.new(filter), .None) } else { Result<bool, engine.EngineFault>.Ok(false) }
     let there = svc.has_made_scene()
+    let other = if done == .Ok(true) { svc.built_anew_since(from)? } else { Option<str>.None }
     let saved: Option<engine.SqliteProjectStore> = .Some(move db)
     let unsaved = save_changes(saved, mut svc)
     if saved is .Some(d) { close_project_database(d, mut svc) }
     if done is .Err(f) { return if there? { .Ok(.Some(f)) } else { .Err(f) } }
     if unsaved is .Some(f) { return .Err(f) }
-    .Ok(.None)
+    .Ok(match other { .Some(what) => .Some(engine.EngineFault.new(BUILT_ANEW, what)), .None => .None })
+}
+
+/// Why a tool without the modeler leaves a scene as it is.
+fn no_scene_builder() -> engine.EngineFault {
+    engine.EngineFault.with_detail("no_scene_builder", "The scene has to be built from its code, and this tool was built without the plugin `modeler`, which does that.",
+        "{\"fix\":\"Build the scene with a complete engine, or choose `modeler` for this tool as well.\"}")
 }
 
 /// The same for a command line, which goes on with the scene from before and says why.
@@ -75,7 +88,7 @@ fn folder_named(op: str, args: [str]) -> str {
     if takes_folder { "." } else { "" }
 }
 
-fn unbuilt_text(f: engine.EngineFault) -> str { "The scene is not built, and the one from before stays. ${f.message}" }
+fn unbuilt_text(f: engine.EngineFault) -> str { if f.code == BUILT_ANEW { return f.message.clone() }; "The scene is not built, and the one from before stays. ${f.message}" }
 
 /// Builds the scene of an open project, or only writes it into the folder, if one of them has to be done.
 /// `saved` is what somebody has saved in the folder since. Says whether there is a new scene.
@@ -158,6 +171,7 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env
         return .Ok(false)
     }
     if !build_open_scene(mut svc, bundle, .Some(saved))? { return .Ok(false) }
+    if svc.built_anew_since(before)? is .Some(what) { svc.note_built_anew(what) }
     svc.show_in_games(before)?
     .Ok(true)
 }

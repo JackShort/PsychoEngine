@@ -178,7 +178,7 @@ pub fn script_refusals(answer: str, library: ScriptLibrary, source: str) -> Vec<
     let .Some(.List { items }) = all.get_view("diagnostics") else { return out }
     for i in 0u64..items.len() {
         let text = (items[i].as_str() ?? continue).clone()
-        let told = refusal_of(text, library.name, source)
+        let told = refusal_of(text, library, source)
         // The compiler gives the bare name of an option that a word does not have
         if told.code == "extra_struct_field" && spot_of(after(text, "script/src/entry.blood:") ?? "") is .Some((line, column)) {
             if options is .None { options = .Some(LibraryOptions.of(library, source)) }
@@ -193,7 +193,8 @@ pub fn script_refusals(answer: str, library: ScriptLibrary, source: str) -> Vec<
     out
 }
 
-priv fn refusal_of(text: str, library: str, source: str) -> ScriptRefusal {
+priv fn refusal_of(text: str, words: ScriptLibrary, source: str) -> ScriptRefusal {
+    let library = words.name.clone()
     let lines = text.split("\n")
     let head: str = lines[0u64]
     let told = after(head, "rejected ") ?? head.clone()
@@ -210,11 +211,24 @@ priv fn refusal_of(text: str, library: str, source: str) -> ScriptRefusal {
         if line.starts_with("  hint: ") { hint = after(line, "  hint: ") }
         if spot is .Some((l, c)) && line.starts_with("$l | ") { at = name_at(after(line, " | ") ?? "", c.to_u64() - 1u64) }
     }
-    if code == "duplicate_definition" && between(message, "`", "`") is .Some(full) {
-        let name = full.replace("$library.", "")
+    if code == "duplicate_definition" {
+        // A word of the library stands between marks, one of the script's own with the place of the first after it
+        let name = (between(message, "`", "`") ?? before(message, " (") ?? message.clone()).replace("$library.", "")
+        let meaning = meaning_of_word(words, name)
+        let own = lines_of_name(source, name)
+        // Two of the script's own, without a word of the library between them
+        if meaning is .None {
+            return ScriptRefusal {
+                code, message: "The script has `$name` twice.", line: if own.is_empty() { .None } else { .Some(own[own.len() - 1u64]) }
+                at: name.clone(), hint: .Some("Give one of them another name, or take it out.")
+            }
+        }
+        let says = meaning ?? ""
+        // In the message as well as beside it, since a program that only prints the message would hide what to do
+        let advice = "Give yours another name, such as `own_$name`, here and where the script calls it."
         return ScriptRefusal {
-            code, message: "`$name` is a word of the library, so the script cannot have its own.", line: line_of_name(source, name)
-            at: name.clone(), hint: .Some("Give yours another name, such as `own_$name`.")
+            code, message: "`$name` is a word of the engine, so the script cannot have its own. $advice${if says.is_empty() { "" } else { " The engine's: $says" }}"
+            line: if own.is_empty() { .None } else { .Some(own[0u64]) }, at: name.clone(), hint: .Some(advice)
         }
     }
     // The compiler gives the bare name when it knows no similar one.
@@ -223,15 +237,33 @@ priv fn refusal_of(text: str, library: str, source: str) -> ScriptRefusal {
     ScriptRefusal { code, message: message.replace("$library.", ""), line: match spot { .Some((l, _)) => .Some(l), .None => .None }, at, hint }
 }
 
-/// The line that declares a name.
-priv fn line_of_name(source: str, name: str) -> Option<u32> {
-    let lines = source.split("\n")
-    for i in 0u64..lines.len() {
-        for word in ["fn", "const", "struct", "enum", "type"] {
-            if lines[i].contains("$word $name(") || lines[i].contains("$word $name:") || lines[i].contains("$word $name ") { return .Some((i + 1u64).to_u32()) }
+/// What the library says about one of its words: the first sentence above it. Nothing if it has no such word.
+priv fn meaning_of_word(library: ScriptLibrary, name: str) -> Option<str> {
+    for (_, text) in library.files {
+        let lines = text.split("\n")
+        for i in lines_of_name(text, name) {
+            let first = i.to_u64() - 1u64
+            while first > 0u64 && lines[first - 1u64].starts_with("///") { first -= 1u64 }
+            if first + 1u64 == i.to_u64() { return .Some("") }
+            let said = (after(lines[first], "///") ?? "").trim()
+            return .Some(match before(said, ". ") { .Some(one) => "$one.", .None => said.clone() })
         }
     }
     .None
+}
+
+/// The lines that declare a name.
+priv fn lines_of_name(source: str, name: str) -> Vec<u32> {
+    let found: Vec<u32> = []
+    let lines = source.split("\n")
+    for i in 0u64..lines.len() {
+        if !lines[i].contains(name) { continue }
+        for word in ["fn", "const", "struct", "enum", "type"] {
+            let at = after(lines[i], "$word $name") ?? continue
+            if at.starts_with("(") || at.starts_with(":") || at.starts_with(" ") || at.starts_with("<") { found.push((i + 1u64).to_u32()); break }
+        }
+    }
+    found
 }
 
 priv fn between(text: str, open: str, close: str) -> Option<str> {

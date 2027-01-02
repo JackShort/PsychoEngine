@@ -222,7 +222,8 @@ WORD_PAGES = {
     "things": "things", "shapes": "shapes", "forms": "forms", "spreads": "copies", "game": "game", "logic": "scripts", "sounds": "sounds", "effects": "effects",
     "materials": "materials", "ground": "ground", "nature": "nature", "plants": "plants", "liquids": "fluids", "people": "people",
     "behaviors": "behaviors", "ways": "ways", "machines": "vehicles", "breakables": "breakables", "animation": "animation",
-    "characters": "characters", "cutscenes": "cutscenes",
+    "characters": "characters", "cutscenes": "cutscenes", "joints": "joints", "falls": "falls", "looks": "looks", "picture": "picture",
+    "prefabs": "prefabs", "cells": "cells", "limits": "limits",
 }
 WORD = re.compile(r"(?:@inline )?pub fn ([\w.]+)(?:<[^(]*>)?\(")
 OPTION = re.compile(r"\s*(?:pub )?(\w+): (.+?)(?: = (.+?))?,?$")
@@ -415,3 +416,6 @@ if __name__ == "__main__":
         (FLUID / "src", "guide_text.blood", {FLUID / "src/guide_text.blood": fluid_texts()}),
     ):
         sync_generated_dir(folder, pattern, files, check_only, refresh)
+    listed = (MODELER / "src/guide.blood").read_text()
+    if hidden := [page for page in WORD_PAGES.values() if f'"scene {page}"' not in listed]:
+        sys.exit(f"{MODELER / 'src/guide.blood'}: guide_topics lacks " + ", ".join(f"scene {page}" for page in hidden))

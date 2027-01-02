@@ -114,6 +114,60 @@ test "what somebody does by hand goes into the list beside the code" {
     }
 }
 
+/// The yard as an older engine has left it
+priv fn yard_of_another_engine() -> Option<Project> needs { std.sys.Fs } {
+    let .Some((svc, _)) = yard_service() else { return .None }
+    let .Ok(p) = move svc.store.read_revision(head_of(svc)) else { return .None }
+    let built = p.record("recipes/main.built.json") ?? ""
+    let older = built.replace("\"version\": ${scene_edits.BUILT_VERSION}", "\"version\": 2").replace("\"version\":${scene_edits.BUILT_VERSION}", "\"version\":2")
+    if older == built || p.put_record("recipes/main.built.json", .Some(older)) is .Err(_) { return .None }
+    .Some(move p)
+}
+
+test "a change by hand in a scene that another engine has built is refused and not lost" {
+    provide { std.sys.SystemFs } {
+        let .Some(old) = yard_of_another_engine() else { assert false; return }
+        let svc = EngineService.local("yard", old.clone_project())
+        let .Ok(opened) = svc.call("session.open", "{\"branch\":\"main\"}") else { assert false; return }
+        let sid = j_opt_str(object_value(opened), "session") ?? ""
+        let move_ball = "\"ops\":[{\"op\":\"set\",\"entity\":\"ball\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[1,2,3]}]"
+        for ops in [move_ball, "\"ops\":[{\"op\":\"game.set\",\"field\":\"environment.fog\",\"value\":0.1}]"] {
+            let told = agent_asks(mut svc, sid, "scene.patch", "\"byHand\":true,$ops")
+            std.test.assert_eq(told, told.starts_with("scene_waits ") && told.contains("recipes/main.scene.venom") && told.contains("scene.build"), true)
+        }
+        // What has nothing to do with the scene goes on
+        let script = "\"ops\":[{\"op\":\"script.set\",\"id\":\"more\",\"source\":\"pub fn step(state: str, _i: str) -> Result<str, str> { .Ok(state.clone()) }\"}]"
+        std.test.assert_eq("a script", agent_asks(mut svc, sid, "scene.patch", script), "")
+    }
+}
+
+test "a build over the scene of another engine names what came out otherwise" {
+    provide { std.sys.SystemFs } {
+        let .Some(old) = yard_of_another_engine() else { assert false; return }
+        assert told_built_anew(old, old, "r_1") is .None
+        // Somebody had moved the ball and changed the fog with the older engine, and it had noted nothing
+        let .Some(files) = yard() else { assert false; return }
+        let edits = "[{\"op\":\"set\",\"entity\":\"ball\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[1,2,3]},{\"op\":\"game.set\",\"field\":\"environment.fog\",\"value\":0.1}]"
+        std.test.assert_eq("edits", run_ops(mut files, edits), "")
+        let .Ok(now) = move Project.of_files(move files) else { assert false; return }
+        let told = told_built_anew(old, now, "r_1") ?? "nothing"
+        std.test.assert_eq(told, told.contains("than before: ball, environment.") && told.contains("recipes/main.edits.json") && told.contains("r_1"), true)
+        // This engine can read what it built itself, and notes each change
+        let .Some((svc, _)) = yard_service() else { assert false; return }
+        let .Ok(ours) = svc.store.read_revision(head_of(svc)) else { assert false; return }
+        assert told_built_anew(ours, now, "r_1") is .None
+    }
+}
+
+test "a command that is gone says what does its work now" {
+    provide { std.sys.SystemFs } {
+        let .Some((svc, sid)) = yard_service() else { assert false; return }
+        let told = agent_asks(mut svc, sid, "gpu.install", "\"gpu\":{}")
+        std.test.assert_eq(told, told.starts_with("unknown_operation ") && told.contains("screen_passes([...])") && told.contains("scene materials"), true)
+        assert !agent_asks(mut svc, sid, "gpu.uninstall", "\"gpu\":{}").contains("screen_passes")
+    }
+}
+
 test "a folder from before scenes were code is told to write some" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs } {
         let root = test_folder.fresh("no-code")
@@ -125,5 +179,15 @@ test "a folder from before scenes were code is told to write some" {
         assert f.code == "scene_without_code" && f.detail_json.contains("recipes/main.scene.venom")
         // No project is there
         assert code_missing_in("${root}/ui") is .None
+    }
+}
+
+test "the scenes of the examples and test projects are those of their code" {
+    provide { std.sys.SystemFs } {
+        // Whoever changes the code of one, or how the engine writes what it made, has to build it again and look at what is otherwise
+        for project in ["examples/after-hours", "examples/low-signal", "examples/periastron", "examples/witchlight", "tests/fixtures/bell-yard", "tests/fixtures/first-game", "tests/fixtures/first-uses"] {
+            std.test.assert_eq("$project has no code", code_missing_in(project) is .None, true)
+            std.test.assert_eq("$project has to be built again", scene_waits_in(project), false)
+        }
     }
 }

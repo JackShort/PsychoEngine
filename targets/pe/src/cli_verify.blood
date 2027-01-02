@@ -213,14 +213,16 @@ priv fn count_mcp_tools(reply_json: str) -> (u64, Vec<str>) {
 
 /// Runs a complete live JSON-RPC 2.0 MCP self-test exercising `initialize`, `tools/list`
 /// (verifying every registered plugin command is surfaced!), `tools/call` dispatching into real
-/// compiled plugins, `Grant` denial & authorization, and `resources/read`.
+/// compiled plugins, `Grant` denial & authorization, and `resources/read`. It changes an interface, so it has a
+/// project of its own that is only in memory. The one that somebody has open stays as it is.
 @cold
 pub fn run_mcp_self_test(
-    mut svc: engine.EngineService,
     bundle: StockPluginBundle,
     reg_summary: PluginRegistrationSummary,
     domains: [str],
 ) -> Result<str, engine.EngineFault> needs { engine.Errands } {
+    let svc = engine.EngineService.local("", engine.Project.starting("self-test", "Self-test"))
+    let _ = register_stock_plugins(mut svc.plugins, bundle.filter)?
     let mcp = engine.McpServer.new(domains, .None)
 
     // 1. initialize
@@ -351,15 +353,15 @@ pub fn run_mcp_self_test(
     // 5. Grant enforcement verification: Stage-gated plugin command MUST fail on read-only session!
     let grant_denied_ok = true
     let grant_allowed_ok = true
-    if bundle.filter.has(IDX_MODELER) {
-        let build = |id: u64, session: str, base: str| -> str {
-            let source = std.json.encode("pub fn model() needs { Recipe } { part(\"body\", box(0.2, 0.2, 0.2)) }")
-            "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"model_build\",\"arguments\":{\"id\":\"self-test\",\"source\":$source,\"base\":\"$base\",\"session\":\"$session\",\"requestKey\":\"mcp-build-$id\"}}}"
+    if bundle.filter.has(IDX_UI) {
+        let source = "{\"version\":2,\"jsx\":\"export default function App() { return <div>Ready</div> }\"}"
+        let asked = |id: u64, session: str, base: str| -> str {
+            "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"ui_set\",\"arguments\":{\"source\":$source,\"base\":\"$base\",\"session\":\"$session\",\"requestKey\":\"self-test-$id\"}}}"
         }
-        let denied = mcp.handle_raw_with_plugin<StockPluginBundle>(mut svc, .Some(bundle), build(50u64, ro_sid, "read-only")) ?? ""
+        let denied = mcp.handle_raw_with_plugin<StockPluginBundle>(mut svc, .Some(bundle), asked(50u64, ro_sid, "read-only")) ?? ""
         grant_denied_ok = denied.contains("\"isError\":true") && denied.contains("capability_denied")
         let base = svc.store.branch_head("main")?
-        let allowed = mcp.handle_raw_with_plugin<StockPluginBundle>(mut svc, .Some(bundle), build(51u64, full_sid, base)) ?? ""
+        let allowed = mcp.handle_raw_with_plugin<StockPluginBundle>(mut svc, .Some(bundle), asked(51u64, full_sid, base)) ?? ""
         grant_allowed_ok = allowed.contains("\"isError\":false") && svc.store.branch_head("main")? != base
     }
 

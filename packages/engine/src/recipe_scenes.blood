@@ -36,6 +36,38 @@ pub fn Project.with_hand_edits(p: Project, before: || -> Option<Project>) -> Res
     .Ok(.Some(move out))
 }
 
+/// Refuses a change by hand in a scene that another version of the engine has built last. The list of hand edits cannot
+/// take it up yet, and the next build would undo it without a word.
+fn Project.refuse_lost_edit(p: Project, before: Project) -> Result<(), EngineFault> {
+    let at = scene_edits.recipe_files(p.game.scene)
+    let .Some(built) = text_of_file(p.files, at.built) else { return .Ok(()) }
+    if !scene_edits.is_from_another_engine(built) || !p.files.files.contains(at.source) { return .Ok(()) }
+    for path in [at.built.clone(), at.source.clone()] { if text_of_file(before.files, path) != text_of_file(p.files, path) { return .Ok(()) } }
+    if [at.scene, "game.json"].all({ path => text_of_file(before.files, path) == text_of_file(p.files, path) }) { return .Ok(()) }
+    .Err(EngineFault.with_detail("scene_waits", "Another version of the engine has built this scene last, so a change by hand would be lost with the next build. Build it first.",
+        "{\"recipe\":${std.json.encode(at.source)},\"fix\":\"Call scene.build once, then change it again. If the code has a mistake, the answer names its line.\"}"))
+}
+
+/// What somebody may have changed by hand and nobody noted, after a scene was built that another version of the engine had
+/// built before. None if everything came out as it was.
+pub fn told_built_anew(was: Project, now: Project, revision: str) -> Option<str> {
+    let at = scene_edits.recipe_files(was.game.scene)
+    let .Some(built) = text_of_file(was.files, at.built) else { return .None }
+    if !scene_edits.is_from_another_engine(built) { return .None }
+    let (.Some(a), .Some(b)) = (scene_edits.SceneText.of(text_of_file(was.files, at.scene) ?? ""), scene_edits.SceneText.of(text_of_file(now.files, at.scene) ?? "")) else { return .None }
+    let other: Vec<str> = []
+    for spot in a.spots {
+        if b.spot(spot.id) is .Some(s) && s.print == spot.print { continue }
+        let same = match (a.thing(spot.id), b.thing(spot.id)) { (.Some(x), .Some(y)) => scene_edits.alike(x, y), _ => false }
+        if !same { other.push(spot.id.clone()) }
+    }
+    let game = |p: Project| -> scene_edits.Row { scene_edits.tree_made(scene_edits.json_object(text_of_file(p.files, "game.json") ?? "") ?? empty_object(), scene_edits.Row.new(), true) }
+    for name in scene_edits.fields_changed(game(was), game(now)) { other.push(name.clone()) }
+    if other.is_empty() { return .None }
+    let first = if other.len() > 12u64 { "${std.text.join(other[..12].to_vec(), ", ")} and ${other.len() - 12u64} more" } else { std.text.join(other, ", ") }
+    .Some("The scene was built anew, because another version of the engine had built it last. These came out otherwise than before: $first. If somebody had changed one of them by hand, put it into ${at.edits}. Everything as it was is in revision $revision.")
+}
+
 /// Writes the list of hand edits, or takes it away.
 pub fn Project.put_list(mut p: Project, at: scene_edits.RecipeFiles, list: scene_edits.ListNow) -> Result<(), EngineFault> {
     match list { .Stays => .Ok(()), .Goes => p.put_record(at.edits, .None), .Becomes(text) => p.put_record(at.edits, .Some(text.clone())) }
@@ -150,6 +182,16 @@ pub fn EngineService.note_unbuilt(mut svc: EngineService, why: str) {
 }
 
 priv const UNBUILT: str = "scene_not_built"
+
+/// What [[told_built_anew]] says of `main` since a revision.
+pub fn EngineService.built_anew_since(svc: EngineService, revision: str) -> Result<Option<str>, EngineFault> {
+    .Ok(told_built_anew(svc.store.read_revision(revision)?, svc.store.read_revision(svc.store.branch_head("main")?)?, revision))
+}
+
+/// Tells the same way what [[told_built_anew]] found.
+pub fn EngineService.note_built_anew(mut svc: EngineService, what: str) {
+    svc.add_notice(StoreNotice { code: "scene_built_anew", message: what.clone(), paths: [] })
+}
 
 pub fn EngineService.drop_unbuilt(mut svc: EngineService) { svc.drop_notices(UNBUILT) }
 

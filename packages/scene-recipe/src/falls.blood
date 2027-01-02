@@ -1,0 +1,123 @@
+/// People and animals that fall like bodies, and not by a movement that somebody drew. The engine makes the bodies of the limbs
+/// and the joints between them out of the bones of the model.
+///
+/// ```
+/// place("guard", model("guard", clip: "stand"), [0.0, 0.0, 0.0], with: [driver(), can_fall(weight: 82.0, hold: muscles(5.0, limbs: [("upperArm", 2.0)]), blend_out: 0.6)])
+/// place("drunk", model("guard", clip: "walk"), [3.0, 0.0, 0.0], with: [driver(), can_fall(hit: falls_when(40.0, limbs: ["chest", "head"], push: 0.7))])
+/// ```
+/// The script lets somebody fall with `f.set_field(who, "animation", {ragdoll: {active: true}})`, and get up with `active: false`.
+/// The model needs its bones in the simulation, which `plugin.animation.bind` gives it. The limbs are `pelvis`, `spine`, `chest`,
+/// `head`, `upperArm`, `forearm`, `hand`, `thigh`, `shin` and `foot`, and the engine knows them by the usual names of bones.
+namespace scene_recipe
+
+pub struct CanFallMore {
+    /// Kilograms of the whole body. Else 75.
+    weight: f64 = UNSET
+    /// Bodies with this number go through each other: the limbs of one person, and the body that it walks with. Without it the
+    /// engine gives each person one that nobody else has.
+    family: f64 = UNSET
+    /// What the limbs are, what they run into, and what they go through, as in [[Part.physical]].
+    layer: f64 = UNSET
+    meets: f64 = UNSET
+    through: f64 = UNSET
+    friction: f64 = UNSET
+    /// How fast a joint comes to rest. Else 3.
+    damping: f64 = UNSET
+    /// Where it looks in the space of the model. Else its feet tell it. Knees and elbows bend by it.
+    forward: [f64; 3] = UNSET3
+    /// Bones with names that say nothing, and the limb that each is: `[("b_07", "thigh")]`. An empty limb leaves a bone out.
+    bones: Vec<(str, str)> = []
+    /// Seconds from its movement into the fall, and back when it gets up. Else 0 and 0.4.
+    blend_in: f64 = UNSET
+    blend_out: f64 = UNSET
+    /// Still tries to hold itself while it falls, as [[muscles]] say. Without it the whole body is limp.
+    hold: Data = NO_DATA
+    /// How much of the fall each limb shows, 0 to 1, and all that are not named. With `others: 0.0` and `("upperArm", 1.0)` only the
+    /// arms hang while the legs walk on.
+    shows: Vec<(str, f64)> = []
+    others: f64 = UNSET
+    /// Falls by itself when something runs into it hard enough, as [[falls_when]] says.
+    hit: Data = NO_DATA
+}
+
+/// This person or animal can fall. Its limbs become things of their own, such as `guard.Hips`, that are off until it falls.
+pub fn can_fall(o: CanFallMore = CanFallMore {}, @caller site: std.Site) -> Part needs { Scene } {
+    let line = line_of("$site")
+    let (row, how) = (Row.new(), Row.new())
+    how.number("mass", o.weight); how.count("group", o.family); how.count("layer", o.layer); how.count("mask", o.meets); how.count("overlaps", o.through)
+    how.number("friction", o.friction); how.number("damping", o.damping); how.numbers("forward", o.forward)
+    let bones = Row.new()
+    for (bone, limb) in o.bones { if limb.is_empty() { bones.put(bone, .Null) } else if is_limb(limb, line) { bones.text(bone, limb) } }
+    if bones.keys.len() != 0u64 { how.put("regions", bones.value()) }
+    row.number("blendIn", o.blend_in); row.number("blendOut", o.blend_out)
+    if o.hold.row.keys.len() != 0u64 { row.put("drive", o.hold.row.value()) }
+    if o.hit.row.keys.len() != 0u64 { row.put("impactTrigger", o.hit.row.value()) }
+    let (shares, each) = (Row.new(), Row.new())
+    shares.number("default", o.others)
+    for (limb, share) in o.shows { if is_limb(limb, line) { each.number(limb, share) } }
+    if each.keys.len() != 0u64 { shares.put("regions", each.value()) }
+    if shares.keys.len() != 0u64 { row.put("weights", shares.value()) }
+    row.put(BUILT, how.value())
+    Part { name: FALLS, row }
+}
+
+/// The component that says how somebody falls.
+pub const FALLS: str = "Ragdoll"
+
+const LIMBS: [str; 10] = ["pelvis", "spine", "chest", "head", "upperArm", "forearm", "hand", "thigh", "shin", "foot"]
+
+priv fn is_limb(name: str, line: Option<u32>) -> bool needs { Scene } {
+    for it in LIMBS { if it == name { return true } }
+    refuse("bad_value", "`$name` is no limb.", "One of ${std.text.join([l.clone() for l in LIMBS], ", ")}.", line)
+    false
+}
+
+pub struct MusclesMore {
+    /// 1 comes to rest at once, and below it swings. Else 1.
+    damping: f64 = UNSET
+    /// At most, in radians a second, each second.
+    most: f64 = UNSET
+    /// Limbs that are stronger or weaker: `[("upperArm", 2.0)]`.
+    limbs: Vec<(str, f64)> = []
+}
+
+/// How hard a falling body pulls its limbs to where its movement has them, in swings a second, 0 to 30. 2 is somebody half
+/// asleep, 6 somebody who stumbles, and 15 somebody who is stiff.
+pub fn muscles(strength: f64, o: MusclesMore = MusclesMore {}, @caller site: std.Site) -> Data needs { Scene } {
+    let line = line_of("$site")
+    let (row, each) = (Row.new(), Row.new())
+    let pull = |mut into: Row, how: f64| { into.number("frequency", how); into.number("dampingRatio", o.damping); into.number("maxAcceleration", o.most) }
+    pull(mut row, strength)
+    for (limb, own) in o.limbs {
+        if !is_limb(limb, line) { continue }
+        let one = Row.new()
+        pull(mut one, own)
+        each.put(limb, one.value())
+    }
+    if each.keys.len() != 0u64 { row.put("regions", each.value()) }
+    Data { row }
+}
+
+pub struct FallsWhenMore {
+    /// Only a hit on these limbs counts. Else all do.
+    limbs: Vec<str> = []
+    /// How much of the hit goes on to the limb, 0 to 2. Else 1.
+    push: f64 = UNSET
+    blend_in: f64 = UNSET
+    /// How it holds itself after the hit, in place of `hold`.
+    hold: Data = NO_DATA
+}
+
+/// It falls when something hits the body of the thing with at least this impulse in newton seconds. A ball of 5 kilograms at 8
+/// metres a second has 40.
+pub fn falls_when(impulse: f64, o: FallsWhenMore = FallsWhenMore {}, @caller site: std.Site) -> Data needs { Scene } {
+    let line = line_of("$site")
+    let row = Row.new()
+    row.number("impulse", impulse)
+    let limbs: Vec<str> = []
+    for l in o.limbs { if is_limb(l, line) { limbs.push(l.clone()) } }
+    if limbs.len() != 0u64 { row.put("regions", texts(limbs)) }
+    row.number("blendIn", o.blend_in); row.number("impulseScale", o.push)
+    if o.hold.row.keys.len() != 0u64 { row.put("drive", o.hold.row.value()) }
+    Data { row }
+}

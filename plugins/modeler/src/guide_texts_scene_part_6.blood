@@ -418,3 +418,249 @@ more: Data
 `film(name: str, shots: Vec<Shot>, …)`  
 A film of the game, which no player sees: `sequence.sample`, `film.plan` and `film.render` take it by its name.
 The options are those of `cutscene`."###
+
+priv const GUIDE_SCENE_JOINTS: str = r###"# Scene code: joints
+
+Bodies that hold on to each other: a door in its hinge, a chain, a sword in a hand, the limbs of a fighter. And models
+that follow bodies, so a fighter falls with his coat on.
+
+```venom
+place("arm", shape(capsule(0.05, 0.3)), [0.0, 1.5, 0.0], with: [loose(capsule(0.05, 0.3), 2.0).physical(layer: 4.0, meets: 3.0, drag: 0.2, spin_drag: 1.8, fast: true)])
+place("hand", shape(ball(0.05)), [0.0, 1.3, 0.0], with: [loose(ball(0.05), 0.5)])
+place("axe", shape(box([0.05, 0.6, 0.05])), [0.0, 1.3, 0.1], with: [loose(together([cylinder(0.02, 0.6), box([0.02, 0.1, 0.2]).at([0.0, 0.25, 0.12])]), 1.4)])
+joint("wrist", "hand", "arm", cone_hinge([0.0, 1.0, 0.0], 40.0, twist: [-20.0, 20.0]), on_a: [0.0, 0.05, 0.0], on_b: [0.0, -0.15, 0.0])
+joint("grip", "hand", "axe", welded(), on_b: [0.0, -0.2, 0.0], off: true)
+```
+The middle of a body is at its thing. The script turns a joint on and off by its ID.
+
+## How a body touches and moves
+
+`Part.physical(p: Part, …) -> Part`  
+How a body touches others and how it moves: `loose(box([0.1, 0.1, 0.9]), 1.2).physical(layer: 8.0, family: 51.0, fast: true)`.
+
+```text
+// What it is, and what it runs into: numbers of which each bit is a group of things, such as 1, 2, 4 and 8.
+layer: f64
+meets: f64
+// The groups that it goes through, as a number of bits too. The script is still told that they meet.
+through: f64
+// Bodies with the same number go through each other, such as the limbs of one fighter.
+family: f64
+// Does not pass through thin walls when fast.
+fast: bool
+// How much of its speed and of its spin it loses by itself.
+drag: f64
+spin_drag: f64
+// Where its weight is, and how hard it is to turn about x, y and z. Without these its form says it.
+balance: [f64; 3]
+inertia: [f64; 3]
+// Not there until the script turns it on.
+off: bool
+// Never falls over.
+upright: bool
+// Stays awake when it lies still.
+awake: bool
+// Goes through the ground. Saves the work of looking for it, for what never touches it.
+no_ground: bool
+// Each part of a `fitted` mesh is a solid of its own, such as the walls and floors of a house.
+parts_apart: bool
+// How it begins to move, and to turn.
+velocity: [f64; 3]
+spin: [f64; 3]
+```
+
+## Forms of a body
+
+`convex(corners: Vec<[f64; 3]>, triangles: Vec<[u64; 3]>) -> Form`  
+A form without hollows, by its corners and three numbers of corners for each triangle, counter-clockwise from outside.
+
+`together(forms: [Form]) -> Form`  
+Several forms as one: `together([cylinder(0.02, 0.9), cone(0.05, 0.1).at([0.0, 0.5, 0.0])])`.
+
+`Form.at(f: Form, center: [f64; 3], …) -> Form`  
+The form somewhere else in the thing, for `together`.
+
+```text
+// A cylinder or a cone lies along this instead of upright.
+along: [f64; 3]
+```
+
+## Joints
+
+`spring(stiffness: f64, rest: f64, …) -> Data`  
+Draws a joint back, so hard, to the metres or degrees `rest`: `spring(120.0, 0.0, damping: 8.0)`.
+
+```text
+damping: f64
+// The most it pulls.
+most: f64
+```
+
+`socket() -> Data`  
+Turns every way, like a ball in its socket.
+
+`welded(…) -> Data`  
+Holds on as if both were one.
+
+```text
+// How the second stands to the first, as a quaternion.
+turned: [f64; 4]
+```
+
+`rope(length: f64) -> Data`  
+So many metres apart at the most, like a rope.
+
+`strut(length: f64, …) -> Data`  
+Always so many metres apart, or drawn there by a `spring`.
+
+```text
+pull: Data
+```
+
+`hinge(line: [f64; 3], …) -> Data`  
+Turns about a line, like a door or an elbow.
+
+```text
+// The same line as the second body has it, if that one stands another way.
+other: [f64; 3]
+// From how many degrees to how many.
+limits: [f64; 2]
+// A motor: degrees in a second, and the most newton metres.
+motor: [f64; 2]
+// A `spring` that draws it to an angle.
+pull: Data
+```
+
+`cone_hinge(line: [f64; 3], lean: f64, …) -> Data`  
+Leans every way up to so many degrees from a line, like a shoulder, a hip or a neck.
+
+```text
+other: [f64; 3]
+// How far it turns about the line itself, from how many degrees to how many.
+twist: [f64; 2]
+pull: Data
+// The turn that the spring draws it to, as a quaternion.
+target: [f64; 4]
+```
+
+`slider(line: [f64; 3], …) -> Data`  
+Slides along a line of the second body, like a drawer.
+
+```text
+turned: [f64; 4]
+// From how many metres to how many.
+limits: [f64; 2]
+// A motor: metres in a second, and the most newtons.
+motor: [f64; 2]
+pull: Data
+```
+
+`joint(id: str, a: str, b: str, kind: Data, …)`  
+Holds the body of the thing `a` to that of the thing `b`.
+
+```text
+// Where it sits on each of the two, from the middle of that body.
+on_a: [f64; 3]
+on_b: [f64; 3]
+// The two still run into each other.
+touch: bool
+// Holds nothing until the script turns it on.
+off: bool
+// Breaks at so many newtons, and at so many newton metres.
+breaks: [f64; 2]
+```
+
+## Models that follow bodies
+
+`carried(node: str, body: str, …) -> Carried`  
+The joint `node` of a model goes where the body of the thing `body` goes.
+
+```text
+// How the joint of the model stands at rest, from the thing.
+at: [f64; 3] = [0.0, 0.0, 0.0]
+turned: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+// How the joint stands in the body.
+offset: [f64; 3] = [0.0, 0.0, 0.0]
+offset_turned: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+```
+
+`follows_bodies(id: str, joints: [Carried], …)`  
+The model of the thing `id` bends with the bodies that carry its joints: a fighter, a tentacle, a chain in one piece.
+
+```text
+// More things whose models have the same joints, such as the coat and the hair.
+also: Vec<str>
+// Of these things some joints follow other bodies.
+except: Vec<(Vec<str>, Vec<Carried>)>
+```"###
+
+priv const GUIDE_SCENE_FALLS: str = r###"# Scene code: falls
+
+People and animals that fall like bodies, and not by a movement that somebody drew. The engine makes the bodies of the limbs
+and the joints between them out of the bones of the model.
+
+```venom
+place("guard", model("guard", clip: "stand"), [0.0, 0.0, 0.0], with: [driver(), can_fall(weight: 82.0, hold: muscles(5.0, limbs: [("upperArm", 2.0)]), blend_out: 0.6)])
+place("drunk", model("guard", clip: "walk"), [3.0, 0.0, 0.0], with: [driver(), can_fall(hit: falls_when(40.0, limbs: ["chest", "head"], push: 0.7))])
+```
+The script lets somebody fall with `f.set_field(who, "animation", {ragdoll: {active: true}})`, and get up with `active: false`.
+The model needs its bones in the simulation, which `plugin.animation.bind` gives it. The limbs are `pelvis`, `spine`, `chest`,
+`head`, `upperArm`, `forearm`, `hand`, `thigh`, `shin` and `foot`, and the engine knows them by the usual names of bones.
+
+`can_fall(…) -> Part`  
+This person or animal can fall. Its limbs become things of their own, such as `guard.Hips`, that are off until it falls.
+
+```text
+// Kilograms of the whole body. Else 75.
+weight: f64
+// Bodies with this number go through each other: the limbs of one person, and the body that it walks with. Without it the
+// engine gives each person one that nobody else has.
+family: f64
+// What the limbs are, what they run into, and what they go through, as in `Part.physical`.
+layer: f64
+meets: f64
+through: f64
+friction: f64
+// How fast a joint comes to rest. Else 3.
+damping: f64
+// Where it looks in the space of the model. Else its feet tell it. Knees and elbows bend by it.
+forward: [f64; 3]
+// Bones with names that say nothing, and the limb that each is: `[("b_07", "thigh")]`. An empty limb leaves a bone out.
+bones: Vec<(str, str)>
+// Seconds from its movement into the fall, and back when it gets up. Else 0 and 0.4.
+blend_in: f64
+blend_out: f64
+// Still tries to hold itself while it falls, as `muscles` say. Without it the whole body is limp.
+hold: Data
+// How much of the fall each limb shows, 0 to 1, and all that are not named. With `others: 0.0` and `("upperArm", 1.0)` only the
+// arms hang while the legs walk on.
+shows: Vec<(str, f64)>
+others: f64
+// Falls by itself when something runs into it hard enough, as `falls_when` says.
+hit: Data
+```
+
+`muscles(strength: f64, …) -> Data`  
+How hard a falling body pulls its limbs to where its movement has them, in swings a second, 0 to 30. 2 is somebody half asleep, 6 somebody who stumbles, and 15 somebody who is stiff.
+
+```text
+// 1 comes to rest at once, and below it swings. Else 1.
+damping: f64
+// At most, in radians a second, each second.
+most: f64
+// Limbs that are stronger or weaker: `[("upperArm", 2.0)]`.
+limbs: Vec<(str, f64)>
+```
+
+`falls_when(impulse: f64, …) -> Data`  
+It falls when something hits the body of the thing with at least this impulse in newton seconds. A ball of 5 kilograms at 8 metres a second has 40.
+
+```text
+// Only a hit on these limbs counts. Else all do.
+limbs: Vec<str>
+// How much of the hit goes on to the limb, 0 to 2. Else 1.
+push: f64
+blend_in: f64
+// How it holds itself after the hit, in place of `hold`.
+hold: Data
+```"###

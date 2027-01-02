@@ -233,6 +233,59 @@ test "the options of a ragdoll choose its bones, its front, its weight and how i
     assert ragdoll_near(std.f32.abs(ahead[0u64]), 1.0f32, 1e-5f32) && ragdoll_near(ahead[0u64] + behind[0u64], 0.0f32, 1e-5f32)
 }
 
+test "the bones of a pinned model, in centimetres and on its side, make the same ragdoll as those of a request" {
+    let bones = mixamo_bones()
+    // As an importer has it: a node above the bones, and one between two of them that no skin hangs on
+    let tilted = pe_math.Quat.from_xyzw(-0.70710677f32, 0.0f32, 0.0f32, 0.70710677f32)
+    let correction = pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.splat(0.01f32), tilted.conjugate(), pe_math.Vec3.zero())
+    let model = anim_mat4_inverse(correction)
+    let rig = Rig.none()
+    let node = |name: str, parent: Option<u64>, stands: pe_math.Mat4, all: pe_math.Mat4| -> u64 {
+        let (size, turn, at) = (match parent { .Some(_) => anim_mat4_inverse(stands).mul_mat4(all), .None => all }).to_scale_rotation_translation()
+        rig.nodes.push(RigNode { name: name.clone(), parent, rest: BoneTrs { translation: at.to_array(), rotation: turn.normalize().to_array(), scale: size.to_array() }, matrix: .None })
+        rig.nodes.len() - 1u64
+    }
+    let places: Vec<(u64, pe_math.Mat4)> = []
+    let top = node("Armature", .None, pe_math.Mat4.identity(), model)
+    let joints: Vec<u64> = []
+    for b in bones {
+        let q = b.rotation
+        let at = model.mul_mat4(pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.splat(1.0f32), pe_math.Quat.from_xyzw(q[0u64], q[1u64], q[2u64], q[3u64]), pe_math.Vec3.from_array(b.translation)))
+        let (up, above) = match b.parent { .Some(p) => places[p], .None => (top, model) }
+        if b.name.ends_with("LeftLeg") {
+            let half = node("twist", .Some(up), above, above)
+            up = half
+        }
+        places.push((node(b.name, .Some(up), above, at), at))
+        joints.push(places[places.len() - 1u64].0)
+    }
+    rig.skins.push(RigSkin { joints, inverse: [] })
+    let bound = BoundAsset { source_digest: "", mesh_id: "", rig_id: "", rig, tracks: RigTracks { exact: [], packed: [] }, correction: .Some(correction), sockets: pe_codec.SortedMap.new<RigSocket>(), roles: pe_codec.SortedMap.new<u64>() }
+    let found = bound.bones(pe_math.Mat4.identity())
+    std.test.assert_eq("bones", [b.name.clone() for b in found], [b.name.clone() for b in bones])
+    std.test.assert_eq("parents", [b.parent for b in found], [b.parent for b in bones])
+
+    let limbs = |text: str| -> Vec<(str, [f64; 3])> {
+        let row = std.json.Value.parse(text) catch { _ => return [] }
+        let out: Vec<(str, [f64; 3])> = []
+        if row.get_view("parts") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                let at: [f64; 3] = [0.0, 0.0, 0.0]
+                if items[i].get_view("translation") is .Some(.List { items: n }) { for k in 0u64..3u64 { at[k] = n[k].as_f64() ?? 99.0 } }
+                out.push(((items[i].get_view("id") ?? std.json.Value.Null).as_str() ?? "", at))
+            }
+        }
+        out
+    }
+    let .Ok(asked) = Ragdoll.answer(bones_json(bones.view_of(), ",\"actor\":\"hero\",\"options\":{\"prefix\":\"hero\",\"mass\":70}")) else { assert false; return }
+    let .Ok(own) = bound.ragdoll(pe_math.Mat4.identity(), value_of("{\"prefix\":\"hero\",\"mass\":70}"), "hero") else { assert false; return }
+    let (a, b) = (limbs(asked), limbs(own))
+    std.test.assert_eq("limbs", [x.0.clone() for x in a], [x.0.clone() for x in b])
+    assert a.len() == 16u64
+    for i in 0u64..a.len() { for k in 0u64..3u64 { assert std.f64.abs(a[i].1[k] - b[i].1[k]) < 0.0005 } }
+    std.test.assert_eq("a wrong option", match bound.ragdoll(pe_math.Mat4.identity(), value_of("{\"mass\":0}"), "hero") { .Ok(_) => "", .Err(why) => why.clone() }, "options.mass needs 0.1–100000 kg")
+}
+
 test "a ragdoll answers with bodies, joints and a link that the scene and the physics read as they are" {
     let bones = mixamo_bones()
     let .Ok(text) = Ragdoll.answer(bones_json(bones.view_of(), ",\"actor\":\"hero\",\"options\":{\"prefix\":\"hero\",\"mass\":70}")) else { assert false; return }

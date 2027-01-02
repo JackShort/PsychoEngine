@@ -17,6 +17,38 @@ pub fn Ragdoll.answer(move request: std.json.Value) -> Result<str, str> {
     if !issues.is_empty() { return .Err(all_reasons(issues)) }
     let .Some(r) = move asked else { return .Err("ragdoll: needs an object") }
     let doll = if r.local { Ragdoll.assemble(Bone.in_model(r.bones)?, r.options)? } else { Ragdoll.assemble(r.bones, r.options)? }
+    doll.told(r.actor)
+}
+
+/// The same for the model of an actor, from the bones that its skins hang on. `fit` is where the model stands in the actor.
+pub fn BoundAsset.ragdoll(ba: BoundAsset, fit: pe_math.Mat4, move options: std.json.Value, actor: str) -> Result<str, str> {
+    let issues = Vec.new<Issue>()
+    let o = RagdollOptions.default()
+    if Fields.of(move options, "options", mut issues) is .Some(f) { o = read_ragdoll_options(move f, mut issues) }
+    if !issues.is_empty() { return .Err(all_reasons(issues)) }
+    Ragdoll.assemble(ba.bones(fit), o)?.told(.Some(actor.clone()))
+}
+
+/// The bones that the skins of a model hang on, as they stand without a clip. A model without a skin gives all its nodes.
+pub fn BoundAsset.bones(ba: BoundAsset, fit: pe_math.Mat4) -> Vec<Bone> {
+    let base = match ba.correction { .Some(c) => fit.mul_mat4(c), .None => fit }
+    let held = [ba.rig.skins.is_empty() for _ in ba.rig.nodes]
+    for skin in ba.rig.skins { for j in skin.joints { held[j] = true } }
+    let places = ba.rig.at_rest()
+    let number = Vec.with_capacity<Option<u64>>(places.len())
+    let out: Vec<Bone> = []
+    for i in 0u64..places.len() {
+        let up: Option<u64> = match ba.rig.nodes[i].parent { .Some(p) => number[p], .None => .None }
+        // What stands between two bones is part of the way from one to the other
+        if !held[i] { number.push(up); continue }
+        let (_, turn, at) = base.mul_mat4(places[i]).to_scale_rotation_translation()
+        number.push(.Some(out.len()))
+        out.push(Bone { name: ba.rig.nodes[i].name.clone(), parent: up, translation: at.to_array(), rotation: turn.normalize().to_array() })
+    }
+    out
+}
+
+priv fn Ragdoll.told(doll: Ragdoll, actor: Option<str>) -> Result<str, str> {
     let out = JsonBuf.with_capacity(1024u64 * doll.parts.len())
     out.push_raw("{\"parts\":[")
     for i in 0u64..doll.parts.len() {
@@ -29,7 +61,7 @@ pub fn Ragdoll.answer(move request: std.json.Value) -> Result<str, str> {
         push_joint_json(mut out, doll.joints[i])
     }
     out.push_byte(93u8)
-    if r.actor is .Some(actor) {
+    if actor is .Some(actor) {
         let link = doll.link(actor)
         link.validate()?
         out.push_raw(",\"link\":")

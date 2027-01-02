@@ -227,6 +227,39 @@ Every number, place and rotation can have keys. Each part but the morphs has a `
 
 The pose belongs to the shot. It lies over the `animation` that the script gave the actor, and the script neither sees nor changes it. When the shot ends, also by a skip, it is gone at once, so let `weight` go to 0 for a soft end. While it lasts it counts everywhere: `bone` queries, hit regions, ragdolls, and cameras and lights that are bound to a bone all find the actor as it is seen.
 
+### Let somebody fall
+
+Somebody who is hit, faints or dies in a shot can fall as a body, so he lands on what is really there. Give him [`can_fall`](physics.md#switch-an-animated-character-into-its-ragdoll), and a marker where it happens:
+
+```venom
+module("guard", hooks: ["onSequence"])
+place("guard", model("guard", clip: "stand"), [0.0, 0.0, 0.0], with: [driver(), can_fall(weight: 82.0), runs("guard")])
+cutscene("ambush", [
+    shot("hit", 0.0, 96.0, [holds("eye", [2.6, 1.4, 3.0]), holds("target", [0.0, 0.9, 0.0])]).actor("guard", [], clip: "stand")
+], markers: [marker(30.0, "falls")])
+```
+
+His script hears the marker and lets go of him:
+
+```venom
+@derive(std.Json)
+pub struct State {}
+@derive(std.Json)
+pub struct Params {}
+@derive(std.Json)
+struct Event { label: str = "" }
+@derive(std.Json)
+struct Fall { ragdoll: Limp }
+@derive(std.Json)
+struct Limp { active: bool }
+
+pub fn on_sequence(mut me: pe.Own<State, Params>, mut f: pe.Frame, move note: pe.Note) {
+    if f.data<Event>(note.data) is .Some(event) && event.label == "falls" { f.set_field(f.me(), "animation", Fall { ragdoll: Limp { active: true } }) }
+}
+```
+
+The bodies start from the pose and the speed of that moment, and the cutscene goes on around them. A marker also comes when the player skips, so he lies there either way. For a blow, push one of his limbs in the tick after that, as in `f.impulse("guard.Spine", [0.0, 20.0, -60.0])`.
+
 The model needs a pose binding, as for a binding to a bone. `scene.build` refuses clips, bones and shapes that it doesn't have. Whether the pose looks right only a picture of the shot says.
 
 ## Light a shot

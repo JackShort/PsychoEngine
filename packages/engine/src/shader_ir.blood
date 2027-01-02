@@ -117,15 +117,18 @@ fn preflight_changed_shaders(old: Project, next: Project) -> Result<(), EngineFa
     }
 }
 
-/// The passes over the whole picture, if they are not those of `old`.
+/// The passes over the whole picture, if they are not those of `old`. A host without a shader compiler checks only how they
+/// fit together, as it does for a material. `pe` always has one.
 priv fn preflight_changed_passes(old: Project, next: Project) -> Result<(), EngineFault> needs { Errands } {
     if same_file(old, next, "game.json") { return .Ok(()) }
     let (was, passes) = (file_part(old.files, "game.json", ["gpu"])?, file_part(next.files, "game.json", ["gpu"])?)
     if passes.is_null() || was.encode() == passes.encode() { return .Ok(()) }
     let graph = read_gpu_graph(passes)?
     check_gpu_targets(graph, next)?
-    let _ = analyze_gpu_graph(graph)?
-    .Ok(())
+    match analyze_gpu_graph(graph) {
+        .Ok(_) => .Ok(())
+        .Err(f) => if f.code == "no_compiler" { .Ok(()) } else { .Err(f) }
+    }
 }
 
 priv fn shader_ir_tag(v: std.json.Value) -> str {

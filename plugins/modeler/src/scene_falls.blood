@@ -1,0 +1,93 @@
+/// Things of a scene that can fall: a body for each limb, made from the bones of the model.
+namespace pe_modeler
+
+/// The thing with the number that its limbs have, the limbs, their joints and the link between both.
+priv struct Limbs { own: std.json.Value, things: Vec<std.json.Value>, joints: Vec<std.json.Value>, link: std.json.Value }
+
+priv fn limbs_of(mut ctx: pe_plugin.AuthorCtx, it: Standing, own: std.json.Value) -> Limbs fails { pe_plugin.PluginError } {
+    let .Some(text) = ctx.record("assets/${it.asset}.asset.json")? else {
+        fail pe_plugin.refused("unknown_model", "The project has no model `${it.asset}`.", "{\"fix\":\"Give the thing model(…) with a model that has bones.\"}")
+    }
+    let .Some(pinned) = place_child(parsed_json(text, "assets/${it.asset}.asset.json")?, "settings").get_view(world.POSE_BINDING_FIELD) else {
+        fail pe_plugin.refused("no_bones", "The simulation does not know the bones of `${it.asset}` yet.", "{\"fix\":\"Run plugin.animation.bind with the asset `${it.asset}` once. It keeps them with the model.\"}")
+    }
+    let bound = match world.decode_pose_binding(pinned) { .Ok(b) => b, .Err(why) => fail pe_plugin.refused("no_bones", "`${it.asset}`: $why", "{}") }
+
+    let parts = place_child(own, "components")
+    let at = place_child(parts, "Transform")
+    let size = three(at, "scale", 1.0f32)
+    if size.x != 1.0f32 || size.y != 1.0f32 || size.z != 1.0f32 {
+        fail pe_plugin.refused("bad_scale", "It has another size than its model, and limbs cannot be stretched.", "{\"fix\":\"Place it without `scale`, and import the model in the size that it shall have.\"}")
+    }
+    let seen = place_child(parts, "Visual")
+    let fit = matrix_of(seen).mul_mat4(pe_math.Mat4.from_scale(three(seen, "size", 1.0f32)))
+
+    let (options, body) = (scene_edits.Row.of(it.falls), place_child(parts, "Body"))
+    options.put("prefix", scene_edits.json_text(it.id))
+    // Limbs of one number go through each other, and so does the body that the thing walks with.
+    let family = match options.get("group") {
+        .Some(own) => own
+        .None => match body.get_view("group") { .Some(own) => own.to_owned(), .None => std.json.Value.from_u64(family_of(it.id)) }
+    }
+    options.put("group", family)
+    let made = match bound.ragdoll(fit, options.value(), it.id) {
+        .Ok(t) => parsed_json(t, it.asset)?
+        .Err(why) => fail pe_plugin.refused("cannot_fall", "It cannot fall: $why.", "{}")
+    }
+
+    let stands = matrix_of(at)
+    let things: Vec<std.json.Value> = []
+    for p in list_at(made, "parts") {
+        let id = text_arg(p, "id") ?? ""
+        let (_, turn, place) = stands.mul_mat4(matrix_of(p)).to_scale_rotation_translation()
+        let limb = scene_edits.Row.of(place_child(p, "body"))
+        limb.put("enabled", .Bool { value: false })
+        let stand = row_of([("translation", numbers(wide(place.to_array()))), ("rotation", numbers(wide(turn.normalize().to_array()))), ("scale", numbers([1.0, 1.0, 1.0]))])
+        things.push(row_of([("id", scene_edits.json_text(id)), ("name", scene_edits.json_text(id)), ("components", row_of([("Transform", stand), ("Body", limb.value())]))]))
+    }
+    let whole = if body is .Null { own.clone() } else { with_body(own, row_of([("group", family)])) }
+    Limbs { own: whole, things, joints: list_at(made, "joints"), link: place_child(made, "link") }
+}
+
+/// A number for the limbs of a thing that hardly another one has, and that stays the same when the scene grows.
+priv fn family_of(id: str) -> u64 {
+    let bytes: [u8] = id
+    let h = 2166136261u64
+    for b in bytes { h = (h ^ b.to_u64()) * 16777619u64 % 4294967296u64 }
+    if h < 1000u64 { h + 1000u64 } else { h }
+}
+
+priv fn list_at(v: std.json.Value, name: str) -> Vec<std.json.Value> {
+    match v.get_view(name) { .Some(.List { items }) => [items[i].clone() for i in 0u64..items.len()], _ => [] }
+}
+
+priv fn three(v: std.json.Value, name: str, or: f32) -> pe_math.Vec3 {
+    let out = [or, or, or]
+    if v.get_view(name) is .Some(.List { items }) && items.len() == 3u64 { for i in 0u64..3u64 { out[i] = (items[i].as_f64() ?? 0.0).to_f32() } }
+    pe_math.Vec3.from_array(out)
+}
+
+/// Where something stands by its `translation`, `rotation` and `scale`.
+priv fn matrix_of(v: std.json.Value) -> pe_math.Mat4 {
+    let turn = pe_math.Quat.identity()
+    if v.get_view("rotation") is .Some(.List { items }) && items.len() == 4u64 {
+        let q = [(items[i].as_f64() ?? 0.0).to_f32() for i in 0u64..4u64]
+        turn = pe_math.Quat.from_xyzw(q[0u64], q[1u64], q[2u64], q[3u64]).normalize()
+    }
+    pe_math.Mat4.from_scale_rotation_translation(three(v, "scale", 1.0f32), turn, three(v, "translation", 0.0f32))
+}
+
+priv fn row_of(move all: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out = scene_edits.Row.new()
+    for (name, v) in all { out.put(name, v.clone()) }
+    out.value()
+}
+
+priv fn wide(all: [f32]) -> Vec<f64> { [n.to_f64() for n in all] }
+
+/// The game with more links between things and their limbs.
+priv fn with_links(game: std.json.Value, links: [std.json.Value]) -> std.json.Value {
+    let all = list_at(place_child(place_child(game, "play"), "physics"), "ragdolls")
+    for l in links { all.push(l.clone()) }
+    scene_edits.json_with(game, ["play", "physics", "ragdolls"], .Some(scene_edits.json_list(all)))
+}

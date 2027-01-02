@@ -1,27 +1,37 @@
 /// Models that the code of a scene places with `built(…)`: their bodies, their joints and the scripts that move them.
 namespace pe_modeler
 
-/// A thing that is a built model. `request` is what [[build_placement]] takes, and `body` has the values that the code
-/// gives to its main body.
-pub struct Standing { pub id: str, pub asset: str, pub line: Option<u32>, pub request: std.json.Value, pub body: std.json.Value }
+/// A thing that needs bodies beside its own. `request` is what [[build_placement]] takes, and `body` has the values that the code
+/// gives to the main body of a built model. `falls` says how it falls, if it can. Both are null for what has none.
+pub struct Standing {
+    pub id: str
+    pub asset: str
+    pub line: Option<u32>
+    pub request: std.json.Value = std.json.Value.Null
+    pub body: std.json.Value = std.json.Value.Null
+    pub falls: std.json.Value = std.json.Value.Null
+}
 
 /// None for a thing that only shows its model, or is something else.
 pub fn standing_of(t: scene_recipe.Thing) -> Option<Standing> {
+    let out = Standing { id: t.id.clone(), asset: "", line: t.line }
     for c in t.components {
+        if c.name == "Visual" { out.asset = text_arg(c.value, "asset") ?? "" }
+        let .Some(how) = c.value.get_view(scene_recipe.BUILT) else { continue }
+        if c.name == scene_recipe.FALLS { out.falls = how.to_owned() }
         if c.name != "Visual" { continue }
-        let .Some(how) = c.value.get_view(scene_recipe.BUILT) else { return .None }
         let request = scene_edits.Row.of(how)
         request.put("as", scene_edits.json_text(t.id))
-        let body = request.get("body") ?? std.json.object().finish()
+        out.body = request.get("body") ?? std.json.object().finish()
         request.drop("body")
-        return .Some(Standing { id: t.id.clone(), asset: text_arg(c.value, "asset") ?? "", line: t.line, request: request.value(), body })
+        out.request = request.value()
     }
-    .None
+    if out.request is .Null && out.falls is .Null { .None } else { .Some(out) }
 }
 
 /// What the scene keeps of a component that the code made.
 priv fn component_kept(c: scene_recipe.Component) -> std.json.Value {
-    if c.name != "Visual" || c.value.get_view(scene_recipe.BUILT) is .None { return c.value.clone() }
+    if c.name != "Visual" && c.name != scene_recipe.FALLS || c.value.get_view(scene_recipe.BUILT) is .None { return c.value.clone() }
     scene_edits.json_with(c.value, [scene_recipe.BUILT], .None)
 }
 
@@ -58,6 +68,7 @@ priv fn stand_all(mut cache: kernel.eval.Cache, mut ctx: pe_plugin.AuthorCtx, al
     let made = Map.new<str, Vec<std.json.Value>>()
     let joints: Vec<std.json.Value> = joints_of(game)
     for it in all {
+        if it.request is .Null { continue }
         let at = for i in 0u64..ready.len() { if ready[i].asset == it.asset { break i } } else { ready.len() }
         if at == ready.len() { ready.push(at_thing(it, try ready_model(mut cache, mut ctx, it.asset))?) }
         let .Some(own) = living.things.lookup(it.id) else { continue }
@@ -93,6 +104,22 @@ priv fn stand_all(mut cache: kernel.eval.Cache, mut ctx: pe_plugin.AuthorCtx, al
         if !placed.notices.is_empty() { told.put("notices", placed.notices) }
         out.told.push((it.id.clone(), told))
     }
+    let links: Vec<std.json.Value> = []
+    for it in all {
+        if it.falls is .Null { continue }
+        let parts = made.lookup(it.id) ?? []
+        if parts.is_empty() { if living.things.lookup(it.id) is .Some(own) { parts.push(own) } else { continue } }
+        let limbs = at_thing(it, try limbs_of(mut ctx, it, parts[0u64]))?
+        let whole: Vec<std.json.Value> = [limbs.own.clone()]
+        for i in 1u64..parts.len() { whole.push(parts[i].clone()) }
+        for p in limbs.things { whole.push(p.clone()) }
+        for j in limbs.joints { joints.push(j.clone()) }
+        links.push(limbs.link.clone())
+        let _ = made.insert(it.id.clone(), whole)
+        let told = Fields.new()
+        told.raw("limbs", std.json.encode(scene_edits.json_list([scene_edits.json_text(text_arg(p, "id") ?? "") for p in limbs.things])))
+        out.told.push((it.id.clone(), told))
+    }
     let entities: Vec<std.json.Value> = []
     if scene.get_view("entities") is .Some(.List { items }) {
         for i in 0u64..items.len() {
@@ -104,6 +131,7 @@ priv fn stand_all(mut cache: kernel.eval.Cache, mut ctx: pe_plugin.AuthorCtx, al
     }
     out.scene = scene_edits.json_with(scene, ["entities"], .Some(scene_edits.json_list(entities)))
     if !joints.is_empty() { out.game = with_joints(out.game, joints) }
+    if !links.is_empty() { out.game = with_links(out.game, links) }
     out
 }
 

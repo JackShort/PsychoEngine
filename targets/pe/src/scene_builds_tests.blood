@@ -87,6 +87,51 @@ test "a scene file that somebody deletes comes back the same from the recipe and
         same("the list", file_of(root, LIST), list)
         same("what the recipe made", file_of(root, BUILT), built)
         same("nothing is left to do", look(root), "")
+
+        // Another engine had built it, and somebody had moved the lamp there by hand without a note in the list
+        std.sys.Fs.remove_tree("$root/.engine") catch { _ => assert false }
+        put_file(root, BUILT, built.replace("\"version\": ${scene_edits.BUILT_VERSION}", "\"version\": 2"))
+        put_file(root, SCENE, scene.replace("450", "451").replace("300", "301"))
+        let told = look(root)
+        has(told, ["scene_built_anew", "lamp", LIST, "revision r_"])
+        same("the scene of the code and the list", file_of(root, SCENE), scene)
+        same("is told once", look(root), "")
+
+        // Only the sources, with a list from another time: it stops the build instead of being left out
+        std.sys.Fs.remove_tree("$root/.engine") catch { _ => assert false }
+        take_away(root, [SCENE, BUILT])
+        let old = "{\"format\":1,\"changes\":[{\"id\":\"lamp\"}]}"
+        put_file(root, LIST, old)
+        has(look(root), ["bad_edits", "recipes/main.edits.json", "`format` is not a part of the list"])
+        same("the old list stays", file_of(root, LIST), old)
+        same("no scene without it", file_of(root, SCENE), "none")
+        put_file(root, LIST, list)
+        same("a list that can be read", look(root), "")
+        same("the scene", file_of(root, SCENE), scene)
+    }
+}
+
+test "a scene whose numbers another program wrote in its own way has no changes by hand" {
+    provide { std.os.Libc, std.sys.Random.Live, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()) } {
+        let root = test_folder.fresh("scene-builds-numbers")
+        put_file(root, "game.json", engine.Project.blank("woods", "Woods").record("game.json") ?? "")
+        put_file(root, RECIPE, LAMP)
+        same("the first build", look(root), "")
+        let whole = file_of(root, SCENE).replace(".0", "")
+        assert whole != file_of(root, SCENE)
+        // With and without what the last build has noted, and without any history
+        for gone in [Vec.new<str>(), [BUILT], [BUILT, ".engine/"]] {
+            take_away(root, [path.clone() for path in gone if !path.ends_with("/")])
+            if gone.len() == 2u64 { std.sys.Fs.remove_tree("$root/.engine") catch { _ => assert false } }
+            put_file(root, SCENE, whole)
+            same("nothing to tell", look(root), "")
+            assert !engine.scene_waits_in(root)
+            same("an edit", edit(root, "[{\"op\":\"create\",\"id\":\"mine\",\"components\":{\"Driver\":{}}}]"), "")
+            has(flat(root, LIST), ["{\"own\":[{\"id\":\"mine\""])
+            assert !flat(root, LIST).contains("things")
+            same("the edit taken back", edit(root, "[{\"op\":\"remove\",\"entity\":\"mine\"}]"), "")
+            same("no list", file_of(root, LIST), "none")
+        }
     }
 }
 
