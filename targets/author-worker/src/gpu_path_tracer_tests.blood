@@ -134,6 +134,61 @@ test "gpu_path_tracer_furnace_metal_gpu" {
     }
 }
 
+test "light that goes under skin comes out beside the place, all of it and no more" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        pe.ffi.wgpu.WgpuRaw,
+        card_turn.Shared,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+    } {
+        // White skin beside a white wall, lit alike from everywhere, and so close that a pixel is narrower than the
+        // way of light under the skin.
+        let wdir = test_folder.fresh("gpu-pt-skin")
+        let game_json = "{\"schema\":1,\"id\":\"pt-skin\",\"name\":\"Skin\",\"scene\":\"main\",\"seed\":1,\"rules\":\"game\",\"environment\":{\"sun\":[-0.4,0.8,0.3],\"sunStrength\":0,\"sky\":{\"brightness\":0,\"ambient\":0},\"clouds\":0,\"fog\":0,\"vegetation\":0,\"wind\":0,\"exposure\":1},\"terrain\":{\"form\":\"void\",\"water\":\"dry\"}}"
+        let scene_json = pt_test_scene_json([
+            "{\"id\":\"camera\",\"name\":\"Cam\",\"components\":{\"Transform\":{\"translation\":[0,2,0.6]},\"Camera\":{\"target\":[0,2,0],\"fov\":60}}}",
+            "{\"id\":\"floor\",\"name\":\"floor\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[8,0.1,8],\"color\":\"#808080\",\"roughness\":1,\"emission\":1}}}",
+            "{\"id\":\"roof\",\"name\":\"roof\",\"components\":{\"Transform\":{\"translation\":[0,4,0]},\"Visual\":{\"kind\":\"box\",\"size\":[8,0.1,8],\"color\":\"#808080\",\"roughness\":1,\"emission\":1}}}",
+            "{\"id\":\"north\",\"name\":\"north\",\"components\":{\"Transform\":{\"translation\":[0,2,-4]},\"Visual\":{\"kind\":\"box\",\"size\":[8,4,0.1],\"color\":\"#808080\",\"roughness\":1,\"emission\":1}}}",
+            "{\"id\":\"south\",\"name\":\"south\",\"components\":{\"Transform\":{\"translation\":[0,2,4]},\"Visual\":{\"kind\":\"box\",\"size\":[8,4,0.1],\"color\":\"#808080\",\"roughness\":1,\"emission\":1}}}",
+            "{\"id\":\"west\",\"name\":\"west\",\"components\":{\"Transform\":{\"translation\":[-4,2,0]},\"Visual\":{\"kind\":\"box\",\"size\":[0.1,4,8],\"color\":\"#808080\",\"roughness\":1,\"emission\":1}}}",
+            "{\"id\":\"east\",\"name\":\"east\",\"components\":{\"Transform\":{\"translation\":[4,2,0]},\"Visual\":{\"kind\":\"box\",\"size\":[0.1,4,8],\"color\":\"#808080\",\"roughness\":1,\"emission\":1}}}",
+            "{\"id\":\"plain\",\"name\":\"plain\",\"components\":{\"Transform\":{\"translation\":[-0.06,2,0.45]},\"Visual\":{\"kind\":\"box\",\"size\":[0.11,0.11,0.05],\"color\":\"#ffffff\",\"roughness\":1}}}",
+            "{\"id\":\"skin\",\"name\":\"skin\",\"components\":{\"Transform\":{\"translation\":[0.06,2,0.45]},\"Visual\":{\"kind\":\"box\",\"size\":[0.11,0.11,0.05],\"color\":\"#ffffff\",\"roughness\":1,\"shading\":{\"family\":\"skin\",\"weight\":1}}}}",
+        ])
+        assert pt_test_write_project(wdir, game_json, scene_json) is .Ok(_)
+        let w = 192u32; let h = 108u32
+        let backend = NativeGpuBackend.open_headless(w, h, .None)
+        defer { backend.close() }
+        assert backend.has_wgpu_native && backend.wgpu_ctx != 0u64
+        let eye: [f32; 3] = [0.0f32, 2.0f32, 0.6f32]
+        let tgt: [f32; 3] = [0.0f32, 2.0f32, 0.0f32]
+        let spots: Vec<[f32; 2]> = []
+        for side in [-0.06f32, 0.06f32] {
+            for k in 0u32..25u32 {
+                let (x, y) = ((k % 5u32).to_f32() * 0.006f32 - 0.012f32, (k / 5u32).to_f32() * 0.006f32 - 0.012f32)
+                spots.push(pt_test_project(eye, tgt, 60.0f32, w, h, [side + x, 2.0f32 + y, 0.475f32]))
+            }
+        }
+        let req = pe_path_tracer.PathTraceRequest {
+            core: pe_path_tracer.PathTraceOptions { samples: 256u32, bounces: 16u32, seed: 3u32, ..pe_path_tracer.PathTraceOptions {} }
+            ..pe_path_tracer.PathTraceRequest {}
+        }
+        let .Ok(out) = pt_test_render_direct(mut backend, wdir, w, h, req, []) else { assert false; return }
+        assert out.validation_errors == 0u32
+        let pts = pe_path_tracer.sample_path_points(out.sums.view_of(), [w, h], out.samples, spots.view_of())
+        let (plain, skin) = (0.0f64, 0.0f64)
+        for k in 0u64..25u64 { plain += pt_test_luma(pts[k].rgb) / 25.0; skin += pt_test_luma(pts[k + 25u64].rgb) / 25.0 }
+        assert plain > 0.1
+        std.test.assert_eq_str("skin against a plain wall", if std.f64.abs(skin / plain - 1.0) <= 0.05 { "" } else { "${skin / plain}" }, "")
+    }
+}
+
 test "gpu_path_tracer_glass_pane_and_mirror_metal_gpu" {
     provide {
         std.sys.SystemEnv,
@@ -218,6 +273,26 @@ test "gpu_path_tracer_glass_pane_and_mirror_metal_gpu" {
 
 /// A project's own materials: a master, an instance with values of its own, one that cuts holes and one
 /// that moves vertices, in front of a blue wall and beside a box without any.
+/// A square metre that faces +z, with `alpha` in every corner, as a model file of the project.
+priv fn pt_test_write_square(dir: str, id: str, alpha: u8) needs { std.sys.Fs } {
+    let corner = |x: f32, y: f32| art.ModelVertex {
+        pos: [x, y, 0.0f32], normal: [0i8, 0i8, 127i8, 0i8], color: [255u8, 255u8, 255u8, alpha], joints: [0u16; 4]
+        uv: [x + 0.5f32, 0.5f32 - y], weights: [255u8, 0u8, 0u8, 0u8], tangent: [127i8, 0i8, 0i8, 127i8]
+    }
+    let model = art.Model.none()
+    model.pieces.push(art.Piece { first: 0u32, count: 6u32, min: [-0.5f32, -0.5f32, 0.0f32], max: [0.5f32, 0.5f32, 0.0f32], material: art.Finish {} })
+    let stream = art.VisualStream.new()
+    stream.vertices = [corner(-0.5f32, -0.5f32), corner(0.5f32, -0.5f32), corner(0.5f32, 0.5f32), corner(-0.5f32, 0.5f32)]
+    stream.indices = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    let file = art.ModelFile.write(art.ModelFile { model: move model, stream: move stream, detail: art.VisualStream.new(), maps: [] })
+    let digest = pe_codec.hex_encode(std.hash.blake3(file.view_of()))
+    let size = file.len()
+    for folder in [".engine/blobs", "assets"] { assert (try std.sys.Fs.make_dir_all("${dir}/${folder}")) is .Ok(_) }
+    assert (try std.sys.Fs.write("${dir}/.engine/blobs/${digest}", file)) is .Ok(_)
+    let asset = "{\"digest\":\"${digest}\",\"format\":\"model\",\"source\":\"assets/${id}.model\",\"license\":\"Original\",\"author\":\"Engine test\",\"distribute\":true,\"bytes\":${size},\"settings\":{}}"
+    assert (try std.sys.Fs.write("${dir}/assets/${id}.asset.json", std.bytes.of_str(asset))) is .Ok(_)
+}
+
 test "path trace: self-written materials show their own colour, holes and vertices" {
     provide {
         std.sys.SystemEnv,
@@ -240,16 +315,20 @@ test "path trace: self-written materials show their own colour, holes and vertic
             "{\"id\":\"plain\",\"name\":\"plain\",\"components\":{\"Transform\":{\"translation\":[0,2,0]},\"Visual\":{\"kind\":\"box\",\"size\":[1,1,1],\"roughness\":1,\"color\":\"#ffff00\",\"emission\":1}}}",
             "{\"id\":\"cut\",\"name\":\"cut\",\"components\":{\"Transform\":{\"translation\":[1.5,2,0]},\"Visual\":{\"kind\":\"box\",\"size\":[1,1,1],\"roughness\":1,\"color\":\"#808080\",\"material\":\"fence\"}}}",
             "{\"id\":\"moved\",\"name\":\"moved\",\"components\":{\"Transform\":{\"translation\":[3,0.8,0]},\"Visual\":{\"kind\":\"box\",\"size\":[1,1,1],\"roughness\":1,\"color\":\"#808080\",\"material\":\"lift\"}}}",
+            "{\"id\":\"marked\",\"name\":\"marked\",\"components\":{\"Transform\":{\"translation\":[-4.5,2,0]},\"Visual\":{\"kind\":\"model\",\"asset\":\"square\",\"material\":\"kept\"}}}",
         ])
         assert pt_test_write_project(wdir, game_json, scene_json) is .Ok(_)
-        let texts: [(str, str); 4] = [
+        let texts: [(str, str); 5] = [
             ("materials/paint", "{\"params\":{\"tone\":{\"kind\":\"color\",\"default\":\"#ff0000\"},\"strength\":{\"kind\":\"scalar\",\"default\":2}},\"surface\":\"var o = oe_surface(p);\\no.base = vec3f(0.0);\\no.emission = params.tone * params.strength;\\nreturn o;\"}"),
             ("materials/fence", "{\"blend\":\"masked\",\"params\":{\"tone\":{\"kind\":\"color\",\"default\":\"#ffffff\"},\"strength\":{\"kind\":\"scalar\",\"default\":1},\"height\":{\"kind\":\"scalar\",\"default\":2}},\"surface\":\"var o = oe_surface(p);\\no.base = vec3f(0.0);\\no.emission = params.tone * params.strength;\\nreturn o;\",\"mask\":\"return select(0.0, 1.0, p.position.y > params.height);\"}"),
             ("materials/lift", "{\"maxDisplacementMeters\":2,\"params\":{\"tone\":{\"kind\":\"color\",\"default\":\"#ff00ff\"},\"strength\":{\"kind\":\"scalar\",\"default\":1},\"rise\":{\"kind\":\"scalar\",\"default\":1.5}},\"surface\":\"var o = oe_surface(p);\\no.base = vec3f(0.0);\\no.emission = params.tone * params.strength;\\nreturn o;\",\"vertex\":\"var o = oe_vertex(v);\\no.offset = vec3f(0.0, params.rise, 0.0);\\nreturn o;\"}"),
             ("material-instances/paint-green", "{\"parent\":\"paint\",\"params\":{\"tone\":\"#00ff00\",\"strength\":3}}"),
+            ("materials/kept", "{\"blend\":\"masked\",\"maskSpace\":\"fitted\",\"surface\":\"var o = oe_surface(p);\\no.base = vec3f(0.0);\\no.emission = vec3f(1.0);\\nreturn o;\",\"mask\":\"return select(0.0, 1.0, p.position.y > -0.25);\"}"),
         ]
         for folder in ["materials", "material-instances"] { assert (try std.sys.Fs.make_dir_all("${wdir}/${folder}")) is .Ok(_) }
         for one in texts { assert (try std.sys.Fs.write("${wdir}/${one.0}.json", std.bytes.of_str(one.1))) is .Ok(_) }
+
+        pt_test_write_square(wdir, "square", 60u8)
 
         let w = 320u32; let h = 180u32
         let backend = NativeGpuBackend.open_headless(w, h, .None)
@@ -274,7 +353,7 @@ test "path trace: self-written materials show their own colour, holes and vertic
         let eye: [f32; 3] = [0.0f32, 2.0f32, 8.0f32]
         let tgt: [f32; 3] = [0.0f32, 2.0f32, 0.0f32]
         // Where to look, and the light that has to come from there
-        let wanted: [([f32; 3], [f64; 3], str); 7] = [
+        let wanted: [([f32; 3], [f64; 3], str); 8] = [
             ([-3.0f32, 2.0f32, 0.5f32], [2.0, 0.0, 0.0], "the master"),
             ([-1.5f32, 2.0f32, 0.5f32], [0.0, 3.0, 0.0], "its instance"),
             ([0.0f32, 2.0f32, 0.5f32], [1.0, 1.0, 0.0], "the box without a material"),
@@ -282,6 +361,7 @@ test "path trace: self-written materials show their own colour, holes and vertic
             ([1.5f32, 1.75f32, 0.5f32], [0.0, 0.0, 1.0], "the wall behind the hole"),
             ([3.0f32, 2.3f32, 0.5f32], [1.0, 0.0, 1.0], "where the vertices moved to"),
             ([3.0f32, 0.8f32, 0.5f32], [0.0, 0.0, 1.0], "where they were"),
+            ([-4.5f32, 2.0f32, 0.0f32], [1.0, 1.0, 1.0], "a solid model with data in its vertex alpha"),
         ]
         let at = [pt_test_project(eye, tgt, 45.0f32, w, h, one.0) for one in wanted]
         let seen = pe_path_tracer.sample_path_points(out.sums.view_of(), [w, h], out.samples, at.view_of())
