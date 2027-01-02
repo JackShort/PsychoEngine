@@ -8,7 +8,7 @@ Author-only native C/C++ codecs isolated under `ffi/codecs/` (`allow_ffi: true`)
 |---|---|---|---|
 | Mesh simplification and vertex order | `meshoptimizer` (`zeux/meshoptimizer`) | The tests of this package. `packages/art` cooks with its own `PureQemMeshopt` and takes another one through `MeshoptSeam` | Authoring / Native CLI only |
 | Brotli | `google/brotli` (`libbrotlienc` + `libbrotlidec`) + macOS `<compression.h>` fallback | `packages/engine/src/pack_wire.blood` | Desktop + Authoring (Web uses browser `DecompressionStream` / HTTP `Content-Encoding: br`) |
-| FBX | `ufbx` (`ufbx/ufbx`, single `.h`/`.c`) | The tests of this package. `plugins/importers` reads FBX itself | Authoring only |
+| FBX | `ufbx` (`ufbx/ufbx`, single `.h`/`.c`) | `pe`, which reads each FBX file in a process of its own (`c/pe_fbx.c`, `fbx.blood`) and gives `plugins/importers` the scene | Authoring only |
 | Audio decode to `f32` PCM | `miniaudio` (`mackron/miniaudio`, single header `MA_NO_DEVICE_IO`) | `packages/engine/src/asset_files_recording.blood` | Desktop + Authoring (Web uses `AudioContext.decodeAudioData`) |
 
 > Note: PNG, JPEG and WebP have pure Venom decoders in `packages/art` and need no library here.
@@ -21,7 +21,7 @@ The sources of meshoptimizer, ufbx and miniaudio lie in `ffi/codecs/vendor/`. `f
 |---|---|---|---|---|
 | **meshoptimizer** | `v0.22` (API: `meshopt_simplifyWithAttributes` with `vertex_lock`, `meshopt_optimizeVertexCacheFifo`) | `https://github.com/zeux/meshoptimizer/archive/refs/tags/v0.22.tar.gz` | MIT | 6 C++11 `.cpp` files (`allocator.cpp`, `simplifier.cpp`, `vcacheoptimizer.cpp`, `vcacheanalyzer.cpp`, `indexgenerator.cpp`, `clusterizer.cpp`), compiled with `-fno-exceptions -fno-rtti` into `libmeshoptimizer.a` (extern `"C"` API in `meshoptimizer.h`) |
 | **google/brotli** | `v1.1.0` | `https://github.com/google/brotli/archive/refs/tags/v1.1.0.tar.gz` | MIT | Pure C99 (`c/common/`, `c/dec/`, `c/enc/`), ~25 `.c` files, zero external deps |
-| **ufbx** | `v0.16.0` | `https://github.com/ufbx/ufbx/archive/refs/tags/v0.16.0.tar.gz` | MIT / Public Domain | Single C99 pair: `ufbx.h` + `ufbx.c` |
+| **ufbx** | `v0.25.0` | `https://static.crates.io/crates/ufbx/ufbx-0.11.8.crate` | MIT / Public Domain | Single C99 pair: `ufbx.h` + `ufbx.c` |
 | **miniaudio** | `0.11.21` | `https://github.com/mackron/miniaudio/archive/refs/tags/0.11.21.tar.gz` | MIT-0 / Public Domain | Single C header `miniaudio.h` compiled once in `c/miniaudio_impl.c` with `#define MINIAUDIO_IMPLEMENTATION` + `#define MA_NO_DEVICE_IO` (decode-only; audio playback stays on `ffi/sdl3` `SDL_AudioStream`) |
 
 ### Deterministic Fetch & Lock Procedure (Phase 2 Entry Gate)

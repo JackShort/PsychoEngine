@@ -67,7 +67,7 @@ For Windows releases shipping `dxcompiler.dll`, also verify Microsoft's shader c
 | [BoringSSL optional-tls-alternative](https://boringssl.googlesource.com/boringssl) | `pe.ffi.net-tls` | Optional | native, desktop | ISC AND OpenSSL AND MIT | [boringssl-license.txt](ffi/boringssl-license.txt) |
 | [libbrotli 1.1.0](https://github.com/google/brotli) | `pe.ffi.codecs` | Optional | native, desktop | MIT | [brotli-mit.txt](ffi/brotli-mit.txt) |
 | [meshoptimizer 0.22](https://github.com/zeux/meshoptimizer) | `pe.ffi.codecs` | Optional | native, desktop | MIT | [meshoptimizer-mit.txt](ffi/meshoptimizer-mit.txt) |
-| [ufbx 0.16.0](https://github.com/ufbx/ufbx) | `pe.ffi.codecs` | Optional | native, desktop | MIT OR Unlicense | [ufbx-license.txt](ffi/ufbx-license.txt) |
+| [ufbx 0.25.0](https://github.com/ufbx/ufbx) | `pe.ffi.codecs` | Optional | native, desktop | MIT OR Unlicense | [ufbx-license.txt](ffi/ufbx-license.txt) |
 | [miniaudio 0.11.21](https://github.com/mackron/miniaudio) | `pe.ffi.codecs` | Optional | native, desktop | MIT-0 OR Unlicense | [miniaudio-license.txt](ffi/miniaudio-license.txt) |
 
 ## Bundled Interface Fonts

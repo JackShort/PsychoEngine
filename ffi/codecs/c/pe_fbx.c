@@ -490,6 +490,32 @@ static ufbx_allocator_opts memory(uint64_t most) {
 static void put_track(Out *o, int32_t node, uint32_t path) { put_i32(o, node); put_u32(o, path); }
 static void put_x(Out *o, ufbx_vec3 v) { put_f32(o, v.x); }
 
+/* Whether a layer counts. One that is switched off does not, and when some are to play alone only those do. */
+static bool counts(const ufbx_anim_layer *l, bool alone) {
+    return alone ? ufbx_find_bool(&l->props, "Solo", false) : !ufbx_find_bool(&l->props, "Mute", false);
+}
+
+/* The movement of a clip without the layers that do not count, or NULL when all do. The library knows neither switch. */
+static ufbx_anim *of_layers(const ufbx_anim_stack *stack, const PeFbxSpec *spec, ufbx_error *error) {
+    bool alone = false;
+    size_t n = stack->layers.count, kept = 0;
+    for (size_t i = 0; i < n; i++) alone = alone || ufbx_find_bool(&stack->layers.data[i]->props, "Solo", false);
+    for (size_t i = 0; i < n; i++) kept += counts(stack->layers.data[i], alone);
+    if (kept == n) return NULL;
+    uint32_t *ids = malloc((kept + 1) * sizeof(uint32_t));
+    if (!ids) return NULL;
+    size_t at = 0;
+    for (size_t i = 0; i < n; i++) if (counts(stack->layers.data[i], alone)) ids[at++] = stack->layers.data[i]->typed_id;
+    ufbx_anim_opts opts = { 0 };
+    opts.layer_ids.data = ids;
+    opts.layer_ids.count = kept;
+    opts.result_allocator = memory(spec->memory_bytes);
+    ufbx_anim *anim = ufbx_create_anim(stack->element.scene, &opts, error);
+    free(ids);
+    if (anim) { anim->time_begin = stack->time_begin; anim->time_end = stack->time_end; }
+    return anim;
+}
+
 static void put_clip(Out *o, const ufbx_scene *s, const ufbx_anim_stack *stack, const PeFbxSpec *spec, size_t *keys) {
     /* Sampled as often as the file's own frames, so that a fast blow keeps its shape */
     double rate = s->settings.frames_per_second;
@@ -506,7 +532,9 @@ static void put_clip(Out *o, const ufbx_scene *s, const ufbx_anim_stack *stack, 
     opts.key_reduction_threshold = 0.00005;
     opts.key_reduction_passes = 3;
     ufbx_error error = { 0 };
-    ufbx_baked_anim *baked = ufbx_bake_anim(s, stack->anim, &opts, &error);
+    ufbx_anim *some = of_layers(stack, spec, &error);
+    ufbx_baked_anim *baked = error.type == UFBX_ERROR_NONE ? ufbx_bake_anim(s, some ? some : stack->anim, &opts, &error) : NULL;
+    ufbx_free_anim(some);
     if (!baked) {
         char first[300];
         snprintf(first, sizeof(first), "has a clip \"%.200s\", which ", named(stack->name));

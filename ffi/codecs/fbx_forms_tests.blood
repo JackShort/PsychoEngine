@@ -1,0 +1,155 @@
+/// What an FBX file can say in its own way: turned axes and parts, groups of smooth faces, hollow faces, layers of
+/// movement and shapes in steps. Each is a small file whose numbers are known beforehand.
+namespace pe.ffi.codecs
+
+priv const KEYS: str = "KeyVer: 4009\n KeyAttrFlags: *1 { a: 260 }\n KeyAttrDataFloat: *4 { a: 0,0,0,0 }\n KeyAttrRefCount: *1 { a: 2 }\n"
+/// One second in the time of an FBX file
+priv const SECOND: str = "46186158000"
+
+/// A file in metres with Y up. `settings` may say otherwise, and `objects` and `links` are what it holds.
+priv fn file_of(settings: str, objects: str, links: str) -> str {
+    "; FBX 7.4.0 project file\nFBXHeaderExtension: {\n FBXVersion: 7400\n}\nGlobalSettings: {\n Properties70: {\n  P: \"UnitScaleFactor\", \"double\", \"Number\", \"\",100\n$settings\n }\n}\nObjects: {\n$objects\n}\nConnections: {\n$links\n}\n"
+}
+/// A triangle (0, 0, 0), (1, 0, 0), (0, 2, 0) on a node with `props`.
+priv fn turned(settings: str, props: str) -> str {
+    file_of(settings, " Geometry: 100, \"Geometry::Panel\", \"Mesh\" {\n  Vertices: *9 { a: 0,0,0,1,0,0,0,2,0 }\n  PolygonVertexIndex: *3 { a: 0,1,-3 }\n }\n Model: 200, \"Model::Panel\", \"Mesh\" {\n  Version: 232\n  Properties70: {\n$props\n  }\n }", " C: \"OO\",100,200\n C: \"OO\",200,0")
+}
+priv fn rounded(v: f32) -> str {
+    let text = "${std.f32.round(v * 100.0f32) / 100.0f32 + 0.0f32}"
+    if text.ends_with(".0") { std.text.replace(text, ".0", "") } else { text }
+}
+priv fn place(p: pe_math.Vec3) -> str { "(${rounded(p.x)} ${rounded(p.y)} ${rounded(p.z)})" }
+/// Where the points of the first mesh are in the world.
+priv fn corners(s: pe_importers.ImportedScene) -> str {
+    let m = s.compute_world_matrices()[(s.meshes[0u64].node_index ?? 0u32).to_u64()]
+    std.text.join([place(m.transform_point3(pe_math.Vec3.from_array(p))) for p in s.meshes[0u64].positions], " ")
+}
+
+test "an FBX turns its parts as its program does" {
+    let turn = "   P: \"Lcl Rotation\", \"Lcl Rotation\", \"\", \"A\","
+    let up = "  P: \"UpAxis\", \"int\", \"Integer\", \"\",2\n  P: \"UpAxisSign\", \"int\", \"Integer\", \"\",1\n  P: \"FrontAxis\", \"int\", \"Integer\", \"\",1\n  P: \"FrontAxisSign\", \"int\", \"Integer\", \"\",-1\n  P: \"CoordAxis\", \"int\", \"Integer\", \"\",0\n  P: \"CoordAxisSign\", \"int\", \"Integer\", \"\",1"
+    let cases: Vec<(str, str, str, str)> = [
+        ("as it lies", "", "", "(0 0 0) (1 0 0) (0 2 0)"),
+        // With Z up, what goes up comes up, and what goes away from the eye goes along -Z
+        ("Z up", up.clone(), "", "(0 0 0) (1 0 0) (0 0 -2)"),
+        ("a quarter about the Z that is up", up, "${turn}0,0,90", "(0 0 0) (0 0 -1) (-2 0 0)"),
+        // About X first and then about Z, as ordinary files have it, and the other way round
+        ("X, then Z", "", "${turn}90,0,90", "(0 0 0) (0 1 0) (0 0 2)"),
+        ("Z, then X", "", "   P: \"RotationActive\", \"bool\", \"\", \"\",1\n   P: \"RotationOrder\", \"enum\", \"\", \"\",5\n${turn}90,0,90", "(0 0 0) (0 0 1) (-2 0 0)"),
+        ("half a turn about a pivot", "", "   P: \"RotationActive\", \"bool\", \"\", \"\",1\n   P: \"RotationPivot\", \"Vector3D\", \"Vector\", \"\",1,0,0\n${turn}0,0,180", "(2 0 0) (1 0 0) (2 -2 0)"),
+        ("twice as large from a pivot", "", "   P: \"ScalingPivot\", \"Vector3D\", \"Vector\", \"\",1,0,0\n   P: \"Lcl Scaling\", \"Lcl Scaling\", \"\", \"A\",2,2,2", "(-1 0 0) (1 0 0) (-1 4 0)"),
+        ("turned beforehand", "", "   P: \"RotationActive\", \"bool\", \"\", \"\",1\n   P: \"PreRotation\", \"Vector3D\", \"Vector\", \"\",90,0,0\n${turn}0,0,90", "(0 0 0) (0 0 1) (-2 0 0)"),
+        ("the shape alone moved", "", "   P: \"GeometricTranslation\", \"Vector3D\", \"Vector\", \"\",0,0,3\n   P: \"Lcl Translation\", \"Lcl Translation\", \"\", \"A\",1,0,0", "(1 0 3) (2 0 3) (1 2 3)"),
+    ]
+    for (name, settings, props, want) in cases {
+        let s = provide { CodecsRaw } { scene_of(turned(settings, props))? }
+        std.test.assert_eq("$name: ${corners(s)}, not $want", corners(s), want)
+    }
+}
+
+test "a part that does not take on the size of the one above it keeps its own" {
+    for (kind, want) in [(0u32, "(2 0 0) (4 0 0) (2 4 0)"), (2u32, "(2 0 0) (3 0 0) (2 2 0)")] {
+        let objects = " Geometry: 100, \"Geometry::Panel\", \"Mesh\" {\n  Vertices: *9 { a: 0,0,0,1,0,0,0,2,0 }\n  PolygonVertexIndex: *3 { a: 0,1,-3 }\n }\n Model: 199, \"Model::Above\", \"Null\" {\n  Version: 232\n  Properties70: {\n   P: \"Lcl Scaling\", \"Lcl Scaling\", \"\", \"A\",2,2,2\n  }\n }\n Model: 200, \"Model::Panel\", \"Mesh\" {\n  Version: 232\n  Properties70: {\n   P: \"InheritType\", \"enum\", \"\", \"\",$kind\n   P: \"Lcl Translation\", \"Lcl Translation\", \"\", \"A\",1,0,0\n  }\n }"
+        let s = provide { CodecsRaw } { scene_of(file_of("", objects, " C: \"OO\",100,200\n C: \"OO\",200,199\n C: \"OO\",199,0"))? }
+        std.test.assert_eq("inherit $kind: ${corners(s)}, not $want", corners(s), want)
+    }
+}
+
+/// Two faces that stand on each other like a floor and a wall, and have no normals of their own.
+priv fn floor_and_wall(smoothing: str) -> str {
+    file_of("", " Geometry: 100, \"Geometry::Panel\", \"Mesh\" {\n  Vertices: *18 { a: 0,0,0,1,0,0,1,0,-1,0,0,-1,1,1,-1,0,1,-1 }\n  PolygonVertexIndex: *8 { a: 0,1,2,-4,3,2,4,-6 }\n  Edges: *7 { a: 0,1,2,3,5,6,7 }\n$smoothing\n }\n Model: 200, \"Model::Panel\", \"Mesh\" { Version: 232 }", " C: \"OO\",100,200\n C: \"OO\",200,0")
+}
+/// The normals at the foot of the wall, where both faces meet.
+priv fn at_the_foot(s: pe_importers.ImportedScene) -> str {
+    let m = s.meshes[0u64]
+    let seen = Vec.new<str>()
+    for v in 0u64..m.positions.len() {
+        if !near(m.positions[v][1u64], 0.0f32, 0.001f32) || !near(m.positions[v][2u64], -1.0f32, 0.001f32) { continue }
+        let n = place(pe_math.Vec3.from_array(m.normals[v]))
+        if !seen.contains(n) { seen.push(n) }
+    }
+    seen.sort_by(|a, b| if a < b { .Less } else if a > b { .Greater } else { .Equal })
+    std.text.join(seen, " ")
+}
+
+test "faces of an FBX are round together when they share a group" {
+    let groups = |list: str| -> str { "  LayerElementSmoothing: 0 {\n   Version: 102\n   MappingInformationType: \"ByPolygon\"\n   ReferenceInformationType: \"Direct\"\n   Smoothing: *2 { a: $list }\n  }" }
+    let edges = |list: str| -> str { "  LayerElementSmoothing: 0 {\n   Version: 102\n   MappingInformationType: \"ByEdge\"\n   ReferenceInformationType: \"Direct\"\n   Smoothing: *7 { a: $list }\n  }" }
+    for (name, smoothing, want) in [
+        ("one group", groups("1,1"), "(0 0.71 0.71)"), ("two groups", groups("1,2"), "(0 0 1) (0 1 0)"), ("a group in common", groups("3,2"), "(0 0.71 0.71)"), ("no group", groups("0,0"), "(0 0 1) (0 1 0)"),
+        ("a soft edge", edges("0,0,1,0,0,0,0"), "(0 0.71 0.71)"), ("a hard edge", edges("1,1,0,1,1,1,1"), "(0 0 1) (0 1 0)"),
+    ] {
+        let s = provide { CodecsRaw } { scene_of(floor_and_wall(smoothing))? }
+        std.test.assert_eq("$name: ${at_the_foot(s)}, not $want", at_the_foot(s), want)
+    }
+}
+
+test "a hollow face of an FBX stays hollow" {
+    // The letter U, 3 wide and 3 high with a gap of 1 by 2: an area of 7. Its corners start in the gap.
+    let u: Vec<(f32, f32)> = [(1.0f32, 1.0f32), (1.0f32, 3.0f32), (0.0f32, 3.0f32), (0.0f32, 0.0f32), (3.0f32, 0.0f32), (3.0f32, 3.0f32), (2.0f32, 3.0f32), (2.0f32, 1.0f32)]
+    let points = std.text.join(["$x,$y,0" for (x, y) in u], ",")
+    let s = provide { CodecsRaw } { scene_of(file_of("", " Geometry: 100, \"Geometry::U\", \"Mesh\" {\n  Vertices: *24 { a: $points }\n  PolygonVertexIndex: *8 { a: 0,1,2,3,4,5,6,-8 }\n }\n Model: 200, \"Model::U\", \"Mesh\" { Version: 232 }", " C: \"OO\",100,200\n C: \"OO\",200,0"))? }
+    let m = s.meshes[0u64]
+    std.test.assert_eq("triangles", m.indices.len() / 3u64, 6u64)
+    let area = 0.0f32
+    for t in 0u64..6u64 {
+        let at = |k: u64| -> [f32; 3] { m.positions[m.indices[3u64 * t + k].to_u64()] }
+        let (a, b, c) = (at(0u64), at(1u64), at(2u64))
+        let one = ((b[0u64] - a[0u64]) * (c[1u64] - a[1u64]) - (b[1u64] - a[1u64]) * (c[0u64] - a[0u64])) * 0.5f32
+        assert one > 0.0f32
+        area += one
+        // None of them lies across the gap
+        let (x, y) = ((a[0u64] + b[0u64] + c[0u64]) / 3.0f32, (a[1u64] + b[1u64] + c[1u64]) / 3.0f32)
+        assert !(x > 1.0f32 && x < 2.0f32 && y > 1.0f32)
+    }
+    assert near(area, 7.0f32, 0.0001f32)
+}
+
+/// A node that a layer moves along X, and a second layer with `props` that holds it at 10.
+priv fn layered(props: str) -> str {
+    let curve = |id: u32, values: str| -> str { " AnimationCurve: $id, \"AnimCurve::\", \"\" {\n KeyTime: *2 { a: 0,$SECOND }\n KeyValueFloat: *2 { a: $values }\n $KEYS }" }
+    let move_of = |id: u32| -> str { " AnimationCurveNode: $id, \"AnimCurveNode::T\", \"\" {\n  Properties70: {\n   P: \"d|X\", \"Number\", \"\", \"A\",0\n   P: \"d|Y\", \"Number\", \"\", \"A\",0\n   P: \"d|Z\", \"Number\", \"\", \"A\",0\n  }\n }" }
+    let objects = " Geometry: 100, \"Geometry::Panel\", \"Mesh\" {\n  Vertices: *9 { a: 0,0,0,1,0,0,0,2,0 }\n  PolygonVertexIndex: *3 { a: 0,1,-3 }\n }\n Model: 200, \"Model::Panel\", \"Mesh\" { Version: 232 }\n AnimationStack: 300, \"AnimStack::Slide\", \"\" {\n  Properties70: {\n   P: \"LocalStart\", \"KTime\", \"Time\", \"\",0\n   P: \"LocalStop\", \"KTime\", \"Time\", \"\",$SECOND\n  }\n }\n AnimationLayer: 310, \"AnimLayer::Base\", \"\" { Version: 100 }\n AnimationLayer: 311, \"AnimLayer::Over\", \"\" {\n  Version: 100\n  Properties70: {\n$props\n  }\n }\n${move_of(320u32)}\n${move_of(321u32)}\n${curve(330u32, "0,4")}\n${curve(331u32, "10,10")}"
+    let links = " C: \"OO\",100,200\n C: \"OO\",200,0\n C: \"OO\",310,300\n C: \"OO\",311,300\n C: \"OO\",320,310\n C: \"OO\",321,311\n C: \"OP\",320,200,\"Lcl Translation\"\n C: \"OP\",321,200,\"Lcl Translation\"\n C: \"OP\",330,320,\"d|X\"\n C: \"OP\",331,321,\"d|X\""
+    file_of("", objects, links)
+}
+
+test "layers of movement in an FBX lie over each other as it says" {
+    let weight = |w: u32| -> str { "   P: \"Weight\", \"Number\", \"\", \"A\",$w\n" }
+    let mode = |m: u32| -> str { "   P: \"BlendMode\", \"enum\", \"\", \"\",$m" }
+    for (name, props, from, to) in [
+        ("added", "${weight(100u32)}${mode(0u32)}", 10.0f32, 14.0f32), ("half of it added", "${weight(50u32)}${mode(0u32)}", 5.0f32, 9.0f32),
+        ("instead", "${weight(100u32)}${mode(1u32)}", 10.0f32, 10.0f32), ("half instead", "${weight(50u32)}${mode(2u32)}", 5.0f32, 7.0f32),
+        ("switched off", "${weight(100u32)}${mode(0u32)}\n   P: \"Mute\", \"bool\", \"\", \"\",1", 0.0f32, 4.0f32),
+        ("alone", "${weight(100u32)}${mode(0u32)}\n   P: \"Solo\", \"bool\", \"\", \"\",1", 10.0f32, 10.0f32),
+    ] {
+        let s = provide { CodecsRaw } { scene_of(layered(props))? }
+        let keys = [key.value[0u64] for key in s.animations[0u64].keys]
+        std.test.assert_eq("$name: ${keys[0u64]} to ${keys[keys.len() - 1u64]}, not $from to $to", near(keys[0u64], from, 0.001f32) && near(keys[keys.len() - 1u64], to, 0.001f32), true)
+    }
+}
+
+/// A floor in the plane XZ whose far edge goes up in a shape of two steps, and brings no normals for them.
+priv fn lifted(percent: u32) -> str {
+    let step = |id: u32, name: str, up: str| -> str { " Geometry: $id, \"Geometry::$name\", \"Shape\" {\n  Version: 100\n  Indexes: *2 { a: 2,3 }\n  Vertices: *6 { a: 0,$up,0,0,$up,0 }\n }" }
+    file_of("", " Geometry: 100, \"Geometry::Floor\", \"Mesh\" {\n  Vertices: *12 { a: 0,0,0,1,0,0,1,0,-1,0,0,-1 }\n  PolygonVertexIndex: *4 { a: 0,1,2,-4 }\n }\n Model: 200, \"Model::Floor\", \"Mesh\" { Version: 232 }\n Deformer: 420, \"Deformer::Steps\", \"BlendShape\" { Version: 100 }\n Deformer: 421, \"SubDeformer::Lift\", \"BlendShapeChannel\" {\n  Version: 100\n  Properties70: {\n   P: \"DeformPercent\", \"Number\", \"\", \"A\",$percent\n  }\n  DeformPercent: $percent\n  FullWeights: *2 { a: 50,100 }\n }\n${step(422u32, "half", "0.25")}\n${step(423u32, "whole", "1")}", " C: \"OO\",100,200\n C: \"OO\",200,0\n C: \"OO\",420,100\n C: \"OO\",421,420\n C: \"OO\",422,421\n C: \"OO\",423,421")
+}
+
+test "a shape of an FBX goes through its steps, and its light follows without normals in the file" {
+    for (percent, half, whole) in [(0u32, 0.0f32, 0.0f32), (25u32, 0.5f32, 0.0f32), (50u32, 1.0f32, 0.0f32), (75u32, 0.5f32, 0.5f32), (100u32, 0.0f32, 1.0f32)] {
+        let s = provide { CodecsRaw } { scene_of(lifted(percent))? }
+        let shapes = s.meshes[0u64].morph_targets
+        assert shapes.len() == 2u64
+        std.test.assert_eq("at $percent: ${shapes[0u64].rest_weight} and ${shapes[1u64].rest_weight}", near(shapes[0u64].rest_weight, half, 0.0001f32) && near(shapes[1u64].rest_weight, whole, 0.0001f32), true)
+    }
+    let s = provide { CodecsRaw } { scene_of(lifted(0u32))? }
+    let m = s.meshes[0u64]
+    for v in 0u64..m.positions.len() {
+        let d = m.morph_targets[1u64].deltas[v]
+        let far = near(m.positions[v][2u64], -1.0f32, 0.001f32)
+        assert near(d.position[1u64], if far { 1.0f32 } else { 0.0f32 }, 0.0001f32)
+        // The floor becomes a slope of 45 degrees, and its normal leans towards the viewer everywhere
+        let n = pe_math.Vec3.from_array(m.normals[v]).add(pe_math.Vec3.from_array(d.normal))
+        std.test.assert_eq("normal ${place(n)}", place(n), "(0 0.71 0.71)")
+    }
+}

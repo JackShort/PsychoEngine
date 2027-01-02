@@ -463,7 +463,7 @@ test "a recording needs a cue, and only a recording has one" {
 /// directories (matching `Errands.Folder`) and refuses regular files.
 priv layer MockVarSymlinkErrands: Errands {
     fn compile_shader(_source: str) -> Result<Option<str>, EngineFault> { .Ok(.None) }
-    fn run(_root: str, _ask: pe_plugin.Ask) -> pe_plugin.Answer { .Nothing }
+    fn run(_root: str, ask: pe_plugin.Ask) -> pe_plugin.Answer { if ask is .Fbx { bytes } { .Bytes { bytes: std.bytes.of_str("PFBX of ${bytes.len()}") } } else { .Nothing } }
     fn try_script(_source: str) -> pe_plugin.Answer { .Nothing }
     fn try_game(_game: str, _scripts: pe_script.GameScripts) -> pe_plugin.Answer { .Nothing }
     fn measure(mut _svc: EngineService, _op: str, _args_json: str) -> Result<str, EngineFault> { .Err(no_folder()) }
@@ -680,4 +680,33 @@ fn pins_a_model() -> Result<(), EngineFault> needs { std.sys.Env, Errands, std.s
         assert world.decode_pose_binding(value_below(object_value(a.settings_json), [world.POSE_BINDING_FIELD])) is .Ok(_)
     }
     .Ok(())
+}
+
+test "an import has the FBX files that it meets read by the host, and then goes on with the files beside them" {
+    provide { MockVarSymlinkErrands } {
+        let steps: Vec<str> = []
+        let made = cook_model_with_files("", Project.blank("wall", "Wall"), "assets/in/kit.zip", "a ZIP", "digest", "{}", |_file: str, _raw: [u8], _settings: str, brought: Option<view pe_codec.SortedMap<Vec<u8>>>| -> Result<CookedModelAsset, EngineFault> {
+            let inside = std.bytes.of_str("an FBX file in it")
+            let read: Option<view Vec<u8>> = match brought { .Some(files) => files.get_view(pe_plugin.fbx_scene_name(inside.view_of())), .None => .None }
+            let .Some(scene) = read else {
+                steps.push("fbx")
+                return .Ok(CookedModelAsset { vmd1_bytes: [], digest: "", report_json: "", fbx: .Some(move inside) })
+            }
+            assert std.text.from_utf8_lossy(scene.view_of()) == "PFBX of 17"
+            // It leads out of the folder, so it comes empty
+            if brought is .Some(files) && !files.contains("../../../wall.png") {
+                steps.push("picture")
+                return .Ok(CookedModelAsset { vmd1_bytes: [], digest: "", report_json: "", wants: ["../../../wall.png"] })
+            }
+            steps.push("model")
+            .Ok(CookedModelAsset { vmd1_bytes: [1u8], digest: "d", report_json: "{}" })
+        })
+        assert made is .Ok(model) && model.digest == "d" && model.report_json == "{\"files\":{}}"
+        std.test.assert_eq("steps", std.text.join(steps, " "), "fbx picture model")
+        // An importer that does not take the answer is stopped
+        let wrong = cook_model_with_files("", Project.blank("wall", "Wall"), "assets/in/a.fbx", "FBX", "digest", "{}", |_file: str, raw: [u8], _settings: str, _brought: Option<view pe_codec.SortedMap<Vec<u8>>>| -> Result<CookedModelAsset, EngineFault> {
+            .Ok(CookedModelAsset { vmd1_bytes: [], digest: "", report_json: "", fbx: .Some(raw.to_vec()) })
+        })
+        assert wrong is .Err(why) && why.message == "a.fbx asks for the same FBX file again"
+    }
 }
