@@ -44,12 +44,14 @@ def steps(tick, args):
 def pictures(events):
     """The pictures of the run itself, without those of the menu before it: what took how many milliseconds.
     `{frame: {"tick":…, "ms":…, "cpu": {part: ms}, "card": ms or None, "unnamed": ms, "passes": {name: ms}}}`"""
-    rows = {}
-    for event in events:
-        args = event.get("args", {})
-        if event.get("ph") != "X" or not args.get("tick"):
+    spans = [(event, event["args"]) for event in events if event.get("ph") == "X" and "frame" in event.get("args", {})]
+    # Only the processor's spans know the tick. The card's know their picture.
+    rows = {args["frame"]: {"tick": args["tick"], "ms": None, "cpu": {}, "card": None, "unnamed": 0, "passes": {}}
+            for _, args in spans if args.get("tick")}
+    for event, args in spans:
+        row = rows.get(args["frame"])
+        if row is None:
             continue
-        row = rows.setdefault(args["frame"], {"tick": args["tick"], "ms": None, "cpu": {}, "card": None, "unnamed": 0, "passes": {}})
         ms, name = event["dur"] / 1000, event["name"]
         if name == "Frame":
             row["ms"] = ms

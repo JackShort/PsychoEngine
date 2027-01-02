@@ -12,7 +12,8 @@ from scripts import native_pace
 
 
 def span(name, frame, ms, tick, cat="cpu", **more):
-    return {"ph": "X", "cat": cat, "name": name, "dur": ms * 1000, "args": {"frame": frame, "tick": tick, **more}}
+    args = {"frame": frame, **more} if cat == "gpu" else {"frame": frame, "tick": tick, **more}
+    return {"ph": "X", "cat": cat, "name": name, "dur": ms * 1000, "args": args}
 
 
 class NativePaceTests(unittest.TestCase):
