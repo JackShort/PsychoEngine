@@ -10,7 +10,10 @@ pub fn accepts(project: world.Project, source: str) -> Result<bool, str> {
         return .Err("this player was not built for the requested linked game")
     }
     let binding = project.scripts.get_cloned(project.game.rules) ?? source.clone()
-    if binding.trim() != DIRECTIVE || !source.contains(DIRECTIVE) {
+    let expected = world.linked_product(binding.trim(), project.linked_features())
+    // The build looks for this text in the finished player. An optimised one that knew its length would compare
+    // it in pieces and hold it nowhere whole.
+    if expected != DIRECTIVE[0u64..DIRECTIVE.len().black_box()] || !source.contains(binding.trim()) {
         return .Err("the linked game has changed, rebuild the player and project together")
     }
     .Ok(true)
@@ -111,6 +114,23 @@ pub fn seek_from<M: world.GameplayModule + std.Storable, P: world.PluginSet + st
     if linked.is_empty() { return run.seek(target) }
     if target > run.horizon { return .Err("seek_past_horizon") }
     if target == run.state.tick && run.paused_error is .None { return .Ok(run.digest()) }
+    let rewind = rewind_from(supplied, run, target)?
+    while !rewind.advance(256u32)? {}
+    .Ok(rewind.finish(mut run, mut linked))
+}
+
+/// A seek that goes on piece by piece, for a caller that tells how far it has got.
+pub struct Rewind<M: world.GameplayModule, P: world.PluginSet> {
+    priv next: world.Run<M, P>
+    priv module: world.CompiledProgramModule<Program>
+    priv target: u32
+}
+
+/// The start of a seek in a linked game. The accepted session stays as it is until [[Rewind.finish]].
+pub fn rewind_from<M: world.GameplayModule + std.Storable, P: world.PluginSet + std.Storable>(
+    supplied: Option<view world.Project>, run: world.Run<M, P>, target: u32,
+) -> Result<Rewind<M, P>, str> {
+    if target > run.horizon { return .Err("seek_past_horizon") }
     let next = run.fork_empty()?
     next.inputs = run.inputs.clone_tape()
     next.horizon = run.horizon
@@ -120,13 +140,29 @@ pub fn seek_from<M: world.GameplayModule + std.Storable, P: world.PluginSet + st
         let .Some(opening) = next.template else { return .Err("linked seek has no authored project") }
         for_run(opening, next)?
     }
-    while next.state.tick < target && next.state.result is .None {
-        next.step_recorded(mut module)?
+    .Ok(Rewind { next: move next, module: move module, target })
+}
+
+/// Plays up to `ticks` more, and whether that was the last of them.
+pub fn Rewind.advance<M: world.GameplayModule + std.Storable, P: world.PluginSet + std.Storable>(
+    mut r: Rewind<M, P>, ticks: u32,
+) -> Result<bool, str> {
+    for _ in 0u32..ticks {
+        if r.next.state.tick >= r.target || r.next.state.result is .Some(_) { return .Ok(true) }
+        r.next.step_recorded_candidate(mut r.module)?
     }
+    .Ok(r.next.state.tick >= r.target || r.next.state.result is .Some(_))
+}
+
+/// Puts the session where the seek led to, and gives its digest.
+pub fn Rewind.finish<M: world.GameplayModule + std.Storable, P: world.PluginSet + std.Storable>(
+    move r: Rewind<M, P>, mut run: world.Run<M, P>, mut linked: Vec<world.CompiledProgramModule<Program>>,
+) -> str {
+    let Rewind { next, module, .. } = move r
     next.state.play.poses.jumped()
     run = move next
     linked = [move module]
-    .Ok(run.digest())
+    run.digest()
 }
 
 pub fn restore<M: world.GameplayModule + std.Storable, P: world.PluginSet + std.Storable>(
@@ -136,7 +172,7 @@ pub fn restore<M: world.GameplayModule + std.Storable, P: world.PluginSet + std.
     if linked.is_empty() { return run.restore(recording) }
     let replay = run.replay(recording)?
     let module = for_run(project, replay.run())?
-    while !replay.advance_recorded(mut module, 256u32)? {}
+    while !replay.advance_recorded(mut module, 256u32, true)? {}
     let restored = replay.finish()?
     run = move restored
     linked = [move module]

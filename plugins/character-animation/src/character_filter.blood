@@ -1,0 +1,38 @@
+/// The bodies of a character, for what it finds under its feet or above its head.
+namespace pe_animation
+
+priv fn add_character<T, P: AnimPhysicsApi<T>>(
+    mut f: world.CharacterFilter, physics: P, actor: str, puppet: PuppetComponent,
+) {
+    if physics.phys_body_bits(actor) is .Some(bits) { f.add_own(actor, bits) }
+    for i in 0u64..puppet.bodies.len() {
+        let .Some(id) = puppet.bodies[i] else { continue }
+        if physics.phys_body_bits(id) is .Some(bits) { f.add_own(id, bits) }
+    }
+    f.ask_for(1u64)
+}
+
+/// For the feet of `actor`. Its own body asks, or the root of its puppet if it has none.
+@deterministic
+pub fn filter_of_feet<T, P: AnimPhysicsApi<T>>(
+    physics: P, puppets: pe_codec.SortedMap<PuppetComponent>, actor: str, mask: u32,
+) -> world.CharacterFilter {
+    let bits = physics.phys_body_bits(actor)
+    let .Some(puppet) = puppets.get_view(actor) else { return world.CharacterFilter.new(actor, bits, mask) }
+    if bits is .None && puppet.root.to_u64() < puppet.bodies.len() {
+        if puppet.bodies[puppet.root.to_u64()] is .Some(root) { bits = physics.phys_body_bits(root) }
+    }
+    let f = world.CharacterFilter.new(actor, bits, mask)
+    add_character<T, P>(mut f, physics, actor, puppet)
+    f
+}
+
+/// For the puppet of `actor` that wants to get up. Its root body asks.
+@deterministic
+pub fn filter_of_puppet<T, P: AnimPhysicsApi<T>>(
+    physics: P, puppet: PuppetComponent, actor: str, root_body: str,
+) -> world.CharacterFilter {
+    let f = world.CharacterFilter.new(root_body, physics.phys_body_bits(root_body), puppet.world_mask)
+    add_character<T, P>(mut f, physics, actor, puppet)
+    f
+}

@@ -1,0 +1,176 @@
+/// A bent figure looks the same whether its vertices are moved once for all passes or by each of them.
+namespace pe_player_desktop
+
+priv const MV_SIDES: u32 = 24u32
+priv const MV_RINGS: u32 = 60u32
+
+/// A tube that bends half way up, in this finish.
+priv fn mv_tube(mut m: art.Model, mut s: art.VisualStream, x: f32, move finish: art.Finish) {
+    let (base, first) = (s.vertices.len().to_u32(), s.indices.len().to_u32())
+    for r in 0u32..MV_RINGS {
+        let up = r.to_f32() / (MV_RINGS - 1u32).to_f32()
+        for k in 0u32..MV_SIDES {
+            let turn = k.to_f32() / (MV_SIDES - 1u32).to_f32() * 6.2831853f32
+            let (c, n) = (std.f32.cos(turn), std.f32.sin(turn))
+            let wide = 0.22f32 + 0.05f32 * std.f32.sin(up * 19.0f32)
+            let v = art.ModelVertex.new(pe_math.Vec3.new(x + c * wide, up * 2.0f32, n * wide), pe_math.Vec3.new(c, 0.0f32, n), pe_math.Vec2.new(turn, up))
+            v.normal[3u64] = 60i8
+            v.tangent = [0i8, 127i8, 0i8, 127i8]
+            let share = std.f32.round(pe_math.f32_clamp(up * 3.0f32 - 1.0f32, 0.0f32, 1.0f32) * 255.0f32).to_u8()
+            v.joints = [0u16, 1u16, 0u16, 0u16]
+            v.weights = [255u8 - share, share, 0u8, 0u8]
+            s.vertices.push(v)
+            if r + 1u32 < MV_RINGS && k + 1u32 < MV_SIDES {
+                let at = base + r * MV_SIDES + k
+                for o in [0u32, MV_SIDES, 1u32, 1u32, MV_SIDES, MV_SIDES + 1u32] { s.indices.push(at + o) }
+            }
+        }
+    }
+    m.pieces.push(art.Piece {
+        first, count: s.indices.len().to_u32() - first, min: [x - 2.0f32, -0.5f32, -2.0f32], max: [x + 2.0f32, 2.6f32, 2.0f32], material: move finish, skin: .Some(0u64)
+    })
+}
+
+priv fn mv_figure() -> (art.Model, art.VisualStream) {
+    let (m, s) = (art.Model.none(), art.VisualStream.new())
+    m.source = "figure"
+    let coat = art.Finish { color: [0.5f32, 0.4f32, 0.3f32, 1.0f32], roughness: 0.5f32 }
+    mv_tube(mut m, mut s, -0.8f32, move coat)
+    let skin = world.Shading { family: .Skin, weight: 0.7f32 }
+    mv_tube(mut m, mut s, 0.0f32, art.Finish { color: [0.8f32, 0.55f32, 0.45f32, 1.0f32], roughness: 0.45f32, shading: .Some(move skin) })
+    let hair = world.Shading { family: .Hair, weight: 0.5f32 }
+    mv_tube(mut m, mut s, 0.8f32, art.Finish { color: [0.25f32, 0.15f32, 0.08f32, 1.0f32], roughness: 0.35f32, shading: .Some(move hair) })
+    let bent = world.BoneTrs.identity()
+    bent.translation = [0.0f32, 1.0f32, 0.0f32]
+    bent.rotation = [0.25f32, 0.0f32, 0.1f32, 0.963f32]
+    m.rig.nodes.push(world.RigNode { name: "hips", parent: .None, rest: world.BoneTrs.identity(), matrix: .None })
+    m.rig.nodes.push(world.RigNode { name: "chest", parent: .Some(0u64), rest: bent, matrix: .None })
+    m.rig.nodes.push(world.RigNode { name: "skin", parent: .Some(0u64), rest: world.BoneTrs.identity(), matrix: .None })
+    m.rig.skins.push(world.RigSkin {
+        joints: [0u64, 1u64], inverse: [pe_math.Mat4.identity(), pe_math.Mat4.from_translation(pe_math.Vec3.new(0.0f32, -1.0f32, 0.0f32))]
+    })
+    // The one in the middle swells, and its skin wrinkles with that.
+    let (from, count) = (MV_SIDES * MV_RINGS, MV_SIDES * MV_RINGS)
+    for i in from..from + count {
+        let v = s.vertices[i.to_u64()]
+        let out = pe_math.Vec3.new(v.normal[0u64].to_f32(), 0.0f32, v.normal[2u64].to_f32()).scale(1.0f32 / 127.0f32)
+        let swell = 0.12f32 * std.f32.sin(v.pos[1u64] * 1.5707963f32)
+        s.deltas.push(art.MorphDelta.pack(out.scale(swell), pe_math.Vec3.new(0.0f32, 0.4f32 * swell, 0.0f32), 0.12f32))
+    }
+    m.pieces[1u64].node = .Some(2u64)
+    m.pieces[1u64].morph = .Some(art.MorphSpan { vertex: from, vertices: count, first: 0u32, scales: [0.12f32], blocks: [], ends: [] })
+    m.rig.morphs.push(world.MorphRow { node: 2u64, targets: [world.MorphTarget { name: "swell", weight: 0.8f32, wrinkle: [0.5f32, 0.0f32, -0.5f32, 1.0f32] }] })
+    // A coarser level draws every other ring of the same vertices.
+    let coarse: Vec<[u32; 2]> = []
+    for t in 0u32..3u32 {
+        let first = s.indices.len().to_u32()
+        let r = 0u32
+        while r + 2u32 < MV_RINGS {
+            for k in 0u32..MV_SIDES - 1u32 {
+                let at = (t * MV_RINGS + r) * MV_SIDES + k
+                for o in [0u32, 2u32 * MV_SIDES, 1u32, 1u32, 2u32 * MV_SIDES, 2u32 * MV_SIDES + 1u32] { s.indices.push(at + o) }
+            }
+            r += 2u32
+        }
+        coarse.push([first, s.indices.len().to_u32() - first])
+    }
+    m.steps.push(art.ModelStep { below: 260.0f32, ranges: move coarse })
+    s.pack()
+    (move m, move s)
+}
+
+/// The light of the last of a few pictures, and how many runs of vertices were moved for it.
+priv fn mv_shot(most: u32) -> Result<(Vec<f32>, u32), str> needs { pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+    let size = [480u32, 360u32]
+    let gpu = NativeGpuBackend.open_headless(size[0u64], size[1u64], .None)
+    defer { gpu.close() }
+    if !gpu.has_wgpu_native || gpu.wgpu_ctx == 0u64 { return .Err("missing GPU device") }
+    let game = world.Game.default("figure", "Figure")
+    game.terrain = .Some(world.Terrain.default())
+    let p = world.Project.new(move game, world.SceneData.new("main"))
+    let camera = world.Entity.new("camera", "Camera")
+    camera.camera = .Some(world.CameraSpec { target: [0.0f32, 1.0f32, 0.0f32], fov: 50.0f32, near_meters: .None, far_meters: .None })
+    p.scene.entities.push(move camera)
+    for i in 0u64..2u64 {
+        let e = world.Entity.new("figure_${i}", "Figure")
+        let visual = world.VisualSpec.default()
+        visual.kind = "model"
+        visual.asset = .Some("figure")
+        e.visual = .Some(move visual)
+        e.transform.translation = [i.to_f32() * 0.7f32, 1.0f32, i.to_f32() * -2.0f32]
+        p.scene.entities.push(move e)
+    }
+    let _ = p.assets.insert("figure", world.Asset {
+        format: "model", source: "figure.glb", digest: "abc", bytes: 0u64, license: "fixture", author: "", distribute: true, settings: "", surface: .None
+    })
+    let game_state = world.Arcade.at_rest(p)?
+    let (_, limits) = gpu.level(p)
+    let (model, stream) = mv_figure()
+    let catalogue = art.Catalogue.new()
+    catalogue.models.push(move model)
+    catalogue.slots.push(0u32)
+    catalogue.slots.push(0u32)
+    catalogue.labels.push((2000u32, "camera"))
+    catalogue.labels.push((2001u32, "figure_0"))
+    catalogue.labels.push((2002u32, "figure_1"))
+    let base = art.Geometry.new()
+    base.visuals = move stream
+    let pack = pe_stage.ScenePack {
+        project: move p, issues: [], library: world.MaterialLibrary {}, catalogue: move catalogue
+        base: move base, textures: pe_render.Textures.none(), sky: art.SkyPackage {}, prefix: "", native: true
+    }
+    let k = pe_render.Keeper.within(size[0u64], size[1u64], limits)
+    let scene = pe_stage.RunningScene.open(mut k, move pack, game_state, pe_stage.SceneOptions { drawn: size, shown: size, binding: gpu.largest_binding() })?
+    scene.painter.scene[0u64].lists.moved.most = most
+    for i in 0u64..12u64 {
+        // The camera moves, so that the last picture depends on where everything was before.
+        let lens = world.Lens.opening([1.6f32 + i.to_f32() * 0.02f32, 2.4f32, 3.6f32], [0.0f32, 2.0f32, 0.0f32], 50.0f32)
+        lens.cut = i == 0u64
+        let _ = scene.draw_lens(mut k, game_state, 1.0f32, .Some(move lens), true)?
+        let _ = send_and_wait(gpu.wgpu_ctx, mut k)?
+    }
+    let runs = scene.painter.scene[0u64].lists.moved.runs
+    let bytes = scene.painter.encode_hdr_region_readback(mut k, true, 0u32, 0u32, size[0u64], size[1u64])?
+    let _ = send_and_wait(gpu.wgpu_ctx, mut k)?
+    let raw = gd_take_readback(gpu.wgpu_ctx, pe_render.HDR_REGION_READBACK_ID, bytes.to_u64())?
+    scene.painter.release_hdr_region_readback(mut k)
+    let light = Vec.with_capacity<f32>(raw.len() / 4u64)
+    for i in 0u64..raw.len() / 4u64 {
+        let at = i * 4u64
+        light.push(std.f32.from_bits(raw[at].to_u32() | (raw[at + 1u64].to_u32() << 8u32) | (raw[at + 2u64].to_u32() << 16u32) | (raw[at + 3u64].to_u32() << 24u32)))
+    }
+    .Ok((move light, runs))
+}
+
+test "native figures look the same with their vertices moved once for all passes" {
+    provide { std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw, card_turn.Shared, pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        let shots: Vec<Vec<f32>> = []
+        let runs: Vec<u32> = []
+        for most in [0u32, 65_535u32] {
+            match move mv_shot(most) {
+                .Ok(got) => {
+                    let (light, n) = move got
+                    shots.push(move light)
+                    runs.push(n)
+                }
+                .Err(why) => { std.sys.Stdio.eprintln(why); assert false; return }
+            }
+        }
+        let (each, once): ([f32], [f32]) = (shots[0u64].view_of(), shots[1u64].view_of())
+        assert each.len() == once.len()
+        // 1,440 vertices in each of three pieces, and two figures
+        assert runs[0u64] == 0u32 && runs[1u64] >= 6u32 * 1_440u32 / 64u32
+        let (sum, off, worst, lit) = (0.0f32, 0.0f32, 0.0f32, 0u64)
+        for i in 0u64..each.len() {
+            assert std.f32.is_finite(once[i])
+            let gap = std.f32.abs(each[i] - once[i])
+            sum += each[i]
+            off += gap
+            if gap > 0.02f32 * std.num.max(each[i], 0.05f32) { lit += 1u64 }
+            worst = std.num.max(worst, gap)
+        }
+        std.sys.Stdio.eprintln("moved ${runs[1u64]} runs, light off by ${off / sum} of it, at worst ${worst}, ${lit} of ${each.len()} channels by over 2 %")
+        assert sum > 0.0f32 && off / sum < 0.0005f32
+    }
+}

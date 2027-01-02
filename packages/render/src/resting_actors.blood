@@ -1,0 +1,93 @@
+/// Actors that the world hides rest: no picture looks at them again until their state is another one.
+/// Large scenes keep most of what they own hidden, such as pools of debris and everyone's spare gear.
+namespace pe_render
+
+/// How far a list has heard of the changes of `ActorStates`
+@derive(Copy)
+struct StirMark {
+    round: u64 = 0u64
+    writes: u64 = 0u64
+}
+
+struct RestBook {
+    /// The actors that each state moves, by their number through all groups
+    owners: Option<Followers> = .None
+    heard: StirMark = StirMark {}
+}
+
+/// All rows that may be another than at `mark`, or nothing if too much has happened since.
+fn ActorStates.stirred_since(s: ActorStates, mark: StirMark) -> Option<[u32]> from { s } {
+    let now = s.round == mark.round
+    // Everyone else heard of them before the round ended, and there were no more until then.
+    let next = s.round == mark.round + 1u64 && s.round_writes == mark.writes
+    if now || next { .Some(s.stirred.view_of()) } else { .None }
+}
+
+/// Wakes whoever is not what the last picture saw, and lets the others rest in the picture that follows.
+fn InstanceLists.wake(mut l: InstanceLists, states: ActorStates) {
+    let known = states.stirred_since(l.rest.heard)
+    if known is .Some(rows) && l.rest.owners is .Some(owners) {
+        for row in rows {
+            for k in owners.firsts[row.to_u64()].to_u64()..owners.firsts[row.to_u64() + 1u64].to_u64() {
+                let at = owners.others[k].to_u64()
+                l.groups[at / ACTORS_PER_GROUP].rouse(at % ACTORS_PER_GROUP)
+            }
+        }
+    } else {
+        if l.rest.owners is .None { l.rest.owners = .Some(l.owners_of(states.rows.len())) }
+        for g in 0u64..l.groups.len() { l.groups[g].rouse_all() }
+    }
+    l.rest.heard = StirMark { round: states.round, writes: states.writes }
+    l.frame.rests = true
+}
+
+priv fn InstanceLists.owners_of(l: InstanceLists, states: u64) -> Followers {
+    let pairs: Vec<(u32, u32)> = []
+    let at = 0u32
+    for g in l.groups {
+        for a in g.actors {
+            if a.state is .Some(row) { pairs.push((row, at)) }
+            at += 1u32
+        }
+    }
+    Followers.of(states, pairs)
+}
+
+/// The actors are others, or something has changed that no state tells of.
+fn InstanceLists.rouse_all(mut l: InstanceLists) {
+    l.rest = RestBook {}
+    for g in 0u64..l.groups.len() { l.groups[g].rouse_all() }
+}
+
+priv fn ActorGroup.rouse(mut g: ActorGroup, i: u64) {
+    if i >= g.resting.len() || !g.resting[i] { return }
+    g.resting[i] = false
+    g.rested -= 1u32
+}
+
+fn ActorGroup.rouse_all(mut g: ActorGroup) {
+    g.resting.clear()
+    g.rested = 0u32
+}
+
+/// Whether the picture can pass over this actor. One whose state hides it rests from its second hidden
+/// picture on. Nothing of it is drawn then, and it has remembered where it stands.
+@inline
+fn ActorGroup.rests(mut g: ActorGroup, i: u64, f: ListFrame, states: [ActorState]) -> bool {
+    if !f.rests { return false }
+    if g.resting[i] { return true }
+    if !g.actors[i].hidden || !g.actors[i].retain_hidden_parent(states) { return false }
+    g.actors[i].audit_drawn = 0u32
+    g.resting[i] = true
+    g.rested += 1u32
+    true
+}
+
+/// Before the group goes through its actors
+fn ActorGroup.open_rest(mut g: ActorGroup, f: ListFrame) {
+    if !f.rests { g.rouse_all() }
+    if g.resting.len() != g.actors.len() {
+        g.resting = Vec.filled<bool>(g.actors.len(), false)
+        g.rested = 0u32
+    }
+}

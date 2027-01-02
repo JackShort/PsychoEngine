@@ -127,47 +127,53 @@ priv fn pack_morph(mut out:Vec<art.MorphDelta>,values:[art.MorphDelta],live:u64)
     true
 }
 
-priv fn piece_morphs(mut stream:art.VisualStream,layers:[MeshSet],piece:u64,vertex:u32)->Option<art.MorphSpan> {
-    if layers.is_empty() {return .None}
-    let n=layers[0].pieces[piece].morphs.len()
-    if n==0 {return .None}
-    let scales=Vec.with_capacity<f32>(n)
-    let first=stream.deltas.len().to_u32()
-    let vertices=stream.vertices.len().to_u32()-vertex
+/// The blend shapes of some vertices in a row. `fill` puts down how far shape `t` moves each of them.
+priv fn morph_span(mut deltas:Vec<art.MorphDelta>,vertex:u32,vertices:u32,move scales:Vec<f32>,fill:|u64,mut Vec<art.MorphDelta>|)->art.MorphSpan {
+    let n=scales.len()
+    let first=deltas.len().to_u32()
     let blocks=Vec.with_capacity<Option<u32>>(n)
     let ends=Vec.with_capacity<u32>(n)
     let sparse=false
     let values=Vec.with_capacity<art.MorphDelta>(vertices.to_u64())
     let zero=art.MorphDelta{position:[0i16;3],normal:[0i16;3]}
-    for i in 0..n {
-        let scale=0.0f32
-        for layer in layers {
-            let m=layer.pieces[piece].morphs[i]
-            for p in m.positions {for k in 0..3 {scale=pe_math.f32_max(scale,std.f32.abs(p[k]))}}
-        }
-        // Empty and normal-only shapes still need a valid position scale.
-        scale=pe_math.f32_max(scale,1.0e-20f32)
-        scales.push(scale)
+    for t in 0..n {
         values.clear()
+        fill(t,mut values)
         let live=0u64
-        for layer in layers {
-            let m=layer.pieces[piece].morphs[i]
-            for j in 0..m.positions.len() {
-                let p=pe_math.Vec3.from_array(m.positions[j])
-                let normal=pe_math.Vec3.from_array(m.normals[j])
-                let delta=art.MorphDelta.pack(p,normal,scale)
-                if delta!=zero {live+=1}
-                values.push(delta)
-            }
-        }
+        for d in values {if d!=zero {live+=1}}
         if live==0 {blocks.push(.None);continue}
         blocks.push(.Some(ends.len().to_u32()))
-        if pack_morph(mut stream.deltas,values,live) {sparse=true}
-        ends.push(stream.deltas.len().to_u32()-first)
+        if pack_morph(mut deltas,values,live) {sparse=true}
+        ends.push(deltas.len().to_u32()-first)
     }
     if ends.len()==n {blocks.clear()}
     if !sparse {ends.clear()}
-    .Some(art.MorphSpan{vertex,vertices,first,scales:move scales,blocks:move blocks,ends:move ends})
+    art.MorphSpan{vertex,vertices,first,scales:move scales,blocks:move blocks,ends:move ends}
+}
+
+priv fn piece_morphs(mut stream:art.VisualStream,layers:[MeshSet],piece:u64,vertex:u32)->Option<art.MorphSpan> {
+    if layers.is_empty() {return .None}
+    let n=layers[0].pieces[piece].morphs.len()
+    if n==0 {return .None}
+    let scales=Vec.with_capacity<f32>(n)
+    for t in 0..n {
+        let scale=0.0f32
+        for layer in layers {
+            let m: view MeshBlend=layer.pieces[piece].morphs[t]
+            for p in m.positions {for k in 0..3 {scale=pe_math.f32_max(scale,std.f32.abs(p[k]))}}
+        }
+        // Empty and normal-only shapes still need a valid position scale.
+        scales.push(pe_math.f32_max(scale,1.0e-20f32))
+    }
+    let sizes=scales.clone()
+    .Some(morph_span(mut stream.deltas,vertex,stream.vertices.len().to_u32()-vertex,move scales,|t:u64,mut values:Vec<art.MorphDelta>| {
+        for layer in layers {
+            let m: view MeshBlend=layer.pieces[piece].morphs[t]
+            for j in 0..m.positions.len() {
+                values.push(art.MorphDelta.pack(pe_math.Vec3.from_array(m.positions[j]),pe_math.Vec3.from_array(m.normals[j]),sizes[t]))
+            }
+        }
+    }))
 }
 
 priv fn mesh_bytes(set:MeshSet)->u64 {set.vertex_count()*44+set.triangle_count()*12}

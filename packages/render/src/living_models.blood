@@ -55,9 +55,8 @@ pub struct LivingModels {
     /// Only motion slots that own a replacement skin. Empty for an LBS or cloth-only cast.
     replaced_skin_streams: Vec<u64> = []
     rows: Vec<TableRow>
-    sent_slab_gen: u64 = 0u64
-    sent_table_init: bool = false
-    sent_shapes_empty: bool = true
+    sent_slab_gen: Option<u64> = .None
+    slab_mirror: SentMirror = SentMirror.new(1024u64)
     lamp_rows: Vec<art.RadianceLight> = []
     motion: Vec<MotionRow> = []
     motion_words: Vec<MotionWord> = []
@@ -92,6 +91,7 @@ pub fn LivingModels.of(
 ) -> (LivingModels, Vec<SceneActor>) fails { KeepError, pe_gpu_abi.AbiError } {
     let states = ActorStates.new(cast.controllers)
     let posed = PiecePoses.new(cast, models, poses)
+    let target_words = posed.index_targets(mut poses, deltas)
     let light = ActorLight.new(cast, models)
     let breaks = breakable_ones(cast)
     let piece_rows = [states.row_of(id) ?? states.rows.len() for id in breaks]
@@ -130,6 +130,9 @@ pub fn LivingModels.of(
     let usage = motion_table_usage(k)
     let table = k.buffer(.Geometry, "shapes and layered shading", std.num.max(table_tail, TABLE_ROW), usage)?
     if !deltas.is_empty() { k.dev.queue_write_buffer(table, front.to_u32(), std.pod.slice_to_bytes<art.MorphDelta>(deltas))? }
+    if !target_words.is_empty() {
+        k.dev.queue_write_buffer(table, (posed.index_floor * TABLE_ROW).to_u32(), std.pod.vec_as_bytes<art.CardWord>(target_words))?
+    }
     let SceneCast { actors, shown, slabs, .. } = move cast
     let l = LivingModels {
         names: ActorNameIndex.new(), shown: move shown, models: move models, poses: move poses, shapes: move shapes, tracks: move tracks, states: move states, posed: move posed, slabs: move slabs, light: move light, breaks: move breaks
@@ -281,6 +284,7 @@ pub fn LivingModels.refine(mut l: LivingModels, mut k: Keeper, n: ModelNews) fai
 
 /// Finds what a picture shows of the actors.
 fn LivingModels.prepare(mut l: LivingModels, mut lists: InstanceLists) {
+    lists.wake(l.states)
     // #if pe-mesh-patches
     if !l.patch_hosts.is_empty() {
         lists.prepare_patches(l.states.rows, l.poses, mut l.posed, l.shapes, l.light.limit == 0u64, std.num.max(l.light.limit, l.light.compact_room), mut l.patch_hosts)
@@ -293,25 +297,30 @@ fn LivingModels.prepare(mut l: LivingModels, mut lists: InstanceLists) {
 /// Sends the joints and shapes that `prepare` found. Returns whether the joints have another buffer now.
 fn LivingModels.send(mut l: LivingModels, mut k: Keeper) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
     if !l.replaced_skin_streams.is_empty() { l.resolve_skin_shapes(mut k)? }
-    let shapes_empty = l.posed.shapes.is_empty()
-    let slabs_empty = l.slabs.rows.is_empty()
-    let table_unchanged = if shapes_empty && slabs_empty {
-        // WebGPU buffers are zero-initialized on creation; skip filling/diffing `slab_room`
-        // zeros on every frame when neither layered slabs nor morph shapes exist.
-        !l.sent_table_init || (l.sent_shapes_empty && l.slabs.generation == l.sent_slab_gen)
-    } else {
-        l.sent_table_init && shapes_empty && l.sent_shapes_empty && l.slabs.generation == l.sent_slab_gen
-    }
-    if !table_unchanged {
+    l.posed.keep_room()
+    // Each paint can have its own slab, but the slab dictionary interns identical
+    // paints. Keep its unused capacity on the card untouched. Shape addresses
+    // still start at slab_room, regardless of how many dictionary rows are live.
+    l.table.written = 0u64
+    if !l.posed.shapes.is_empty() {
         l.rows.clear()
-        l.rows.reserve(l.posed.slab_room + l.posed.shapes.len())
-        for words in l.slabs.rows { l.rows.push(TableRow { words }) }
-        while l.rows.len() < l.posed.slab_room { l.rows.push(TableRow { words: [0u32; 4] }) }
+        l.rows.reserve(l.posed.shapes.len())
         for words in l.posed.shapes { l.rows.push(TableRow { words }) }
-        if !l.rows.is_empty() { let _ = l.table.send(mut k, std.pod.vec_as_bytes<TableRow>(l.rows))? }
-        l.sent_table_init = true
-        l.sent_slab_gen = l.slabs.generation
-        l.sent_shapes_empty = shapes_empty
+        let grown = l.table.send_behind(mut k, l.posed.slab_room * TABLE_ROW, std.pod.vec_as_bytes<TableRow>(l.rows))?
+        if grown {
+            l.sent_slab_gen = .None
+            l.slab_mirror.invalidate()
+        }
+    }
+    // A released slab keeps its words until reused. Both insertion and reuse
+    // advance generation. Changing a morph alone never touches this prefix.
+    if !l.slabs.rows.is_empty() && l.sent_slab_gen != .Some(l.slabs.generation) {
+        l.rows.clear()
+        l.rows.reserve(l.slabs.rows.len())
+        for words in l.slabs.rows { l.rows.push(TableRow { words }) }
+        l.slab_mirror.send(mut k.dev, l.table.buffer, std.pod.vec_as_bytes<TableRow>(l.rows))?
+        l.table.written += l.slab_mirror.written
+        l.sent_slab_gen = .Some(l.slabs.generation)
     }
     if l.posed.anchors_used {
         let offset = l.posed.anchor_start()*TABLE_ROW

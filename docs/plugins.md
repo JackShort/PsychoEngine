@@ -47,7 +47,7 @@ A command that changes something names the `Grant` that it needs, or it is refus
 - `ctx.write(path, text)` and `ctx.remove(path)` change records. The host checks them and saves all changes of a command as one revision.
 - `ctx.keep(format, bytes)` stores a file and returns its digest.
 
-Until the host has an answer, the question fails with `PluginError.Waiting`. Pass that on with `?`. The host then runs the command again from the start, so a command must do the same each time.
+Until the host has an answer, the question fails with `PluginError.Waiting`. Pass that on with `?`. The host then runs the command again from the start, so a command must do the same each time. Ask for everything first and do the slow work after that. A command that goes through many assets calls `ctx.finish(key, text)` after each and starts with `ctx.finished_as(key)`: finished parts are not done again, their changes and files stay, and what the command was told for them is let go. `model.levels` with `all` works this way.
 
 `scene.patch` offers the edits listed in [plugin_patch_ops.blood](../packages/engine/src/plugin_patch_ops.blood), and `packages/engine/src/edit_ops.blood` runs them. Tests in `packages/engine/src/edit_tests.blood` put them in a patch. Leave out an edit that builds, imports or cooks something, because it can only run on its own.
 

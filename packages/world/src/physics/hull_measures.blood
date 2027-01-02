@@ -15,7 +15,16 @@ priv fn Facets.regular(sides: u64, ring: [u32], edges: [[u32; 4]]) -> Facets {
     }
     for i in 0u64..edges.len() {
         let e = edges[i]
-        out.edges.push(HullEdge { a: e[0u64], b: e[1u64], across: [e[2u64], e[3u64]] })
+        let meet: [u32; 2] = [0u32, 0u32]
+        let found = 0u64
+        for k in 0u64..ring.len() {
+            let after = if k % sides == sides - 1u64 { ring[k + 1u64 - sides] } else { ring[k + 1u64] }
+            if (ring[k] == e[0u64] && after == e[1u64]) || (ring[k] == e[1u64] && after == e[0u64]) {
+                meet[found] = (k / sides).to_u32()
+                found += 1u64
+            }
+        }
+        out.edges.push(HullEdge { a: e[0u64], b: e[1u64], across: [e[2u64], e[3u64]], sides: meet })
     }
     out
 }
@@ -103,9 +112,26 @@ fn Hull.around(h: Hull) -> Bounds {
 @deterministic
 fn Hull.bounds(h: Hull, p: pe_math.DVec3, q: pe_math.DQuat) -> Bounds {
     if h.curve is .Some(f) { return f.placed(q, p).bounds() }
-    let out = Bounds.point(p.add(q.mul_vec3(h.corners.points[0u64])))
-    for i in 1u64..h.corners.points.len() { out = out.with_pt(p.add(q.mul_vec3(h.corners.points[i]))) }
-    out
+    // The turn as a matrix, two rows at a time: a solid may have hundreds of corners.
+    let (x, y, z) = (q.mul_vec3(pe_math.DVec3.new(1.0, 0.0, 0.0)), q.mul_vec3(pe_math.DVec3.new(0.0, 1.0, 0.0)), q.mul_vec3(pe_math.DVec3.new(0.0, 0.0, 1.0)))
+    let (x_xy, y_xy, z_xy) = (std.simd.f64x2.from_array([x.x, x.y]), std.simd.f64x2.from_array([y.x, y.y]), std.simd.f64x2.from_array([z.x, z.y]))
+    let least = std.simd.f64x2.splat(1.0e308)
+    let most = std.simd.f64x2.splat(-1.0e308)
+    let least_z = 1.0e308
+    let most_z = -1.0e308
+    for i in 0u64..h.corners.points.len() {
+        let c: view pe_math.DVec3 = h.corners.points[i]
+        let at = x_xy * std.simd.f64x2.splat(c.x) + y_xy * std.simd.f64x2.splat(c.y) + z_xy * std.simd.f64x2.splat(c.z)
+        let at_z = x.z * c.x + y.z * c.y + z.z * c.z
+        least = std.simd.f64x2.min(least, at)
+        most = std.simd.f64x2.max(most, at)
+        least_z = pe_math.f64_min(least_z, at_z)
+        most_z = pe_math.f64_max(most_z, at_z)
+    }
+    Bounds {
+        min: p.add(pe_math.DVec3.new(std.simd.f64x2.lane(least, 0u64), std.simd.f64x2.lane(least, 1u64), least_z))
+        max: p.add(pe_math.DVec3.new(std.simd.f64x2.lane(most, 0u64), std.simd.f64x2.lane(most, 1u64), most_z))
+    }
 }
 
 @deterministic

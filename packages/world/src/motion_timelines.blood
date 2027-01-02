@@ -224,6 +224,8 @@ fn Timelines.locomote_unlocked(
     let remaining = poses.locomotion_count()
     if remaining == 0u64 { return .Ok(()) }
     let query_index: Option<QueryIndex> = .None
+    // The place of each actor's ragdoll in `physics.config.ragdolls`
+    let links = std.Map.new<str, u64>()
     let n = poses.len()
     for place in 0u64..n {
         if remaining == 0u64 { break }
@@ -249,8 +251,11 @@ fn Timelines.locomote_unlocked(
         }
         if query_index is .None {
             query_index = .Some(physics.query_index())
+            let ragdolls: view Vec<RagdollLink> = physics.config.ragdolls.view()
+            for i in 0u64..ragdolls.len() { links.insert(ragdolls[i].actor.clone(), i) }
         }
         let .Some(qidx) = query_index else { continue }
+        let seen = physics.feet_of(id, links.lookup(id), SUPPORT_HITS)
 
         let position = pe_math.Vec3.from_array(pose_v.at.translation)
         let previous = match poses.before_at(place) {
@@ -283,7 +288,7 @@ fn Timelines.locomote_unlocked(
         }
         if support is .None && gait_v.request.grounded && (gait_v.request.velocity is .None) {
             let below = cast_support_surface(
-                id, terrain, physics, qidx, world_mat.transform_point3(pe_math.Vec3.zero()), gait_v.request,
+                seen, terrain, physics, qidx, world_mat.transform_point3(pe_math.Vec3.zero()), gait_v.request,
             )?
             if below is .Some(surf) {
                 support = .Some(surf.id.clone())
@@ -324,7 +329,7 @@ fn Timelines.locomote_unlocked(
             tick,
             false,
             |sole: pe_math.Vec3, req: LocomotionRequest| -> Result<Option<SupportSurface>, str> {
-                cast_support_surface(id, terrain, physics, qidx, sole, req)
+                cast_support_surface(seen, terrain, physics, qidx, sole, req)
             },
         )
         if stepped is .Err(why) {

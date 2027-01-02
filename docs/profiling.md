@@ -1,5 +1,16 @@
 # WebGPU measurements
 
+The browser report lists the fields in `columns.cpu`. A row covers one simulation tick. Use its tick number to compare it with a desktop profile. The four consecutive spans below sum to `simulationTick` in milliseconds. The separate `vm` time falls inside `prePhysics`.
+
+| CPU field | Portion of a tick | Older column name |
+| --- | --- | --- |
+| `prePhysics` | Start through script execution, navigation and pre-physics hooks | `orders` |
+| `physics` | Physics step, including contact and joint solving | `steering` |
+| `commit` | Post-physics work up to the start of publishing the step | `crowd` |
+| `trail` | Publishing, bookkeeping and accepting the result | `resolution` |
+
+The older names remain available under `quantiles`. For render scale use `quantiles.scale`. To estimate how often a player sees a late frame in a fixed replay, use the intervals between frame receipts. Several ticks can arrive with one image.
+
 The `wire` metric counts response bodies on the cold navigation. On a warm profile the first navigation primes the cache and supplies this measurement. `coldTransfer` records bytes received for startup files, direct `.br` requests, repeated transfers and allowances for declared startup items without a request by the menu. Each observed representation is charged at its own size, including retries. Unrequested assets use the negotiated host policy. Wire cost is at least the observed total for the first load. Missing entry or manifest data yields `null`. `observedBytes` measures traffic up to the ready menu on the measured navigation itself. Headers and transport overhead are outside these body counts. See [startup delivery](startup.md) for fallback tests.
 
 `profile.measure` drives a sealed, independent web player over loopback. It clicks a real enabled control from the portable interface, waits for active play, issues declared actions and observes game timing marks. It does not attach development tools, read images or replace the renderer. Each request launches a fresh browser. Set `warm: true` to prime its cache and navigate again before measuring. The test server limits all response streams against one shared wire budget. Standard uses a 1920 × 1080 viewport, 20 Mbit/s and 50 ms latency. Compact uses 1280 × 720, 10 Mbit/s and 80 ms. Report the real viewport, compressed startup bytes, observed bytes through first play and the first accepted input separately.
@@ -74,6 +85,28 @@ A frame starts with the redraw callback that draws it and ends where the callbac
 A measured `gpu` also has `partsMs`, which splits the same span by pass. It names every pass that has a timer: the ten core ones and, among others, `transparent`, `lampShadows`, `occlusionFilter`, `sunCasters`, `reflectionRays`, `screenPrograms` and `interface`. A pass that did not run is not listed. One that begins while another still runs is charged from the end of that one, so the parts and `unnamedMs` come to `spanMs`. `unnamedMs` is what no timer covers, such as the work of plugins. `frameTime.gpu` adds the same up over all kept frames whose GPU times have arrived, and its `frames` says how many those are.
 
 These are wall-clock times. A part also grows when the system runs other programs instead of the player, and nothing here names the program responsible. On macOS, a player that crawls while its GPU spans stay normal may be napping. `log show` lists each change under the `runningboardd` process as `Set AppNap state`. GPU and CPU clocks are not aligned, so a GPU span cannot be placed inside a part.
+
+## Time a recorded run on the desktop
+
+```sh
+./pe pace dist/game.app fight.report.json --size 1728x1080 --passes
+./pe pace old/game.app fight.report.json new/game.app fight.report.json --turns 3
+```
+
+It plays what `--report` or a `record` step wrote, in a hidden window, in real time and to its last tick. For each quarter of the run it prints the time between pictures (median and 95th percentile), the time on the graphics card, and where the processor spent the rest. Pictures of the menu do not count. `--passes` times every pass by its own name and lists the means of the last quarter. Play it again with a smaller `--scale` (at least 0.5): what stays the same is the cost of the vertices, what shrinks with it is the cost of the pixels.
+
+With several pairs the players take turns, so a warm or busy computer slows all of them alike. Nothing else should use the graphics card meanwhile. `--after '{"phase":"menu","node":"start"}'` names what to wait for before the run starts, `--tick` stops earlier, `--out DIR` keeps the files, and `--json` prints one value.
+
+## See what the threads do on a Mac
+
+```sh
+./pe profile dist/game.app fight.report.json --from 9000 --seconds 5
+./pe profile 4711
+```
+
+The first plays a recorded run like `pe pace` and looks at all threads from that tick on, or from the middle of the run. The second looks into a program that runs already, such as the engine during a long command. Both list the functions by the time each spent and say how busy each thread was. The build needs its names: `PE_NATIVE_SYMBOLS=1 ./pe export … --target native --app`, `./scripts/native.sh --symbols` or `./scripts/build.sh --symbols`.
+
+For a thread that shares work with helpers, a tree headed `alone` follows. It holds only what that thread did while its helpers had nothing to do. More threads cannot shorten that part, so look there first when a game is no faster on eight threads than on two. Functions that only pass on to a single other one are left out. Other programs that keep the cores busy do not move work into this list, but they make everything in it look longer. `--out FILE` keeps the whole profile with every call.
 
 ## Reading a result
 
@@ -170,5 +203,7 @@ pe --session "$SID" profile.measure --build "$BUILD" --profile standard \
 ```
 
 `BUILD` is a sealed build with a web player. In the result `pacing.groups` splits the measured window by the target at submission. Each group includes frame count, elapsed interval sum, average rate and timing distributions in milliseconds. `displayMs` estimates the browser refresh interval. `submitDelay` starts at the animation callback timestamp and ends when the player has collected inputs. `receipt` covers the worker round trip. `inputGap` measures spacing between consecutive input samples. `replyGap` measures spacing between corresponding worker replies. Both omit the first sample, changes of target, gaps in the sequence and missing observations. `busyCallbacks` counts callbacks during an outstanding frame. `heldCallbacks` counts callbacks the scheduler skipped when the worker was idle. Some busy callbacks would also have been early. Neither count establishes missed scanouts. GPU timestamps match by frame ID. Ambiguous and missing rows count toward `unmatchedGpu`. A player without the extra columns reports `pacing.available: false` and retains its overall measurements.
+
+Use `threads`, from 1 to 16, to say on how many threads an export with the [threaded browser player](live.md#optional-threaded-browser-player) computes its simulation. Without it the cores of the computer decide. The game stays the same, and `physics` and `simulationTick` under `quantiles` show what the threads save.
 
 Repeat tests at a fixed cap and scale to separate scheduling differences from GPU work. A comparison that changes one environment filter without moving the camera describes that specific scene and hardware, and cannot replace the complete route protocol.

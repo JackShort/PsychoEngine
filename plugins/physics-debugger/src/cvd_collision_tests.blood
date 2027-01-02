@@ -1,0 +1,117 @@
+/// What a recording says about why two bodies touch or do not.
+namespace pe_physics_debugger
+
+priv const ALL: u32 = 0xffff_ffffu32
+
+/// The recording of `three_ticks(1)` in version 1, written by the code of that time
+priv fn old_recording() -> Vec<u8> needs { std.test.Asserts } {
+    let text = ""
+    for part in [
+        "Q1ZEMQEAAAAeAAAAAwAAAAMAAAAEAAAAYmFsbAQAAABwb3N0BQAAAGNyYXRlDwEAAAAAAAAAAAAAAMP1HMEAAAAAAgAAAAAAAAABAAAAFQIAAAAAAIA/"
+        "AAAAAGD/vz8AAAAAAAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAABAQAAAAAAIA/AAAAAAAAAD8AAAAAAAAAAAAA"
+        "AAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAQAAAAAAAAAAYP9/PwAAAAAAAAAAAACAPwAAAAAAAKA3gGwnPgAAAAAAAAAA"
+        "AAAAAPTY5mSk/gbDCAIAAAAAAAAAAgAAAAAAAAAIAAAAAADA/r8/AAAAAAIAAAAAAgIAAAAEIAAAAAAAgD8AAAAAAADAPwAAAAAAAAAAAAAAAAAAAAAA"
+        "AIA/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAABAAAAAAAAAADA/n8/AAAAAAAAAAAAAIA/AAAAAAAAIDiAbCc+AAAAAAAAAAB0/QzZbYOR"
+        "fwgDAAAAAAAAAAIAAAAAAAAACgAQAAAAAAAAACD+vz8AAAAAAgAAAAABAQAAAAAAAAABAAAAAAAAAAAg/n8/AAAAAAAAAAAAAIA/AAAAAAAAcDiAbCc+"
+        "AAAAAAAAAABZI+EtDKrw2A=="
+    ] { text.push(part) }
+    pe_codec.base64_decode(text) catch { _ => { assert false; Vec.new<u8>() } }
+}
+
+/// A ball lies on a post. In the second tick there is a crate around it, which it does not collide with. In the third the
+/// crate is gone, and the ball is on another layer.
+priv fn three_ticks(crate_mask: u32) -> Result<CvdSession, str> needs { std.test.Asserts } {
+    let w = world.Physics.default()
+    let post = world.Body.default()
+    post.kind = .Static
+    post.shape = .Box { half_extents: [0.5f32, 0.5f32, 0.5f32] }
+    post.layer = 4u32
+    post.group = 3u32
+    assert w.insert("post", post, [0.0f32, 0.5f32, 0.0f32], world.IDENTITY_QUAT) is .Ok(_)
+    let ball = world.Body.default()
+    ball.shape = .Sphere { radius: 0.5f32 }
+    ball.layer = 2u32
+    ball.overlaps = 8u32
+    assert w.insert("ball", ball, [0.0f32, 1.5f32, 0.0f32], world.IDENTITY_QUAT) is .Ok(_)
+    let recorder = CvdRecorder.new(30u32)
+    for tick in 1u64..4u64 {
+        if tick == 2u64 {
+            let crate = world.Body.default()
+            crate.kind = .Static
+            crate.shape = .Box { half_extents: [0.5f32, 0.5f32, 0.5f32] }
+            crate.layer = 32u32
+            crate.mask = crate_mask
+            assert w.insert("crate", crate, [0.0f32, 1.5f32, 0.0f32], world.IDENTITY_QUAT) is .Ok(_)
+        }
+        if tick == 3u64 {
+            assert w.remove("crate") is .Ok(_)
+            assert w.apply("ball", .CollisionFilter { layer: .Some(16u32), mask: .None, group: .None }) is .Ok(_)
+        }
+        assert w.step(world.Terrain.flat(0.0f32), -100.0f32) is .Ok(_)
+        recorder.record_frame(w, tick, [])
+    }
+    recorder.into_session()
+}
+
+priv fn body_of(frame: world.PhysicsDebugFrame, id: str) -> Option<pe_plugin.CollisionBits> {
+    for i in 0u64..frame.bodies.len() { if frame.bodies[i].id == id { return .Some(frame.bodies[i].bits) } }
+    .None
+}
+
+priv fn bits(layer: u32, mask: u32, overlaps: u32, group: u32) -> Option<pe_plugin.CollisionBits> {
+    .Some(pe_plugin.CollisionBits { layer, mask, overlaps, group })
+}
+
+test "a recording says why two bodies touch or do not" {
+    let .Ok(run) = three_ticks(1u32) else { assert false; return }
+    let .Ok(first) = run.seek(1u64) else { assert false; return }
+    let .Ok(second) = run.seek(2u64) else { assert false; return }
+    let .Ok(third) = run.seek(3u64) else { assert false; return }
+    // In a whole frame, for a body that came later, and for one that changed
+    assert body_of(first, "ball") == bits(2u32, ALL, 8u32, 0u32)
+    assert body_of(first, "post") == bits(4u32, ALL, 0u32, 3u32)
+    assert body_of(second, "crate") == bits(32u32, 1u32, 0u32, 0u32)
+    assert body_of(third, "ball") == bits(16u32, ALL, 8u32, 0u32)
+
+    assert run.could_collide(2u64, "ball", "post") == .Some(true)
+    assert run.could_collide(2u64, "ball", "crate") == .Some(false) && run.could_collide(2u64, "crate", "ball") == .Some(false)
+    for c in second.contacts { assert c.a == "ball" && c.b == "post" }
+    std.test.assert_eq("contacts", second.contacts.len(), 1u64)
+    assert run.could_collide(1u64, "ball", "crate") is .None && run.could_collide(9u64, "ball", "post") is .None
+}
+
+test "two runs that differ only in what a body collides with are told apart" {
+    let .Ok(a) = three_ticks(1u32) else { assert false; return }
+    let .Ok(b) = three_ticks(65u32) else { assert false; return }
+    let .Some(found) = diff_sessions(a, b) else { assert false; return }
+    assert found.tick == 2u64 && found.body_id == .Some("crate")
+    std.test.assert_eq("reason: ${found.reason}", found.reason.contains("mask"), true)
+    std.test.assert_eq("no way apart", found.pos_diff, 0.0f32)
+}
+
+test "a recording of version 1 is still read, written and compared" {
+    let bytes = old_recording()
+    let .Ok(old) = CvdSession.from_bytes(bytes.view_of()) else { assert false; return }
+    let .Ok(new) = three_ticks(1u32) else { assert false; return }
+    assert old.archive.version == 1u32 && new.archive.version == CVD_VERSION
+    for tick in 1u64..4u64 {
+        let .Ok(was) = old.seek(tick) else { assert false; return }
+        let .Ok(now) = new.seek(tick) else { assert false; return }
+        std.test.assert_eq("bodies", was.bodies.len(), now.bodies.len())
+        for i in 0u64..was.bodies.len() {
+            std.test.assert_eq("layer of ${was.bodies[i].id}", was.bodies[i].bits.layer, now.bodies[i].bits.layer)
+            std.test.assert_eq("place of ${was.bodies[i].id}", was.bodies[i].translation, now.bodies[i].translation)
+        }
+    }
+    // It does not know the rest, and says so
+    assert old.could_collide(2u64, "ball", "crate") is .None
+    std.test.assert_eq("written back", old.to_bytes() == bytes, true)
+    assert diff_sessions(old, new) is .None && diff_sessions(new, old) is .None
+    let .Ok(other) = three_ticks(65u32) else { assert false; return }
+    assert diff_sessions(old, other) is .None
+
+    // A version that is not there yet is refused
+    bytes[4u64] = 3u8
+    let .Err(why) = CvdSession.from_bytes(bytes.view_of()) else { assert false; return }
+    std.test.assert_eq("why: $why", why.contains("unsupported CVD1 version 3"), true)
+}

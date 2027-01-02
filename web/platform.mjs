@@ -5,7 +5,7 @@ import {Mixer,audioConfig} from './audio.mjs'
 import {Saves,States,Loading,told} from './storage.mjs'
 import {Progress,Keeper} from './progress.mjs'
 import {connectDisplay,deviceProfile,Resolution,Cadence,GraphicsSettings,GRAPHICS_OPTIONS,QUALITY_MODES,shadowCacheBudget,sceneSize,displayPreferences,startupPreferences,ANTI_ALIASING_MODES} from './resolution.mjs'
-import {phone,webgpuIssue,ShownCanvas,failureText,watchViewport,outputOptions,storeOutput,watchRange} from './support.mjs'
+import {phone,webgpuIssue,ShownCanvas,failureText,watchViewport,outputOptions,simulationThreads,storeOutput,watchRange} from './support.mjs'
 import {Stereo,support as headsetSupport,anchorDiegetic,buildXrHandsPreview} from './xr.mjs'
 const byId=s=>document.getElementById(s)
 const surface=byId('world'),shown=new ShownCanvas(surface),startup=byId('startup'),mirror=byId('semantics')
@@ -1319,6 +1319,7 @@ function step(time,eyes,after=false){
     input:activeInput,pulse,camera:menu?menuCamera:camera,reducedMotion:settings.reducedMotion,...(eyes&&{stereo:eyes.eyes})}
  if(phase==='replay'){
    args.stopAtTick=replayUntil
+   if(fixedReplay)args.measurePasses=true
    if(fixedReplay&&state.elapsed>0){
      // A level can otherwise hand a due tick to the next draw. Each fixed
      // picture is a stop boundary, including the penultimate picture.
@@ -1529,7 +1530,7 @@ try{
  worker.addEventListener('message',afterRules(receive,fatal,bindings=>connectDisplay(bindings)))
  worker.addEventListener('error',e=>fatal(e.message||'Runtime stopped'))
  headsetSupport().then(s=>{xr={...xr,supported:s.immersive,binding:s.webgpuBinding}})
- send('init',{canvas,renews:true,build,world,displayInputs,renderer:outputOptions()},[canvas])
+ send('init',{canvas,renews:true,build,world,displayInputs,renderer:outputOptions(),simulationThreads:simulationThreads()},[canvas])
  // Moving to a display with another range changes what auto presents.
  watchRange(output=>{if(output.output==='auto'&&ready){busy=true;send('output',{output})}})
  requestAnimationFrame(loop)

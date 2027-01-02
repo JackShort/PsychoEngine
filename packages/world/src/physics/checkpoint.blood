@@ -199,7 +199,7 @@ pub fn Physics.from_json(move v: std.json.Value) -> Result<Physics, str> {
                 }
                 let (found, at) = w.find_body(pid)
                 if !found { return .Err("Unknown piece body ${pid} in pieceOwners") }
-                let own = w.entries[at].edit()
+                let own = w.edit_row(at)
                 own[0u64].owner = .Some(owner.to_owned())
             }
         }
@@ -224,7 +224,7 @@ pub fn Physics.validate(w: Physics) -> Result<(), str> {
     }
     w.config.validate()?
     w.check_links()?
-    if !w.joint_impulses.is_empty() && w.joint_impulses.len() != w.config.joints.len() {
+    if !w.joint_impulses.is_empty() && w.joint_impulses.len() != w.config.joints.view().len() {
         return .Err("Joint impulses must be finite and match the joint list")
     }
     for i in 0u64..w.joint_impulses.len() {
@@ -365,13 +365,15 @@ pub fn Physics.validate(w: Physics) -> Result<(), str> {
         if !fa { return .Err("Missing first contact body") }
         let ea: view BodyEntry = w.entries[ia].view()
         let a_body: view Body = ea.body.view()
+        // A pair of two solid bodies may have been either when it was reported, since what a body passes
+        // through can change after the tick
         let sensor = if ev.b == GROUND_ID {
             a_body.sensor
         } else {
             let (fb, ib) = w.find_body(ev.b)
             if !fb { return .Err("Missing second contact body") }
             let eb: view BodyEntry = w.entries[ib].view()
-            a_body.sensor || eb.body.view().sensor
+            a_body.sensor || eb.body.view().sensor || ev.sensor
         }
         let prev_bad = if i > 0u64 {
             !(cmp_pair_str(w.events[i - 1u64].a, w.events[i - 1u64].b, ev.a, ev.b) is .Less)
@@ -383,6 +385,18 @@ pub fn Physics.validate(w: Physics) -> Result<(), str> {
             .Some(s) => !(valid_surface(s) || (ev.b == GROUND_ID && valid_id(s)))
             .None => false
         }
+        // #if pe-contact-witnesses
+        if ev.witness is .Some(shared) {
+            if ev.sensor || ev.phase is .End || ev.b == GROUND_ID { return .Err("Unexpected contact witness") }
+            let sample: view ContactWitness = shared.view()
+            if !bounded3(sample.local_a, 4.0f32 * MAX_POSITION) || !bounded3(sample.local_b, 4.0f32 * MAX_POSITION)
+                || !valid_rotation(sample.rotation_a) || !valid_rotation(sample.rotation_b)
+                || !std.f32.is_finite(sample.relative[0u64]) || !std.f32.is_finite(sample.relative[1u64])
+                || !std.f32.is_finite(sample.relative[2u64]) {
+                return .Err("Invalid contact witness")
+            }
+        }
+        // #endif pe-contact-witnesses
         if prev_bad || order_bad || ev.sensor != sensor || (ev.sensor && ev.impulse != 0.0f32)
             || ((ev.phase is .End) && (ev.impulse != 0.0f32 || ev.penetration != 0.0f32 || ev.tangent_impulse != 0.0f32 || ev.closing_speed != 0.0f32 || ev.tangent_speed != 0.0f32))
             || !bounded3(ev.point, 2.0f32 * MAX_POSITION)
@@ -402,7 +416,7 @@ pub fn Physics.validate(w: Physics) -> Result<(), str> {
     for i in 0u64..w.broken_joints.len() {
         let brk = w.broken_joints[i]
         let id_bad = match brk.id { .Some(s) => !valid_id(s), .None => false }
-        if brk.index >= w.config.joints.len() || id_bad || !valid_id(brk.a) || !valid_id(brk.b)
+        if brk.index >= w.config.joints.view().len() || id_bad || !valid_id(brk.a) || !valid_id(brk.b)
             || !std.f32.is_finite(brk.force) || brk.force < 0.0f32
             || !std.f32.is_finite(brk.torque) || brk.torque < 0.0f32
         {

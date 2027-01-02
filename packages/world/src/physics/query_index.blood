@@ -35,22 +35,25 @@ fn QueryIndex.none(w: Physics) -> QueryIndex {
     }
 }
 
-/// A short burst of current-pose queries needs the expensive shape bounds
-/// only once. If the fixed tree is stale, partitioning every body can be
-/// more expensive than scanning a single compact leaf for the whole burst.
-/// Use existing trees directly when available, and partition large worlds
-/// immediately. This index must not outlive the script's frozen scene.
+/// A burst of questions about the poses of now, which all ask for bodies of some layers. Only those cost
+/// something here, so that rays onto the ground do not pay for every limb of a crowd. The world's own trees
+/// serve as they are. Of the rest, a short burst looks at one leaf, since a tree costs more than it saves.
+/// This index must not outlive the script's frozen scene.
 fn Physics.scene_index(w: Physics, mask: u32) -> QueryIndex {
-    if w.fixed_bvh_valid || w.len() > 2048u64 { return w.query_index() }
     let x = QueryIndex.none(w)
     x.trees = true
-    let items = Vec.with_capacity<QueryBvhItem>(w.entries.len())
+    x.fixed_kept = w.fixed_bvh_valid
+    x.resting_kept = w.resting_bvh_valid
+    let items = Vec.new<QueryBvhItem>()
     for i in 0u64..w.entries.len() {
         let e = w.entries[i].view()
         if !e.pose.enabled || (e.body.view().layer & mask) == 0u32 { continue }
+        if (x.fixed_kept && e.stays()) || (x.resting_kept && e.sleeps()) { continue }
         items.push(QueryBvhItem { bounds: e.bounds_in(w.config.plane), entry_idx: i.to_u32() })
     }
-    if !items.is_empty() {
+    if items.len() > 2048u64 {
+        x.rest = QueryBvh.build(move items)
+    } else if !items.is_empty() {
         let bounds = items[0u64].bounds
         for i in 1u64..items.len() { bounds = bounds.union_b(items[i].bounds) }
         x.rest.nodes.push(QueryBvhNode { bounds, first: 0u32, right: 0u32, count: items.len().to_u32() })
@@ -118,9 +121,7 @@ pub fn Physics.probe_index(mut w: Physics) -> QueryIndex {
                 id: e.id.clone()
                 body_ref: BodyRef { index: e.index, generation: w.indices.view().generations[e.index.to_u64()] }
                 shape_version: w.shape_version(e.id)
-                layer: e.body.view().layer
-                mask: e.body.view().mask
-                group: e.body.view().group
+                bits: e.body.view().bits()
                 body: e.body.clone()
                 translation: e.pose.translation
                 rotation: e.pose.rotation
@@ -434,7 +435,7 @@ priv fn QueryIndex.query_core(
         for i in 0u64..entries.len() {
             let e = entries[i].view()
             if !e.pose.enabled || i == a.left_out[0u64] || i == a.left_out[1u64] { continue }
-            if (e.body.view().layer & a.mask) == 0u32 || (e.body.view().mask & a.layer) == 0u32 || (e.body.view().sensor && !a.sensors) { continue }
+            if (e.body.view().layer & a.mask) == 0u32 || (e.body.view().mask & a.layer) == 0u32 || (e.body.view().sensor && !a.sensors) || a.passes(e.body.view()) { continue }
             if regions_active {
                 if hit_regions is .Some(rs) {
                     if body_replaced_by_regions(e.id, w, rs) { continue }

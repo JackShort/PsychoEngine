@@ -12,7 +12,7 @@ scripts/wgpu.sh makes the graphics library.
 An archive has a fixed version and a SHA-256, and a file from it is only used if the archive matches.
 It is taken from --from or PSYCHOENGINE_LIBRARIES (a folder that holds the archives, at any depth),
 else from PsychoEngine-tools beside the main checkout, else from ffi/.archives, and downloaded into
-that folder only if none has it. --offline never downloads.
+that folder only if none has it. --offline or PE_OFFLINE=1 never downloads.
 
 meshoptimizer is built from the sources in the tree with clang++ (or CXX), or on Windows with cl from a
 Visual Studio prompt. That needs a computer of the platform itself.
@@ -442,7 +442,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--platform", choices=sorted(ARCHIVES), default=here())
     parser.add_argument("--from", dest="source", type=Path, default=os.environ.get("PSYCHOENGINE_LIBRARIES") or None)
-    parser.add_argument("--offline", action="store_true", help="never download")
+    parser.add_argument("--offline", action="store_true", default=os.environ.get("PE_OFFLINE") == "1", help="never download")
     parser.add_argument("--check", action="store_true", help="change nothing, only say what is missing or different")
     parser.add_argument("--beside", type=Path, metavar="PROGRAM", help="only copy the libraries that this Windows program imports into its folder")
     args = parser.parse_args()

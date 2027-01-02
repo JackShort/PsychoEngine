@@ -252,6 +252,8 @@ pub struct CommandStream {
     pub compute_dispatches: u32
     pub readback_count: u32
     pub error_scope_count: u32
+    /// Words and bytes that the picture before the last `clear` took, see `steady_room`
+    pub before: [u64; 2] = [0u64; 2]
 }
 
 pub fn CommandStream.new() -> CommandStream {
@@ -266,22 +268,30 @@ pub fn CommandStream.new() -> CommandStream {
     }
 }
 
-/// Steady-state capacity caps for `CommandStream.clear()` so huge startup upload frames
-/// do not permanently pin tens of megabytes in Wasm linear memory.
+/// Room that a `CommandStream` keeps in any case when it is cleared.
 pub const STREAM_STEADY_CMD_CAP: u64 = 131072u64            // 512 KiB (131072 * 4 bytes; covers 2000+ dynamic TLAS placements with 0 steady-state allocs)
 pub const STREAM_STEADY_PAYLOAD_CAP: u64 = 2u64 * 1024u64 * 1024u64 // 2 MiB
 
+/// The room to keep for the next picture, or nothing to keep all there is. What two pictures in a row took
+/// will be needed again, and growing to it each time copies everything twice over. One huge picture, as when
+/// a level starts, must not hold on to its tens of megabytes, which WebAssembly never gives back.
+priv fn steady_room(had: u64, used: u64, before: u64, least: u64) -> Option<u64> {
+    let steady = std.num.min(used, before)
+    let room = std.num.max(least, steady + steady / 4u64)
+    if had <= least || had <= 2u64 * room && steady > least / 2u64 { .None } else { .Some(room) }
+}
+
 pub fn CommandStream.clear(mut s: CommandStream) {
-    if s.cmds.cap() > STREAM_STEADY_CMD_CAP {
-        s.cmds = Vec.with_capacity<u32>(STREAM_STEADY_CMD_CAP)
-    } else {
-        s.cmds.clear()
+    let (words, bytes) = (s.cmds.len(), s.payload.len())
+    match steady_room(s.cmds.cap(), words, s.before[0u64], STREAM_STEADY_CMD_CAP) {
+        .Some(room) => { s.cmds = Vec.with_capacity<u32>(room) }
+        .None => { s.cmds.clear() }
     }
-    if s.payload.cap() > STREAM_STEADY_PAYLOAD_CAP {
-        s.payload = Vec.with_capacity<u8>(STREAM_STEADY_PAYLOAD_CAP)
-    } else {
-        s.payload.clear()
+    match steady_room(s.payload.cap(), bytes, s.before[1u64], STREAM_STEADY_PAYLOAD_CAP) {
+        .Some(room) => { s.payload = Vec.with_capacity<u8>(room) }
+        .None => { s.payload.clear() }
     }
+    s.before = [words, bytes]
     s.cmd_count = 0u32
     s.draw_calls = 0u32
     s.compute_dispatches = 0u32

@@ -8,10 +8,13 @@ pub struct ActorGroup {
     lists: ActorLists
     /// Compact static prop cache retained across single-worker and parallel runs (ER-113).
     props: CompactProps
+    /// Who rests, and how many do: see `resting_actors.blood`
+    resting: Vec<bool> = []
+    rested: u32 = 0u32
 }
 
 /// Puts the joints and shapes that the group draws into the tables, and their places into its rows.
-fn ActorGroup.send(mut g: ActorGroup, poses: [PoseModel], mut to: PiecePoses) {
+fn ActorGroup.send(mut g: ActorGroup, poses: [PoseModel], models: [DrawModel], mut to: PiecePoses, mut moved: MovedPlan) {
     for i in 0u64..g.lists.motion_hits.len() { to.motion_hits.push(g.lists.motion_hits[i]) }
     for i in 0u64..g.lists.sizes.len() {
         let (part, px) = g.lists.sizes[i]
@@ -37,6 +40,7 @@ fn ActorGroup.send(mut g: ActorGroup, poses: [PoseModel], mut to: PiecePoses) {
             if direct { refs[3u64] = (refs[3u64] & 0xffu32) | morph }
             g.lists.objects[n].refs = refs
         }
+        if ask.passes > 1u32 { moved.take(models, ask, g.index, mut g.lists.objects) }
         if ask.skinned { for n in ask.placed[0u64].to_u64()..(ask.placed[0u64] + ask.placed[1u64]).to_u64() { g.lists.placed[n].joints += joints } }
     }
 }
@@ -62,6 +66,7 @@ fn ActorGroup.fill_direct(mut g: ActorGroup, f: ListFrame, models: [DrawModel], 
     }
     g.lists.clear()
     g.props.fit(g.actors, models)
+    g.open_rest(f)
     let has_boxes = f.boxes is .Some(_)
     let group_boxes = match f.boxes {
         .Some(b) => b
@@ -71,6 +76,7 @@ fn ActorGroup.fill_direct(mut g: ActorGroup, f: ListFrame, models: [DrawModel], 
     let view_px = if f.sight.views.is_empty() { 0.0f32 } else { f.sight.views[0u64].px }
     let view_compact = if f.sight.views.is_empty() { false } else { f.sight.views[0u64].compact }
     for i in 0u64..g.actors.len() {
+        if g.rests(i, f, states) { continue }
         if !f.excluded.is_empty() && target_hidden(f.excluded.view_of(), g.actors[i].tag) {
             g.actors[i].audit_drawn = 0u32
             continue
@@ -92,19 +98,14 @@ fn ActorGroup.fill_direct(mut g: ActorGroup, f: ListFrame, models: [DrawModel], 
             g.props.try_store(i, g.actors[i], models)
         }
     }
+    g.lists.stats.hidden += g.rested
 }
 
 priv fn ActorLists.show(mut l: ActorLists, group: u32, mut a: SceneActor, f: ListFrame, models: [DrawModel], states: [ActorState], posed: [PosedPiece], parts: [PosedPart], sections: [SkinSections] = []) {
     a.audit_drawn = 0u32
-    // A dormant driven root still updates the parent used by decals and
-    // inspection. Material, billboard and skin data are irrelevant until it wakes.
-    if a.hidden && a.state is .Some(row) {
-        let old: view ActorState = states[row.to_u64()]
-        if old.known && !old.visible {
-            a.last_parent = pe_math.Mat4.from_scale_rotation_translation(old.scale, old.rotation.normalize(), old.translation).mul_mat4(a.relative)
-            l.stats.hidden += 1u32
-            return
-        }
+    if a.hidden && a.retain_hidden_parent(states) {
+        l.stats.hidden += 1u32
+        return
     }
     let fallback_state = ActorState { visible: a.visible }
     let billboard_state = ActorState { visible: a.visible }
@@ -150,22 +151,22 @@ priv fn ActorLists.show(mut l: ActorLists, group: u32, mut a: SceneActor, f: Lis
     let lost = a.roams && !driven
     if lost || !state.visible || (!a.direct && !a.visible) || state.opacity <= 0.0f32 {
         l.stats.hidden += 1u32
+        a.look = .None
         if a.hidden { return }
         a.hidden = true
-        a.look = .None
         for k in 0u64..a.parts.len() { a.parts[k].withdraw() }
         return
     }
     a.hidden = false
-    let look: Option<ActorLook> = .None
+    let look: ActorLookCache = .None
     if !state.animated {
-        look = .Some(ActorLook {
+        look = .Shown(ActorLook {
             parent, tint: state.tint, emission: state.emission, opacity: state.opacity
             sections: if driven { .Some(state.sections) } else { .None }
             wear: state.wear, pieces: state.pieces
         })
     }
-    let rests = look is .Some(_) && a.look == look
+    let rests = look is .Shown(_) && a.look == look
     if rests && f.preview_changed {
         for k in 0u64..a.parts.len() { if a.parts[k].held { rests = false; break } }
     }
@@ -181,10 +182,10 @@ priv fn ActorLists.show(mut l: ActorLists, group: u32, mut a: SceneActor, f: Lis
     let who = PieceOwner { group, tag: a.tag, driven: a.wanders(), sort_offset: state.sort_offset }
     let before = l.stats.submitted
     let reuse = false
-    if movable && a.look is .Some(old) && !a.parts[0u64].moving.is_empty() {
+    if movable && a.look is .Shown(old) && !a.parts[0u64].moving.is_empty() {
         let previous = old
         previous.parent = parent
-        reuse = look == .Some(previous) && a.matches_moving_group(who, state, models, f.haze is .Some(_))
+        reuse = look == .Shown(previous) && a.matches_moving_group(who, state, models, f.haze is .Some(_))
     }
     a.look = look
     if reuse && f.boxes is .Some(boxes) {
@@ -377,6 +378,8 @@ fn ActorPart.project(part: ActorPart, f: ListFrame, model: DrawModel, bounds: Pi
         let wanted = px >= limit * (if high { 0.82f32 } else { 1.0f32 })
         step = model.step(px / compact, if high { step } else { 255u8 })
         high = model.loaded is .Some(_) && !model.fitting && wanted
+    } else if model.shares_vertices() {
+        step = model.step(px / model_threshold(view, f.model_bias), if reset || !part.drawn { 255u8 } else { step })
     }
     PartProjection { at, visible, px, diameter: 2.0f32 * r, sun, shadow, high, step, request, finer }
 }
@@ -503,6 +506,7 @@ fn PiecePoses.prepare_skins(mut p: PiecePoses, lists: InstanceLists, states: [Ac
             for i in 0u64..count { p.parts[i].projected = .None }
             p.has_projected = false
         }
+        p.due.swept()
         return
     }
     let sections = std.mem.take(mut p.sections)
@@ -512,13 +516,18 @@ fn PiecePoses.prepare_skins(mut p: PiecePoses, lists: InstanceLists, states: [Ac
     let pieces: [PosedPiece] = p.pieces
     let parts: [PosedPart] = p.parts
     let beats: [PoseBeat] = p.beats
-    pe_codec.PreparePool.par_chunks_mut<SkinSections>(mut sections.slice_mut(0u64, count), 16u64, |chunk: u64, mut jobs: [SkinSections]| {
-        let first = chunk * 16u64
-        for i in 0u64..jobs.len() {
+    pe_codec.PreparePool.par_chunks_mut<SkinSections>(mut sections.slice_mut(0u64, count), DUE_PER_WORD, |word: u64, mut jobs: [SkinSections]| {
+        let first = word * DUE_PER_WORD
+        let left = read.due.unswept[word]
+        while left != 0u32 {
+            let i = next_due(mut left)
             jobs[i].projected = .None
             jobs[i].rows.clear()
             jobs[i].light_ready = false
             let row: view PosedPart = parts[first + i]
+            // Sleeping parts have no projection. Reject them before fetching
+            // their beat, actor group and instance from three other arrays.
+            if (row.need != .Anew && row.need != .Kept) || !(row.rubble is .None) { continue }
             let root = beats[row.beat.to_u64()].actor.to_u64()
             let (g, a) = (root / ACTORS_PER_GROUP, root % ACTORS_PER_GROUP)
             if g >= lists.groups.len() || a >= lists.groups[g].actors.len() { continue }
@@ -531,7 +540,14 @@ fn PiecePoses.prepare_skins(mut p: PiecePoses, lists: InstanceLists, states: [Ac
             if actor.parts[row.ordinal.to_u64()].gi { jobs[i].prepare_light(first + i, read, poses, shapes, compact, available) }
         }
     })
-    for i in 0u64..count { p.parts[i].projected = sections[i].projected }
+    for word in 0u64..p.due.unswept.len() {
+        let left = p.due.unswept[word]
+        while left != 0u32 {
+            let i = word * DUE_PER_WORD + next_due(mut left)
+            p.parts[i].projected = sections[i].projected
+        }
+    }
+    p.due.swept()
     p.has_projected = true
     p.sections = move sections
 }
@@ -559,6 +575,7 @@ fn ActorLists.emit_skin(
         l.piece(f, who, now, mut part, model, i, made, sent)
         l.pose_asks.push(PoseAsk {
             part: own.part, piece: i.to_u32(), skinned: true, shaped: false, detail: false, fresh, slab: 0u32
+            model: part.model, level: part.step, passes: part.vertex_passes(model, i, sec.hits)
             objects: [objects, l.objects.len().to_u32() - objects], placed: [placed, l.placed.len().to_u32() - placed]
         })
     }

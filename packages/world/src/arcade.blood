@@ -11,6 +11,16 @@ pub struct Presentation {
     pub scale: [f32; 3]
 }
 
+/// The same numbers, compared one by one rather than as lists.
+@inline
+@budget(max_heap_allocs: 0)
+fn Presentation.same_place(a: Presentation, b: Presentation) -> bool {
+    a.translation[0] == b.translation[0] && a.translation[1] == b.translation[1] && a.translation[2] == b.translation[2]
+        && a.rotation[0] == b.rotation[0] && a.rotation[1] == b.rotation[1]
+        && a.rotation[2] == b.rotation[2] && a.rotation[3] == b.rotation[3]
+        && a.scale[0] == b.scale[0] && a.scale[1] == b.scale[1] && a.scale[2] == b.scale[2]
+}
+
 pub fn Presentation.default() -> Presentation {
     Presentation {
         translation: [0.0f32, 0.0f32, 0.0f32]
@@ -160,6 +170,9 @@ pub struct Arcade {
     walk_settings: Option<str> = .None
     pub telemetry: BudgetTelemetry
     pub metrics: RuntimeMetrics = RuntimeMetrics.empty()
+    /// The tick whose bodies `moment` is to get, see `Arcade.physics_moment`. 0 is none
+    pub moment_at: u32 = 0u32
+    pub moment: str = ""
     pub last_steps_used: u64
     /// Live runtime subsystems (levels, sequences, delayed/event audio, weather transitions,
     /// decals, bends, haptics, XR, material overrides, animation graphs, policies/spots).
@@ -168,6 +181,9 @@ pub struct Arcade {
     pub hierarchy: std.Cow<Vec<HierarchyLink>>
     /// By the number of an actor (`Poses`): whether it is a child there. Empty when nobody is.
     parented: std.Cow<Vec<bool>>
+    /// The same and the bodies as numbers, derived on demand, and who has yet to go through all of it: see `links.blood`
+    followers: Option<std.Cow<FollowPlan>> = .None
+    unfollowed: u8 = 0u8
     /// Serialized `PluginStateStore.to_base64_json()` maintained by host-side `WorldPluginHooks`
     /// when `Arcade` runs under `world.NoPlugins` (`pe`), emitted in the exact `"nativeStates"` slot
     /// of `append_snapshot_json` so native `pe` and Wasm `WebPluginSet` digests match byte-for-byte.
@@ -216,7 +232,7 @@ pub fn Arcade.bare(
     water_y: f32,
     move sdk: SdkStore,
 ) -> Arcade {
-    let dolls = LinkedRagdolls.of(physics.config.ragdolls.view_of())
+    let dolls = LinkedRagdolls.of(physics.config.ragdolls.view().view_of())
     Arcade {
         physics: move physics
         terrain: move terrain
@@ -452,6 +468,7 @@ pub fn Arcade.append_snapshot_json(a: Arcade, rules: str, plugins: pe_plugin.Plu
         jb.push_f32_3(a.runtime.effect_origin)
     }
     if !a.runtime.decals.view().is_empty() || a.runtime.decal_serial != 0u32 { a.runtime.append_decals(mut jb) }
+    if a.runtime.stains.view().count != 0u64 || a.runtime.stains.view().wiped != 0u32 { a.runtime.stains.view().append_state(mut jb) }
     let clock_cp = if a.runtime.sound_rt.scheduled is .Some(_) { a.runtime.sound_rt.clock_checkpoint() } else { "" }
     if !a.plugin_answers.is_empty() || !checkpoint.is_empty() || !clock_cp.is_empty() {
         append_arcade_plugin_answers_snapshot(a, checkpoint, clock_cp, mut jb)

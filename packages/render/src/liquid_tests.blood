@@ -1,0 +1,104 @@
+/// What a liquid emitter hands to its passes.
+namespace pe_render
+
+priv fn wet_config() -> world.EmitterConfig {
+    world.EmitterConfig {
+        space: .World, capacity: 1500u32, lifetime: 0.5f32, velocity: [0.0f32, 4.0f32, 0.0f32], spread: [0.4f32, 0.3f32, 0.4f32], volume: [0.01f32, 0.0f32, 0.01f32]
+        acceleration: [0.0f32, -9.8f32, 0.0f32], radius: [0.005f32, 0.004f32], liquid: .Some(world.Liquid {})
+    }
+}
+
+priv fn bled(rate: f32, at: [f32; 3]) -> world.EmitterPose {
+    world.EmitterPose { translation: at, setting: .Some(world.EmitterSetting { rate, color: [0.1f32, 0.01f32, 0.02f32], scale: world.BirthScale {} }) }
+}
+
+test "the ring of a liquid is whole turns of its lanes, and the live part of it is drawn" {
+    assert LIQUID_RING % LIQUID_LANES == 0u32 && LIQUID_STRANDS < LIQUID_LANES
+    assert liquid_capacity(1u32) == LIQUID_RING && liquid_capacity(LIQUID_RING * 3u32 + 5u32) == LIQUID_RING * 3u32
+    let runs: Vec<LiquidRun> = []
+    push_ring(mut runs, 100u32, 64u32, 10u32, 0u32)
+    assert runs.is_empty()
+    push_ring(mut runs, 100u32, 64u32, 10u32, 4u32)
+    assert runs == [LiquidRun { first: 106u32, count: 4u32 }]
+    runs.clear()
+    push_ring(mut runs, 100u32, 64u32, 10u32, 20u32)
+    assert runs == [LiquidRun { first: 154u32, count: 10u32 }, LiquidRun { first: 100u32, count: 10u32 }]
+    runs.clear()
+    push_ring(mut runs, 100u32, 64u32, 10u32, 640u32)
+    assert runs[0u64].count + runs[1u64].count == 64u32
+    // Every group of the shader looks at one batch.
+    let cut: Vec<LiquidRun> = []
+    cut_batches([LiquidRun { first: 100u32, count: 130u32 }, LiquidRun { first: 7u32, count: 64u32 }], mut cut)
+    assert cut == [LiquidRun { first: 100u32, count: 64u32 }, LiquidRun { first: 164u32, count: 64u32 }, LiquidRun { first: 228u32, count: 2u32 }, LiquidRun { first: 7u32, count: 64u32 }]
+}
+
+test "a liquid asks for no sprites and no work once it has run dry" {
+    let plain = world.EmitterConfig { liquid: .None, gpu_sim: true, ..wet_config() }
+    let stage = EmitterStage.new([staged_emitter("dust", [0.0f32; 3], true, 60.0f32, move plain), staged_emitter("wound", [0.0f32; 3], true, 0.0f32, wet_config())])
+    let f = stage.flights()
+    assert f.has_liquid() && f.liquids.len() == 2u64 && f.liquids[0u64] == LiquidRow.none()
+    let all = liquid_capacity(1500u32)
+    assert f.flying[0u64].sprites == 1500u32 && f.flying[1u64].sprites == 0u32
+    assert f.liquids[1u64].ring == [1500u32, all, LIQUID_STRANDS, LIQUID_LANES]
+    let _ = f.enter(1u32, false, [0.0f32; 3])
+    let (drew, dry) = (0u32, 0u32)
+    for tick in 0u32..120u32 {
+        let on = tick >= 10u32 && tick < 40u32
+        stage.advance(tick, { t: u32, i: u64 => bled(if i == 0u64 { 60.0f32 } else if t >= 10u32 && t < 40u32 { 1200.0f32 } else { 0.0f32 }, [t.to_f32() * 0.05f32, 1.0f32, 0.0f32]) })
+        f.prepare(stage.book, stage.poses, FlightMoment { tick, alpha: 1.0f32, seconds: tick.to_f32() / 60.0f32 })
+        let states = 0u32
+        for r in f.liquid_runs {
+            assert r.first >= 1500u32 && r.first + r.count <= 1500u32 + all
+            states += r.count
+        }
+        if states > 0u32 { drew += 1u32 }
+        if tick < 10u32 || tick > 72u32 { assert f.liquid_runs.is_empty(); dry += 1u32 }
+        if tick == 30u32 {
+            let row = f.liquids[1u64]
+            assert row.dye[0u64] == 0.1f32 && row.mouth == [1.5f32, 1.0f32, 0.0f32, 1.0f32]
+            std.test.assert_eq("births of the ticks 10 to 30", states, 420u32)
+        }
+        if on { assert f.liquids[1u64].mouth[3u64] == 1.0f32 }
+        f.stepped_on()
+    }
+    assert drew >= 55u32 && dry > 50u32
+}
+
+test "strands of a liquid change smoothly from birth to birth" {
+    let c = wet_config()
+    let before: Option<LiquidBirth> = .None
+    let (least, most) = (100.0f32, 0.0f32)
+    for i in 0u32..400u32 {
+        let b = liquid_birth(c, 7u32, i * LIQUID_LANES, i * LIQUID_LANES, i.to_f64() / 150.0)
+        if before is .Some(a) {
+            assert b.velocity.distance(a.velocity) < 0.3f32 && b.place.distance(a.place) < 0.004f32 && std.f32.abs(b.size - a.size) < 0.25f32
+        }
+        least = std.num.min(least, b.velocity.x)
+        most = std.num.max(most, b.velocity.x)
+        before = .Some(b)
+    }
+    // And still the jet wanders.
+    assert most - least > 0.15f32
+}
+
+test "scenes without a liquid have nothing for one" {
+    let stage = EmitterStage.new([staged_emitter("dust", [0.0f32; 3], true, 60.0f32, world.EmitterConfig { gpu_sim: true })])
+    let f = stage.flights()
+    let _ = f.enter(1u32, false, [0.0f32; 3])
+    f.prepare(stage.book, stage.poses, FlightMoment { tick: 0u32, alpha: 1.0f32, seconds: 0.0f32 })
+    assert !f.has_liquid() && f.liquids.is_empty() && f.liquid_runs.is_empty()
+}
+
+priv fn stores(texts: Vec<str>) -> u64 {
+    let n = 0u64
+    for text in texts { n += text.split("var<storage").len() - 1u64 }
+    n
+}
+
+test "no step of a liquid sees more storage buffers than a browser allows" {
+    // A native card takes more, so that nothing else would tell. The frame group of render plugins
+    // holds four, whatever a shader uses of them. `shape` has one with the probes alone.
+    assert stores([WGSL_LIQUID_TABLE, WGSL_LIQUID_SHAPE]) + 1u64 <= 8u64
+    assert stores([WGSL_LIQUID_TABLE, WGSL_LIQUID_BODY]) + 4u64 <= 8u64
+    assert stores([WGSL_LIQUID_TABLE, WGSL_LIQUID_SURFACE]) + 4u64 <= 8u64
+}

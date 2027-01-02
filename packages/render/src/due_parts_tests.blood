@@ -1,0 +1,75 @@
+/// Tests of `due_parts.blood`: pictures that look at a few parts pose and place everyone as if they looked at all.
+namespace pe_render
+
+test "due parts: pictures that look at a few are the same as pictures that look at all" {
+    let (walker, mesh) = posed_man(.Linear)
+    let (statue, _) = posed_man(.Linear)
+    statue.rig.clips.clear()
+    let poses = [
+        PoseModel { shapes: [PoseShape.of(walker.pieces[i], walker, mesh) for i in 0u64..3u64] }
+        PoseModel { shapes: [PoseShape.of(statue.pieces[i], statue, mesh) for i in 0u64..3u64] }
+    ]
+    let models = [
+        ShownModel { model: move walker, means: Vec.filled<pe_math.Vec3>(3u64, pe_math.Vec3.one()) }
+        ShownModel { model: move statue, means: Vec.filled<pe_math.Vec3>(3u64, pe_math.Vec3.one()) }
+    ]
+    let tracks = mesh.take_tracks()
+    let n = 100u32
+    let scene = world.SceneData.new("main")
+    for i in 0u32..n {
+        let entity = world.Entity.new(man_name(i), "Crowd")
+        entity.visual = .Some(man_look(if i % 4u32 == 0u32 { .Some("walk") } else { .None }))
+        let body = world.Body.default()
+        body.kind = .Dynamic
+        entity.body = .Some(move body)
+        scene.entities.push(move entity)
+    }
+    let game = world.Game.default("t", "T")
+    game.terrain = .Some(world.Terrain.default())
+    let project = world.Project.new(move game, move scene)
+    let .Ok(c) = SceneCast.of(project, models, MaterialBook.of([]), |v: world.VisualSpec| -> Option<u32> { .Some(if v.clip is .Some(_) { 0u32 } else { 1u32 }) }) else { assert false; return }
+    let states = ActorStates.new(c.controllers)
+    let (few, all) = (PiecePoses.new(c, models, poses), PiecePoses.new(c, models, poses))
+    few.budget = 60u32
+    all.budget = 60u32
+    let pages = [DrawModel.of([]), DrawModel.of([])]
+    let seed = 11u32
+    let roll = |mut from: u32| -> u32 { from = from.wrapping_mul(1664525u32).wrapping_add(1013904223u32); from >> 8u32 }
+    let at = Vec.filled<f32>(n.to_u64(), 0.0f32)
+    let seen = Vec.filled<bool>(n.to_u64(), true)
+    let (looked, whole) = (0u64, 0u64)
+    for frame in 0u32..70u32 {
+        for _ in 0u32..roll(mut seed) % 5u32 {
+            let who = (roll(mut seed) % n).to_u64()
+            if roll(mut seed) % 2u32 == 0u32 { at[who] += 0.25f32 } else { seen[who] = !seen[who] }
+        }
+        pages[0u64].base = if frame / 9u32 % 3u32 == 2u32 { .None } else { .Some(0u32) }
+        pages[1u64].base = if frame / 7u32 % 4u32 == 1u32 { .None } else { .Some(0u32) }
+        let time = frame.to_f32() / 60.0f32
+        let now = pe_codec.SortedMap.new<TestPose>()
+        for i in 0u32..n {
+            let pose = world.ActorPose.new(world.Presentation.default())
+            pose.at.translation = [at[i.to_u64()], i.to_f32(), 0.0f32]
+            pose.look.visible = seen[i.to_u64()]
+            if i % 4u32 == 0u32 { pose.look.clip = .Some("walk") }
+            let _ = now.insert(man_name(i), TestPose { pose: move pose, seconds: time })
+        }
+        let standing = poses_at_start(now)
+        states.tick(standing)
+        let _ = states.blend(1.0f32)
+        for k in 0u64..all.parts.len() { all.due.add(k.to_u32()) }
+        few.make_resident(models, poses, tracks, states, standing, time, frame % 30u32 == 0u32, pages)
+        all.make_resident(models, poses, tracks, states, standing, time, frame % 30u32 == 0u32, pages)
+        states.heard()
+        assert few.stirred == all.stirred && few.changed == all.changed
+        assert few.kept == all.kept && few.planned == all.planned && few.reused == all.reused && few.made == all.made
+        for k in 0u64..few.parts.len() {
+            let (a, b): (view PosedPart, view PosedPart) = (few.parts[k], all.parts[k])
+            assert a.need == b.need && a.sample == b.sample && a.before == b.before
+            assert a.stood == b.stood && a.held == b.held && a.rests == b.rests && a.moved == b.moved
+        }
+        for w in few.due.words { looked += std.u32.popcount(w).to_u64() }
+        whole += few.parts.len()
+    }
+    assert looked * 2u64 < whole
+}

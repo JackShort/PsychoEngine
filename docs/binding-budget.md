@@ -20,7 +20,8 @@ Each row is one entry point with every optional feature linked: 1K and 2K materi
 | Forward `surface` and its model, relief and eye variants, tiles | 13 | 5 | 5 | 0 | 5 | 44,032 B |
 | Forward `surface` (variants), tiles + native ray queries (`+rays`) | 13 | 5 | 6 | 0 | 5 | 44,032 B |
 | Forward `surface` (variants), tiles + live RTT (`@52`/`@53`) | 14 | 6 | 5 (6 `+rays`) | 0 | 5 | 44,032 B |
-| Forward `surface` of models, tiles + live RTT, in a level with [baked light](baked-light.md) (`@62`, `@63`) | 15 | 6 | 6 (7 `+rays`) | 0 | 5 | 44,032 B |
+| Forward `model_surface`, `coat_surface`, `deep_surface`, `living_surface`, `hair_surface`: as `surface`, and the rows of the pieces (`@15`) and their layers (`@26`) | +0 | +0 | +2 | 0 | +0 | 44,032 B |
+| The same with tiles + live RTT, in a level with [baked light](baked-light.md) (`@62`, `@63`) | 15 | 6 | 8 (9 `+rays`, native only) | 0 | 5 | 44,032 B |
 | Forward `vis_resolve` (Visibility Buffer resolve), tiles | 15 (16 `+rtt`) | 5 (6 `+rtt`) | 6 (7 `+rays`) | 0 | 5 | 44,032 B |
 | Forward `custom_resolve` (thin G-buffer custom-material resolve) | 9 | 3 | 4 (5 `+rays`) | 0 | 3 | 44,032 B |
 | Custom G-buffer `custom_gbuf_surface` (`2 × Rgba32Uint` MRT, 32 B/sample) | 3 (6 `+detail+tiles`) | 1 (2 `+tiles`) | 1 (2 `+tiles`, 3 `+params`) | 0 | 2–3 | 8,560 B |
@@ -28,8 +29,9 @@ Each row is one entry point with every optional feature linked: 1K and 2K materi
 | Pictures of distant models `shade_stand` | 7 (9 under lamps) | 4 (5) | 1 (4) | 0 | 3 (5) | 11,632 B (44,032 B) |
 | Forward `transparent`, tiles | 15 (16 `+rtt`) | 6 (7 `+rtt`) | 5 (6 `+rays`) | 0 | 5 | 44,032 B |
 | Coverage / cutout / ID (`coverage`, `cutout`, `id_coverage`, `diagnostic_sight`), tiles | 4 | 2 | 1 | 0 | 3 | 8,560 B |
-| Model vertex (`visual`, `visual_depth`, `visual_near`, `visual_far`) | 0 | 0 | 4 | 0 | 1 | 8,560 B |
-| Model vertex `visual_lit`, only in a level with baked light (`@61`) | 0 | 0 | 5 | 0 | 1 | 8,560 B |
+| Depth of models with holes (`hole_coverage`) | 3 | 2 | 2 | 0 | 2 | 8,560 B |
+| Model vertex (`visual`, `visual_lane`, `visual_holes`, `visual_depth`, `visual_near`, `visual_far`) | 0 | 0 | 4 | 0 | 1 | 8,560 B |
+| Model vertex `visual_lit` and `visual_lane_lit`, only in a level with baked light (`@61`) | 0 | 0 | 5 | 0 | 1 | 8,560 B |
 | Probe update (web) | 6 | 3 | 6 | 1 | 3 | 44,032 B |
 | Probe update (native, ray queries) | 6 | 3 | 7 | 1 | 3 | 44,032 B |
 | Glossy reflections `glossy_trace` | 10 | 3 | 4 | 2 | 3 | 44,032 B |
@@ -57,6 +59,9 @@ Each row is one entry point with every optional feature linked: 1K and 2K materi
 | Particles draw with a `sceneLight` emitter in the scene | 3 / 3 | 2 / 1 | 4 / 0 | 0 | 3 / 1 | 44,032 B / 8,560 B |
 | Particle order `particle_order/rank` / `merge_far` / `merge_near` / `write_order` (only with a `sheet` emitter, 16 KB workgroup memory) | 0 | 0 | 4 / 2 / 2 / 4 | 0 | 1 / 1 / 0 / 0 | 8,560 B |
 | Particles draw with a `sheet` emitter, on top of either of the above | +0 / +2, +4 with 1K or 2K maps | 0 | +1 / +1 | 0 | +1 / +1 | 8,560 B |
+| Liquid pieces `liquid_shape/shape` (only with a `liquid` emitter) | 0 | 0 | 8 | 0 | 1 | 8,560 B |
+| Liquid draws `liquid_body` `strand_seat`, `drop_seat` (Vertex) / `strand_front`, `drop_front` / `strand_body`, `drop_body` (Fragment) | 0 / 1 / 2 | 0 | 2 / 2 / 2 | 0 | 1 / 1 / 1 | 8,560 B |
+| Liquid light `liquid_surface/wet` (Fragment) | 11 | 3 | 6 | 0 | 3 | 44,032 B |
 | XPBD cloth & hair `sim_xpbd` (`xpbd_predict`, `cloth_air`, `predict_cloth`, `solve_distance`, `solve_bend`, `collide_and_finalize`, `solve_hair_chains`) | 0 | 0 | 1–3 | 0 | 1 | 80 B |
 | XPBD small cloths `sim_xpbd` (`xpbd_small_cloths`, 256 invocations per workgroup) | 0 | 0 | 7 | 0 | 0 | 0 B |
 | Cluster refinement `assess` / `rank_cut` / `allocate` / `test_depth` | 0–2 | 0 | 3–5 | 0 | 0–1 | 8,560 B |
@@ -98,7 +103,7 @@ Every binding is in group 0 unless the table says otherwise. The forward surface
 | 16 | `oe_mat_params` | storage | Packed custom Master Material named parameter table. Grows with what a frame shows | 16 B a row, from 32 KiB | programmable custom Masters only (`custom_gbuf_surface`, custom vertex/mask/forward); 0 in base `main.wgsl` |
 | 22, 23 | `sky_image`, `sky_sampler` | 2D texture, sampler | Sky panorama / procedural LUT (or cloud-coupled sky dome when procedural clouds are active) | per sky (+64 KiB / 16 KiB cloud dome) | probes, compose, medium (23), live, clouds, `particles/particle` |
 | 26 | `model_deltas` | storage | Blend-shape, deformation and Substrate slab payloads | per project | model vertex stages, live |
-| 28, 29 | `lights`, `clusters` | storage | Lamp records and the 3D froxel cluster words that list them, followed by decals, shadow views and the heights of the ground | 64 B a lamp, up to 256 | probes, compose, medium, live, `particles/particle` with `sceneLight` |
+| 28, 29 | `lights`, `clusters` | storage | Lamp records and the 3D froxel cluster words that list them, followed by decals, shadow views, the heights of the ground and [lasting paint](lighting-depth.md#lasting-paint) | 64 B a lamp, up to 256 | probes, compose, medium, live, `particles/particle` with `sceneLight` |
 | 32 | `local_radiance` | Cube array (`storage 2D array` in probes) | Hardware reflection probe cubemap array, up to 64 probes (42 on 256-layer devices), six layers a box. While [baked light](baked-light.md) holds, the cubes of the bake with their rougher levels | 18² (8²) × 8 B a face | probes write it as 2D array, live |
 | 33, 34 | `local_depth`, `local_filter` | depth array, comparison sampler | The local shadow atlas, with tiles for the colours of [tinted glass](lighting-depth.md#coloured-light-behind-glass) before a lamp (`lamp_panes.blood`) | up to 4096² (2048², 1024²) × 4 B | probes, compose, medium, live, contact (34), `particles/particle` with `sceneLight` |
 | 35, 36 | `tile_1024`, `tile_2048` | 2D arrays | 1K and 2K material detail (`texture_store.blood`) | per project | coverage |
@@ -126,6 +131,7 @@ Native probe updates and native forward shaders add the hardware ray-query accel
 - **`Rgba16Uint` indirect metadata MRT (`indirect.gbuf`):** Forward passes pack separated environment specular, DDGI indirect diffuse, specular weight, diffuse tint, and validity bits into one 64-bit `Rgba16Uint` (8 B/sample) attachment alongside HDR color (8 B) and motion vectors (8 B), admitted whenever total color attachments stay within WebGPU's portable 32-byte-per-sample budget without disabling TBDR Early-Z/HSR. `ssgi_half` traces half-res near-field GI reading `ssgi_gbuf` at `@52` and what the filter made of the last frame at `@50` (6 sampled textures, 1 sampler, 0 storage buffers, 1 storage texture `ssgi_out` at `@51`), `ssgi_filter` bilaterally filters it (2 sampled, 1 storage texture), and `compose_lit` binds `indirect_gbuf` (`@group(1) @binding(0)`) `ssgi_map` (`@group(1) @binding(1)`) and `veil_map` (`@group(1) @binding(2)`) on top of `compose`'s 12 sampled textures (15/16 sampled textures, 3/16 samplers, 5/8 storage buffers, 0 storage textures, 3/12 uniforms).
 - **Live RenderTarget atlas (`@52`/`@53`):** Linked dynamically only when a scene enables live `RenderTarget` views, taking opaque forward from 13 to 14/16 sampled textures (5 to 6 samplers) and `transparent` / `vis_resolve` from 15 to 16/16 sampled textures (6 to 7 and 5 to 6 samplers), while non-forward passes (`coverage`, `cutout`, `sky`, vertex stages) bind zero RTT slots.
 - **GPU particles (`emission.wgsl` + `particles.wgsl`) & XPBD cloth / hair grooms (`sim_xpbd.wgsl`):** Stateless `emit_particles` binds 5/8 storage buffers and 0 textures; opt-in stateful `simulate_particles` binds 7/8 storage buffers (`sprites`, `stats`, `sim_emitters`, `state_in`, `state_out`, `scene_nodes`, `hydro_records`), 1 depth texture (`depth_map` @8), and 2 uniforms (`f` 8,560 B, `sim_params` 48 B); `simulate_sub_particles` binds 6/8 storage buffers and 0 textures; the shared billboard/ribbon/spark draw pass (`particles.wgsl`) binds 1 storage buffer + 1 sampled texture in vertex and 3 sampled textures in fragment, the veil of transparent surfaces among them (a scene with a `sceneLight` emitter links `particle_lamps.wgsl` into it, and the vertex stage then binds 4 storage buffers, 3 sampled textures and 3 uniforms); and the standalone XPBD cloth / Verlet hair-strand compute kernels (`sim_xpbd.wgsl`) bind 1–3/8 storage buffers, 0 textures, and one 80 B uniform (`params`), or 7/8 storage buffers and no uniform for all small cloths at once (`xpbd_small_cloths`). Binding 7 stores the overflow contact lists for panels that exceed local capacity. A later dispatch reuses that buffer for contacts between garments.
+- **Liquid emitters (`liquid_shape.wgsl`, `liquid_body.wgsl`, `liquid_surface.wgsl`):** Their own group 1 beside the frame group that render plugins use. `shape` is the exception. It binds the particle states, the table of liquids, the batches to look at, and the strands, drops, draw counts and light that it writes (7 storage), so its group 0 holds the frame and the probes alone (8/8 storage). The layout of the shared frame group counts as 4 storage buffers in every stage that sees it, used or not. `wet` reads the nearest depth, which light it stands in, two sums and the picture behind (5 textures) on top of what the lighting reads, and writes color, motion and depth (16 B/sample). A scene without a `liquid` emitter links none of them.
 - **Volumetric clouds (`plugins/atmosphere/shaders/clouds.wgsl`):** Standalone compute passes bind at most 6 sampled textures, 2 samplers, 0 storage buffers, and 2 storage textures.
 
 ## What changed

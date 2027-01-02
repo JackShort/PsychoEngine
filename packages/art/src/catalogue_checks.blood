@@ -166,6 +166,10 @@ pub fn Catalogue.check_models(c: Catalogue, base: VisualStream, native: bool) fa
             indices += p.count.to_u64() + (support.get(slot << 32u64 | i) ?? 0u32).to_u64()
             if indices > base.indices.len() { fail m.issue(i, "excess visual geometry in index range or support") }
         }
+        if m.shares_vertices() {
+            if treed[slot] { fail .InvalidData("a clustered model has levels of its own") }
+            indices = m.own_end()
+        }
         m.check(base, native)?
     }
     if indices != base.indices.len() { fail .InvalidData("missing visual geometry") }
@@ -268,6 +272,22 @@ pub fn Model.check(m: Model, s: VisualStream, native: bool) fails { ArtError } {
         let end = m.checked_end(i, s.indices.len())?
         m.check_piece(i, s, end, native)?
     }
+    m.check_shared(s, native)?
+}
+
+/// Checks the levels that share the vertices of the mesh that is always there.
+priv fn Model.check_shared(m: Model, s: VisualStream, native: bool) fails { ArtError } {
+    if !m.shares_vertices() { return }
+    if m.shared_fault(s.indices.len()) is .Some(said) { fail .InvalidData(said) }
+    for k in 0u64..m.steps.len() {
+        for i in 0u64..m.pieces.len() {
+            let p: view Piece = m.pieces[i]
+            let r = m.steps[k].ranges[i]
+            let used = s.indices.view_of()[r[0u64].to_u64()..r[0u64].to_u64() + r[1u64].to_u64()]
+            if m.shape_fault(p.node, p.morph, s, used, native) is .Some(said) { fail m.issue(i, said) }
+            if m.joint_missing(p.skin, s, used) { fail m.issue(i, "model references a missing joint") }
+        }
+    }
 }
 
 priv fn Model.check_address(m: Model, s: VisualStream) fails { ArtError } {
@@ -317,14 +337,14 @@ priv fn Model.check_paged(m: Model, base: VisualStream, native: bool) fails { Ar
 /// Checks the page that arrived for a model which has one of its own.
 pub fn Model.check_page(m: Model, page: VisualStream, native: bool) fails { ArtError } {
     if m.pieces.is_empty() { fail .InvalidData("empty model page") }
-    let last = m.pieces[m.pieces.len() - 1u64]
-    if page.vertices.len() != m.vertex_count.to_u64() || page.indices.len() != last.first.to_u64() + last.count.to_u64()
+    if page.vertices.len() != m.vertex_count.to_u64() || page.indices.len() != m.own_end()
         || !page.keys.is_empty() || !page.deltas.is_empty()
     { fail .InvalidData("model page and catalog differ") }
     for i in 0u64..m.pieces.len() {
         let end = m.checked_end(i, page.indices.len())?
         m.check_piece(i, page, end, native)?
     }
+    m.check_shared(page, native)?
 }
 
 /// The end of a piece among the indices, once all that it says about itself is sound.

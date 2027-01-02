@@ -12,6 +12,7 @@ import sys
 from typing import Iterable
 
 sys.dont_write_bytecode = True
+import player_sources
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE_ROOTS = ("packages", "plugins", "ffi", "targets")
@@ -125,6 +126,23 @@ def _embeds_of(root: Path, pkg: str, rel: str) -> list[str]:
     return found
 
 
+def tests_that_start_players(root: Path, changed: Iterable[str]) -> list[str]:
+    """The tests that start the desktop player or the author worker, if that program has a changed file in it.
+
+    `--all-reaching` follows the calls inside the test program. What a test starts as a program of its own is
+    out of its sight, so a fault in the player alone would pass. No test starts the browser player: those that
+    need it pack it."""
+    table = root / "scripts/player_tests.txt"
+    sources = {rel for rel in changed if rel.endswith(tuple(player_sources.KINDS))}
+    if not table.is_file() or not sources:
+        return []
+    seen: dict = {}
+    if all(sources.isdisjoint(player_sources.names(root, package, seen)) for package in (player_sources.PLAYER, "author-worker")):
+        return []
+    rows = (line.split("\t") for line in table.read_text(encoding="utf-8").splitlines() if not line.startswith("#"))
+    return [row[1] for row in rows if row[0] == "native"]
+
+
 def plan_changed_targets(
     root: Path,
     changed_paths: Iterable[str],
@@ -221,6 +239,9 @@ def plan_changed_targets(
 
         if rel.startswith("tests/unit/") and rel.endswith((".py", ".mjs")) and abs_p.is_file():
             unit_tests.add(rel)
+
+    # A name stands beside the files: what both pick runs once.
+    test_targets.update(tests_that_start_players(root, normalized))
 
     return {
         "base": base_ref,

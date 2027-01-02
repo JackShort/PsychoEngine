@@ -16,6 +16,11 @@ pub struct QueryFilter {
     pub hit_regions: bool = false
     /// Optional intra-tick interpolation fraction in `0.0..=1.0` (`0.0` = previous committed pose, `1.0` = current).
     pub subtick: Option<f32> = .None
+    /// The layers that the body which asks passes through, its own, and its group, see `QueryFilter.of_body`.
+    /// Without them a body is found whatever it passes through and whatever group it is in.
+    pub overlaps: u32 = 0u32
+    pub own_layer: u32 = 0u32
+    pub group: u32 = 0u32
 }
 
 pub fn QueryFilter.default() -> QueryFilter {
@@ -41,12 +46,47 @@ pub fn QueryFilter.clone_filter(f: QueryFilter) -> QueryFilter {
         limit: f.limit
         hit_regions: f.hit_regions
         subtick: f.subtick
+        overlaps: f.overlaps
+        own_layer: f.own_layer
+        group: f.group
     }
 }
 
+/// What a body finds that asks for itself: all that holds it up or stands in its way, and nothing that either passes
+/// through or that shares its group. It finds itself too if it has no group, unless `ignore` names it.
+pub fn QueryFilter.of_body(b: Body) -> QueryFilter { QueryFilter.of_bits(b.bits()) }
+
+/// The same for whoever is no body of a world, but collides like one
+pub fn QueryFilter.of_bits(bits: pe_plugin.CollisionBits) -> QueryFilter {
+    let f = QueryFilter.default()
+    f.layer = bits.layer
+    f.mask = bits.mask
+    f.overlaps = bits.overlaps
+    f.own_layer = bits.layer
+    f.group = bits.group
+    f
+}
+
+/// The same for a body of this world, which does not find itself. Without a body of that name everything is found.
+pub fn Physics.filter_of(w: Physics, body: Option<str>) -> QueryFilter {
+    let .Some(id) = body else { return QueryFilter.default() }
+    let (known, place) = w.find_body(id)
+    let f = if known { QueryFilter.of_body(w.entries[place].view().body.view()) } else { QueryFilter.default() }
+    f.ignore = .Some(id.clone())
+    f
+}
+
+/// Whether it lets a body with these bits through. All that answers a question from bodies of its own asks here.
+@deterministic
+@inline
+pub fn QueryFilter.finds(f: QueryFilter, bits: pe_plugin.CollisionBits) -> bool {
+    (bits.layer & f.mask) != 0u32 && (bits.mask & f.layer) != 0u32
+        && ((f.overlaps & bits.layer) | (bits.overlaps & f.own_layer)) == 0u32
+        && (f.group == 0u32 || f.group != bits.group)
+}
+
 pub fn QueryFilter.admits(f: QueryFilter, id: str, body: Body) -> bool {
-    if (body.layer & f.mask) == 0u32 || (body.mask & f.layer) == 0u32 { return false }
-    if body.sensor && !f.sensors { return false }
+    if (body.sensor && !f.sensors) || !f.finds(body.bits()) { return false }
     if f.ignore is .Some(left_out) { if left_out == id { return false } }
     true
 }
@@ -70,6 +110,11 @@ struct Asked {
     space: Bounds
     layer: u32
     mask: u32
+    /// The layers that the body which asks passes through, its own, and its group. All are zero for a
+    /// question that no body asks, which finds a body whatever that one passes through.
+    overlaps: u32 = 0u32
+    own_layer: u32 = 0u32
+    group: u32 = 0u32
     sensors: bool
     ground: bool
     /// The places of two bodies to leave out, or `NO_PLACE`
@@ -107,6 +152,9 @@ fn Asked.new(shape: Shape, move built: std.Cow<Built>, p: pe_math.DVec3, q: pe_m
 fn Asked.filter(mut a: Asked, w: Physics, f: QueryFilter) {
     a.layer = f.layer
     a.mask = f.mask
+    a.overlaps = f.overlaps
+    a.own_layer = f.own_layer
+    a.group = f.group
     a.sensors = f.sensors
     a.ground = f.terrain
     if f.ignore is .Some(id) {
@@ -126,12 +174,27 @@ fn Asked.probe(a: Asked, plane: Option<Plane>) -> QueryProbe {
     QueryProbe { space: a.space, ray: is_ray, origin: a.p, travel: a.travel }
 }
 
+/// Whether the body that asks passes through the other one, or the other through it, or both share a group.
+@inline(always)
+fn Asked.passes(a: Asked, b: Body) -> bool {
+    ((a.overlaps & b.layer) | (b.overlaps & a.own_layer)) != 0u32 || (a.group != 0u32 && a.group == b.group)
+}
+
+/// Asks for a body, which meets what it collides with and nothing else.
+fn Asked.by(mut a: Asked, bits: pe_plugin.CollisionBits) {
+    a.layer = bits.layer
+    a.mask = bits.mask
+    a.overlaps = bits.overlaps
+    a.own_layer = bits.layer
+    a.group = bits.group
+}
+
 /// What the solid meets of one body. When `indexed` is true and `!a.led`, the query index
 /// already tested exact current bounds for all non-kinematic bodies.
 fn Asked.meets_indexed(a: Asked, e: BodyEntry, place: u64, indexed: bool) -> Option<Found> {
     if !e.pose.enabled || place == a.left_out[0u64] || place == a.left_out[1u64] { return .None }
     let eb: view Body = e.body.view()
-    if (eb.layer & a.mask) == 0u32 || (eb.mask & a.layer) == 0u32 || (eb.sensor && !a.sensors) { return .None }
+    if (eb.layer & a.mask) == 0u32 || (eb.mask & a.layer) == 0u32 || (eb.sensor && !a.sensors) || a.passes(eb) { return .None }
     let ebt: view Built = e.built.view()
     let abt: view Built = a.built.view()
     let (at, facing) = e.stand(a.led, a.led_rate)
@@ -150,7 +213,7 @@ fn Asked.meets_indexed(a: Asked, e: BodyEntry, place: u64, indexed: bool) -> Opt
 priv fn Asked.touches_indexed(a: Asked, e: BodyEntry, place: u64, indexed: bool) -> bool {
     if !e.pose.enabled || place == a.left_out[0u64] || place == a.left_out[1u64] { return false }
     let eb: view Body = e.body.view()
-    if (eb.layer & a.mask) == 0u32 || (eb.mask & a.layer) == 0u32 || (eb.sensor && !a.sensors) { return false }
+    if (eb.layer & a.mask) == 0u32 || (eb.mask & a.layer) == 0u32 || (eb.sensor && !a.sensors) || a.passes(eb) { return false }
     if !indexed || (eb.kind is .Kinematic) {
         if !a.space.intersects(e.bounds_in(a.plane)) { return false }
     }

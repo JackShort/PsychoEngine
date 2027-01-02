@@ -112,10 +112,11 @@ async function prepare({args,recording,recordingText,shots,folder,resources}) {
     const [sameTick,digest,recording,gameCamera,sceneCameras,sameLevel]=fingerprint().map((v,i)=>v===state[i])
     // Timestamp queries from earlier submissions can resolve while mapping
     // the diagnostic buffers. Compare every non-timing field of both reports.
-    const stable=report=>JSON.stringify(report,(key,value)=>
-      key==='timing'||key==='timings'?undefined:value)
-    return {sameTick,digest,recording,gameCamera,sceneCameras,sameLevel,
-      presentation:stable(frame)===stable(JSON.parse(r.report()))}
+    const timing=key=>key==='timing'||key==='timings'
+    const stable=part=>JSON.stringify(part,(key,value)=>timing(key)?undefined:value)
+    const now=JSON.parse(r.report())
+    window.probeChanged=Object.keys({...frame,...now}).filter(key=>!timing(key)&&stable(frame[key])!==stable(now[key]))
+    return {sameTick,digest,recording,gameCamera,sceneCameras,sameLevel,presentation:!window.probeChanged.length}
   }
   const labels={...meta.labels}
   const subject=(entity,part)=>{
@@ -171,9 +172,11 @@ async function collect({page,output,args,report},isolate,budget) {
   }
   await page.evaluate(()=>{delete window.probeData})
   const {frame,tick,width,height,matrix,inverse,drawGroups,drawDigest}=result
-  if(width!==report.viewport.width||height!==report.viewport.height||
-    frame!==report.frame.frame||tick!==report.tick||JSON.stringify(matrix)!==JSON.stringify(report.frame.matrix))
-    throw Error('Observation does not match the committed frame')
+  const pairs={width:[width,report.viewport.width],height:[height,report.viewport.height],
+    frame:[frame,report.frame.frame],tick:[tick,report.tick],matrix:[matrix,report.frame.matrix]}
+  const apart=Object.entries(pairs).filter(([,[seen,kept]])=>JSON.stringify(seen)!==JSON.stringify(kept))
+  if(apart.length)throw Error('Observation does not match the committed frame: '+
+    apart.map(([name,[seen,kept]])=>`${name} ${JSON.stringify(seen)}, not ${JSON.stringify(kept)}`).join('; '))
   const signature={frame,tick,width,height,matrix,inverse,drawGroups,drawDigest}
   if(isolate){
     if(JSON.stringify(signature)!==JSON.stringify(report.presentation))throw Error('Isolated and context captures are not matched')
@@ -204,5 +207,8 @@ export async function diagnose(ctx) {
   if(args.isolate)await collect(ctx,true,budget)
   report.unchanged=await page.evaluate(()=>verifyProbe())
   report.verdict=Object.values(report.unchanged).every(Boolean)?'pass':'fail'
-  if(report.verdict==='fail')report.reason='Observation changed the presentation or replay state'
+  if(report.verdict==='fail'){
+    const fields=await page.evaluate(()=>window.probeChanged)
+    report.reason='Observation changed the presentation or replay state'+(fields.length?': '+fields.join(', '):'')
+  }
 }

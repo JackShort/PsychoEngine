@@ -84,6 +84,8 @@ const SIM_FLAG_SUB_WATER: u32 = 64u;
 const SIM_FLAG_FLOOR: u32 = 128u;
 // The actor was destroyed: drop the particles it had.
 const SIM_FLAG_CLEAR: u32 = 256u;
+// A liquid, which liquid_shape.wgsl draws from the states. It has no sprites.
+const SIM_FLAG_LIQUID: u32 = 512u;
 // Longest step in seconds. A longer frame slows the particles down instead.
 const MAX_STEP: f32 = .1;
 const TRAIL_STEP: f32 = 1./60.; // Ribbon segment, and exposure of a spark: one tick.
@@ -94,6 +96,7 @@ const SCENE_LIT: u32 = 8u; // particles.wgsl: added to a sprite type lit by the 
 const PARTICLE_SUB_BIT: u32 = 0x80000000u;
 const PARTICLE_FLAG_SUBMERGED: u32 = 1u;
 const PARTICLE_FLAG_BORN: u32 = 2u; // written by the CPU at birth, cleared by its first step
+const PARTICLE_FLAG_LANDED: u32 = 4u; // liquid that hit something and stays there
 
 @group(0) @binding(1) var<storage,read> blocks:array<SourceBlock>;
 @group(0) @binding(2) var<storage,read_write> sprites:array<Simulated>;
@@ -660,7 +663,7 @@ fn simulate_sub_particles(@builtin(global_invocation_id) gid:vec3u){
 
     let rel=sat(age/life);
     let fade=smoothstep(0.,.06,rel)*(1.-smoothstep(.45,1.,rel));
-    let alpha=st.color_alpha.a*fade*select(0.,1.,(flags&SIM_FLAG_ENABLED)!=0u);
+    let alpha=st.color_alpha.a*fade*select(0.,1.,(flags&(SIM_FLAG_ENABLED|SIM_FLAG_LIQUID))==SIM_FLAG_ENABLED);
     atomicAdd(&stats.evaluated,1u);
     if !sprite_visible(pos,r,1.,alpha){
         sprites[sprite_dst]=Simulated(vec4f(0.),vec4f(0.),vec4f(0.));
@@ -690,9 +693,10 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     let local_slot=pid-em.slot_info.x;
     let flags=em.ribbon_info.w;
     let lit=f32(em.slot_info.w&SCENE_LIT);
-    let enabled=(flags&SIM_FLAG_ENABLED)!=0u;
+    let liquid=(flags&SIM_FLAG_LIQUID)!=0u;
+    let enabled=(flags&SIM_FLAG_ENABLED)!=0u&&!liquid;
     let ribbon_segs=em.ribbon_info.x;
-    let stride_sprites=max(1u,ribbon_segs);
+    let stride_sprites=select(max(1u,ribbon_segs),0u,liquid);
     let sprite_base=em.ribbon_info.y+local_slot*stride_sprites;
     let frame_dt=clamp(sim_params.dt_time.x,0.,MAX_STEP);
     let time=sim_params.dt_time.y;
@@ -741,10 +745,11 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     var alive=true;
     var p_flags=st.state_meta.z&(~PARTICLE_FLAG_BORN);
 
-    for(var i=0u;i<steps&&alive;i=i+1u){
+    for(var i=0u;i<steps&&alive&&(p_flags&PARTICLE_FLAG_LANDED)==0u;i=i+1u){
         let left=f32(steps-1u-i)*dt;
         // Impacts further back count for the path alone. Their bursts are long over.
         let recent=left<=max(frame_dt,.02);
+        var struck=false;
         if dt>0.{
             prev_p=pos;
             vel=apply_forces(prev_p,vel,em,dt,time-left);
@@ -754,6 +759,7 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
             // 1. Explicit floor collision.
             if (flags&SIM_FLAG_FLOOR)!=0u&&pos.y-col_r<em.turb_floor.w{
                 pos.y=em.turb_floor.w+col_r;
+                struck=true;
                 if vel.y<0.{
                     vel=reflect_with_friction(vel,vec3f(0.,1.,0.),em.collide_cfg.w,em.collide_cfg.x);
                 }
@@ -768,12 +774,14 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
             // 2. 3D scene BoxProxy BVH collision (works off-screen too).
             if (flags&SIM_FLAG_COLLIDE_SCENE)!=0u{
                 var solid=collide_scene_bvh(prev_p,pos,col_r);
-                if !solid.hit&&(flags&SIM_FLAG_COLLIDE_DEPTH)!=0u{
+                // A wound's own skin is no obstacle to what leaves it.
+                if !solid.hit&&(flags&SIM_FLAG_COLLIDE_DEPTH)!=0u&&(!liquid||age-left>.06){
                     // 3. Optional Reverse-Z screen-space depth buffer fallback.
                     solid=collide_depth_buffer(pos,vel,col_r,dt);
                 }
                 if solid.hit{
                     pos=solid.pos;
+                    struck=true;
                     vel=reflect_with_friction(vel,solid.normal,em.collide_cfg.y,em.collide_cfg.x);
                     if recent{
                         atomicAdd(&stats.sceneHit,1u);
@@ -783,6 +791,12 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
                     }
                 }
             }
+        }
+
+        // Liquid wets what it hits and stays there, where the rest of its strand still ends.
+        if liquid&&struck{
+            vel=vec3f(0.);
+            p_flags=p_flags|PARTICLE_FLAG_LANDED;
         }
 
         // 4. Water surface immersion and optional extinguish/splash sub-emitter.
@@ -852,6 +866,10 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     st.state_meta=vec4u(em_idx,rng,p_flags,local_slot);
     st.prev_pos_size=vec4f(prev_p,radius);
     state_out[pid]=st;
+    if liquid{
+        atomicAdd(&stats.evaluated,1u);
+        return;
+    }
 
     let row=em.slot_info.w>>SHEET_SHIFT;
     var fade=smoothstep(0.,.04,rel)*(1.-smoothstep(.66,1.,rel));

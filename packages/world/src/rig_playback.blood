@@ -90,29 +90,34 @@ priv fn rig_layer(r: Rig, tracks: RigTracks, mut dst: RigPose, layer: ClipLayer,
     stats.layers += 1u64
 }
 
-/// Mesh parts often share target ordering. Check the last matching slot
-/// first, falling back to a name search when a part has a different layout.
+/// Mesh parts often share the order of their targets, and a list of weights often follows it. `near` is
+/// where the last name was found, so that the search for the next one begins behind it.
 @budget(max_heap_allocs: 0)
-fn rig_named_weight(r: Rig, mut dst: Vec<Vec<f32>>, target: str, weight: f32, mix: f32) -> bool {
+fn rig_named_weight(r: Rig, mut dst: Vec<Vec<f32>>, target: str, weight: f32, mix: f32, mut near: u64) -> bool {
     let hit = false
-    let slot = 0u64
+    let slot = near + 1u64
     for i in 0u64..r.morphs.len() {
         let targets = r.morphs[i].targets.view_of()
-        if slot >= targets.len() || targets[slot].name != target {
-            slot = 0u64
-            while slot < targets.len() && targets[slot].name != target { slot += 1u64 }
-            if slot == targets.len() { continue }
+        let n = targets.len()
+        if n == 0u64 { continue }
+        if slot >= n { slot = 0u64 }
+        if targets[slot].name != target {
+            let from = slot
+            slot = if from + 1u64 < n { from + 1u64 } else { 0u64 }
+            while slot != from && targets[slot].name != target { slot = if slot + 1u64 < n { slot + 1u64 } else { 0u64 } }
+            if slot == from { continue }
         }
         let base = dst[i][slot]
         let value = if mix == 1.0f32 { weight } else { base + (weight - base) * mix }
         dst[i][slot] = pe_math.f32_clamp(value, -VISUAL_MORPH_LIMIT, VISUAL_MORPH_LIMIT)
+        near = slot
         hit = true
     }
     hit
 }
 
-priv fn rig_morph(r: Rig, mut dst: RigPose, m: MorphControl) -> bool {
-    if m.node == "*" { return rig_named_weight(r, mut dst.weights, m.target, m.weight, m.mix) }
+priv fn rig_morph(r: Rig, mut dst: RigPose, m: MorphControl, mut near: u64) -> bool {
+    if m.node == "*" { return rig_named_weight(r, mut dst.weights, m.target, m.weight, m.mix, mut near) }
     let .Some(node) = r.node(m.node) else { return false }
     for i in 0u64..r.morphs.len() {
         if r.morphs[i].node != node { continue }
@@ -223,11 +228,12 @@ priv fn apply_own_clip(mut out: RigPose, r: Rig, tracks: RigTracks, a: Animation
 priv fn apply_animation_clips(mut out: RigPose, r: Rig, tracks: RigTracks, a: Animation, speed: f32, looping: bool, mut stats: RigMotion) {
     if !apply_graph(mut out, r, tracks, a, speed, mut stats) { apply_own_clip(mut out, r, tracks, a, speed, looping, mut stats) }
     for layer in a.layers { rig_layer(r, tracks, mut out, layer, mut stats) }
+    let near = 0u64
     for m in a.morphs {
-        if rig_morph(r, mut out, m) { stats.morphs += 1u64 } else { stats.unresolved += 1u64 }
+        if rig_morph(r, mut out, m, mut near) { stats.morphs += 1u64 } else { stats.unresolved += 1u64 }
     }
     for weight in a.expressions {
-        if rig_named_weight(r, mut out.weights, weight.name, weight.value, 1.0f32) {
+        if rig_named_weight(r, mut out.weights, weight.name, weight.value, 1.0f32, mut near) {
             stats.expressions += 1u64
         } else {
             stats.unresolved += 1u64

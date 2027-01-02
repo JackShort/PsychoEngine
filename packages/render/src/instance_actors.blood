@@ -86,6 +86,8 @@ pub struct DrawModel {
     came: [u32; 2] = [0u32; 2]
     /// Whether its coarse form is loaded like a detail and can go again.
     pub leaves: bool = false
+    /// Which vertices its pieces use, if something moves them
+    pub vertices: PieceVertices = PieceVertices {}
     /// While its cloth or its strands are still being prepared.
     pub fitting: bool = false
     pub tying: bool = false
@@ -106,13 +108,19 @@ pub fn DrawModel.step(m: DrawModel, pixels: f32, last: u8) -> u8 {
     0u8
 }
 
-/// Where a piece lies on the detail page at one of the levels.
+/// Where a piece lies on the detail page at one of the levels, or among the triangles that are always
+/// there for a model whose levels share their vertices.
 pub fn DrawModel.range(m: DrawModel, step: u8, piece: u64) -> [u32; 2] {
     if step == 0u8 {
-        return match m.detail { .Some(d) => d.ranges[piece], .None => [0u32; 2] }
+        return match m.detail { .Some(d) => d.ranges[piece], .None => [m.pieces[piece].first, m.pieces[piece].count] }
     }
     m.steps[step.to_u64() - 1u64].ranges[piece]
 }
+
+/// Whether its coarser levels are further triangles over the vertices that are always there. Such a level
+/// waits for no page, and what moves the vertices holds for it.
+@inline
+pub fn DrawModel.shares_vertices(m: DrawModel) -> bool { m.detail is .None && !m.steps.is_empty() }
 
 /// Whether its pieces lie where their actor is, so that what was found out about one that rests stays
 /// true (`visual_rest.rs::Rest::new`, `73fec69e4`: also admits settled broken scenery whose GPU joint
@@ -526,6 +534,8 @@ pub struct ActorPart {
     /// Participates in illuminating the rest of the scene. This needs the ordered walk.
     pub gi: bool = false
     pub shadow_only: bool = false
+    /// Thins out in a fine grain while it fades, and so stays solid, whatever its materials say.
+    pub solid_fade: bool = false
     pub decals: bool = true
     pub sort_offset: f32 = 0.0f32
     /// What the player holds, which another camera may draw.
@@ -599,6 +609,24 @@ struct ActorLook {
     pieces: Option<u64>
 }
 
+/// Hidden actors still supply their current parent for decals and inspection.
+/// Keep the inputs in the same cache slot that a visible actor uses for its
+/// rendered look. Neither a separate actor table nor a heap entry is needed.
+@derive(Copy, Eq)
+struct DormantParent {
+    scale: pe_math.Vec3
+    rotation: pe_math.Quat
+    translation: pe_math.Vec3
+    relative: [pe_math.Vec3; 4]
+}
+
+@derive(Copy, Eq)
+enum ActorLookCache {
+    None
+    Shown(ActorLook)
+    Hidden(DormantParent)
+}
+
 pub struct SceneActor {
     /// Number of this actor’s pieces submitted for the current picture.
     audit_drawn: u32 = 0u32
@@ -622,7 +650,7 @@ pub struct SceneActor {
     pub roams: bool = false
     /// Whether a hand or a live change has moved it since the scene was made.
     pub placed: bool = false
-    look: Option<ActorLook> = .None
+    look: ActorLookCache = .None
     /// Last resolved parent matrix, kept current even while dormant/hidden (ER-113).
     pub last_parent: pe_math.Mat4 = pe_math.Mat4.identity()
     /// Whether nothing of it showed in the last picture.
@@ -633,6 +661,33 @@ pub fn SceneActor.new(tag: u32, move parts: Vec<ActorPart>) -> SceneActor { Scen
 
 /// Whether it can stand elsewhere than when its scene was made.
 fn SceneActor.wanders(a: SceneActor) -> bool { a.placed || a.state is .Some(_) }
+
+/// After the first hidden frame only the transform remains observable.
+/// The actor must wake normally when the state disappears or becomes visible.
+@inline
+fn SceneActor.retain_hidden_parent(mut a: SceneActor, states: [ActorState]) -> bool {
+    if a.state is .Some(row) {
+        let old: view ActorState = states[row.to_u64()]
+        if old.known && !old.visible {
+            // The last row of an affine transform is constant. Keep all
+            // varying coefficients in the key and bypass it for projections.
+            let m = a.relative
+            let affine = m.x_axis.w == 0.0 && m.y_axis.w == 0.0 && m.z_axis.w == 0.0 && m.w_axis.w == 1.0
+            let cached: ActorLookCache = if affine {
+                .Hidden(DormantParent {
+                    scale: old.scale, rotation: old.rotation, translation: old.translation,
+                    relative: [m.x_axis.truncate(), m.y_axis.truncate(), m.z_axis.truncate(), m.w_axis.truncate()]
+                })
+            } else { .None }
+            if !affine || a.look != cached {
+                a.last_parent = pe_math.Mat4.from_scale_rotation_translation(old.scale, old.rotation.normalize(), old.translation).mul_mat4(a.relative)
+                a.look = cached
+            }
+            return true
+        }
+    }
+    false
+}
 
 /// Forgets how a part was drawn while it is not.
 fn ActorPart.withdraw(mut p: ActorPart) {

@@ -10,7 +10,7 @@ from unittest import mock
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from scripts import link_game
+from scripts import check_game, link_game
 
 
 class LinkGameAutoDiscoveryTests(unittest.TestCase):
@@ -209,6 +209,31 @@ pub fn handle(_e: std.json.Value, _g: std.json.Value, _f: std.json.Value, mut _s
                    'Package { name: "conv-core", caps: [.Fs], deps: [] }\n')
         with self.assertRaisesRegex(ValueError, "pure Venom"):
             link_game.Link(self.root / "proj")
+
+    def test_a_check_takes_what_the_game_needs_and_names_the_files_of_the_project(self):
+        self.write("proj/game.json", json.dumps({
+            "schema": 1, "id": "checked", "name": "Checked", "scene": "main", "rules": "game",
+        }))
+        script = self.write("proj/scripts/game.venom", """pub struct State { pub tick: u32 }
+pub fn step(mut s: State, mut f: pe.Frame) { s.tick = f.tick }
+""")
+        link = link_game.Link(self.root / "proj")
+        stage = self.root / "stage-check"
+        stage.mkdir()
+        self.assertEqual(check_game.fill(link, stage), {"scripts"})
+        self.assertTrue((stage / "packages/pe-play/package.blood").is_file())
+        self.assertIn('"packages/*"', (stage / "workspace.blood").read_text())
+        self.assertFalse((stage / "packages/render").exists())
+        said = "refused at packages/scripts/src/game.venom.blood:2:5, see packages/pe-play/src/asks.blood:9"
+        self.assertEqual(check_game.where(link, said),
+                         f"refused at {script.resolve().as_posix()}:2:5, see packages/pe-play/src/asks.blood:9")
+
+        self.write("pure/package.blood", 'Package { name: "pure", caps: [], deps: [Dep { name: "no-such", caps: [] }] }\n')
+        source = self.write("pure/src/rules.blood", "namespace pure\npub fn step() {}\n")
+        link = link_game.Link(self.root / "pure")
+        self.assertEqual(check_game.where(link, "packages/pure/src/rules.blood:1"), f"{source.resolve().as_posix()}:1")
+        with self.assertRaisesRegex(ValueError, "needs the package no-such"):
+            check_game.fill(link, self.root / "stage-none")
 
     def test_the_next_build_of_a_game_finds_the_last_one(self):
         link = mock.Mock(game="table")

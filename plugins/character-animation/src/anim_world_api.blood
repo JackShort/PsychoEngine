@@ -12,24 +12,24 @@ pub trait AnimPhysicsApi<T> {
     fn phys_gravity(p: Self) -> [f32; 3]
     fn phys_body_pose(p: Self, id: str) -> Option<AnimBodyPose>
     fn phys_body_info(p: Self, id: str) -> Option<(AnimBodyKind, f32, [f32; 3])>
+    fn phys_body_bits(p: Self, id: str) -> Option<pe_plugin.CollisionBits>
+    /// The nearest that a ray meets
     fn phys_query_ray(
         p: Self,
         terrain: T,
         origin: [f32; 3],
         direction: [f32; 3],
         max_dist: f32,
-        mask: u32,
-        ignore: Option<str>,
-        include_terrain: bool,
+        seen: world.CharacterFilter,
     ) -> Option<AnimHit>
+    /// Whether an upright capsule touches a body. The ground does not count.
     fn phys_query_overlap_capsule(
         p: Self,
         terrain: T,
         radius: f32,
         half_height: f32,
         translation: [f32; 3],
-        mask: u32,
-        ignore: Option<str>,
+        seen: world.CharacterFilter,
     ) -> bool
     fn phys_apply(mut p: Self, id: str, action: AnimBodyAction)
 }
@@ -48,17 +48,18 @@ impl AnimPhysicsApi<AnimTerrain> for AnimPhysics {
             .None
         }
     }
+    fn phys_body_bits(p: AnimPhysics, id: str) -> Option<pe_plugin.CollisionBits> {
+        if p.entries.get_view(id) is .Some(e) { .Some(e.body.bits) } else { .None }
+    }
     fn phys_query_ray(
         p: AnimPhysics,
         terrain: AnimTerrain,
         origin: [f32; 3],
         direction: [f32; 3],
         max_dist: f32,
-        mask: u32,
-        ignore: Option<str>,
-        include_terrain: bool,
+        seen: world.CharacterFilter,
     ) -> Option<AnimHit> {
-        p.query_ray(terrain, origin, direction, max_dist, mask, ignore, include_terrain)
+        p.query_ray(terrain, origin, direction, max_dist, seen)
     }
     fn phys_query_overlap_capsule(
         p: AnimPhysics,
@@ -66,10 +67,9 @@ impl AnimPhysicsApi<AnimTerrain> for AnimPhysics {
         radius: f32,
         half_height: f32,
         translation: [f32; 3],
-        mask: u32,
-        ignore: Option<str>,
+        seen: world.CharacterFilter,
     ) -> bool {
-        p.query_overlap_capsule(radius, half_height, translation, mask, ignore)
+        p.query_overlap_capsule(radius, half_height, translation, seen)
     }
     fn phys_apply(mut p: AnimPhysics, id: str, action: AnimBodyAction) {
         p.apply(id, action)
@@ -101,38 +101,23 @@ impl AnimPhysicsApi<world.Terrain> for world.Physics {
         }
         .Some((kind, mass, mom))
     }
+    fn phys_body_bits(p: world.Physics, id: str) -> Option<pe_plugin.CollisionBits> {
+        p.bits_of(id)
+    }
     fn phys_query_ray(
         p: world.Physics,
         terrain: world.Terrain,
         origin: [f32; 3],
         direction: [f32; 3],
         max_dist: f32,
-        mask: u32,
-        ignore: Option<str>,
-        include_terrain: bool,
+        seen: world.CharacterFilter,
     ) -> Option<AnimHit> {
-        let filter = world.QueryFilter {
-            layer: 0xffff_ffffu32
-            mask
-            ignore: clone_opt_str(ignore)
-            sensors: false
-            terrain: include_terrain
-            limit: 1u64
-        }
-        let q = world.PhysicsQuery.Ray {
-            origin
-            direction
-            distance: max_dist
-            filter: move filter
-        }
-        if p.query(terrain, q) is .Ok(hits) && !hits.is_empty() {
-            let h = hits[0u64]
-            return .Some(AnimHit {
-                id: h.id.clone()
-                point: h.point
-                normal: h.normal
-                distance: h.distance
-            })
+        let q = world.PhysicsQuery.Ray { origin, direction, distance: max_dist, filter: seen.query.clone_filter() }
+        if p.query(terrain, q) is .Ok(hits) {
+            for h in hits {
+                if seen.owns(h.id) { continue }
+                return .Some(AnimHit { id: h.id.clone(), point: h.point, normal: h.normal, distance: h.distance })
+            }
         }
         .None
     }
@@ -142,17 +127,10 @@ impl AnimPhysicsApi<world.Terrain> for world.Physics {
         radius: f32,
         half_height: f32,
         translation: [f32; 3],
-        mask: u32,
-        ignore: Option<str>,
+        seen: world.CharacterFilter,
     ) -> bool {
-        let filter = world.QueryFilter {
-            layer: 0xffff_ffffu32
-            mask
-            ignore: clone_opt_str(ignore)
-            sensors: false
-            terrain: false
-            limit: 1u64
-        }
+        let filter = seen.query.clone_filter()
+        filter.terrain = false
         let q = world.PhysicsQuery.Overlap {
             shape: .Capsule { radius, half_height }
             translation
@@ -160,7 +138,7 @@ impl AnimPhysicsApi<world.Terrain> for world.Physics {
             filter: move filter
         }
         if p.query(terrain, q) is .Ok(hits) {
-            return !hits.is_empty()
+            for h in hits { if !seen.owns(h.id) { return true } }
         }
         false
     }

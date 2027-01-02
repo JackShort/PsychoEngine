@@ -22,6 +22,7 @@ independent player builds its own copy.
 """
 import argparse
 import contextlib
+from contextvars import ContextVar
 import hashlib
 import json
 import os
@@ -105,13 +106,23 @@ def plain_head(text):
     return "".join(lines)
 
 
-def _strip_comments_and_strings_tokens(src):
+# In directive mode the lexer can skip ordinary tokens altogether.
+_RUNTIME_TOKENS = re.compile(r"""//|/\*|(?<!\w)b?r#*"|["']""")
+_WITNESS_TAG = "pe-contact-witnesses"
+
+
+def _strip_comments_and_strings_tokens(src, *, directives=None):
     """Tokenize Venom/Blood source while skipping comments, strings, raw strings, and char literals."""
     toks = []
     n = len(src)
     i = 0
     line = 1
     while i < n:
+        if directives is not None:
+            match = _RUNTIME_TOKENS.search(src, i)
+            if not match:
+                break
+            i = match.start()
         c = src[i]
         if c == "\n":
             line += 1
@@ -121,9 +132,16 @@ def _strip_comments_and_strings_tokens(src):
             i += 1
             continue
         if c == "/" and i + 1 < n and src[i + 1] == "/":
+            start = i
             i += 2
             while i < n and src[i] != "\n":
                 i += 1
+            if directives is not None and src.startswith("// #", start):
+                comment = src[start:i].rstrip()
+                if comment in (f"// #if {_WITNESS_TAG}", f"// #endif {_WITNESS_TAG}"):
+                    begin = src.rfind("\n", 0, start) + 1
+                    if not src[begin:start].strip(" \t"):
+                        directives.append((begin, min(i + 1, n), comment.startswith("// #if ")))
             continue
         if c == "/" and i + 1 < n and src[i + 1] == "*":
             i += 2
@@ -696,6 +714,7 @@ def _collect_scripts_auto(scripts_root):
                 rel = child.relative_to(scripts_root).as_posix()
                 text = child.read_text(encoding="utf-8")
                 raw.append({
+                    "place": child,
                     "rel_path": rel,
                     "stem": _strip_script_ext(rel),
                     "content": text,
@@ -707,7 +726,41 @@ def _collect_scripts_auto(scripts_root):
     return raw
 
 
-def _read_project_meta(project_root):
+# Share a single link and compact project metadata across the native digest,
+# player and authoring worker. Re-read all inputs at the final source check.
+_BUILD = ContextVar("pe_link_build", default=None)
+
+
+@contextlib.contextmanager
+def build_snapshot():
+    if not os.environ.get("PE_LINK_GAME"):
+        yield
+        return
+    token = _BUILD.set({})
+    try:
+        yield
+    finally:
+        _BUILD.reset(token)
+
+
+def recheck_sources():
+    cache = _BUILD.get()
+    if cache is not None:
+        cache.pop("link", None)
+
+
+def _read_meta(path, decode=json.loads):
+    data = path.read_bytes()
+    cache = _BUILD.get()
+    if cache is None:
+        return decode(data)
+    key = (decode, hashlib.sha256(data).digest())
+    if key not in cache:
+        cache[key] = decode(data)
+    return cache[key]
+
+
+def _game_meta(data):
     meta = {
         "game_id": "game",
         "rules": "game",
@@ -715,10 +768,10 @@ def _read_project_meta(project_root):
         "play_package": None,
         "sdk": {},
         "menu_entry_pkg": None,
+        "features": "",
     }
-    game_path = project_root / "game.json"
-    if game_path.is_file():
-        gv = json.loads(game_path.read_text(encoding="utf-8"))
+    if data is not None:
+        gv = json.loads(data)
         if isinstance(gv, dict):
             if isinstance(gv.get("id"), str) and gv["id"]:
                 meta["game_id"] = gv["id"]
@@ -732,10 +785,26 @@ def _read_project_meta(project_root):
                     meta["play_package"] = play["package"].strip()
                 if isinstance(play.get("sdk"), dict):
                     meta["sdk"] = play["sdk"]
+                physics = play.get("physics")
+                if isinstance(physics, dict):
+                    mask = physics.get("contactWitnessLayers", 0)
+                    if type(mask) is not int or not 0 <= mask <= 0xffffffff:
+                        raise ValueError("contactWitnessLayers needs a u32 layer mask")
+                    meta["features"] = _WITNESS_TAG if mask else ""
+    return meta
+
+
+def _read_game_meta(project_root):
+    path = project_root / "game.json"
+    return _read_meta(path, _game_meta).copy() if path.is_file() else _game_meta(None)
+
+
+def _read_project_meta(project_root):
+    meta = _read_game_meta(project_root)
     ui_path = project_root / "ui" / "config.json"
     if ui_path.is_file():
         try:
-            uv = json.loads(ui_path.read_text(encoding="utf-8"))
+            uv = _read_meta(ui_path)
             if isinstance(uv, dict) and isinstance(uv.get("entry"), str) and uv["entry"].startswith("venom:"):
                 mpkg = uv["entry"][6:]
                 if re.fullmatch(r"[a-zA-Z0-9_-]+", mpkg):
@@ -774,6 +843,12 @@ class Link:
         self.menu_namespace = None
         self.level = False
         self.files = {}
+        # Where each of them is in the project
+        self.places = {}
+        self.features = os.environ.get("_PE_LINK_FEATURES", "")
+        if self.features not in ("", _WITNESS_TAG):
+            raise ValueError(f"Unsupported linked player features: {self.features}")
+        self.runtime_sources = {}
 
         if path.is_file() and path.name != "game.json":
             self._init_from_manifest(path, origin="explicit")
@@ -785,6 +860,14 @@ class Link:
             raise ValueError(f"Unsupported PE_LINK_GAME path: {path}")
 
         self._finalize_digest()
+        # Never change a script, DevLink package hash, or recording identity to
+        # select a player. Verify the same compiled product key as world.
+        self.product = self.script().strip()
+        self.player_key = self.digest
+        if self.features:
+            product = f"pe-linked-player-v1\n{self.features}\n{self.product}"
+            self.player_key = hashlib.sha256(product.encode("utf-8")).hexdigest()
+            self.product = f"// @product {self.features} {self.player_key}"
 
     def _apply_summary(self, summary, explicit_state=None, explicit_level=None):
         detected_level = explicit_level if explicit_level is not None else bool(summary["has_level_fn"])
@@ -822,7 +905,14 @@ class Link:
 
     def _init_from_manifest(self, path, origin="explicit"):
         self.origin = origin
-        config = json.loads(path.read_text(encoding="utf-8"))
+        config = _read_meta(path)
+        # Exports already selected features from the stored revision. An
+        # ordinary command-line build reads only project metadata here.
+        if "_PE_LINK_FEATURES" not in os.environ and path.name == "link.json":
+            project = path.parent
+            if project.name == "scripts" and not (project / "game.json").is_file():
+                project = project.parent
+            self.features = _read_game_meta(project)["features"]
         self.game = checked(config["game"], r"[a-zA-Z0-9_.-]+", "game")
         self.rules = checked(config["rules"], r"[a-zA-Z0-9_.-]+", "rules")
         self.package = checked(config["package"], r"[a-zA-Z0-9_-]+", "package")
@@ -857,6 +947,7 @@ class Link:
             for source in [manifest, *sources]:
                 data = source.read_bytes()
                 self.files[f"{name}/{source.relative_to(root).as_posix()}"] = data
+                self.places[f"{name}/{source.relative_to(root).as_posix()}"] = source
                 if name == self.package and source != manifest:
                     s = inspect_venom_source(data.decode("utf-8"))
                     if s["declared_ns"] is None or s["declared_ns"] == self.namespace:
@@ -886,6 +977,7 @@ class Link:
         for src in sources:
             text = src.read_text(encoding="utf-8")
             self.files[f"{name}/{src.relative_to(root).as_posix()}"] = text.encode("utf-8")
+            self.places[f"{name}/{src.relative_to(root).as_posix()}"] = src
             s = inspect_venom_source(text)
             if s["declared_ns"]:
                 if first_ns is None:
@@ -910,6 +1002,8 @@ class Link:
                 return
 
         meta = _read_project_meta(project_root)
+        if "_PE_LINK_FEATURES" not in os.environ:
+            self.features = meta["features"]
         self.game = checked(meta["game_id"], r"[a-zA-Z0-9_.-]+", "game")
         self.rules = checked(meta["rules"], r"[a-zA-Z0-9_.-]+", "rules")
 
@@ -972,7 +1066,7 @@ class Link:
             if menu_pkg is not None:
                 keep.update(_package_closure(pkg_by_name, menu_pkg["name"]))
             for pname in sorted(keep):
-                self.files.update(pkg_by_name[pname]["files"])
+                self._take(pkg_by_name[pname])
             game_summary = empty_summary()
             for fname, raw_bytes in sorted(game_pkg["files"].items()):
                 if fname.endswith(".blood") and "/src/" in fname:
@@ -984,6 +1078,12 @@ class Link:
 
         # Tier 4: single-file / multi-file `scripts/` auto-package
         self._init_from_scripts_auto(project_root, meta, pkg_by_name, menu_pkg)
+
+    def _take(self, package):
+        """Adds a package that was found in the folders of the project."""
+        self.files.update(package["files"])
+        for name in package["files"]:
+            self.places[name] = package["root"] / name.split("/", 1)[1]
 
     def _init_from_scripts_auto(self, project_root, meta, pkg_by_name, menu_pkg):
         self.origin = "scripts-auto"
@@ -1013,6 +1113,7 @@ class Link:
                 text = cand.read_text(encoding="utf-8")
                 clean = play_script.replace("\\", "/")
                 raw_files.append({
+                    "place": cand,
                     "rel_path": clean,
                     "stem": _strip_script_ext(clean),
                     "content": text,
@@ -1097,10 +1198,11 @@ class Link:
             rel = rf["rel_path"]
             staged_name = f"scripts/src/{rel}" if rel.endswith(".blood") else f"scripts/src/{rel}.blood"
             self.files[staged_name] = staged_text.encode("utf-8")
+            self.places[staged_name] = rf["place"]
 
         if menu_pkg is not None:
             for pname in _package_closure(pkg_by_name, menu_pkg["name"]):
-                self.files.update(pkg_by_name[pname]["files"])
+                self._take(pkg_by_name[pname])
 
         self._apply_summary(combined_main)
 
@@ -1182,7 +1284,7 @@ pub fn report(s: {st}) -> str {{ {report_call} }}
     def verify_player(self, path):
         # Verify the complete rules binding, including the optional compiled
         # menu and entry points. export.native and export.web require it too.
-        if self.script().strip().encode("utf-8") not in path.read_bytes():
+        if self.product.encode("utf-8") not in path.read_bytes():
             raise ValueError(f"The player does not contain the requested linked game {self.digest}")
 
     def _json_source_body(self):
@@ -1301,7 +1403,7 @@ namespace pe_linked
 
 priv const GAME: str = "{self.game}"
 priv const RULES: str = "{self.rules}"
-priv const DIRECTIVE: str = r#"{self.script().strip()}"#
+priv const DIRECTIVE: str = r#"{self.product}"#
 
 {self.script()}
 {source_body}'''
@@ -1375,6 +1477,40 @@ priv fn linked_handle(
 }}
 '''
 
+    def player_sources(self, root, package):
+        """Filter linked engine sources during the ordinary checkout digest pass."""
+        import player_sources
+        self.runtime_sources.clear()
+        if _WITNESS_TAG in self.features.split(","):
+            return player_sources.digests(root, [package])
+        return {package: player_sources.digest(root, package, observe=self._runtime_source)}
+
+    def _runtime_source(self, name, raw):
+        if not name.startswith("packages/world/src/") or not name.endswith(".blood"):
+            return
+        if b"pe-contact-witnesses" not in raw:
+            return
+        text = raw.decode("utf-8")
+        marks = []
+        _strip_comments_and_strings_tokens(text, directives=marks)
+        if not marks:
+            return
+        out, depth, keep = [], 0, 0
+        for start, end, opening in marks:
+            if opening:
+                if depth == 0:
+                    out.append(text[keep:start])
+                depth += 1
+            else:
+                if depth == 0:
+                    raise ValueError(f"{name}: unmatched #endif {_WITNESS_TAG}")
+                depth -= 1
+                keep = end
+        if depth:
+            raise ValueError(f"{name}: missing #endif {_WITNESS_TAG}")
+        out.append(text[keep:])
+        self.runtime_sources[name] = "".join(out).encode("utf-8")
+
     def overlay_files(self, source_root):
         """Return `{rel_posix: bytes}` for linked packages and generated glue files.
 
@@ -1387,6 +1523,7 @@ priv fn linked_handle(
             if (packages / name).exists():
                 raise FileExistsError(f"Linked package {name} collides with existing engine package")
         files = {f"packages/{filename}": data for filename, data in self.files.items()}
+        files.update(self.runtime_sources)
         if self.menu:
             menu_manifest = (packages / "pe-menu/package.blood").read_text(encoding="utf-8")
             files["packages/pe-menu/package.blood"] = (
@@ -1436,7 +1573,14 @@ priv fn linked_handle(
 
 def configured():
     path = os.environ.get("PE_LINK_GAME")
-    return Link(path) if path else None
+    if not path:
+        return None
+    cache = _BUILD.get()
+    if cache is None:
+        return Link(path)
+    if "link" not in cache or cache["link"][0] != path:
+        cache["link"] = (path, Link(path))
+    return cache["link"][1]
 
 
 def _same(one, two):
@@ -1683,8 +1827,9 @@ def lasting_stage(root, link, kind, fill):
 
 
 @contextlib.contextmanager
-def native_workspace(root, sources, kind="native"):
-    link = configured()
+def native_workspace(root, sources, kind="native", *, link=None):
+    if link is None:
+        link = configured()
     if not link:
         yield root
         return

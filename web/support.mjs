@@ -88,6 +88,13 @@ export function outputOptions(env=globalThis){
   try{const stored=env.localStorage?.getItem('game.renderer.output');if(outputs.includes(stored))output=stored}catch{}
   return {output,displayRange:env.matchMedia?.('(dynamic-range: high)')?.matches?'high':'standard'}
 }
+// For tests and timings: on how many threads a player built with threads computes the simulation.
+// Without it, the cores decide. The game is the same with any number.
+export function simulationThreads(env=globalThis){
+  let n=0
+  try{n=Number(env.localStorage?.getItem('game.simulation.threads'))}catch{}
+  return Number.isInteger(n)&&n>0?Math.min(n,16):undefined
+}
 export function storeOutput(mode,env=globalThis){
   if(!outputs.includes(mode))return false
   try{env.localStorage?.setItem('game.renderer.output',mode)}catch{}

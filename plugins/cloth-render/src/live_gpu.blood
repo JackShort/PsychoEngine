@@ -168,11 +168,12 @@ priv fn ClothRows.clear(mut r: ClothRows) {
     r.nodes = 0u32
 }
 
-priv fn cloth_wearer(e: FabricMotion, seat: view ClothSeat, count: u32, word: u32) -> pe_cloth.ClothWearerGpu {
+/// `range` is where the vertices begin and end that it moves.
+priv fn cloth_wearer(e: FabricMotion, seat: view ClothSeat, range: [u32;2], word: u32) -> pe_cloth.ClothWearerGpu {
     pe_cloth.ClothWearerGpu {
-        counts: std.simd.u32x4.from_array([seat.count,count,word,if seat.anchored { CLOTH_WRAP_ANCHORED } else { 0u32 }])
+        counts: std.simd.u32x4.from_array([seat.count,range[1u64],word,if seat.anchored { CLOTH_WRAP_ANCHORED } else { 0u32 }])
         scale: std.simd.f32x4.from_array([pe_cloth.cloth_wrap_scale(e.prior),e.pivot.x,e.pivot.y,e.pivot.z])
-        place: std.simd.u32x4.from_array([seat.first,seat.fan,0u32,0u32])
+        place: std.simd.u32x4.from_array([seat.first,seat.fan,range[0u64],0u32])
     }
 }
 
@@ -180,7 +181,7 @@ priv fn cloth_wearer(e: FabricMotion, seat: view ClothSeat, count: u32, word: u3
 priv fn ClothRows.add(mut r: ClothRows, e: FabricMotion, seat: view ClothSeat, shift: pe_math.Vec3, dt: f32,
     pixels: f32) fails { pe_gpu_abi.AbiError } {
     r.poses.push(cloth_pose(e.prior,shift,seat,e.restart))
-    r.wearers.push(cloth_wearer(e,seat,0u32,0u32))
+    r.wearers.push(cloth_wearer(e,seat,[0u32;2],0u32))
     r.nodes = std.num.max(r.nodes,seat.count)
     // One that starts from its pose stays there until the next picture.
     if e.restart || dt <= 0.0f32 { return }
@@ -191,13 +192,26 @@ priv fn ClothRows.add(mut r: ClothRows, e: FabricMotion, seat: view ClothSeat, s
     r.params.push(cloth_dispatch(e.surface.sim.params,e.gpu_time,dt,seat,[first.to_u32(),met.to_u32()],pixels))
 }
 
-/// Adds a wearer whose samples begin at a word of the motion banks. Without the mesh in the picture
-/// before, that one's bank gets the same samples: what comes back has not moved.
-fn ClothMesh.wear(mut mesh: ClothMesh, e: FabricMotion, seat: view ClothSeat, word: u32,
-    before: Option<u32>) fails { pe_gpu_abi.AbiError } {
-    if mesh.rows.len()+2u64 > 2u64*mesh.most { fail pe_gpu_abi.AbiError.InvalidLayout }
-    mesh.rows.push(cloth_wearer(e,seat,mesh.count,word))
-    if before is .Some(old) { mesh.rows.push(cloth_wearer(e,seat,mesh.count,old)) }
+/// Adds a wearer whose samples begin at a word of the motion banks, for the first `span` vertices. The
+/// picture before had those below `had`, whose samples begin at `old`. The others get the samples of this
+/// one there too: what comes back has not moved.
+fn ClothMesh.wear(mut mesh: ClothMesh, e: FabricMotion, seat: view ClothSeat, word: u32, span: u32,
+    had: u32, old: u32) fails { pe_gpu_abi.AbiError } {
+    if mesh.rows.len()+2u64 > 2u64*mesh.most || span > mesh.count { fail pe_gpu_abi.AbiError.InvalidLayout }
+    mesh.span = std.num.max(mesh.span,span)
+    mesh.moved += span.to_u64()
+    mesh.rows.push(cloth_wearer(e,seat,[0u32,span],word))
+    if had < span {
+        mesh.moved += (span-had).to_u64()
+        mesh.rows.push(cloth_wearer(e,seat,[had,span],old))
+    }
+}
+
+/// Begins a picture, in which nobody wears it yet.
+priv fn ClothMesh.clear(mut mesh: ClothMesh) {
+    mesh.rows.clear()
+    mesh.span = 0u32
+    mesh.moved = 0u64
 }
 
 /// Whether a mesh of this garment skipped the last picture. `last` is the picture that moved it.
@@ -240,9 +254,9 @@ priv fn ClothCrew.encode(mut crew: ClothCrew, mut living: pe_render.LivingModels
         if mesh.rows.is_empty() { continue }
         k.dev.queue_write_buffer(mesh.wearers,0u32,std.pod.vec_as_bytes<pe_cloth.ClothWearerGpu>(mesh.rows))?
         living.vertex_jobs.push(pe_render.VertexJob {
-            pipe:programs.wrap,data:mesh.binding,groups:[(mesh.count+63u32)/64u32,mesh.rows.len().to_u32()]
+            pipe:programs.wrap,data:mesh.binding,groups:[(mesh.span+63u32)/64u32,mesh.rows.len().to_u32()]
         })
-        vertices += mesh.count.to_u64()*mesh.rows.len()
+        vertices += mesh.moved
     }
     vertices
 }
@@ -282,7 +296,7 @@ pub fn LiveSurfaces.encode_gpu(mut m: LiveSurfaces, mut living: pe_render.Living
     defer { m.device.crews = move crews }
     for ci in 0u64..crews.len() {
         crews[ci].rows.clear()
-        for i in 0u64..crews[ci].meshes.len() { crews[ci].meshes[i].rows.clear() }
+        for i in 0u64..crews[ci].meshes.len() { crews[ci].meshes[i].clear() }
         for gi in 0u64..crews[ci].garments.len() {
             let g: view GpuFabric = crews[ci].garments[gi]
             let i = g.seat.fabric
@@ -314,16 +328,22 @@ pub fn LiveSurfaces.encode_gpu(mut m: LiveSurfaces, mut living: pe_render.Living
             let worn: Option<u64> = if m.fabric[i].detail_slot is .Some(_) { g.fine } else { .None }
             let close = !projected || living.motion_detail(index)
             if worn is .Some(mesh) && close {
-                let before: Option<u32> = if m.missed(i,m.fabric[i].detail_frame) {
-                    .Some(living.motion_before(m.fabric[i].fine ?? index))
-                } else { .None }
-                crews[ci].meshes[mesh].wear(m.fabric[i],g.seat,m.fabric[i].detail_word,before) catch { _ => return false }
+                let span = crews[ci].meshes[mesh].count
+                let had = if m.missed(i,m.fabric[i].detail_frame) { 0u32 } else { span }
+                crews[ci].meshes[mesh].wear(m.fabric[i],g.seat,m.fabric[i].detail_word,span,had,
+                    living.motion_before(m.fabric[i].fine ?? index)) catch { _ => return false }
                 m.fabric[i].detail_frame = m.frame
             }
             if worn is .None || !close || !projected {
-                let before: Option<u32> = if m.missed(i,m.fabric[i].coarse_frame) { .Some(living.motion_before(index)) } else { .None }
-                crews[ci].meshes[g.coarse].wear(m.fabric[i],g.seat,m.fabric[i].coarse_word,before) catch { _ => return false }
+                // Levels that share the vertices need fewer of them from far away.
+                let step = if projected { living.motion_step(index) } else { 0u8 }
+                let span = m.span(i,step,crews[ci].meshes[g.coarse].count)
+                let had = if m.missed(i,m.fabric[i].coarse_frame) { 0u32 }
+                    else if m.fabric[i].restart { span } else { m.fabric[i].coarse_span }
+                crews[ci].meshes[g.coarse].wear(m.fabric[i],g.seat,m.fabric[i].coarse_word,span,had,
+                    living.motion_before(index)) catch { _ => return false }
                 m.fabric[i].coarse_frame = m.frame
+                m.fabric[i].coarse_span = span
             }
         }
         m.device.vertices += crews[ci].encode(mut living,mut k,programs,m.device.dt) catch { _ => return false }

@@ -170,6 +170,20 @@ fn Painter.draw_phase_begin(
     }
 }
 
+/// Virtual texture feedback asks about the foremost streamed decal on every
+/// fourth pixel. If no paint uses a streamed layer, the answer is always
+/// zero. Check the final merged rows once, retaining their full shading.
+priv fn decals_in_array(g: view GroundDecals, layers: [Option<VtEntry>]) -> bool {
+    if g.textured == 0u64 { return true }
+    for i in 0u64..g.rows.len() {
+        let texture = g.rows[i].texture
+        if texture < 1.0f32 { continue }
+        let slot = texture.to_u64() - 1u64
+        if slot >= layers.len() || layers[slot] is .Some(_) { return false }
+    }
+    true
+}
+
 @inline(never)
 fn Painter.draw_phase_prepare(
     mut t: Painter,
@@ -348,6 +362,12 @@ fn Painter.draw_phase_prepare(
     if !secondary {
         t.air.decals.commit(mut k, mut ds.f, repainted, t.light.lamps.cells, t.wear.links.view_of())?
         t.apply_extra_decals(mut k, mut ds.f, p, q)?
+        t.follow_stains(mut k, mut ds.e, p)?
+        if t.air.decals.active > 0u64 && t.wear.has_tiles() && decals_in_array(t.air.decals, t.wear.tiles.state.entries.view_of()) {
+            // Bit 3 of shading.y is read only by tile feedback.
+            let at = OFF_FRAME_SHADING + 4u64
+            ds.f.word(at, frame_word_at(ds.f, at) | 8u32)
+        }
         if lamp_ask is .Some(_) { finish_frame_lamps(mut t.light.lamps, mut t.extras.lamps, mut k, mut ds.f, q, lamp_rows.view_of())? }
     }
     let absent = p.lacking() & ~lamp_feats
@@ -384,6 +404,7 @@ fn Painter.draw_phase_prepare(
     }
     if moves {
         t.scene[0u64].send(mut k, t.light, state)?
+        t.scene[0u64].bind_moved(mut k, t.module, t.frame)?
         if t.scene[0u64].needs_bind(t.surfaces.absent) {
             t.scene[0u64].bind(mut k, t.signals, t.module, t.surfaces.absent, t.frame, t.solid.0, t.casters, t.light, t.reads.view_of())?
         }
@@ -511,7 +532,7 @@ fn Painter.draw_phase_pre_shadow(
             t.scene[0u64].write_surfaces(mut ds.e, t.canvas.depth, t.feedback_view)
         }
         if !ds.q.offline && t.feedback_view is .Some(feedback) && t.wear.has_tiles() {
-            t.wear.tiles.encode(mut k, mut ds.e, feedback, t.drawn, 1u32)?
+            t.wear.tiles.encode(mut k, mut ds.e, feedback, t.drawn, 1u32, true, true, true)?
         }
         t.journal.add(.Forward)
         t.last = std.mem.replace(mut ds.f, FrameBlock { bytes: Vec.new<u8>() })

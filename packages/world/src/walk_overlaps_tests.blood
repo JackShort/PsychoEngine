@@ -1,0 +1,151 @@
+/// A walker plans its way through what its body does not collide with, as it walks through it.
+namespace world
+
+priv const WALKER_LAYER: u32 = 2u32
+priv const CURTAIN_LAYER: u32 = 4u32
+
+/// How a walker and a curtain meet, and whether the curtain stops it
+priv struct Curtain { name: str, solid: bool, walker: Body, curtain: Body }
+
+priv fn curtains(kind: BodyKind) -> Vec<Curtain> {
+    let list: Vec<Curtain> = []
+    for (name, solid, overlaps, group, curtain_overlaps) in [
+        ("solid", true, 0u32, 0u32, 0u32), ("other overlap", true, 8u32, 8u32, 8u32), ("walker's overlap", false, CURTAIN_LAYER, 0u32, 0u32),
+        ("curtain's overlap", false, 0u32, 0u32, WALKER_LAYER), ("same group", false, 0u32, 7u32, 0u32), ("all at once", false, CURTAIN_LAYER, 7u32, WALKER_LAYER),
+    ] {
+        let walker = Body.default()
+        walker.kind = .Kinematic
+        walker.shape = .Capsule { radius: 0.3f32, half_height: 0.6f32 }
+        walker.layer = WALKER_LAYER
+        walker.overlaps = overlaps
+        walker.group = group
+        let curtain = Body.default()
+        curtain.kind = kind
+        curtain.shape = .Box { half_extents: [0.1f32, 1.0f32, 3.0f32] }
+        curtain.layer = CURTAIN_LAYER
+        curtain.overlaps = curtain_overlaps
+        curtain.group = 7u32
+        list.push(Curtain { name: name.clone(), solid, walker, curtain })
+    }
+    list
+}
+
+/// The middle of a row of cells, so that whoever walks along it has no reason to turn
+priv const ROW: f32 = 0.25f32
+
+/// Somebody on the left side of a room, with a curtain across the whole of it if there is one
+priv fn room(walker: Body, curtain: Option<Body>) -> Physics needs { std.test.Asserts } {
+    let p = Physics.default()
+    assert p.insert("anna", walker, [-3.0f32, 0.9f32, ROW], IDENTITY_QUAT) is .Ok(_)
+    if curtain is .Some(c) {
+        assert p.insert("curtain", c, [0.0f32, 1.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+        // It is in everybody's way, so that the walkers ask at all, and stands aside
+        let post = Body.default()
+        post.kind = .Kinematic
+        post.shape = .Box { half_extents: [0.1f32, 1.0f32, 0.1f32] }
+        assert p.insert("post", post, [0.5f32, 1.0f32, -1.8f32], IDENTITY_QUAT) is .Ok(_)
+    }
+    p
+}
+
+priv fn room_mesh(p: Physics, overlaps: u32) -> pe_walk.NavMesh fails { pe_walk.NavError } {
+    let c = pe_walk.WalkConfig.new([-5.0f32, -2.0f32, 5.0f32, 2.0f32], 0.5f32)
+    let how = pe_walk.Profile.default()
+    how.layer = WALKER_LAYER
+    how.overlaps = overlaps
+    let _ = c.profiles.insert("walk", how)
+    pe_walk.NavMesh.bake(c, Terrain.flat(0.0f32), -2.0f32, p)?
+}
+
+priv fn way_of_anna(m: pe_walk.NavMesh, p: Physics) -> pe_walk.RouteResult fails { pe_walk.NavError } {
+    m.route(Terrain.flat(0.0f32), p, pe_walk.RouteRequest {
+        profile: "walk", from: .None, actor: .Some("anna"), to: [3.0f32, 0.0f32, ROW], budget: .None, to_level: .None, exit: .None, polygons: false
+    }, pe_walk.MAX_EXPANSIONS)?
+}
+
+/// Where everybody of `goals` is after `ticks`, and how far anybody left the row on the way
+priv fn walk_there(m: pe_walk.NavMesh, mut p: Physics, goals: pe_codec.SortedMap<pe_walk.Goal>, ticks: u32) -> (Vec<f32>, f32) fails { pe_walk.NavError } {
+    let t = Terrain.flat(0.0f32)
+    let water = pe_walk.NavWaterSource.from_terrain(t, -2.0f32)
+    let agents = pe_walk.NavAgents.new()
+    let aside = 0.0f32
+    for tick in 1u32..=ticks {
+        let moves = agents.travel(m, t, p, tick, goals, pe_walk.LevelFrame.empty(), water)?
+        for i in 0u64..goals.len() {
+            let .Some(id) = goals.key_at(i) else { continue }
+            let .Some(step) = moves.get_view(id) else { continue }
+            let request = CharacterMove.default()
+            request.displacement = step.displacement
+            assert p.apply(id, .MoveAndSlide { request }) is .Ok(_)
+        }
+        assert p.step(t, -2.0f32) is .Ok(_)
+        for i in 0u64..goals.len() {
+            if goals.key_at(i) is .Some(id) && p.pose(id) is .Some(at) { aside = pe_math.f32_max(aside, std.f32.abs(at.translation[2u64] - ROW)) }
+        }
+    }
+    let ends: Vec<f32> = []
+    for i in 0u64..goals.len() { if goals.key_at(i) is .Some(id) && p.pose(id) is .Some(at) { ends.push(at.translation[0u64]) } }
+    (move ends, aside)
+}
+
+test "a way leads through a curtain that the walker's body passes, and the walker follows it" {
+    for c in curtains(.Kinematic) {
+        let p = room(c.walker, .Some(c.curtain.clone_body()))
+        let m = room_mesh(p, 0u32)?
+        let way = way_of_anna(m, p)?
+        std.test.assert_eq("way: ${c.name}", way.status == "ready", !c.solid)
+        // Only what is in its way tells the walker that something has changed
+        assert p.apply("curtain", .Teleport { translation: [0.1f32, 1.0f32, 0.0f32], rotation: IDENTITY_QUAT }) is .Ok(_)
+        std.test.assert_eq("revision: ${c.name}", way_of_anna(m, p)?.navigation_revision != way.navigation_revision, c.solid)
+        let goals = pe_codec.SortedMap.new<pe_walk.Goal>()
+        let _ = goals.insert("anna", pe_walk.Goal.to_point([3.0f32, 0.0f32, ROW]))
+        let (ends, aside) = walk_there(m, mut p, goals, 200u32)?
+        std.test.assert_eq("end: ${c.name}", ends[0u64] > 2.9f32, !c.solid)
+        if !c.solid { std.test.assert_eq("straight: ${c.name}", aside < 0.001f32, true) }
+    }
+}
+
+test "a mesh is open where its profile or the wall itself says so" {
+    for c in curtains(.Static) {
+        // Without a word of the profile the mesh knows only the layers that the wall passes through
+        let p = room(c.walker, .Some(c.curtain.clone_body()))
+        let m = room_mesh(p, 0u32)?
+        let open = m.layer_view("walk")?.pick([0.0f32, 0.0f32, 0.0f32]) is .Some(_)
+        std.test.assert_eq("default: ${c.name}", open, (c.curtain.overlaps & WALKER_LAYER) != 0u32)
+        let m = room_mesh(p, CURTAIN_LAYER)?
+        assert m.layer_view("walk")?.pick([0.0f32, 0.0f32, 0.0f32]) is .Some(_)
+        // Who would bump into what the mesh leaves out may not walk on it
+        match try way_of_anna(m, p) {
+            .Ok(way) => { assert (c.walker.overlaps & CURTAIN_LAYER) != 0u32 && way.status == "ready" }
+            .Err(e) => { assert (c.walker.overlaps & CURTAIN_LAYER) == 0u32 && e.message.contains("overlaps") }
+        }
+    }
+}
+
+test "walkers that pass through each other do not step aside" {
+    for (group, overlaps, passes) in [(0u32, 0u32, false), (7u32, 0u32, true), (0u32, WALKER_LAYER, true)] {
+        let all = curtains(.Kinematic)
+        let walker = all[0u64].walker.clone_body()
+        walker.group = group
+        walker.overlaps = overlaps
+        let p = room(walker, .None)
+        assert p.insert("bert", walker, [3.0f32, 0.9f32, ROW], IDENTITY_QUAT) is .Ok(_)
+        let m = room_mesh(p, 0u32)?
+        let goals = pe_codec.SortedMap.new<pe_walk.Goal>()
+        let _ = goals.insert("anna", pe_walk.Goal.to_point([3.0f32, 0.0f32, ROW]))
+        let _ = goals.insert("bert", pe_walk.Goal.to_point([-3.0f32, 0.0f32, ROW]))
+        let (ends, aside) = walk_there(m, mut p, goals, 240u32)?
+        std.test.assert_eq("group $group, overlaps $overlaps: ${ends[0u64]} ${ends[1u64]} $aside", ends[0u64] > 2.9f32 && ends[1u64] < -2.9f32, true)
+        std.test.assert_eq("group $group, overlaps $overlaps: $aside aside", aside < 0.001f32, passes)
+    }
+}
+
+test "only a profile that overlaps something gives the mesh another name" {
+    let p = Physics.default()
+    let named = |profile: str| -> str { name_of("{\"bounds\":[-4,-4,4,4],\"profiles\":{\"walk\":{$profile}}}", r#"{"form":"flat","water":"dry"}"#, -2.0f32, p) }
+    let plain = named("")
+    assert plain == "759b4c0e6b5afb4a1fad41bcec257d6209e2b00b966dcf7de3be547f362b73fd"
+    assert named("\"overlaps\":0") == plain
+    let through = named("\"overlaps\":4")
+    assert through.len() == 64u64 && through != plain && through != named("\"overlaps\":8")
+}

@@ -5,7 +5,9 @@ import {readFileSync} from 'node:fs'
 
 const columns={
  frames:['frame','stamp','tick','interval','simulation','encode','streaming','pose','instances','lightingCpu','worker','receipt','hud','wasm','scale','speed','interpolation','sequence','targetHz','displayMs','busyCallbacks','heldCallbacks','submitDelay','resumeDelay'],
- cpu:['tick','simulationTick','vm','orders','steering','crowd','resolution'],
+ // Game._collectTicks measures through stamp 3, then 3→4, 4→5, 5→6.
+ // vm (1→2) is already part of prePhysics.
+ cpu:['tick','simulationTick','vm','prePhysics','physics','commit','trail'],
  gpu:['frame','gpu','culling','shadowNear','shadowFar','giUpdate','forward','pyramid','atmosphere','reconstruct','bloom','transfer']
 }
 function dist(values){
@@ -85,14 +87,26 @@ export function passOverlapSummary(gpu,buffers=[]){
     normalizedMs:dist(normByPass[name]),
   })).filter(p=>p.raw.n>0).sort((a,b)=>(b.meanNormalizedMs??0)-(a.meanNormalizedMs??0))
   // Aggregate exact sweep-line interval attribution from renderer.report().timing when present.
-  const timedSnapshots=buffers.map(b=>b?.timing).filter(t=>t&&Array.isArray(t.passes)&&Number.isFinite(t.totalMs)&&t.totalMs>0)
+  // Readbacks can trail the picture that triggered a report. Count a batch
+  // once, and only when its frame is in this measurement window.
+  const eligible=new Set(gpu.map(row=>row[0]))
+  const timedSnapshots=buffers.map(b=>b?.timing).filter(t=>t&&Array.isArray(t.passes)&&Number.isFinite(t.totalMs)&&t.totalMs>0&&
+    (t.frame==null||eligible.delete(t.frame)))
   let intervals=null
   if(timedSnapshots.length){
     const byPass=new Map()
     for(const snap of timedSnapshots){
+      // Several views or dispatches can share a label within a frame.
+      const frameTotals=new Map()
       for(const p of snap.passes){
         const passName=p.name??p.label
         if(!passName)continue
+        if(!frameTotals.has(passName))frameTotals.set(passName,{...p})
+        else for(const key of ['rawMs','exclusiveMs','attributedMs','attributedShare','watermarkDeltaMs']){
+          frameTotals.get(passName)[key]+=p[key]
+        }
+      }
+      for(const [passName,p] of frameTotals){
         let entry=byPass.get(passName)
         if(!entry){entry={raw:[],exclusive:[],attributed:[],share:[],watermark:[]};byPass.set(passName,entry)}
         entry.raw.push(p.rawMs);entry.exclusive.push(p.exclusiveMs);entry.attributed.push(p.attributedMs)
@@ -279,7 +293,8 @@ export async function profileRelease({page,report,url,manifest,args,transfer,sho
   const scale=fixed?1:args.scale??'auto'
   const frameLimit=args.frameLimit??'auto'
   if(frameLimit!=='auto'&&(!portable||![30,40,60,90,120].includes(frameLimit)))throw Error('Fixed frameLimit requires a supported cap and portable UI')
-  report.settings={warm,duration,link,scale,frameLimit,route:args.actions?'custom':workload.name||'play',
+  const threads=args.threads??null
+  report.settings={warm,duration,link,scale,frameLimit,threads,route:args.actions?'custom':workload.name||'play',
     project:manifest.project,startNode,schedule,motion:true,portable,protocol:3,
     ...(captureAt.length&&{captureAt})}
   if(replay){
@@ -288,7 +303,8 @@ export async function profileRelease({page,report,url,manifest,args,transfer,sho
     Object.assign(report.settings,{route:'recording',startNode:null,replay:report.replay.sha256,fixedStep:!!args.fixedStep})
   }
   if(own&&args.profile&&!portable)throw Error('An explicit quality profile requires a portable interface')
-  await page.addInitScript(({profile,scale,frameLimit,own,fixed,explicit})=>{
+  await page.addInitScript(({profile,scale,frameLimit,threads,own,fixed,explicit})=>{
+     if(threads)localStorage.setItem('game.simulation.threads',String(threads))
      if(!own){
         if(frameLimit!=='auto')localStorage.setItem('game.renderer.cadence',String(frameLimit))
         localStorage.setItem('game.renderer.profile',profile)
@@ -319,7 +335,7 @@ export async function profileRelease({page,report,url,manifest,args,transfer,sho
             }
          }
      }).observe({type:'mark',buffered:true})
-  },{profile:report.profile,scale,frameLimit,own,fixed,explicit:args.profile})
+  },{profile:report.profile,scale,frameLimit,threads,own,fixed,explicit:args.profile})
   let cold
   const load=async()=>{
     const bytes=transfer.bytes
@@ -463,6 +479,11 @@ export async function profileRelease({page,report,url,manifest,args,transfer,sho
      columns[key].forEach((name,i)=>{quantiles[name]=dist(data.map(r=>r[i]))})
   }
   quantiles.vmActive=dist(cpu.map(r=>r[2]).filter(n=>n>0))
+  // Keep old summary lookups valid when comparing existing captures.
+  quantiles.orders=quantiles.prePhysics
+  quantiles.steering=quantiles.physics
+  quantiles.crowd=quantiles.commit
+  quantiles.resolution=quantiles.trail
   const {interval,simulationTick,vmActive}=quantiles
   const peaks=raw.buffers.filter(s=>s.frame>=frames[0][0]&&s.frame<=frames.at(-1)[0]+(fixed?0:31))
   const gpuBytes=peaks.length?Math.max(...peaks.map(s=>s.bytes)):null

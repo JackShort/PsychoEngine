@@ -13,7 +13,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import shader_texts  # noqa: E402
 
 FOLDER = "plugins/vfx/shaders"
-NAMES = ("emission", "particle_gather", "particle_lamps", "particle_order", "particle_sheet_table", "particle_sheets",
+NAMES = ("emission", "liquid_body", "liquid_shape", "liquid_surface", "liquid_table", "particle_gather", "particle_lamps", "particle_order", "particle_sheet_table", "particle_sheets",
          "particle_sheets_detail", "particles")
 OUT = shader_texts.ROOT / "packages/render/src/particle_shader_files.blood"
 

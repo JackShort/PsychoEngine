@@ -105,7 +105,9 @@ pub fn mesh_cmd(mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { pe_
     let hangs:Vec<u64> = [c.draw for c in cloth]
     if thin_wishes(args,set.pieces,hangs)? is .Some(within) {thin_set(mut set,within)}
     let shared = mesh_bindings(mut ctx, set)?
-    let wants=if args.get_view("levels") is .Some(request) {parsed_levels(request,set.triangle_count())?} else {ordinary_levels(set)}
+    let sharing=bool_arg(args,"sharedVertices",false)
+    let wants=if args.get_view("levels") is .Some(request) {parsed_levels(request,set.triangle_count())?}
+        else if sharing {[]} else {ordinary_levels(set)}
     let n_tris = set.triangle_count()
     let n_verts = set.vertex_count()
     // Use one limit for the whole set and its individual pieces. An outfit
@@ -113,8 +115,14 @@ pub fn mesh_cmd(mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { pe_
     if n_tris>kernel.MAX_TRIANGLES {
         fail pe_plugin.refused("mesh_large","A model may have at most ${kernel.MAX_TRIANGLES} triangles.","{}")
     }
-    let cooked=cook_layers("mesh:$id",set,wants)?
+    let cooked=cook_layers("mesh:$id",set,if sharing {[]} else {wants.clone()})?
+    // The binding is checked against the mesh as it came, before levels give its vertices another order.
     let anchors:Option<AnchorRecord> = if cloth.is_empty() {.None} else {.Some(anchor_record(args,cloth,set,cooked.file,cooked.digest)?)}
+    if sharing {
+        let hold:Option<AnchorHold> = match anchors.take() {.Some(record)=>.Some(anchor_hold(move record,cooked.file)?),.None=>.None}
+        cooked=shared_cook(move cooked,wants,move hold)?
+        anchors=cooked.cloth.take()
+    }
     for note in cooked.notices {notices.push(note.clone())}
     let byte_len = cooked.bytes.len()
 
@@ -142,6 +150,7 @@ pub fn mesh_cmd(mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { pe_
             let lvls_f=Fields.new()
             lvls_f.put("rows",cooked.levels)
             lvls_f.raw("wants",level_requests(wants))
+            if sharing {lvls_f.put("sharedVertices",true)}
             settings.raw("levels",lvls_f.text())
         }
         let af = Fields.new()
@@ -195,25 +204,96 @@ priv fn levels_as_written(asked: Option<view std.json.Value>) -> str {
 
 pub fn levels_cmd(mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { pe_plugin.PluginError } {
     let args = std.json.Value.parse(args_json) catch { _ => fail pe_plugin.refused("invalid_request", "Arguments are not valid JSON.", "{}") }
-    let .Some(id) = text_arg(args, "id") else { fail pe_plugin.refused("invalid_request", "model.levels needs `id`.", "{}") }
+    if args.get_view("ids") is .Some(.List{items}) {
+        // All of them land in one revision, or none does.
+        let ids=Vec.with_capacity<str>(items.len())
+        for i in 0..items.len() {
+            let .Str{value}=items[i] else { fail pe_plugin.refused("invalid_request", "`ids` is a list of model ids.", "{}") }
+            ids.push(value.clone())
+        }
+        let rows=Vec.with_capacity<str>(ids.len())
+        for id in ids {rows.push(levels_once(mut ctx,args,id)?)}
+        return "{\"models\":[${std.text.join(rows,",")}]}"
+    }
+    if args.get_view("all") is .Some(_) {return levels_of_all(mut ctx,args)?}
+    let .Some(id) = text_arg(args, "id") else { fail pe_plugin.refused("invalid_request", "model.levels needs `id`, `ids` or `all`.", "{}") }
+    levels_of(mut ctx,args,id)?
+}
+
+/// One model of several. Its work is done once, however often the command starts again for the others.
+priv fn levels_once(mut ctx:pe_plugin.AuthorCtx,args:std.json.Value,id:str)->str fails {pe_plugin.PluginError} {
+    if ctx.finished_as(id) is .Some(row) {return row}
+    let row=levels_of(mut ctx,args,id)?
+    ctx.finish(id,row)
+    row
+}
+
+/// Every model of the project that has no levels yet, the largest first. One that takes none is named with
+/// the reason and stops nothing.
+priv fn levels_of_all(mut ctx:pe_plugin.AuthorCtx,args:std.json.Value)->str fails {pe_plugin.PluginError} {
+    if !bool_arg(args,"all",false) {fail pe_plugin.refused("invalid_request","`all` is true or left out.","{}")}
+    let waiting=Vec.new<(u64,str)>()
+    for i in 0..ctx.asset_records.len() {
+        let .Some(asset)=(try std.json.Value.parse(ctx.asset_records.val(i))).ok() else {continue}
+        if text_arg(asset,"format")!=.Some("model") {continue}
+        if asset.get_view("settings") is .Some(settings) {
+            if settings.get_view(RECORD_FIELD) is .Some(_) {continue}
+            if settings.get_view("levels") is .Some(_) {continue}
+        }
+        waiting.push((u64_arg(asset,"bytes",0),ctx.asset_records.keys_view()[i].clone()))
+    }
+    waiting.sort_by {a,b=>match unwrap.u64_cmp(b.0,a.0) {.Equal=>a.1.cmp(b.1),other=>other}}
+    let most=u64_arg(args,"most",waiting.len())
+    let rows=Vec.new<str>()
+    let refused=Vec.new<str>()
+    for i in 0..std.num.min(most,waiting.len()) {
+        let id=waiting[i].1.clone()
+        if ctx.finished_as("refused $id") is .Some(row) {refused.push(row);continue}
+        match try levels_once(mut ctx,args,id) {
+            .Ok(row)=>rows.push(row.clone())
+            .Err(.Refused{message,..})=>{
+                let row=Fields.new()
+                row.put("id",id)
+                row.put("why",message)
+                refused.push(row.text())
+                ctx.finish("refused $id",refused[refused.len()-1])
+            }
+            .Err(.Waiting)=>fail pe_plugin.PluginError.Waiting
+            .Err(_)=>fail pe_plugin.refused("levels_failed","`$id` could not be read.","{}")
+        }
+    }
+    let out=Fields.new()
+    out.raw("models","[${std.text.join(rows,",")}]")
+    if !refused.is_empty() {out.raw("refused","[${std.text.join(refused,",")}]")}
+    out.put("left",waiting.len()-std.num.min(most,waiting.len()))
+    out.text()
+}
+
+priv fn levels_of(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value, id: str) -> str fails { pe_plugin.PluginError } {
     let dry_run=bool_arg(args,"dryRun",false)
     let (asset_val,mf,_)=load_vmd1_asset(mut ctx,id)?
-    anchor_no_replace(asset_val,id)?
+    let sharing=bool_arg(args,"sharedVertices",false)
+    if !sharing {anchor_no_replace(asset_val,id)?}
     if asset_val.get_view("settings") is .Some(settings) && settings.get_view(RECORD_FIELD) is .Some(_) {
         let fix_f = Fields.new()
         fix_f.put("fix", "finish(levels: [${levels_as_written(args.get_view("levels"))}])")
         fail pe_plugin.refused("levels_in_recipe", "`$id` is built from a recipe, which would lose the levels at its next build.", fix_f.text())
     }
-    let .Some(request)=args.get_view("levels") else {
+    let asked=args.get_view("levels")
+    if asked is .None && !sharing {
         fail pe_plugin.refused("levels_required","model.levels needs a list of cheaper levels.","{\"fix\":\"levels: [2000, 300]\"}")
     }
     let set=mesh_set_from_model_file(mf,0,true)
-    let wants=parsed_levels(request,set.triangle_count())?
-    if wants.is_empty() && !(request is .List{items} && items.len()==0) {
+    let wants=if asked is .Some(request) {parsed_levels(request,set.triangle_count())?} else {[]}
+    if wants.is_empty() && asked is .Some(request) && !(request is .List{items} && items.len()==0) {
         fail pe_plugin.refused("levels_order","`$id` already has no more triangles than any of these levels.","{\"fix\":\"Ask for fewer triangles.\"}")
     }
     let source=mf.model.source.clone()
-    let cooked=cook_layers(source,set,wants,[],.Some(move mf))?
+    let cloth:Option<AnchorHold> = if sharing {anchor_hold_of(asset_val,mf)?} else {.None}
+    // A mesh without a finer page keeps every byte of its vertices.
+    let cooked=if sharing && mf.model.detail is .None {shared_cook(CookedModel{file:move mf,bytes:[],digest:"",levels:[],notices:[]},wants,move cloth)?}
+        else if sharing {shared_cook(cook_layers(source,set,[],[],.Some(move mf))?,wants,move cloth)?}
+        else {cook_layers(source,set,wants,[],.Some(move mf))?}
     let notices=cooked.notices.clone()
     let hull_json:Option<str> = .None
     if args.get_view("hull") is .Some(hull) {
@@ -226,21 +306,27 @@ pub fn levels_cmd(mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { p
     out.put("levels", cooked.levels)
     if hull_json is .Some(hj) { out.raw("hull", hj) }
     if !notices.is_empty() { out.put("notices", notices) }
-    if dry_run { out.put("dryRun", true) } else { keep_cooked(mut ctx, id, asset_val, move cooked, wants, hull_json) }
+    if dry_run { out.put("dryRun", true) } else { keep_cooked(mut ctx, id, asset_val, move cooked, wants, hull_json, sharing) }
     out.text()
 }
 
 /// Store a model that was cooked again. Its asset keeps every setting but the levels.
-priv fn keep_cooked(mut ctx: pe_plugin.AuthorCtx, id: str, asset: std.json.Value, move cooked: CookedModel, wants: Vec<LevelWant>, hull: Option<str>) {
+priv fn keep_cooked(mut ctx: pe_plugin.AuthorCtx, id: str, asset: std.json.Value, move cooked: CookedModel, wants: Vec<LevelWant>, hull: Option<str>, sharing: bool) {
     let bytes = cooked.bytes.len()
     let digest = ctx.keep("model", move cooked.bytes)
     let settings = Fields.new()
     let levels = Fields.new()
     levels.put("rows", cooked.levels)
     levels.raw("wants", level_requests(wants))
+    if sharing { levels.put("sharedVertices", true) }
     if hull is .Some(h) { levels.raw("hull", h) }
     if asset.get_view("settings") is .Some(.Object { keys, values }) {
-        for i in 0u64..keys.len() { if keys[i] != "levels" { settings.raw(keys[i], std.json.encode(values[i])) } }
+        for i in 0u64..keys.len() {
+            if keys[i] == "anchoredCloth" {
+                if cooked.cloth is .Some(record) { settings.put(keys[i], record) } else { settings.raw(keys[i], anchor_moved(values[i], cooked.digest)) }
+            }
+            else if keys[i] != "levels" { settings.raw(keys[i], std.json.encode(values[i])) }
+        }
     }
     settings.raw("levels", levels.text())
     let af = Fields.new()
@@ -293,7 +379,7 @@ priv fn resolve_model_side(mut ctx:pe_plugin.AuthorCtx,v:std.json.Value,other:Op
     if format!="model" && format!="glb" && format!="gltf" {fail pe_plugin.refused("not_a_model","`$id` is a $format.","{}")}
     let .Some(bytes)=ctx.model_bytes_of(id,record)? else {fail pe_plugin.refused("missing_model","Missing asset `$id` at $revision.","{}")}
     let mf=art.ModelFile.read(bytes) catch {e=>fail pe_plugin.refused("bad_model","The model `$id` could not be read: $e","{}")}
-    let count=if mf.model.detail is .Some(_) {mf.model.steps.len()+2} else {1u64}
+    let count=if mf.model.detail is .Some(_) {mf.model.steps.len()+2} else {mf.model.steps.len()+1}
     let level=if v.get_view("level") is .Some(k) {level_integer(k) ?? count} else {0u64}
     if level>=count {fail pe_plugin.refused("no_such_level","`$id` has $count levels, numbered from 0.","{\"fix\":\"level: ${count-1}\"}")}
     let model=mesh_set_from_model_file(mf,level,true)

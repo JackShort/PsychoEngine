@@ -29,6 +29,8 @@ pub struct HullSet {
     whole: Volume
     /// From the origin to the farthest corner
     radius: f64
+    /// Half the width of the thinnest solid
+    core: f64
     /// The faces of a box and of a triangle, for contacts with those
     box_facets: Facets
     triangle_facets: Facets
@@ -76,6 +78,8 @@ pub struct HullEdge {
     /// The third corners of the two triangles at this edge. They tell which directions leave the
     /// solid at the edge
     across: [u32; 2]
+    /// The faces that meet there
+    sides: [u32; 2]
 }
 
 @derive(Copy, Eq, Show)
@@ -172,14 +176,28 @@ priv fn HullSet.new(move hulls: Vec<Hull>, parts: bool, whole: Volume) -> HullSe
             rad = pe_math.f64_max(rad, std.f64.sqrt(far))
         }
     }
+    let core = F64_INF
+    for i in 0u64..hulls.len() { core = pe_math.f64_min(core, hulls[i].core()) }
     HullSet {
         hulls: move hulls
         parts: parts
         whole: whole
         radius: rad
+        core
         box_facets: Facets.of_box()
         triangle_facets: Facets.of_triangle()
     }
+}
+
+/// Half its width where it is thinnest.
+@deterministic
+priv fn Hull.core(h: Hull) -> f64 {
+    if h.curve is .Some(f) { return f.core() }
+    let width = F64_INF
+    for n in h.corners.normals.view_of() {
+        width = pe_math.f64_min(width, h.corners.farthest(n).sub(h.corners.farthest(n.neg())).dot(n))
+    }
+    0.5 * width
 }
 
 fn Hull.revolved(f: Frustum) -> Hull {
@@ -383,7 +401,7 @@ fn Hull.new(vertices: [[f32; 3]], indices: [[u16; 3]]) -> Result<Hull, str> {
             let i = owner[e.faces[0u64].to_u64()].to_u64()
             let j = owner[e.faces[1u64].to_u64()].to_u64()
             if i == j { continue }
-            edges.push(HullEdge { a: a.to_u32(), b: b.to_u32(), across: e.across })
+            edges.push(HullEdge { a: a.to_u32(), b: b.to_u32(), across: e.across, sides: [i.to_u32(), j.to_u32()] })
             let u = if e.forward { a } else { b }
             let v = if e.forward { b } else { a }
             if next[i * n + u] != NO_NUMBER || next[j * n + v] != NO_NUMBER { return .Err("Convex face has a branching boundary") }

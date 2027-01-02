@@ -1,0 +1,320 @@
+/// Who hangs on whom, and what follows the physics. A child stands where its parent and its local place
+/// say, the pose of a body is where the body is, and the scripts find every actor where its body is.
+///
+/// Names are looked up once and kept as numbers (`FollowPlan`) until actors or bodies come or go. In a
+/// tick only those are worked out again that somebody moved: an actor, its parent, its local place or
+/// its body. All others are where the last tick put them, and cost one byte each to look at.
+namespace world
+
+/// A link of `Arcade.hierarchy` as numbers, each `NOWHERE` if there is none
+@derive(Copy)
+struct LinkPlace {
+    /// Where the poses are in `Poses`
+    child: u32
+    parent: u32
+    /// The link that holds the parent itself
+    up: u32
+    /// The child's row in the SDK, in `Physics.entries` and in `Arcade.locals`
+    spot: u32
+    body: u32
+    local: u32
+}
+
+/// Whom the body at a place of `Physics.entries` belongs to
+@derive(Copy)
+struct BodyPlace {
+    pose: u32
+    spot: u32
+}
+
+struct FollowPlan {
+    // What it was made of. All but the last two are handles, and a table that changes gets another cell.
+    hierarchy: std.Cow<Vec<HierarchyLink>>
+    poses: std.Cow<Vec<u32>>
+    rows: std.Cow<BodyIndices>
+    locals: u64
+    actors: u64
+
+    links: Vec<LinkPlace>
+    bodies: Vec<BodyPlace>
+}
+
+/// Who has not yet been through everything since the plan was made
+priv const LINKS_DOWN: u8 = 1u8
+priv const LINKS_BACK: u8 = 2u8
+priv const POSES: u8 = 4u8
+priv const SPOTS: u8 = 8u8
+
+priv fn place_or(found: Option<u64>) -> u32 { match found { .Some(at) => at.to_u32(), .None => NOWHERE } }
+
+fn Poses.layout(p: Poses) -> std.Cow<Vec<u32>> { p.places.clone() }
+
+priv fn FollowPlan.fits(f: FollowPlan, a: Arcade) -> bool {
+    f.locals == a.locals_revision && f.actors == a.sdk.table && std.Cow.shares(f.poses, a.poses.places)
+        && std.Cow.shares(f.rows, a.physics.indices) && std.Cow.shares(f.hierarchy, a.hierarchy)
+}
+
+/// The plan as it is now. Whoever works by a new one goes through everything once.
+priv fn Arcade.follow_plan(mut a: Arcade) -> std.Cow<FollowPlan> {
+    if a.followers is .Some(kept) {
+        if kept.view().fits(a) { return kept.clone() }
+    }
+    let plan = std.Cow.new(FollowPlan {
+        hierarchy: a.hierarchy.clone()
+        poses: a.poses.layout()
+        rows: a.physics.indices.clone()
+        locals: a.locals_revision
+        actors: a.sdk.table
+        links: a.link_places()
+        bodies: a.body_places()
+    })
+    a.followers = .Some(plan.clone())
+    a.unfollowed = LINKS_DOWN | LINKS_BACK | POSES | SPOTS
+    plan
+}
+
+/// Whether `who` has to go through everything. It does so now.
+priv fn Arcade.goes_through_all(mut a: Arcade, who: u8) -> bool {
+    if a.unfollowed & who == 0u8 { return false }
+    a.unfollowed -= who
+    true
+}
+
+priv fn Arcade.link_places(a: Arcade) -> Vec<LinkPlace> {
+    let links: view Vec<HierarchyLink> = a.hierarchy.view()
+    let out = Vec.with_capacity<LinkPlace>(links.len())
+    let holds = std.Map.new<str, u32>()
+    for i in 0u64..links.len() {
+        let child: view str = links[i].child
+        let parent: view str = links[i].parent
+        let up = holds.get(parent) ?? NOWHERE
+        let _ = holds.insert(child.to_owned(), i.to_u32())
+        out.push(LinkPlace {
+            child: place_or(a.poses.find(child))
+            parent: place_or(a.poses.find(parent))
+            up
+            spot: place_or(a.actor_index(child))
+            body: place_or(a.physics.find_body_present(child))
+            local: place_or(a.locals.index_of(child))
+        })
+    }
+    out
+}
+
+/// Both lists are sorted by name.
+priv fn Arcade.body_places(a: Arcade) -> Vec<BodyPlace> {
+    let n = a.physics.entries.len()
+    let out = Vec.with_capacity<BodyPlace>(n)
+    let place = 0u64
+    for i in 0u64..n {
+        let id: view str = a.physics.entries[i].view().id
+        let pose = NOWHERE
+        while a.poses.key_at(place) is .Some(name) {
+            let order = pe_codec.cmp_str_bytes(name, id)
+            if order is .Greater { break }
+            if order is .Equal { pose = place.to_u32(); break }
+            place += 1u64
+        }
+        let spot = NOWHERE
+        if pose != NOWHERE {
+            let number = a.poses.number_at(pose.to_u64()).to_u64()
+            spot = place_or(a.sdk.actor_near(number, id))
+        }
+        out.push(BodyPlace { pose, spot })
+    }
+    out
+}
+
+/// Who hangs on whom from now on, parents before their children
+fn Arcade.set_links(mut a: Arcade, move links: Vec<HierarchyLink>) {
+    let children = Vec.new<bool>()
+    if !links.is_empty() {
+        children = Vec.filled<bool>(a.poses.actor_count(), false)
+        for i in 0u64..links.len() {
+            if a.poses.id_of(links[i].child) is .Some(who) { children[who.index.to_u64()] = true }
+        }
+    }
+    a.hierarchy = std.Cow.new(move links)
+    a.parented = std.Cow.new(move children)
+}
+
+/// Whether the actor with this number has a parent in `a.hierarchy`
+fn Arcade.has_parent(a: Arcade, number: u32) -> bool {
+    let children: view Vec<bool> = a.parented.view()
+    number.to_u64() < children.len() && children[number.to_u64()]
+}
+
+/// Where the child stands within its parent from now on. The answer is whether that is new.
+/// `known` is its row in `Arcade.locals`.
+fn Arcade.put_local(mut a: Arcade, id: str, local: Transform, known: u32 = NOWHERE) -> bool {
+    let found = if known == NOWHERE { place_or(a.locals.index_of(id)) } else { known }
+    if found == NOWHERE {
+        let _ = a.locals.insert(id.clone(), local)
+        a.locals_revision += 1u64
+        return true
+    }
+    let row = found.to_u64()
+    let was = a.locals.vals_view()[row]
+    if same_bits(was.translation, local.translation) && same_bits(was.rotation, local.rotation)
+        && same_bits(was.scale, local.scale) { return false }
+    let own = a.locals.edit_vals()
+    own[row] = local
+    true
+}
+
+/// Which links jump, by their place in the list: those of an actor in `snapped`, and all that hang on it
+priv fn Arcade.jumping_links(a: Arcade, plan: FollowPlan, snapped: std.Set<str>) -> Vec<bool> {
+    let out = Vec.new<bool>()
+    if snapped.is_empty() { return out }
+    let jumps = Vec.filled<bool>(a.poses.len(), false)
+    for id in snapped.items_view() { if a.poses.find(id) is .Some(place) { jumps[place] = true } }
+    let names: view Vec<HierarchyLink> = a.hierarchy.view()
+    for i in 0u64..plan.links.len() {
+        let at = plan.links[i]
+        let child = if at.child != NOWHERE { jumps[at.child.to_u64()] } else { snapped.contains(names[i].child) }
+        let parent = if at.up != NOWHERE { out[at.up.to_u64()] }
+            else if at.parent != NOWHERE { jumps[at.parent.to_u64()] } else { snapped.contains(names[i].parent) }
+        out.push(child || parent)
+    }
+    out
+}
+
+/// Whether the place of a child has to be worked out again
+@inline
+priv fn Arcade.link_stirred(a: Arcade, at: LinkPlace) -> bool {
+    a.poses.is_stirred(at.parent.to_u64(), FOR_LINKS)
+        || (at.child != NOWHERE && a.poses.is_stirred(at.child.to_u64(), FOR_LINKS))
+        || (at.spot != NOWHERE && a.sdk.is_stirred(at.spot.to_u64(), FOR_LINKS))
+}
+
+/// The child as its parent and its local place say
+priv fn Arcade.composed(a: Arcade, at: LinkPlace) -> Presentation {
+    let local = if at.local == NOWHERE { Transform.default() } else { a.locals.vals_view()[at.local.to_u64()] }
+    let (translation, rotation, scale) = compose_world_pose(a.poses.shown_at(at.parent.to_u64()).at, local)
+    Presentation { translation, rotation, scale }
+}
+
+/// Propagates parent poses through `a.locals` into children in topological order
+/// (`origin/main:crates/world/src/arcade.rs::propagate_transforms`).
+pub fn Arcade.propagate_transforms(mut a: Arcade, snapped: std.Set<str>) -> Result<(), str> {
+    if a.hierarchy.view().is_empty() { return .Ok(()) }
+    let kept = a.follow_plan()
+    let plan: view FollowPlan = kept.view()
+    let every = a.goes_through_all(LINKS_DOWN)
+    let jumps = a.jumping_links(plan, snapped)
+    for i in 0u64..plan.links.len() {
+        let at = plan.links[i]
+        if at.parent == NOWHERE { continue }
+        let jumped = !jumps.is_empty() && jumps[i]
+        if !every && !jumped && !a.link_stirred(at) { continue }
+        let next = a.composed(at)
+        let moved = false
+        if at.child != NOWHERE {
+            moved = a.poses.shown_at(at.child.to_u64()).at != next
+            if !next.is_valid() {
+                let names: view Vec<HierarchyLink> = plan.hierarchy.view()
+                return .Err("actors.${names[i].child}: invalid propagated transform")
+            }
+            a.poses.put_at(at.child.to_u64(), next)
+        }
+        a.sdk.put_spot(at.spot, next)
+        if at.body != NOWHERE { a.lead_child(plan, i, next, moved, jumped)? }
+        if jumped && at.child != NOWHERE { a.poses.jump_at(at.child.to_u64()) }
+    }
+    a.poses.settle(FOR_LINKS)
+    a.sdk.settle(FOR_LINKS)
+    .Ok(())
+}
+
+/// The body of a child goes along.
+priv fn Arcade.lead_child(
+    mut a: Arcade, plan: FollowPlan, link: u64, next: Presentation, moved: bool, jumped: bool,
+) -> Result<(), str> {
+    let links: view Vec<HierarchyLink> = plan.hierarchy.view()
+    let id: view str = links[link].child
+    let kind = a.physics.entries[plan.links[link].body.to_u64()].view().body.view().kind
+    if jumped || (moved && kind is .Static) {
+        a.physics.apply(id, .Teleport { translation: next.translation, rotation: next.rotation })?
+    } else if moved && kind is .Kinematic {
+        let action = a.physics.lead(id, next.translation, next.rotation)
+        a.physics.apply(id, action)?
+    }
+    .Ok(())
+}
+
+/// Syncs parent-child transforms after physics (`origin/main:crates/world/src/arcade.rs::sync_hierarchy_after_physics`).
+/// A child that the physics moves keeps its place in the world, and its local place follows.
+pub fn Arcade.sync_hierarchy_after_physics(mut a: Arcade) -> Result<(), str> {
+    if a.hierarchy.view().is_empty() { return .Ok(()) }
+    let kept = a.follow_plan()
+    let plan: view FollowPlan = kept.view()
+    let every = a.goes_through_all(LINKS_BACK)
+    // Whose place the next `propagate_transforms` works out again, though nobody moves it until then
+    let again = Vec.new<u32>()
+    for i in 0u64..plan.links.len() {
+        let at = plan.links[i]
+        if at.parent == NOWHERE { continue }
+        let edited = at.body != NOWHERE && a.physics.row_edited(at.body.to_u64())
+        if !every && !edited && !a.link_stirred(at) { continue }
+        if at.body != NOWHERE && a.physics.entries[at.body.to_u64()].view().body.view().kind is .Dynamic {
+            if at.child == NOWHERE { continue }
+            let parent = a.poses.shown_at(at.parent.to_u64()).at
+            let own = a.poses.shown_at(at.child.to_u64()).at
+            let local = world_to_local_transform(parent, own.translation, own.rotation, own.scale)
+            let links: view Vec<HierarchyLink> = plan.hierarchy.view()
+            if a.put_local(links[i].child, local, at.local) { again.push(at.child) }
+            continue
+        }
+        if at.local == NOWHERE { continue }
+        let next = a.composed(at)
+        if at.child != NOWHERE {
+            let place = at.child.to_u64()
+            if a.poses.shown_at(place).at != next {
+                if !next.is_valid() {
+                    let links: view Vec<HierarchyLink> = plan.hierarchy.view()
+                    return .Err("actors.${links[i].child}: invalid hierarchy transform")
+                }
+                a.poses.put_at(place, next)
+            } else if !a.poses.shown_at(place).at.same_bits(next) { again.push(at.child) }
+        }
+        a.sdk.put_spot(at.spot, next)
+    }
+    a.poses.settle(FOR_LINKS)
+    a.sdk.settle(FOR_LINKS)
+    for i in 0u64..again.len() { a.poses.stir(again[i].to_u64(), FOR_LINKS) }
+    .Ok(())
+}
+
+/// The poses, the links and the scripts' places follow the bodies, which have just moved.
+fn Arcade.follow_bodies(mut a: Arcade) -> Result<(), str> {
+    {
+        let kept = a.follow_plan()
+        let every = a.goes_through_all(POSES)
+        if every {
+            // Whoever has no body any more is not switched off.
+            let has = Vec.filled<bool>(a.poses.len(), false)
+            let bodies = kept.view().bodies.view_of()
+            for i in 0u64..bodies.len() { if bodies[i].pose != NOWHERE { has[bodies[i].pose.to_u64()] = true } }
+            for place in 0u64..has.len() { if !has[place] { a.poses.switch_off(place, false) } }
+        }
+        a.poses.follow(a.physics, kept.view().bodies.view_of(), every)
+        a.poses.settle(FOR_BODIES)
+    }
+    a.sync_hierarchy_after_physics()
+}
+
+/// The scripts find whatever moves by itself where its body is.
+fn Arcade.follow_spots(mut a: Arcade) {
+    let kept = a.follow_plan()
+    let every = a.goes_through_all(SPOTS)
+    let bodies = kept.view().bodies.view_of()
+    for i in 0u64..bodies.len() {
+        let spot = bodies[i].spot
+        if spot == NOWHERE { continue }
+        if !every && !a.physics.row_edited(i) && !a.sdk.is_stirred(spot.to_u64(), FOR_BODIES) { continue }
+        let body: view BodyEntry = a.physics.entries[i].view()
+        if body.body.view().kind is .Static || !body.pose.enabled { continue }
+        a.sdk.follow_body(spot.to_u64(), body.pose.translation, body.pose.rotation)
+    }
+    a.sdk.settle(FOR_BODIES)
+}
