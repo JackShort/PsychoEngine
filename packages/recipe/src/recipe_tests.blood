@@ -73,6 +73,51 @@ test "one run tells of every mistake, with its line and a way to mend it" {
     assert r.mistakes[2].fix == "\"body\""
 }
 
+test "too many masks are told before anything is built, and the same place counts once" {
+    for count in [8u64, 9u64] {
+        let r = Report {}
+        provide { Recipe.Live(defaults()) } {
+            let layers: Vec<Layer> = []
+            for i in 0u64..count {
+                let wide = 0.004 + 0.002 * i.to_f64()
+                layers.push(layer("a$i", color: "#332211", on: [on_edges(wide)]))
+            }
+            let (one, two): (Vec<Layer>, Vec<Layer>) = ([], [])
+            for i in 0u64..count { if i < 5u64 { one.push(layers[i]) } else { two.push(layers[i]) } }
+            two.push(layer("again", color: "#112233", on: [on_edges(0.004, strength: 0.3)]))
+            part("one", box(1.0, 1.0, 1.0).paint(material("old", .Iron, layers: one)))
+            part("two", box(0.5, 0.5, 2.0).paint(material("worn", .Iron, layers: two)))
+            finish(wear: 0.1)
+            r = report()
+        }
+        assert codes(r) == (if count == 8u64 { "" } else { "too_many_masks " })
+        if count == 9u64 { assert r.mistakes[0].message.contains("a8") && r.mistakes[0].line is .Some(_) }
+    }
+}
+
+test "masks that the modeler measures as one count once, and without pictures none count" {
+    for bake in [true, false] {
+        let r = Report {}
+        provide { Recipe.Live(defaults()) } {
+            // Six widths, and two ways to say each of two more places.
+            let list: Vec<Layer> = [layer("a$i", color: "#332211", on: [on_edges(0.004 + 0.002 * i.to_f64())]) for i in 0u64..(if bake { 6u64 } else { 9u64 })]
+            list.push(layer("top", color: "#ffffff", on: [on_slope(UP)]))
+            list.push(layer("high", color: "#ffffff", on: [on_slope([0.0, 2.0, 0.0], angle: 45.0)]))
+            list.push(layer("wide", color: "#ffffff", on: [on_edges(0.1 + 0.2)]))
+            list.push(layer("same", color: "#ffffff", on: [on_edges(0.3)]))
+            let i = 0u64
+            while i < list.len() {
+                let own = [list[k] for k in i..std.num.min(i + 5u64, list.len())]
+                part("part$i", box(1.0, 1.0, 1.0).paint(material("old$i", .Iron, layers: own)))
+                i += 5u64
+            }
+            finish(bake: bake)
+            r = report()
+        }
+        assert codes(r) == ""
+    }
+}
+
 test "a mistake in a loop is told once" {
     let r = Report {}
     provide { Recipe.Live(defaults()) } {

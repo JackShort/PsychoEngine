@@ -337,6 +337,30 @@ pub fn on_near(part: str, o: MaskMore = MaskMore {}, @caller site: std.Site) -> 
     masked(m)
 }
 
+/// A number as the modeler measures with it. Two that are the same there are one.
+priv fn single_value(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Number { .. } => number_value((v.as_f64() ?? 0.0).to_f32().to_f64())
+        .List { items } => list_value([single_value(items[i]) for i in 0u64..items.len()])
+        _ => v.clone()
+    }
+}
+
+/// The same place on the surface counts once, however strongly each layer follows it. What a mask leaves out is as
+/// the modeler takes it.
+priv fn Book.measure(mut b: Book, m: MaskSpec, what: str, line: Option<u32>) {
+    let it = no_settings()
+    it.put("width", single_value(number_value(0.05)))
+    if m.kind == "slope" { it.put("angle", number_value(45.0)) }
+    for key in m.fields.it.keys_view() {
+        if key == "strength" { continue }
+        if m.fields.it.get_view(key) is .Some(v) { it.put(key, single_value(v)) }
+    }
+    let name = "${m.kind} ${std.json.encode(value_of(it))}"
+    for n in b.measures { if n.name == name { return } }
+    b.measures.push(Named { name, by: what.clone(), line })
+}
+
 priv fn mask_value(masks: Vec<Mask>, what: str, line: Option<u32>) -> std.json.Value needs { Recipe } {
     let out = no_settings()
     let list: Vec<MaskSpec> = []
@@ -344,6 +368,7 @@ priv fn mask_value(masks: Vec<Mask>, what: str, line: Option<u32>) -> std.json.V
     for m in list {
         if out.it.contains(m.kind) { refuse("duplicate_name", "$what has two masks for ${m.kind}. Give one.", "", line) }
         out.put(m.kind, value_of(m.fields))
+        Recipe.open { (mut b: Book) -> () => b.measure(m, what, line) }
         if !m.part.is_empty() { Recipe.open { (mut b: Book) -> () => b.near.push(Named { name: m.part.clone(), by: "$what near", line }) } }
     }
     value_of(out)
