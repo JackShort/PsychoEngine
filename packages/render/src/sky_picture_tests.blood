@@ -19,6 +19,14 @@ test "a sky of the project goes into the frame as in the Rust renderer" {
         let gain = 1.0f32 - 0.18f32 * rain - 0.11f32 * snow
         let f = FrameBlock.new()
         f.show_sky(picture, OwnSky { tint, brightness, ambient, yaw }, gain)
+        // Rust lit a scene under a picture without bands as under a white one. Here such a picture has
+        // bands like every other, so only these frames get the number of Rust for the comparison.
+        if picture.ready && !picture.filtered {
+            let factor = |light: pe_math.Vec3| pe_math.f32_clamp(light.dot(pe_math.vec3(0.2126f32, 0.7152f32, 0.0722f32)) * 4.0f32, 0.0f32, 1.25f32) * gain
+            let white = tint.scale(brightness).scale(ambient)
+            assert f.read_float(OFF_FRAME_DIRECT + 12u64) == factor(picture.diffuse[0u64].truncate().mul(white))
+            f.float(OFF_FRAME_DIRECT + 12u64, factor(white))
+        }
         let h = WordHash {}
         h.mix_frame(f, OFF_FRAME_SKY, 8u64)
         h.mix_frame(f, OFF_FRAME_SKY_DIFFUSE, 36u64)
@@ -71,7 +79,12 @@ test "a sky brings its bands, and a file with a fault changes nothing" {
     assert s.diffuse[1u64] == pe_math.vec4(0.75f32, 1.0f32, 1.25f32, 0.0f32)
     assert s.ambient(own) == pe_math.vec3(0.0f32, 0.25f32, 0.125f32)
     s.install(mut k, small_sky(false)?.view_of())?
-    assert s.ready && !s.filtered && s.ambient(own) == own.tint
+    // A picture with plain smaller levels brings no bands, and they are made from what it shows. This
+    // one is of one colour, so all bands but the first hold nothing.
+    let shown = (std.f32.exp2(100.0f32 / 255.0f32 * 15.0f32) - 1.0f32) / 512.0f32
+    assert s.ready && !s.filtered
+    assert s.ambient(own).sub(own.tint.scale(shown)).abs().max_element() < 0.02f32 * shown
+    for i in 1u64..9u64 { assert s.diffuse[i].truncate().abs().max_element() < 0.001f32 * shown }
     let plain = SkyPicture.new(mut k, false, true)?
     assert plain.width == 2u32
     assert try { plain.install(mut k, good.view_of())?; false } catch { SkyPictureError.Undeclared => true, _ => ? }

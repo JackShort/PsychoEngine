@@ -121,8 +121,9 @@ test "clouds are baked, walked and held together, and keep their look" {
 }
 
 /// Clouds over a sky picture that has one brightness, at night: the mean light that a cloud sends
-/// for what it hides, over the brightness of the picture.
-priv fn clouds_over_night(ctx: u64, fill: f32, scene_moon: f32, rise: f32 = 0.4f32, fov: f32 = 49.0f32) -> f32 needs { WgpuRaw, std.test.Asserts } fails { pe_render.KeepError, pe_render.ShaderError, pe_gpu_abi.AbiError } {
+/// for what it hides, over the brightness of the picture. One that does not hang leaves a sky of one
+/// colour, and the result is still over the brightness of the picture.
+priv fn clouds_over_night(ctx: u64, fill: f32, scene_moon: f32, rise: f32 = 0.4f32, fov: f32 = 49.0f32, hung: bool = true) -> f32 needs { WgpuRaw, std.test.Asserts } fails { pe_render.KeepError, pe_render.ShaderError, pe_gpu_abi.AbiError } {
     let k = pe_render.Keeper.new(320u32, 200u32, 512u64 << 20u64)
     let (_, depth) = k.seen(.Rest, "depth", pe_gpu_abi.ImageDesc { width: 320u32, height: 200u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED }, pe_gpu_abi.VIEW_2D)?
     let (image, clear) = k.seen(.Rest, "sky", pe_gpu_abi.ImageDesc { width: 64u32, height: 32u32, format: pe_gpu_abi.FMT_RGBA8UNORM, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST }, pe_gpu_abi.VIEW_2D)?
@@ -149,8 +150,8 @@ priv fn clouds_over_night(ctx: u64, fill: f32, scene_moon: f32, rise: f32 = 0.4f
     let gray = pe_math.Vec4.splat(0.3f32)
     let f = pe_render.still_frame(lens, sky, pe_render.Conditions { exposure: 1.0f32, display: world.Grade.default().compile().params, weather: gray, fog: 0.0f32, land: gray, trail: gray, lake: gray })
     let picture = pe_render.SkyPicture.new(mut k, true, true)?
-    picture.ready = true
-    picture.filtered = true
+    picture.ready = hung
+    picture.filtered = hung
     picture.diffuse[0u64] = pe_math.Vec3.splat(light).extend(0.0f32)
     picture.light_evenly(pe_math.Vec3.splat(light))
     f.show_sky(picture, pe_render.OwnSky { tint: pe_math.Vec3.one(), brightness: 0.7f32, ambient: fill, yaw: 0.0f32 }, 1.0f32)
@@ -184,5 +185,17 @@ test "clouds over a picture of the night take its light, and not that of the sce
         // Far away the air before them hides them in the colour of the sky.
         let far = clouds_over_night(ctx, 1.0f32, 0.0f32, 0.03f32, 2.0f32)?
         std.test.assert_eq("a far cloud has ${far} times the brightness of its sky", far > 0.8f32 && far < 1.1f32, true)
+    }
+}
+
+test "clouds over a sky of one colour take the light of the scene" {
+    provide { WgpuRaw, card_turn.Shared } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let plain = clouds_over_night(ctx, 1.0f32, 0.0f32, 0.4f32, 49.0f32, false)?
+        let filled = clouds_over_night(ctx, 2.0f32, 0.0f32, 0.4f32, 49.0f32, false)? / plain
+        // The air before them keeps the colour of the sky, so they get less than twice as bright.
+        std.test.assert_eq("twice the fill light gives ${filled} times the brightness", filled > 1.2f32 && filled < 2.0f32, true)
+        assert clouds_over_night(ctx, 1.0f32, 2.0f32, 0.4f32, 49.0f32, false)? > 1.1f32 * plain
     }
 }

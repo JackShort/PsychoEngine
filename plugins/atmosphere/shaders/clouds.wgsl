@@ -427,14 +427,14 @@ fn cloud_sun_energy_col(p: vec3f, alt: f32, r: f32, sun_col: vec3f) -> vec3f {
 // A sky picture is shown at its own brightness, whatever light the scene around it gets. A cloud is part
 // of what it shows, so the same sky lights it: without the gain that the scene's fill light has, and by
 // the moon that stands in the picture. The sun of a picture is brighter than its texels hold, there the
-// light of the scene counts.
+// light of the scene counts. A sky of one colour shows no light of its own, so the scene's light counts
+// for its clouds as well.
 fn cloud_key() -> vec3f {
     let seen = vec3f(f.sky_diffuse[6].w, f.sky_diffuse[7].w, f.sky_diffuse[8].w);
     return select(sunlight(), sunlight() - f.direct.rgb + seen, f.sky.x > 1.5);
 }
 fn cloud_skylight() -> vec3f {
-    if f.sky.x < 0.5 { return sky_ambient(); }
-    if f.sky.x < 1.5 || f.sky.w < 0.5 { return panorama(vec3f(0.0, 1.0, 0.0), 6.0); }
+    if f.sky.x < 1.5 { return sky_ambient(); }
     // What falls on a level surface: `sky_harmonics` straight up.
     let above = f.sky_diffuse[0].rgb + f.sky_diffuse[2].rgb + 2.0 * f.sky_diffuse[7].rgb;
     return f.zenith.rgb * max(vec3f(0.0), above);
@@ -444,7 +444,7 @@ fn cloud_skylight() -> vec3f {
 // mean along the horizon.
 fn cloud_air_light(ray: vec3f) -> vec3f {
     if f.sky.x < 0.5 { return integrated_sky(ray); }
-    if f.sky.x < 1.5 || f.sky.w < 0.5 { return panorama(ray, 4.45); }
+    if f.sky.x < 1.5 { return f.zenith.rgb; }
     var sum = vec3f(0.0);
     for (var i = 0u; i < 8u; i++) {
         let turn = (f32(i) - 3.5) * 0.06;
