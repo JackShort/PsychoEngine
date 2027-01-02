@@ -55,13 +55,15 @@ class NativePaceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             inside = Path(tmp).resolve() / "game.app/Contents/MacOS"
             inside.mkdir(parents=True)
-            (inside / "game").write_text("")
-            (inside / "game").chmod(0o755)
+            # Windows knows a program by its ending, the others by its mode.
+            game = inside / ("game.exe" if sys.platform == "win32" else "game")
+            game.write_text("")
+            game.chmod(0o755)
             (inside / "notes.txt").write_text("")
-            self.assertEqual(native_pace.program(Path(tmp) / "game.app"), inside / "game")
-            self.assertEqual(native_pace.program(inside), inside / "game")
-            self.assertEqual(native_pace.program(inside / "game"), inside / "game")
-            (inside / "game").unlink()
+            self.assertEqual(native_pace.program(Path(tmp) / "game.app"), game)
+            self.assertEqual(native_pace.program(inside), game)
+            self.assertEqual(native_pace.program(game), game)
+            game.unlink()
             with self.assertRaisesRegex(ValueError, "holds 0 programs"):
                 native_pace.program(inside)
 
