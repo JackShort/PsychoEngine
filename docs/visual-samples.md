@@ -36,6 +36,8 @@ A warmed renderer exposes these counters in `JSON.parse(r.report()).geometry.vis
 | `poseSamples` | Rig evaluations actually performed this frame |
 | `sharedPoses` | Additional model placements served by earlier evaluations |
 | `heldPoses` | Placements that kept the pose of an earlier frame, see [below](#crowds-in-the-distance) |
+| `heldFigures` | Figures that wait for their turn in this frame. A figure of several skins counts once |
+| `heldFigurePixels` | Size on screen of the largest of them, 0 when none waits |
 | `joints` | Logical joint rows over all placements, including repeats |
 | `sharedPalettes` | Additional skinned placements using an earlier current/previous pair |
 | `paletteJoints` | Joint rows uploaded this frame |
@@ -48,6 +50,8 @@ A common current pose does not imply a common motion vector. Two actors convergi
 To pose a character and to fit its boxes for the bounce light costs the same at any size on screen. The renderer always does so for as many characters as have 8,000 joints together, and a character that blends clips counts one and a half times. Up to there every character gets a new pose in every frame.
 
 In a larger crowd, small characters keep their pose for up to three more frames and take turns. A pose is only kept while a walking limb would lag behind by less than one pixel: at 60 frames a second that begins at a size of about 85 pixels, and three frames are left out from about 30 pixels on. When fewer frames are enough for the 8,000 joints, fewer are left out. Meanwhile the bounds and the boxes go along with the character, and if it turns, they are fitted again. The number of boxes stays the same, so no light probe starts over because of it.
+
+Skins that share the bodies of a `RagdollLink`, such as a head, its beard and a coat, are one figure. They take their turns together, by the size of the whole figure, so that none of them sinks into the next. A figure that bodies carry, as in a fall or a throw, goes along with its root body while its pose is kept, and gets a new pose early if its limbs have moved by more than the limit.
 
 Every character is posed in every frame
 
