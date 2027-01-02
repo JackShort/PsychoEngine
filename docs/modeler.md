@@ -349,6 +349,28 @@ Blend shapes stay with the vertices of the finest mesh. The middle levels of par
 
 `model.compare` measures any two models, revisions, levels or meshes from lists of numbers against each other, with distances both ways on samples spread by area. It shows both from the same places with a map of the distance, from the quick renderer, the game's own or the path tracer. `model.mesh` makes an asset from such lists. `guide "model levels"` has examples of all of them. For the measured choice of a startup mesh for a rigid model within a byte budget, see [startup mesh advice](model-lod-advice.md).
 
+### Triangles that nobody sees
+
+Two blocks that touch keep the faces between them, and a slate keeps its underside. Nobody ever sees these, but every level stores them, and they hold the blocks in place, so a coarser level needs more triangles than what shows. `model.unseen` leaves them out of a stored model and makes its levels again:
+
+```json
+{"name":"model.unseen","args":{"id":"castle-wall","requestKey":"castle-wall-unseen"}}
+```
+
+Lines go out from each triangle. It is seen when one of them gets away from the model, or to one of the boxes in `eyes`. Only the side of a triangle that is drawn stops a line. Materials with two sides, holes, glass, leaves, hair or a moving surface count as such. 24 lines go out at first. A triangle that is seen shows its neighbours the way, so what lies behind a narrow gap is found, and one that is still dark sends 256. A gap so narrow that none of them passes counts as closed, so look at the model afterwards where it has slits. The answer has `hidden` and the count for each piece. Nothing goes without being named there.
+
+It is asked for, never done by itself. A wall that the game cuts or breaks needs its inner faces, and so does a model whose parts are moved or that the camera enters. Models with bones or clips are refused, and so are those from a recipe, whose next build would bring every triangle back.
+
+| Model | Triangles | Hidden |
+| --- | ---: | ---: |
+| Wall of rough ashlar, each stone a closed block | 961,055 | 49% |
+| Short wall of the same stones | 71,040 | 35% |
+| Tower roof with lead and ribs | 1,415,046 | 25% |
+| Slates on boards | 164,944 | 11% |
+| Graves that stand free | 774,054 | 0% |
+
+The first of them took 80 to 140 seconds on a busy Mac.
+
 ### Maps of a level's own
 
 `{ triangles: 1500, maps: true }` bakes the finest level into textures for that level alone. The level is made without regard to texture seams and vertex colours, since its maps hold them, and is laid out anew. Of several thin layers within one pixel, at the size that the level is good to, the outermost shows. The size of the image follows from `goodTo`, with about two texels for each pixel, and 512, 1024 or 2048 in place of `true` sets it. One image serves all opaque materials. Glass, cutouts, hair, eyes, plants in the wind, second layers, wrinkles and materials of the project keep the shared textures, and so do middle levels of parts with blend shapes. The limits on sliding textures and lost colours do not apply to such a level, so `goodTo` rises where those were the limit. Instead, a hole that shows what nobody could see in the finest mesh, such as the dark space under a lost tile, counts as a gap there.

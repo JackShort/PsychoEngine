@@ -1,0 +1,286 @@
+/// Finds the triangles of a model that nobody can ever see: the sides where two stones of a wall touch, the back of
+/// slates on a roof, what stands inside a closed wall. They cost memory and time in every level of detail, and a
+/// coarser level can't leave them out, because they hold its blocks in place.
+///
+/// A place on a triangle is seen when a straight line from it gets out of the model, or to where the eyes may be. Only
+/// the side of a triangle that is drawn stands in the way. Lines miss narrow gaps, so a triangle that is seen shows its
+/// neighbours the way.
+namespace art_cook
+
+/// Where eyes may be, as a box in the model's own space.
+@derive(Copy, Eq, Show)
+pub struct SightBox { pub lo: [f32; 3], pub hi: [f32; 3] }
+
+/// How one sees a triangle, and whether it hides what is behind it.
+@derive(Copy, Eq, Show)
+pub enum SightSide {
+    /// Drawn from its front. From behind it is not there.
+    Front
+    /// Drawn from both sides
+    Both
+    /// Drawn from both sides, and one sees through it: glass, leaves, a net
+    Through
+}
+
+pub struct SightReport {
+    /// One entry for each triangle
+    pub seen: Vec<bool>
+    pub hidden: u64
+}
+
+/// Lines from each triangle before it counts as hidden. The first go out at once, the others only from a triangle
+/// that no neighbour could show the way.
+priv const SIGHT_LINES: [u32; 2] = [24u32, 256u32]
+/// Lines that a triangle tries where its neighbour was seen
+priv const SIGHT_NEAR: u32 = 24u32
+/// How far in front of a triangle its lines start, as a share of the size of the model
+priv const SIGHT_LIFT: f32 = 2e-6f32
+
+/// Three sequences that fill a square evenly, and that start elsewhere for every triangle.
+@inline
+@overflow(wrap)
+priv fn sight_share(k: u32, t: u64, which: u32) -> f32 {
+    let start = (((t.to_u32() * 2654435761u32) ^ (which * 1640531527u32)) >> 8u32).to_f32() / 16777216.0f32
+    let step: f32 = match which { 0u32 => 0.7548777f32, 1u32 => 0.5698403f32, 2u32 => 0.8191725f32, _ => 0.6710436f32 }
+    std.f32.fract(start + k.to_f32() * step)
+}
+
+/// Whether triangle `i` of the tree stands between `at` and the place `reach` times `way` away from it.
+@inline
+priv fn sight_stopped(bvh: TraceBvh, sides: [SightSide], i: u64, at: pe_math.Vec3, way: pe_math.Vec3, reach: f32) -> bool {
+    let tri = bvh.triangles[i]
+    let side = sides[tri.material_tag.to_u64()]
+    if side == .Through { return false }
+    let p0 = pe_math.Vec3.from_array(tri.p0)
+    let (e1, e2) = (pe_math.Vec3.from_array(tri.p1).sub(p0), pe_math.Vec3.from_array(tri.p2).sub(p0))
+    let p = way.cross(e2)
+    let det = e1.dot(p)
+    // An eye at the other end of this line looks at its back.
+    if side == .Front && det > 0.0f32 || std.f32.abs(det) < 1e-20f32 { return false }
+    let s = at.sub(p0)
+    let u = s.dot(p) / det
+    if u < 0.0f32 || u > 1.0f32 { return false }
+    let q = s.cross(e1)
+    let v = way.dot(q) / det
+    if v < 0.0f32 || u + v > 1.0f32 { return false }
+    let far = e2.dot(q) / det
+    far > 0.0f32 && far < reach
+}
+
+/// What stopped the last lines of a triangle. It mostly stops the next one too, which saves the way through the tree.
+priv struct SightStops { last: [u32; 4] = [0xffff_ffffu32; 4], next: u64 = 0u64 }
+
+/// Whether nothing stands between `at` and the place `reach` times `way` away from it.
+priv fn sight_free(bvh: TraceBvh, sides: [SightSide], at: pe_math.Vec3, way: pe_math.Vec3, reach: f32, mut stops: SightStops) -> bool {
+    for i in stops.last { if i != 0xffff_ffffu32 && sight_stopped(bvh, sides, i.to_u64(), at, way, reach) { return false } }
+    let inv = pe_math.Vec3.new(
+        if std.f32.abs(way.x) > 1e-12f32 { 1.0f32 / way.x } else { 1e12f32 },
+        if std.f32.abs(way.y) > 1e-12f32 { 1.0f32 / way.y } else { 1e12f32 },
+        if std.f32.abs(way.z) > 1e-12f32 { 1.0f32 / way.z } else { 1e12f32 })
+    let (cur, end) = (0u64, bvh.nodes.len())
+    while cur < end {
+        let node = bvh.nodes[cur]
+        if !ray_aabb_hit(node.bounds, at, inv, reach) { cur = node.skip.to_u64(); continue }
+        if node.count == 0u32 { cur += 1u64; continue }
+        for i in node.first.to_u64()..node.first.to_u64() + node.count.to_u64() {
+            if !sight_stopped(bvh, sides, i, at, way, reach) { continue }
+            stops.last[stops.next % 4u64] = i.to_u32()
+            stops.next += 1u64
+            return false
+        }
+        cur = node.skip.to_u64()
+    }
+    true
+}
+
+/// One triangle, ready to send lines from.
+@derive(Copy)
+priv struct SightPlace { a: pe_math.Vec3, ab: pe_math.Vec3, ac: pe_math.Vec3, n: pe_math.Vec3 }
+
+/// A line on which a triangle was seen: where it starts and where it goes.
+@derive(Copy)
+priv struct SightLine { at: [f32; 3], way: [f32; 3] }
+
+priv fn SightPlace.of(points: [[f32; 3]; 3]) -> SightPlace {
+    let a = pe_math.Vec3.from_array(points[0u64])
+    let (ab, ac) = (pe_math.Vec3.from_array(points[1u64]).sub(a), pe_math.Vec3.from_array(points[2u64]).sub(a))
+    SightPlace { a, ab, ac, n: ab.cross(ac).normalize_or_zero() }
+}
+
+priv fn SightPlace.at(p: SightPlace, u: f32, v: f32, lift: f32) -> pe_math.Vec3 {
+    let (s, t) = if u + v > 1.0f32 { (1.0f32 - u, 1.0f32 - v) } else { (u, v) }
+    p.a.add(p.ab.scale(s)).add(p.ac.scale(t)).add(p.n.scale(lift))
+}
+
+priv struct Sight {
+    bvh: TraceBvh
+    sides: Vec<SightSide>
+    eyes: Vec<SightBox>
+    lift: f32
+    /// Beyond everything
+    far: f32
+}
+
+/// Line `k` of this triangle, if one sees the triangle along it.
+priv fn Sight.line(s: Sight, place: SightPlace, t: u64, k: u32, mut stops: SightStops) -> Option<SightLine> {
+    let back = s.sides[t] != .Front && k % 2u32 == 1u32
+    let n = if back { place.n.scale(-1.0f32) } else { place.n }
+    let at = place.at(sight_share(k, t, 0u32), sight_share(k, t, 1u32), if back { -s.lift } else { s.lift })
+    let (g, h) = (sight_share(k, t, 2u32), sight_share(k, t, 3u32))
+    if s.eyes.is_empty() {
+        let side = if std.f32.abs(n.x) < 0.8f32 { pe_math.Vec3.unit_x() } else { pe_math.Vec3.unit_y() }
+        let r = n.cross(side).normalize_or_zero()
+        let (sin, cos) = std.f32.sin_cos(h * pe_math.TAU_F32)
+        let wide = std.f32.sqrt(g)
+        let way = r.scale(wide * cos).add(n.cross(r).scale(wide * sin)).add(n.scale(std.f32.sqrt(1.0f32 - g)))
+        return if sight_free(s.bvh, s.sides.view_of(), at, way, s.far, mut stops) { .Some(SightLine { at: at.to_array(), way: way.to_array() }) } else { .None }
+    }
+    let box = s.eyes[(k.to_u64() / 2u64 + t) % s.eyes.len()]
+    let share: [f32; 3] = [g, h, sight_share(k, t, 1u32)]
+    let low = pe_math.Vec3.from_array(box.lo)
+    let room = pe_math.Vec3.from_array(box.hi).sub(low)
+    let eye = low.add(pe_math.Vec3.new(room.x * share[0u64], room.y * share[1u64], room.z * share[2u64]))
+    let way = eye.sub(at)
+    if way.dot(n) <= 0.0f32 { return .None }
+    if sight_free(s.bvh, s.sides.view_of(), at, way, 1.0f32, mut stops) { .Some(SightLine { at: at.to_array(), way: way.normalize_or_zero().to_array() }) } else { .None }
+}
+
+/// Whether a place of this triangle is seen through the gap through which its neighbour was. Nobody knows how far away
+/// that gap is, so the lines aim at places on the neighbour's line, each half as far again as the last.
+priv fn Sight.along(s: Sight, place: SightPlace, t: u64, line: SightLine) -> Option<SightLine> {
+    let (from, way) = (pe_math.Vec3.from_array(line.at), pe_math.Vec3.from_array(line.way))
+    let middle = place.at(0.3333f32, 0.3333f32, 0.0f32)
+    let aim = pe_math.f32_max(middle.sub(from).length(), s.lift)
+    let stops = SightStops {}
+    for k in 0u32..SIGHT_NEAR {
+        let spot = place.at(sight_share(k, t, 0u32), sight_share(k, t, 1u32), 0.0f32)
+        let to = if k == 0u32 { way } else { from.add(way.scale(aim)).sub(spot).normalize_or_zero() }
+        if k > 0u32 {
+            aim *= 1.5f32
+            if aim > s.far { break }
+        }
+        let facing = to.dot(place.n)
+        if facing == 0.0f32 || facing < 0.0f32 && s.sides[t] == .Front { continue }
+        let at = spot.add(place.n.scale(if facing < 0.0f32 { -s.lift } else { s.lift }))
+        // Towards eyes in a box the line has to end in the box as well.
+        let reach = s.reach(at, to)
+        if reach > 0.0f32 && sight_free(s.bvh, s.sides.view_of(), at, to, reach, mut stops) { return .Some(SightLine { at: at.to_array(), way: to.to_array() }) }
+    }
+    .None
+}
+
+/// How far this line goes until an eye may be there, and 0 where it never comes to one.
+priv fn Sight.reach(s: Sight, at: pe_math.Vec3, way: pe_math.Vec3) -> f32 {
+    if s.eyes.is_empty() { return s.far }
+    let least = 0.0f32
+    for box in s.eyes {
+        let (near, far) = (0.0f32, s.far)
+        let (o, d) = (at.to_array(), way.to_array())
+        for i in 0u64..3u64 {
+            if std.f32.abs(d[i]) < 1e-9f32 {
+                if o[i] < box.lo[i] || o[i] > box.hi[i] { far = -1.0f32 }
+                continue
+            }
+            let (a, b) = ((box.lo[i] - o[i]) / d[i], (box.hi[i] - o[i]) / d[i])
+            near = pe_math.f32_max(near, pe_math.f32_min(a, b))
+            far = pe_math.f32_min(far, pe_math.f32_max(a, b))
+        }
+        if far >= near && far > 0.0f32 {
+            let to = pe_math.f32_max(near, 1e-6f32)
+            if least == 0.0f32 || to < least { least = to }
+        }
+    }
+    least
+}
+
+/// Which triangles of `points` can be seen from the boxes `eyes`, or without any from everywhere outside the model.
+@deterministic
+pub fn seen_triangles(points: [[[f32; 3]; 3]], sides: [SightSide], eyes: [SightBox]) -> SightReport {
+    let count = points.len()
+    let tris = [TraceTriangle { p0: points[t][0u64], p1: points[t][1u64], p2: points[t][2u64], material_tag: t.to_u32() } for t in 0u64..count]
+    let bvh = build_trace_bvh(tris.view_of())
+    let size = if count == 0u64 { 0.0f32 } else { bvh.bounds.hi.sub(bvh.bounds.lo).length() }
+    let own = Vec.with_capacity<SightSide>(count)
+    for side in sides { own.push(side) }
+    let boxes = Vec.with_capacity<SightBox>(eyes.len())
+    let far = size * 4.0f32 + 1.0f32
+    for box in eyes {
+        boxes.push(box)
+        for p in [box.lo, box.hi] { far = pe_math.f32_max(far, pe_math.Vec3.from_array(p).sub(bvh.bounds.center()).length() * 4.0f32) }
+    }
+    let s = Sight { bvh: move bvh, sides: move own, eyes: move boxes, lift: pe_math.f32_max(size * SIGHT_LIFT, 1e-7f32), far }
+    let places = [SightPlace.of(points[t]) for t in 0u64..count]
+    // Triangles that share a place, whether or not they share a vertex
+    let corner = weld_corners(points)
+    let first = Vec.filled<u32>(corner.1 + 1u64, 0u32)
+    for c in corner.0 { first[c.to_u64() + 1u64] += 1u32 }
+    for i in 0u64..corner.1 { first[i + 1u64] += first[i] }
+    let fill = first.clone()
+    let around = Vec.filled<u32>(corner.0.len(), 0u32)
+    for i in 0u64..corner.0.len() {
+        let c = corner.0[i].to_u64()
+        around[fill[c].to_u64()] = (i / 3u64).to_u32()
+        fill[c] += 1u32
+    }
+
+    let seen = Vec.filled<bool>(count, false)
+    let lines = Vec.filled<SightLine>(count, SightLine { at: [0.0f32; 3], way: [0.0f32; 3] })
+    let fresh = Vec.new<u32>()
+    for (from, to) in [(0u32, SIGHT_LINES[0u64]), (SIGHT_LINES[0u64], SIGHT_LINES[1u64])] {
+        for t in 0u64..count {
+            if seen[t] { continue }
+            // Nothing is ever drawn of a triangle without a surface.
+            if places[t].n == pe_math.Vec3.zero() { continue }
+            let stops = SightStops {}
+            for k in from..to {
+                let .Some(line) = s.line(places[t], t, k, mut stops) else { continue }
+                seen[t] = true
+                lines[t] = line
+                fresh.push(t.to_u32())
+                break
+            }
+        }
+        // A line that came through a narrow gap leads to the rest of what one sees through it.
+        while !fresh.is_empty() {
+            let t = fresh[fresh.len() - 1u64]
+            fresh.truncate(fresh.len() - 1u64)
+            let line = lines[t.to_u64()]
+            for k in 0u64..3u64 {
+                let c = corner.0[t.to_u64() * 3u64 + k].to_u64()
+                for i in first[c].to_u64()..first[c + 1u64].to_u64() {
+                    let o = around[i].to_u64()
+                    if seen[o] || places[o].n == pe_math.Vec3.zero() { continue }
+                    let .Some(there) = s.along(places[o], o, line) else { continue }
+                    seen[o] = true
+                    lines[o] = there
+                    fresh.push(o.to_u32())
+                }
+            }
+        }
+    }
+    let hidden = 0u64
+    for one in seen { if !one { hidden += 1u64 } }
+    SightReport { seen: move seen, hidden }
+}
+
+/// A number for each corner, the same for corners at the same place, and how many numbers there are.
+@deterministic
+priv fn weld_corners(points: [[[f32; 3]; 3]]) -> (Vec<u32>, u64) {
+    let order = [i.to_u32() for i in 0u64..points.len() * 3u64]
+    let key = |i: u32| -> [u32; 3] {
+        let p = points[i.to_u64() / 3u64][i.to_u64() % 3u64]
+        // Minus zero is zero.
+        [std.f32.to_bits(p[0u64] + 0.0f32), std.f32.to_bits(p[1u64] + 0.0f32), std.f32.to_bits(p[2u64] + 0.0f32)]
+    }
+    order.sort_unstable_by({ a: u32, b: u32 =>
+        let (x, y) = (key(a), key(b))
+        if x[0u64] != y[0u64] { x[0u64].cmp(y[0u64]) } else if x[1u64] != y[1u64] { x[1u64].cmp(y[1u64]) } else if x[2u64] != y[2u64] { x[2u64].cmp(y[2u64]) } else { a.cmp(b) }
+    })
+    let numbers = Vec.filled<u32>(order.len(), 0u32)
+    let next = 0u64
+    for i in 0u64..order.len() {
+        if i > 0u64 && key(order[i]) != key(order[i - 1u64]) { next += 1u64 }
+        numbers[order[i].to_u64()] = next.to_u32()
+    }
+    (move numbers, if order.is_empty() { 0u64 } else { next + 1u64 })
+}

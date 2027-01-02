@@ -1,0 +1,160 @@
+/// `model.unseen` leaves out the triangles that nobody can ever see: where two stones of a wall touch, the back of
+/// a shell, what stands inside a closed box. `art_cook.seen_triangles` finds them.
+namespace pe_modeler
+
+/// The boxes in the model's own space where eyes may be. Without any, whatever can be seen from outside stays.
+priv fn eye_boxes(args:std.json.Value)->Vec<art_cook.SightBox> fails {pe_plugin.PluginError} {
+    let out=Vec.new<art_cook.SightBox>()
+    let .Some(given)=args.get_view("eyes") else {return out}
+    let .List{items}=given else {fail pe_plugin.refused("bad_eyes","`eyes` is a list of boxes.","{\"fix\":\"eyes: [{min: [-5, 1, 2], max: [5, 2.5, 9]}]\"}")}
+    for i in 0u64..items.len() {
+        let (lo,hi)=([0.0f32;3],[0.0f32;3])
+        for (key,high) in [("min",false),("max",true)] {
+            let numbers=if items[i].get_view(key) is .Some(list) {parse_f64_list(list)} else {[]}
+            if numbers.len()!=3 {fail pe_plugin.refused("bad_eyes","Box ${i+1} of `eyes` needs `$key` with three numbers.","{\"fix\":\"eyes: [{min: [-5, 1, 2], max: [5, 2.5, 9]}]\"}")}
+            for k in 0u64..3u64 {if high {hi[k]=numbers[k].to_f32()} else {lo[k]=numbers[k].to_f32()}}
+        }
+        for k in 0u64..3u64 {if lo[k]>hi[k] {fail pe_plugin.refused("bad_eyes","Box ${i+1} of `eyes` has its `min` above its `max`.","{}")}}
+        out.push(art_cook.SightBox{lo,hi})
+    }
+    out
+}
+
+/// How a piece stands in the way of eyes. What has holes, lets light through or moves its own surface hides nothing.
+priv fn piece_side(p:MeshPiece,library:world.MaterialLibrary,worn:Map<str,str>,open:[str])->art_cook.SightSide {
+    for name in open {if name==p.material_name {return .Through}}
+    if p.coat is .Some(_)||p.tress is .Some(_)||p.eye||!p.wind_weights.is_empty() {return .Through}
+    if p.finish is .Some(f) {if f.cutoff>0.0f32||f.blend||f.displacement is .Some(_)||f.wind is .Some(_) {return .Through}}
+    let .Some(id)=worn.get_cloned(p.material_name) else {return .Front}
+    // A material that is gone is drawn plain, and may come back as anything.
+    let .Some(m)=library.resolve(id) else {return .Through}
+    if m.blend!=.Opaque||library.masters.val(m.master).vertex is .Some(_)||(m.max_displacement ?? 0.0f32)>0.0f32 {return .Through}
+    if m.two_sided {.Both} else {.Front}
+}
+
+/// A piece with only the triangles that `stay` names, and with no corner that none of them uses.
+priv fn piece_left(move p:MeshPiece,stay:[bool])->MeshPiece {
+    let triangles=Vec.new<[u32;3]>()
+    for t in 0u64..p.triangles.len() {if stay[t] {triangles.push(p.triangles[t])}}
+    let (place,used)=(Vec.filled<u32>(p.positions.len(),0xffff_ffffu32),Vec.new<u64>())
+    for t in 0u64..triangles.len() {
+        for k in 0u64..3u64 {
+            let old=triangles[t][k].to_u64()
+            if place[old]==0xffff_ffffu32 {place[old]=used.len().to_u32();used.push(old)}
+            triangles[t][k]=place[old]
+        }
+    }
+    p.triangles=move triangles
+    p.positions=[p.positions[i] for i in used]
+    if !p.normals.is_empty() {p.normals=[p.normals[i] for i in used]}
+    if !p.uvs.is_empty() {p.uvs=[p.uvs[i] for i in used]}
+    if !p.colors.is_empty() {p.colors=[p.colors[i] for i in used]}
+    if !p.tangents.is_empty() {p.tangents=[p.tangents[i] for i in used]}
+    if !p.tint16.is_empty() {p.tint16=[p.tint16[i] for i in used]}
+    if !p.joints.is_empty() {p.joints=[p.joints[i] for i in used]}
+    if !p.weights.is_empty() {p.weights=[p.weights[i] for i in used]}
+    p
+}
+
+pub fn unseen_cmd(mut ctx:pe_plugin.AuthorCtx,args_json:str)->str fails {pe_plugin.PluginError} {
+    let args=std.json.Value.parse(args_json) catch {_=>fail pe_plugin.refused("invalid_request","Arguments are not valid JSON.","{}")}
+    if args.get_view("ids") is .Some(given) {
+        // All of them land in one revision, or none does.
+        let rows=Vec.new<str>()
+        let .List{items}=given else {fail pe_plugin.refused("invalid_request","`ids` is a list of model ids.","{}")}
+        for i in 0u64..items.len() {
+            let .Str{value}=items[i] else {fail pe_plugin.refused("invalid_request","`ids` is a list of model ids.","{}")}
+            let id=value.clone()
+            if ctx.finished_as(id) is .Some(row) {rows.push(row);continue}
+            let row=unseen_of(mut ctx,args,id)?
+            ctx.finish(id,row)
+            rows.push(row)
+        }
+        return "{\"models\":[${std.text.join(rows,",")}]}"
+    }
+    let .Some(id)=text_arg(args,"id") else {fail pe_plugin.refused("invalid_request","model.unseen needs `id` or `ids`.","{}")}
+    unseen_of(mut ctx,args,id)?
+}
+
+priv fn unseen_of(mut ctx:pe_plugin.AuthorCtx,args:std.json.Value,id:str)->str fails {pe_plugin.PluginError} {
+    let eyes=eye_boxes(args)?
+    let (asset,file,_)=load_vmd1_asset(mut ctx,id)?
+    anchor_no_replace(asset,id)?
+    let empty=std.json.object().finish()
+    let settings=asset.get_view("settings") ?? empty
+    if settings.get_view(RECORD_FIELD) is .Some(_) {
+        fail pe_plugin.refused("recipe_model","`$id` is built from a recipe, which would bring every triangle back at its next build.","{\"fix\":\"Join its parts with union(), which leaves out what lies inside.\"}")
+    }
+    let rig=file.model.rig
+    let moves=for p in file.model.pieces {if p.skin is .Some(_)||p.morph is .Some(_) {break true}} else {!rig.clips.is_empty()||!rig.morphs.is_empty()}
+    if moves {fail pe_plugin.refused("model_moves","`$id` moves, so what is hidden now may be seen later.","{}")}
+    let set=mesh_set_from_model_file(file,0,true)
+    let open=Vec.new<str>()
+    if args.get_view("through") is .Some(.List{items}) {for i in 0u64..items.len() {if items[i] is .Str{value} {open.push(value.clone())}}}
+    for name in open {
+        if for p in set.pieces {if p.material_name==name {break true}} else {false} {continue}
+        fail pe_plugin.refused("unknown_material","`$id` has no material `$name`.","{}")
+    }
+    // The project may have put another material on a name of the model.
+    let worn=bound_slots(set)
+    if settings.get_view("materials") is .Some(.Object{keys,values}) {
+        for i in 0u64..keys.len() {if text_arg(values[i],"material") is .Some(m) {worn.insert(keys[i].clone(),m)}}
+    }
+    let library=shared_library(mut ctx,"")?
+    let rest=rig.at_rest()
+    let (points,sides)=(Vec.new<[[f32;3];3]>(),Vec.new<art_cook.SightSide>())
+    for p in set.pieces {
+        let side=piece_side(p,library,worn,open)
+        let at=if p.node is .Some(n)&&n<rest.len() {rest[n]} else {pe_math.Mat4.identity()}
+        for t in p.triangles {
+            let corners=[[0.0f32;3];3]
+            for k in 0u64..3u64 {corners[k]=at.transform_point3(pe_math.Vec3.from_array(kernel.single.of(p.positions[t[k].to_u64()]).to_array())).to_array()}
+            points.push(corners)
+            sides.push(side)
+        }
+    }
+    let found=art_cook.seen_triangles(points.view_of(),sides.view_of(),eyes.view_of())
+    let out=Fields.new()
+    out.put("id",id)
+    out.put("trianglesBefore",points.len())
+    out.put("triangles",points.len()-found.hidden)
+    out.put("hidden",found.hidden)
+    if found.hidden==points.len() {
+        fail pe_plugin.refused("all_hidden","Nobody sees anything of `$id`.","{\"fix\":\"Is it inside out, or do the boxes in `eyes` lie in its own space?\"}")
+    }
+    let (from,rows,left)=(0u64,Vec.new<str>(),Vec.new<MeshPiece>())
+    for p in set.pieces {
+        let many=p.triangles.len()
+        let stay=Vec.new<bool>()
+        let gone=0u64
+        for t in from..from+many {stay.push(found.seen[t]);if !found.seen[t] {gone+=1u64}}
+        from+=many
+        if gone>0u64 {
+            let row=Fields.new()
+            row.put("piece",p.name)
+            row.put("material",p.material_name)
+            row.put("hidden",gone)
+            row.put("triangles",many-gone)
+            rows.push(row.text())
+        }
+        if gone<many {left.push(if gone==0u64 {p.clone()} else {piece_left(p.clone(),stay)})}
+    }
+    set.pieces=move left
+    if !rows.is_empty() {out.raw("pieces","[${std.text.join(rows,",")}]")}
+    if bool_arg(args,"dryRun",false) {out.put("dryRun",true);return out.text()}
+    if found.hidden==0u64 {out.put("digest",text_arg(asset,"digest") ?? "");return out.text()}
+    let (wants,sharing,hull):(Vec<LevelWant>,bool,Option<str>)=([],false,.None)
+    if settings.get_view("levels") is .Some(had) {
+        if had.get_view("wants") is .Some(w) {wants=parsed_levels(w,set.triangle_count())?}
+        sharing=bool_arg(had,"sharedVertices",false)
+        if had.get_view("hull") is .Some(h) {hull=.Some(std.json.encode(h))}
+    }
+    let source=file.model.source.clone()
+    let cooked=if sharing {shared_cook(cook_layers(source,set,[],[])?,wants,.None)?} else {cook_layers(source,set,wants,[])?}
+    out.put("digest",cooked.digest)
+    out.put("bytes",cooked.bytes.len())
+    if !cooked.levels.is_empty() {out.put("levels",cooked.levels)}
+    if !cooked.notices.is_empty() {out.put("notices",cooked.notices)}
+    keep_cooked(mut ctx,id,asset,move cooked,wants,hull,sharing,.Some(points.len()-found.hidden))
+    out.text()
+}

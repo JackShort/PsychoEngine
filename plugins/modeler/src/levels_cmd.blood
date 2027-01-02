@@ -310,8 +310,9 @@ priv fn levels_of(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value, id: str) -
     out.text()
 }
 
-/// Store a model that was cooked again. Its asset keeps every setting but the levels.
-priv fn keep_cooked(mut ctx: pe_plugin.AuthorCtx, id: str, asset: std.json.Value, move cooked: CookedModel, wants: Vec<LevelWant>, hull: Option<str>, sharing: bool) {
+/// Store a model that was cooked again. Its asset keeps every setting but the levels. `cut` is how many triangles
+/// its finest mesh has now, if that changed.
+priv fn keep_cooked(mut ctx: pe_plugin.AuthorCtx, id: str, asset: std.json.Value, move cooked: CookedModel, wants: Vec<LevelWant>, hull: Option<str>, sharing: bool, cut: Option<u64> = .None) {
     let bytes = cooked.bytes.len()
     let digest = ctx.keep("model", move cooked.bytes)
     let settings = Fields.new()
@@ -320,15 +321,18 @@ priv fn keep_cooked(mut ctx: pe_plugin.AuthorCtx, id: str, asset: std.json.Value
     levels.raw("wants", level_requests(wants))
     if sharing { levels.put("sharedVertices", true) }
     if hull is .Some(h) { levels.raw("hull", h) }
+    let had = false
     if asset.get_view("settings") is .Some(.Object { keys, values }) {
         for i in 0u64..keys.len() {
             if keys[i] == "anchoredCloth" {
                 if cooked.cloth is .Some(record) { settings.put(keys[i], record) } else { settings.raw(keys[i], anchor_moved(values[i], cooked.digest)) }
             }
-            else if keys[i] != "levels" { settings.raw(keys[i], std.json.encode(values[i])) }
+            else if keys[i] == "levels" { had = true }
+            else if cut is .Some(n) && (keys[i] == "triangles" || keys[i] == "coarseTriangles") { settings.put(keys[i], n) }
+            else { settings.raw(keys[i], std.json.encode(values[i])) }
         }
     }
-    settings.raw("levels", levels.text())
+    if had || cut is .None { settings.raw("levels", levels.text()) }
     let af = Fields.new()
     af.put("digest", digest)
     af.put("format", "model")

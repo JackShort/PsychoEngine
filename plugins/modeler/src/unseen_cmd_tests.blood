@@ -1,0 +1,63 @@
+namespace pe_modeler
+
+/// Two cubes of a metre side by side, and a small one inside the first. The corners of each are its own.
+priv fn touching_cubes(id: str, more: str = "") -> str {
+    let (at, tris) = (Vec.new<str>(), Vec.new<str>())
+    let cubes: [(f64, f64); 3] = [(0.0, 1.0), (1.0, 1.0), (0.4, 0.2)]
+    let corners: [(f64, f64, f64); 8] = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 1.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (1.0, 0.0, 1.0), (1.0, 1.0, 1.0), (0.0, 1.0, 1.0)]
+    for (from, size) in cubes {
+        let first = at.len()
+        let side = if size < 1.0 { 0.4 } else { 0.0 }
+        for (i, j, k) in corners {
+            at.push("${from + i * size},${side + j * size},${side + k * size}")
+        }
+        for t in [[0u64, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4], [2, 3, 7], [2, 7, 6], [1, 2, 6], [1, 6, 5], [3, 0, 4], [3, 4, 7]] {
+            tris.push("${first + t[0]},${first + t[1]},${first + t[2]}")
+        }
+    }
+    "{\"id\":\"$id\",\"levels\":[],\"materials\":[{\"name\":\"stone\",\"color\":[0.5,0.5,0.5]}],\"mesh\":{\"positions\":[${std.text.join(at, ",")}],\"triangles\":[${std.text.join(tris, ",")}]}$more}"
+}
+
+test "model.unseen leaves out what nobody can see and says how much" {
+    let lab = ModelerLab.new()
+    let _ = lab.call_json("model.mesh", touching_cubes("pair"))
+    let told = lab.call_json("model.unseen", r#"{"id":"pair","dryRun":true}"#)
+    // The two sides that touch, and the whole cube inside.
+    assert j_u64(told, "trianglesBefore") == 36u64 && j_u64(told, "hidden") == 16u64 && told.get_view("digest") is .None
+    let done = lab.call_json("model.unseen", r#"{"id":"pair"}"#)
+    assert j_u64(done, "triangles") == 20u64
+    let .Some(bytes) = lab.blobs.get_cloned("${j_str(done, "digest")}.model") else { assert false; return }
+    let .Ok(file) = (try art.ModelFile.read(bytes.view_of())) else { assert false; return }
+    let set = mesh_set_from_model_file(file, 0u64, true)
+    // Ten flat sides with four corners each. No corner of the cube inside is left.
+    assert set.triangle_count() == 20u64 && set.vertex_count() == 40u64
+    let .Some(now) = lab.revisions.get_cloned(lab.head) else { assert false; return }
+    let .Some(asset) = now.get_cloned("assets/pair.asset.json") else { assert false; return }
+    assert asset.contains("\"triangles\":20") && !asset.contains("\"levels\"")
+    // A second time there is nothing left to do.
+    let again = lab.call_json("model.unseen", r#"{"id":"pair"}"#)
+    assert j_u64(again, "hidden") == 0u64 && j_str(again, "digest") == j_str(done, "digest")
+}
+
+test "model.unseen keeps what one sees through a material, and with eyes only what those see" {
+    let lab = ModelerLab.new()
+    let _ = lab.call_json("model.mesh", touching_cubes("pair"))
+    let open = lab.call_json("model.unseen", r#"{"id":"pair","through":["stone"],"dryRun":true}"#)
+    assert j_u64(open, "hidden") == 0u64
+    // From a box before the far side of the second cube one sees just that side.
+    let near = lab.call_json("model.unseen", r#"{"id":"pair","eyes":[{"min":[6,0.2,0.2],"max":[6.1,0.8,0.8]}],"dryRun":true}"#)
+    assert j_u64(near, "triangles") == 2u64
+    let _ = lab.call_json("model.mesh", r#"{"id":"flat","levels":[],"mesh":{"positions":[0,0,0,1,0,0,0,1,0],"triangles":[0,1,2]}}"#)
+    for (args, code) in [
+        (r#"{"id":"pair","through":["glass"]}"#, "unknown_material")
+        (r#"{"id":"pair","eyes":[{"min":[0,0,0]}]}"#, "bad_eyes")
+        (r#"{"id":"flat","eyes":[{"min":[0,0,-2],"max":[1,1,-1]}]}"#, "all_hidden")
+        (r#"{"id":"none"}"#, "unknown_model")
+    ] {
+        match lab.call_raw("model.unseen", args) {
+            .Err(.Refused { code: was, .. }) => std.test.assert_eq(args, was, code)
+            .Ok(text) => std.test.assert_eq(args, text, code)
+            .Err(_) => std.test.assert_eq(args, "another failure", code)
+        }
+    }
+}

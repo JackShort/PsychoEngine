@@ -165,6 +165,16 @@ finish(levels: [far(6000), far(800, error: mm(8.0)), far(300, maps: 512)])
 - `model.export` writes the levels of a recipe into the file with `MSFT_lod`, so programs that do not know it show the full model. `level: 1` writes one level as a file of its own.
 - Importing a model again starts without levels. Send `model.levels` once more.
 
+**Triangles that nobody sees.** A wall of single stones keeps the sides where two stones touch, and a roof the undersides of its slates. They take memory in every level, and no level can drop them, because they hold the stones in place. `model.unseen` leaves them out of an imported or listed model for good, and then makes its levels again:
+
+```json
+{"name":"model.unseen","args":{"base":"r_…","id":"castle-wall","requestKey":"castle-wall-unseen"}}
+```
+
+- The answer has `hidden`, and how many went from each piece. `dryRun` only counts.
+- With `eyes`, a list of boxes `{min, max}` in the model's own space, only what can be seen from there stays. The far side of a wall goes too, so light and shadow find it open from behind.
+- Keep the model whole if the game cuts it, breaks it, moves its parts or lets the camera inside.
+
 **Levels over the same vertices.** `"sharedVertices":true` in `model.levels` or `model.mesh` keeps every vertex of the finest mesh and makes each level a shorter list of triangles over them:
 
 ```json

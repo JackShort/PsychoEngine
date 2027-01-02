@@ -1,0 +1,73 @@
+namespace art_cook
+
+/// The twelve triangles of a box, turned outward.
+priv fn sight_block(mut to: Vec<[[f32; 3]; 3]>, lo: [f32; 3], hi: [f32; 3]) {
+    let at = |k: u64| -> [f32; 3] { [if k & 1u64 == 0u64 { lo[0u64] } else { hi[0u64] }, if k & 2u64 == 0u64 { lo[1u64] } else { hi[1u64] }, if k & 4u64 == 0u64 { lo[2u64] } else { hi[2u64] }] }
+    for f in [[0u64, 2, 3, 1], [4, 5, 7, 6], [0, 4, 6, 2], [1, 3, 7, 5], [0, 1, 5, 4], [2, 6, 7, 3]] {
+        to.push([at(f[0u64]), at(f[1u64]), at(f[2u64])])
+        to.push([at(f[0u64]), at(f[2u64]), at(f[3u64])])
+    }
+}
+
+priv fn sight_fronts(n: u64) -> Vec<SightSide> { Vec.filled<SightSide>(n, .Front) }
+
+test "the sides where two stones touch are never seen, and all others are" {
+    let tris = Vec.new<[[f32; 3]; 3]>()
+    // A wall of five by three stones, each with faces of its own
+    for x in 0u64..5u64 { for y in 0u64..3u64 {
+        let (a, b) = (x.to_f32(), y.to_f32() * 0.5f32)
+        sight_block(mut tris, [a, b, 0.0f32], [a + 1.0f32, b + 0.5f32, 0.4f32])
+    } }
+    let sides = sight_fronts(tris.len())
+    let found = seen_triangles(tris.view_of(), sides.view_of(), [])
+    let inner = 0u64
+    for t in 0u64..tris.len() {
+        // The sides where two stones touch lie between two columns or two rows of them.
+        let p = tris[t]
+        let flat = |k: u64, at: f32| -> bool { p[0u64][k] == at && p[1u64][k] == at && p[2u64][k] == at }
+        let touching = false
+        for x in 1u64..5u64 { if flat(0u64, x.to_f32()) { touching = true } }
+        for y in 1u64..3u64 { if flat(1u64, y.to_f32() * 0.5f32) { touching = true } }
+        if touching { inner += 1u64 }
+        std.test.assert_eq("triangle ${t}", found.seen[t], !touching)
+    }
+    assert found.hidden == inner && inner == (4u64 * 3u64 + 5u64 * 2u64) * 2u64 * 2u64
+}
+
+test "what stands inside a closed box goes, and comes back through a hole" {
+    let closed = Vec.new<[[f32; 3]; 3]>()
+    sight_block(mut closed, [0.0f32, 0.0f32, 0.0f32], [4.0f32, 4.0f32, 4.0f32])
+    let shell = closed.len()
+    sight_block(mut closed, [1.0f32, 1.0f32, 1.0f32], [2.0f32, 2.0f32, 2.0f32])
+    let found = seen_triangles(closed.view_of(), sight_fronts(closed.len()).view_of(), [])
+    assert found.hidden == 12u64
+    for t in 0u64..shell { assert found.seen[t] }
+    // Eyes inside the box don't see the box, whose back is not drawn, but they see what stands there.
+    let inside = SightBox { lo: [2.5f32, 2.5f32, 2.5f32], hi: [3.5f32, 3.5f32, 3.5f32] }
+    let near = seen_triangles(closed.view_of(), sight_fronts(closed.len()).view_of(), [inside])
+    for t in 0u64..shell { assert !near.seen[t] }
+    // Three sides of it look to the eyes.
+    assert near.hidden == shell + 6u64
+    // Through a pane everything is seen from outside.
+    let glass = sight_fronts(closed.len())
+    for t in 0u64..shell { glass[t] = .Through }
+    assert seen_triangles(closed.view_of(), glass.view_of(), []).hidden == 0u64
+}
+
+test "a narrow gap is enough to keep a whole room behind it" {
+    // A floor of many triangles in a room whose thin ceiling has a slit two centimetres wide
+    let tris = Vec.new<[[f32; 3]; 3]>()
+    for x in 0u64..20u64 { for z in 0u64..20u64 {
+        let (a, b) = (x.to_f32() * 0.1f32, z.to_f32() * 0.1f32)
+        tris.push([[a, 0.0f32, b], [a, 0.0f32, b + 0.1f32], [a + 0.1f32, 0.0f32, b + 0.1f32]])
+        tris.push([[a, 0.0f32, b], [a + 0.1f32, 0.0f32, b + 0.1f32], [a + 0.1f32, 0.0f32, b]])
+    } }
+    let floor = tris.len()
+    for wall in [([-0.2f32, -0.2f32, -0.2f32], [0.0f32, 1.0f32, 2.2f32]), ([2.0f32, -0.2f32, -0.2f32], [2.2f32, 1.0f32, 2.2f32]), ([0.0f32, -0.2f32, -0.2f32], [2.0f32, 1.0f32, 0.0f32]), ([0.0f32, -0.2f32, 2.0f32], [2.0f32, 1.0f32, 2.2f32]), ([-0.2f32, 1.0f32, -0.2f32], [0.99f32, 1.004f32, 2.2f32]), ([1.01f32, 1.0f32, -0.2f32], [2.2f32, 1.004f32, 2.2f32]), ([-0.2f32, -0.3f32, -0.2f32], [2.2f32, -0.2f32, 2.2f32])] {
+        sight_block(mut tris, wall.0, wall.1)
+    }
+    let found = seen_triangles(tris.view_of(), sight_fronts(tris.len()).view_of(), [])
+    let lost = ""
+    for t in 0u64..floor { if !found.seen[t] { lost = "${lost} ${t}" } }
+    std.test.assert_eq("not seen:${lost}", lost == "", true)
+}
