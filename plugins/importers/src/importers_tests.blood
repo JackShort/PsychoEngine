@@ -148,6 +148,11 @@ test "skin_weights_packing_and_pure_codec_seam_capabilities" {
     assert pj[0u64] == 1u16 && pj[1u64] == 3u16 && pj[2u64] == 4u16 && pj[3u64] == 2u16
     let sum = pw[0u64].to_u32() + pw[1u64].to_u32() + pw[2u64].to_u32() + pw[3u64].to_u32()
     assert sum == 255u32
+    // What a program leaves when it evens out weights carries nothing. A weight that is really below zero is refused.
+    let (_, left) = pack_skin_weights([0u16, 1u16], [1.0f32, -0.000000014f32], 8u64)?
+    assert left[0u64] == 255u8 && left[1u64] == 0u8
+    let wrong = try pack_skin_weights([0u16, 1u16], [1.0f32, -0.5f32], 8u64)
+    assert wrong is .Err(_)
 
     // PureFallbackCodecSeam reports real pure-Blood codecs enabled (zero CodecUnavailable stand-ins!)
     let seam = PureFallbackCodecSeam {}
@@ -252,7 +257,9 @@ test "obj_mtl_stl_ply_ktx2_and_media_probes" {
     assert approx_f32(sc_obj.materials[0u64].metallic, 0.95f32, 1.0e-5f32)
     // Blender Ns=250 -> roughness = 1 - sqrt(250/1000) = 0.5
     assert approx_f32(sc_obj.materials[0u64].roughness, 0.5f32, 1.0e-4f32)
-    assert approx_f32(sc_obj.materials[0u64].normal_scale, 1.5f32, 1.0e-5f32)
+    assert sc_obj.links.len() == 1u64 && sc_obj.links[0u64].slot == "bump" && sc_obj.links[0u64].names[0u64] == "bump.png"
+    assert approx_f32(sc_obj.links[0u64].level, 1.5f32, 1.0e-5f32)
+    assert sc_obj.links[0u64].lie == PictureLie { scale: [2.0f32, 2.0f32], turn: 0.0f32, offset: [0.1f32, 0.2f32] }
 
     // 4b. Binary & ASCII STL
     let stl_bin = build_golden_stl_binary_fixture()
@@ -686,13 +693,13 @@ test "regression_bug2_usdc_malformed_clen_and_fuzzed_stage_no_trap" {
     for k in 0u64..8u64 {
         if 104u64 + k < corrupt_max.len() { corrupt_max[104u64 + k] = 0xffu8 }
     }
-    assert (try parse_usdc_stage(corrupt_max.view_of())).is_err()
+    assert (try parse_usdc_layer(corrupt_max.view_of())).is_err()
 
     // 2. Corrupt clen to slightly past EOF and truncate mid-payload
     let corrupt_oob = Vec.with_capacity<u8>(base.len())
     for i in 0u64..base.len() { corrupt_oob.push(base[i]) }
     corrupt_oob[104u64] = 0x00u8; corrupt_oob[105u64] = 0x00u8; corrupt_oob[106u64] = 0x10u8
-    assert (try parse_usdc_stage(corrupt_oob.view_of())).is_err()
+    assert (try parse_usdc_layer(corrupt_oob.view_of())).is_err()
 
     // 3. Fuzz 128 byte-mutated USDC payloads directly through `parse_usdc_stage` (must never trap!)
     verify.property(seed: 0x55534443_0002u64, trials: 128u64) { mut t =>
@@ -707,7 +714,7 @@ test "regression_bug2_usdc_malformed_clen_and_fuzzed_stage_no_trap" {
         let end = if trunc { t.uint_span(0u64, mut_buf.len()) } else { mut_buf.len() }
         let view = mut_buf.view_of()[0u64..end]
         let res = std.fuel.run_metered<bool>(500_000u64, || -> bool {
-            let _ = try parse_usdc_stage(view)
+            let _ = try parse_usdc_layer(view)
             true
         })
         res is .Ok(true)
@@ -728,7 +735,7 @@ test "regression_bug3_usda_non_ident_punctuation_and_fuzzed_stage_no_hang" {
     for i in 0u64..cases.len() {
         let raw: [u8] = cases[i]
         let res = std.fuel.run_metered<bool>(50_000u64, || -> bool {
-            let _ = try parse_usda_stage(raw)
+            let _ = try parse_usda_layer(raw)
             true
         })
         assert res is .Ok(true)
@@ -746,7 +753,7 @@ test "regression_bug3_usda_non_ident_punctuation_and_fuzzed_stage_no_hang" {
         }
         let view = mut_buf.view_of()
         let res = std.fuel.run_metered<bool>(200_000u64, || -> bool {
-            let _ = try parse_usda_stage(view)
+            let _ = try parse_usda_layer(view)
             true
         })
         res is .Ok(true)

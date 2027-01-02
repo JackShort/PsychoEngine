@@ -26,8 +26,7 @@ pub fn DecodedModelImage.clone_img(img: DecodedModelImage) -> DecodedModelImage 
 priv fn mo_max_u32(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
 priv fn mo_min_u32(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
 
-/// Decodes one `EmbeddedImage` (PNG via `art.png_decode_rgba`, JPEG via `art.jpeg_decode`,
-/// KTX2 via `decode_ktx2_rgba`, or already-decoded RGBA8 pixels).
+/// The pixels of a picture of a model: PNG, JPEG, WebP, KTX2 and TGA, by what is in it and not by its name.
 pub fn decode_embedded_image(img: EmbeddedImage) -> DecodedModelImage fails { ImportError } {
     if !img.rgba_pixels.is_empty() && img.width > 0u32 && img.height > 0u32 {
         let copy = Vec.with_capacity<u8>(img.rgba_pixels.len())
@@ -66,7 +65,16 @@ pub fn decode_embedded_image(img: EmbeddedImage) -> DecodedModelImage fails { Im
         let dec = decode_ktx2_rgba(raw, PureFallbackCodecSeam {})?
         return DecodedModelImage { width: dec.width, height: dec.height, rgba: move dec.pixels }
     }
-    fail .Unsupported { reason: "unsupported embedded image format for '${img.name}' (${img.mime})" }
+    if art.webp_signature(raw) {
+        let dec = art.webp_decode_rgba(raw) catch { e => fail .InvalidData { reason: "WebP decode failed for '${img.name}': ${e}" } }
+        return DecodedModelImage { width: dec.width, height: dec.height, rgba: move dec.rgba }
+    }
+    // A TGA has no mark of its own, so it comes last
+    if art.tga_signature(raw) {
+        let dec = art.tga_decode_rgba(raw) catch { e => fail .InvalidData { reason: "TGA decode failed for '${img.name}': ${e}" } }
+        return DecodedModelImage { width: dec.width, height: dec.height, rgba: move dec.rgba }
+    }
+    fail .Unsupported { reason: "'${img.name}' is no PNG, JPEG, WebP, KTX2 or TGA picture" }
 }
 
 /// Match named surface filtering, including wide footprints on distant objects.
@@ -144,6 +152,19 @@ pub fn ModelImageCache.get_or_decode(
         cache.decoded[idx] = .Some(move dec)
     }
     .Some(move out)
+}
+
+/// The picture of a single channel, which then lies in its red.
+fn ModelImageCache.one_channel(mut cache: ModelImageCache, images: [EmbeddedImage], tex: Option<TextureRef>) -> Option<DecodedModelImage> fails { ImportError } {
+    let found = cache.get_or_decode(images, tex)?
+    let .Some(t) = tex else { return .None }
+    if t.channel == 0u32 && !t.invert { return move found }
+    let .Some(p) = move found else { return .None }
+    for i in 0u64..(p.rgba.len() / 4u64) {
+        let v = p.rgba[4u64 * i + t.channel.to_u64()]
+        p.rgba[4u64 * i] = if t.invert { 255u8 - v } else { v }
+    }
+    .Some(move p)
 }
 
 // ============================================================================

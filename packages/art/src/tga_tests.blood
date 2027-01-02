@@ -1,0 +1,61 @@
+/// Tests for TGA pictures. Each is 2 by 2: red and green above, blue and white below.
+namespace art
+
+priv const WANTED: [u8; 16] = [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8]
+
+/// A file of this `kind` and depth. `corner` says where its first pixel lies, and `map` is a palette of 24 bits.
+priv fn tga_of(kind: u8, depth: u8, corner: u8, map: [u8], body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [3u8, if map.is_empty() { 0u8 } else { 1u8 }, kind, if map.is_empty() { 0u8 } else { 4u8 }, 0u8, (map.len() / 3u64).to_u8(), 0u8, if map.is_empty() { 0u8 } else { 24u8 }, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 2u8, 0u8, depth, corner, 9u8, 9u8, 9u8]
+    for b in map { out.push(b) }
+    for b in body { out.push(b) }
+    move out
+}
+priv fn tga_same(name: str, file: Vec<u8>, wanted: [u8]) needs { std.test.Asserts } fails { ArtError } {
+    let p = tga_decode_rgba(file.view_of())?
+    std.test.assert_eq("$name is 2 by 2", (p.width, p.height), (2u32, 2u32))
+    for i in 0u64..16u64 { std.test.assert_eq("$name byte $i", p.rgba[i], wanted[i]) }
+}
+
+test "every kind of TGA comes out with its colours in their places" {
+    let (r, g, b, w) = ([0u8, 0u8, 255u8], [0u8, 255u8, 0u8], [255u8, 0u8, 0u8], [255u8, 255u8, 255u8])
+    let joined = |parts: [[u8; 3]; 4]| -> Vec<u8> { let out = Vec.new<u8>(); for p in parts { for v in p { out.push(v) } }; move out }
+    // From each of its four corners
+    tga_same("from above", tga_of(2u8, 24u8, 32u8, [], joined([r, g, b, w]).view_of()), WANTED)?
+    tga_same("from below", tga_of(2u8, 24u8, 0u8, [], joined([b, w, r, g]).view_of()), WANTED)?
+    tga_same("from above right", tga_of(2u8, 24u8, 48u8, [], joined([g, r, w, b]).view_of()), WANTED)?
+    tga_same("from below right", tga_of(2u8, 24u8, 16u8, [], joined([w, b, g, r]).view_of()), WANTED)?
+    tga_same("16 bits", tga_of(2u8, 16u8, 32u8, [], [0u8, 0x7Cu8, 0xE0u8, 0x03u8, 0x1Fu8, 0u8, 0xFFu8, 0x7Fu8]), WANTED)?
+    // The palette begins with the entry 4
+    tga_same("palette", tga_of(1u8, 8u8, 32u8, joined([w, b, g, r]).view_of(), [7u8, 6u8, 5u8, 4u8]), WANTED)?
+    let grey = [7u8, 7u8, 7u8, 255u8, 8u8, 8u8, 8u8, 255u8, 9u8, 9u8, 9u8, 255u8, 250u8, 250u8, 250u8, 255u8]
+    tga_same("grey", tga_of(3u8, 8u8, 32u8, [], [7u8, 8u8, 9u8, 250u8]), grey)?
+    // A run that goes on in the next row, and two single pixels
+    let runs = [5u8, 5u8, 5u8, 255u8, 5u8, 5u8, 5u8, 255u8, 5u8, 5u8, 5u8, 255u8, 6u8, 6u8, 6u8, 255u8]
+    tga_same("runs", tga_of(11u8, 8u8, 32u8, [], [0x82u8, 5u8, 0u8, 6u8]), runs)?
+    tga_same("singles in runs", tga_of(10u8, 24u8, 32u8, [], [3u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8, 0u8, 0u8, 255u8, 255u8, 255u8]), WANTED)?
+}
+
+test "the alpha of a TGA stays, and one that nobody filled does not hide the picture" {
+    let of = |a: u8, last: u8| -> Vec<u8> { tga_of(2u8, 32u8, 40u8, [], [1u8, 2u8, 3u8, a, 1u8, 2u8, 3u8, a, 1u8, 2u8, 3u8, a, 1u8, 2u8, 3u8, last]) }
+    let half = tga_decode_rgba(of(0u8, 128u8).view_of())?
+    assert half.rgba[3u64] == 0u8 && half.rgba[15u64] == 128u8 && half.rgba[0u64] == 3u8
+    let empty = tga_decode_rgba(of(0u8, 0u8).view_of())?
+    assert empty.rgba[3u64] == 255u8 && empty.rgba[15u64] == 255u8
+}
+
+test "a damaged TGA is refused with a sentence" {
+    let whole = tga_of(2u8, 24u8, 32u8, [], [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8])
+    for n in 0u64..whole.len() { std.test.assert_eq("cut after $n bytes", (try tga_decode_rgba(whole[0u64..n])) is .Err(_), true) }
+    // A run without its pixel, an entry that is not there, a size of nothing and a kind that does not exist
+    for file in [tga_of(11u8, 8u8, 32u8, [], [0x80u8, 5u8, 0x83u8]), tga_of(1u8, 8u8, 32u8, [1u8, 2u8, 3u8], [4u8, 4u8, 5u8, 4u8]), tga_of(5u8, 24u8, 0u8, [], [0u8; 12]), tga_of(2u8, 12u8, 0u8, [], [0u8; 12])] {
+        assert (try tga_decode_rgba(file.view_of())) is .Err(_)
+    }
+    let bare = tga_of(1u8, 8u8, 32u8, [1u8, 2u8, 3u8], [4u8, 4u8, 4u8, 4u8])
+    bare[5u64] = 0u8
+    assert (try tga_decode_rgba(bare.view_of())) is .Err(_)
+    // A huge picture in a small file is refused before its room is taken
+    let huge = whole.clone()
+    for i in [13u64, 15u64] { huge[i] = 60u8 }
+    assert (try tga_decode_rgba(huge.view_of())) is .Err(.Truncated(_))
+    assert tga_probe(whole.view_of())? == [2u32, 2u32]
+}

@@ -3,10 +3,25 @@
 /// address the original bytes, even when a game needs the cooked VMD1.
 namespace engine
 
+/// Whether a glTF document names files for its geometry or its pictures, instead of holding them.
+priv fn names_files_beside(text: str) -> bool {
+    let first = true
+    for part in text.split("\"uri\"") {
+        if first { first = false; continue }
+        let bytes: [u8] = part
+        let i = 0u64
+        while i < bytes.len() && (bytes[i] == 58u8 || bytes[i] <= 32u8) { i += 1u64 }
+        // A colon stood between, and a text begins that is no data
+        if i == 0u64 || i + 6u64 > bytes.len() || bytes[i] != 34u8 { continue }
+        if std.text.from_utf8_lossy(bytes[i + 1u64..i + 6u64]) != "data:" { return true }
+    }
+    false
+}
+
 fn keep_exchange_document(ending: str, bytes: [u8], settings: std.json.Value, max_bytes: u64) -> bool {
     if !pe_plugin.model_exchange_format(ending) || bytes.len() > max_bytes { return false }
     if j_opt_bool(settings, "visual", false) || j_opt_bool(settings, "measure", false) { return false }
-    for field in ["rig", "animations", "retarget", "topology", "uv", "locomotion", "file", "scene", "nodes", "excludeNodes", "clips"] {
+    for field in ["rig", "animations", "retarget", "topology", "uv", "locomotion", "file", "scene", "variants", "nodes", "excludeNodes", "clips"] {
         if settings.get_view(field) is .Some(_) { return false }
     }
     if settings.get_view("maps") is .Some(_) { return false }
@@ -35,7 +50,8 @@ fn keep_exchange_document(ending: str, bytes: [u8], settings: std.json.Value, ma
     for extension in ["KHR_draco_mesh_compression", "EXT_meshopt_compression", "KHR_mesh_quantization", "KHR_texture_basisu"] {
         if text.contains(extension) { return false }
     }
-    true
+    // A player has nothing beside the document
+    !names_files_beside(text)
 }
 
 fn package_imported_model(

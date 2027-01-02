@@ -153,7 +153,7 @@ SWALLOWED_ERROR_RULES: tuple[str, ...] = ("silent_catch", "empty_catch_swallow",
 SWALLOWED_ERRORS_BY_PKG: dict[str, int] = {
     "packages/art": 2,
     "packages/art-cook": 1,
-    "packages/engine": 224,
+    "packages/engine": 222,
     "packages/interface": 16,
     "packages/kernel": 3,
     "packages/pe-codec": 8,

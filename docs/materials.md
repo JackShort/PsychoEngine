@@ -180,32 +180,7 @@ Parallax moves the texture, not the surface: silhouettes stay flat, the depth bu
 
 ## Two-layer blend
 
-> This engine does not import a second layer. `asset.import` refuses `layer`.
-
-A model material can carry a second layer, such as moss, dust, rust or paint, that covers it where a mask says. The layer has its own colour, normal, roughness and metalness. Set it in the import settings for the whole model (`maps.layer`) or for one material (`materials.<name>.layer`):
-
-```json
-{"visual":true,"materials":{"Wall":{"heightMm":24,"height":"wall_height.png",
-  "layer":{"color":"moss.png","normal":"moss_normal.png","roughness":0.9,"mask":"moss_mask.png","height":0.6,"sharpness":0.75}}}}
-```
-
-| Key | Value |
-| --- | --- |
-| `color`, `mask` | Images, required. Red of the mask is read: 0 bare, 1 covered. |
-| `normal` | An image, optional. |
-| `roughness`, `metallic` | An image, or a number 0 to 1. Default 1 and 0. |
-| `height` | 0 to 1: how far the material's height draws the layer into hollows before it covers what stands above them. Default 0.5 with a height map, and 0 without one. |
-| `sharpness` | 0 to 1: how quickly the edge goes from bare to covered. Default 0.5. |
-
-A glTF file can carry the same object as `extras.psychoengine.layer` on the material, with each image as `{"index":N}`, a texture of the file. The importer cooks the layer as a colour map of its own, one more slot, and puts the mask in the relief map, so a material with a second layer always has a relief map. The import report lists `relief.materials.<name>.layer` with the `maps` it got, `roughness`, `metallic`, `height` and `sharpness`.
-
-Where the mask is 0 the material draws as it would without the layer, and where it is 1 the layer replaces it. Between the two, a point is covered once `mask + height × (mask − material height)` passes one half, softened by the sharpness: mortar joints fill before brick tops. The blend reads the layer at the point parallax moved to, so the layer lies in the hollows the march found. Anisotropy fades under the layer.
-
-`shading.layerBlend` in the report says whether the draw used it, and `shading: {layerBlend: false}` draws the material bare. It is on in every profile.
-
-### Limits
-
-The mask comes from the relief map only. Vertex colour cannot drive the blend: its RGB tints the albedo and its alpha is coverage, cutouts and shadow opacity, and the one spare vertex byte belongs to skin and hair. A vertex mask needs a vertex channel neither uses, and the vertex format is not changed here. The material's colour factor and the piece's tint stay with the first layer. The layer is drawn only by the detailed program, so skin, hair, lightmapped materials and `relief: false` drop it with a warning. The layer keeps the conventional texture sizes and does not stream as virtual tiles. There are two layers, not more, and one mask.
+Moss, damp, soot, rust, snow, blood or paint over a material come from the import. `layers` paints up to 6 of them into the material's pictures at no cost when drawing. `layer` keeps one as a layer of its own, with its color, normal, roughness and metalness, which a script can fade with `layerBlend`. See [Layers on imported models](material-layers.md) for all settings.
 
 ## Anisotropy
 
@@ -393,15 +368,17 @@ On glTF skin, the importer reads `KHR_materials_ior.ior` and `KHR_materials_spec
 
 **Pores.** The shader adds fine relief from tiling noise, about 21 mm to a tile whatever the unwrap. It bends the highlight normal, never the diffuse one, and dims the highlight in pores. Once the relief is smaller than a pixel it widens the highlight instead.
 
-**Scattering and cavity maps.** This engine does not import these maps, and `asset.import` refuses the two settings. Skin can carry two maps of its own: `scattering`, how far light travels under each texel as a share of the distance `weight` sets, and `cavity`, how much of the highlight its pores and creases keep. Red is read from each, white is all. Name them in `maps` or `materials.<name>` as images, or carry them in `extras.psychoengine` as `{"index":N}`:
+**Scattering and cavity maps.** Skin can carry two maps of its own: `scattering`, how far light travels under each texel as a share of the distance `weight` sets, and `cavity`, how much of the highlight its pores and creases keep. Red is read from each, white is all. Name them in `maps` or `materials.<name>` as images, or carry them in `extras.psychoengine` as `{"index":N}`:
 
 ```json
 {"materials":{"Head":{"shading":{"family":"skin"},"scattering":"head_scatter.png","cavity":"head_cavity.png"}}}
 ```
 
-They go in a relief map of their own, which the program for skin reads; skin's occlusion stays in its colour. The scattering share scales the profile in sevenths like `weight`, `round(7 × weight × share)` from 1 to 7, for the screen pass, the distant form and the light through thin parts alike. The cavity multiplies the dimming of the pore noise, on the sun's, the lamps' and the environment's highlights. `shading.skinMaps` in the report says whether a draw used them, and `shading: {skinMaps: false}` leaves them out. Other families warn that the maps are not used.
+They go in a relief map of their own, which the program for skin reads; skin's occlusion stays in its colour. The scattering share scales the profile in sevenths like `weight`, `round(7 × weight × share)` from 1 to 7, for the screen pass, the distant form and the light through thin parts alike. The cavity multiplies the dimming of the pore noise, on the sun's, the lamps' and the environment's highlights. `shading.skinMaps` in the report says whether a draw used them, and `shading: {skinMaps: false}` leaves them out. Other families, `relief:false` and lightmapped materials warn that the maps are not used.
 
-Both maps stop at 512 pixels by default, whatever the material's `textureEdge`. For close-ups, [`skinMapEdge`](material-detail.md#sharper-scattering-and-cavity-on-skin) raises them to 1024 or 2048.
+Both maps are as sharp as the material's `textureEdge`, up to 2048. [`skinMapEdge`](material-detail.md#sharper-scattering-and-cavity-on-skin) lowers them alone.
+
+What a layer of `layers` [paints on skin](#two-layer-blend), such as mud or dried blood, lets no light into it. Where it lies, the scattering share goes down to the least, the pores dim the highlight no more, and wrinkle maps leave the relief of the layer alone. A layer with only a `tint` changes none of this.
 
 The screen pass takes each pixel's spread from the pixel it filters, so where the scattering share changes sharply, light from a neighbour that scatters farther is spread as far as the pixel's own share allows.
 
@@ -415,8 +392,6 @@ Check it with the `skin` pass of `render.capture` or `view.diagnose`: red is thi
 
 ## Wrinkle maps
 
-> This engine does not import wrinkle maps. `asset.import` refuses `wrinkles`.
-
 Skin can lay two more normal maps over its own as the face moves: `stretched`, its normal map with the face stretched, and `compressed`, with the face compressed. Up to four regions say where they apply, one in each channel of a `regions` image, and each blend shape gives, at full weight, how far it stretches (above zero) or compresses (below) each region:
 
 ```json
@@ -426,7 +401,7 @@ Skin can lay two more normal maps over its own as the face moves: `stretched`, i
     "shapes":{"browInnerUp":[1,1],"browDownLeft":[-1],"browDownRight":[0,-1],"mouthSmileLeft":[0,0,-1],"mouthSmileRight":[0,0,0,-1]}}}}}
 ```
 
-Either map may be left out. Without `regions` the first region covers the whole surface. A file carries the same object in `extras.psychoengine.wrinkles`, naming its maps as `{"index":N}`, and an import setting replaces it. `shapes` lists one to four weights from −1 to 1 for each blend shape it names. A name that no blend shape of the model has is refused, and so are two materials that give one shape different weights. Other families, `relief:false` and lightmapped materials warn that the maps are not used. The import report lists them under `relief.materials.<name>.wrinkles`.
+Either map may be left out. Without `regions` the first region covers the whole surface. A file carries the same object in `extras.psychoengine.wrinkles`, naming its maps as `{"index":N}`, and an import setting replaces it. `shapes` lists one to four weights from −1 to 1 for each blend shape it names. A name that no blend shape of the model has is refused, and so are two materials that give one shape different weights. The report warns about wrinkles that no shape folds, and about weights for a region that no map of regions shows. The `scale` of the normal texture in the file holds for the two maps as well. Other families, `relief:false` and lightmapped materials warn that the maps are not used. The import report lists them under `relief.materials.<name>.wrinkles`.
 
 Each frame a region's weight is the sum, over the piece's blend shapes, of each shape's weight times what it gives that region, clamped to −1..1. Above zero the region's normal map mixes toward the stretched map by that weight; below zero, toward the compressed one. The two maps are whole normal maps of the face, read in the same glTF frame as its own, so where a region is fully on they replace it. Pores, scattering and the highlights then use the wrinkled normal as they would the skin's own. `shading.wrinkles` in the report says whether a draw used them, and `shading: {wrinkles: false}` draws skin with its own normal map alone.
 
@@ -651,8 +626,8 @@ A character GLB needs nothing new to import. Everything below is optional, and a
 | `TEXCOORD_0` on hair cards | V grows from root to tip | Fibre direction, and the line each strand follows | Direction from screen derivatives |
 | `_FLOW` on a hair primitive | `VEC3` of floats, the mesh's own space before any node transform, any length | Root-to-tip direction at the vertex. It follows skinning. A vector with no part in the surface leaves the vertex to its UVs. | Direction from the UVs |
 | `_THICKNESS` on a skin primitive | `SCALAR` float, metres whatever the node's scale | Depth of body under the vertex, stored from 0.5 to 64 mm. Zero leaves the vertex to be measured. | Measured at the rest pose |
-| `_WIND_WEIGHT` on a standard or foliage primitive | `SCALAR` float, 0 to 1 | Opt-in bend weight for wind sway driven by `weather.wind` (0 = anchored root/wood, 1 = flexible crown tip). Stored in the fourth normal byte and evaluated across color, motion vectors, depth prepass and shadows. | Height above `rootHeight` when `wind` is enabled; rigid without `wind` |
-| `extras.psychoengine` on a material | Object with `version` 1 | The material's own `shading`, `groom`, `wind`, `wetness`, `loadEarly`, `relief`, `heightMm` and `displacement`, and a `height` texture as `{"index":N}` | The import settings |
+| `_WIND_WEIGHT` on a standard or foliage primitive | `SCALAR` float, 0 to 1 | How far the vertex follows the wind: 0 at a root, 1 at a free tip. It holds in color, motion, depth and shadows. A primitive with it moves without `wind` in the settings. | Nothing moves, or the place on the plant with [`wind`](#wind-in-trees-and-plants) |
+| `extras.psychoengine` on a material | Object with `version` 1 | The material's own `shading`, `groom`, `wind`, `wetness`, `loadEarly`, `relief`, `heightMm`, `material` and `displacement`, the pictures `height`, `scattering` and `cavity` as `{"index":N}`, and `wrinkles`, `layer` and `layers` with their pictures in the same form | The import settings |
 | `KHR_materials_anisotropy` on a material | Strength, rotation and texture | [Anisotropy](#anisotropy) on the standard and clearcoat families | Round highlights |
 
 Positions are in metres on glTF's axes. Material names are matched exactly.
@@ -666,9 +641,31 @@ A material can carry its own settings, so a character keeps its skin and hair wh
    "groom":{"strands":4000,"widthMm":0.08}}}}
 ```
 
-`shading`, `groom`, `wind`, `wetness`, `loadEarly`, `relief`, `heightMm` and `displacement` take the forms that `settings.materials.<name>` takes. Each is used unless the import names the same key for that material, so `"groom":false` in the import settings leaves a carried groom out and keeps the carried shading. Carried settings come before a `shading` set for the whole model. A file of another version, or one with a key this version does not know, is refused by name, so nothing is read by half. The import report lists `carried` with the `version` and the `materials` that supplied something.
+Each takes the form that `settings.materials.<name>` takes. Each is used unless the import names the same key for that material, so `"groom":false` in the import settings leaves a carried groom out and keeps the carried shading. Carried settings come before a `shading` set for the whole model. A file of another version, or one with a key this version does not know, is refused by name, so nothing is read by half. The import report lists `carried` with the `version` and the `materials` that supplied something.
 
-[Scattering and cavity maps](#skin) and the regions of [wrinkle maps](#wrinkle-maps) have a place in skin's relief map, the wrinkle maps have slots of their own, and a file carries them all as it carries the rest. The cavity map takes the place of a pore map's occlusion; the fine relief of pores still comes from the tiling noise. A mask over skin for a second layer such as makeup has none: the [two-layer blend](#two-layer-blend) puts its mask in the relief map's green, which skin's wrinkle regions now hold, and the program for skin does not draw a second layer. Paint freckles, lips, scars and cosmetics into the base colour and roughness.
+[Scattering and cavity maps](#skin) and the regions of [wrinkle maps](#wrinkle-maps) have a place in skin's relief map, the wrinkle maps have slots of their own, and a file carries them all as it carries the rest. The cavity map takes the place of a pore map's occlusion; the fine relief of pores still comes from the tiling noise. The program for skin draws no second layer, so paint makeup, blood or dirt with [`layers`](material-layers.md), which go into the pictures of the skin.
+
+## Wind in trees and plants
+
+`wind` lets an imported tree, bush, flower or blade of grass move with `weather.wind`. Set it for the whole model or for one material:
+
+```json
+{"wind":true,"materials":{"Pot":{"wind":false},"Leaves":{"wind":{"flutter":0.05}}}}
+```
+
+All parts with wind count as one plant. It stands still where it leaves the ground and moves most at its tip. The stem gives way less than the branches at the same height, which keeps a tree from leaning like a sheet. How far and how fast it moves follows from its height: a flower nods quickly by a few centimetres, a tall tree slowly by a metre.
+
+| Setting | Value |
+| --- | --- |
+| `amplitude` | Metres that a free tip moves at wind 1, up to 2 |
+| `flutter` | Metres that leaves tremble, up to 0.5 |
+| `frequency` | 0.5 to 4. 1 is the speed of a tree of about 5 m. |
+| `source` | Where the weights come from: `auto` takes `_WIND_WEIGHT` and, for a mesh without it, the place on the plant. `attribute` and `height` allow only one of them. `colorRed`, `colorGreen`, `colorBlue` and `colorAlpha` read a channel of the vertex colors, which then no longer tint the plant. |
+| `rootHeight`, `tipHeight` | Where the plant leaves the ground and where its tip is, in metres of the finished model. Its lowest and highest point if nothing is said. |
+| `exponent` | 0.25 to 6, 1.5 if nothing is said. More keeps the lower part stiller. |
+| `stem` | 0 to 1: how much stiffer the stem is than what stands out. Measured from the plant if nothing is said, and 0 moves each height as a whole. |
+
+Import one plant per file, or a tile of a meadow. In a file with several trees side by side the stem of none of them is found. `wind` in the report lists the `pieces` and how many vertices are `anchored` and `moving`. Glass, skin, hair and fabric take no wind. A material with wind keeps parallax in place of displacement.
 
 ## Clearings
 
@@ -682,7 +679,7 @@ The ground of a scene grows its own grass and flowers. A `Clearing` keeps them o
 
 ## Bend volumes
 
-A bend volume presses foliage down under an object, such as a pack set on the ground, and lets it rise again when the object goes. It moves only model vertices that carry a [wind bend weight](#character-exports), whether that came from `_WIND_WEIGHT`, height or a vertex colour. Trunks, roots and models without `wind` stay where they are. It works in still air as well.
+A bend volume presses foliage down under an object, such as a pack set on the ground, and lets it rise again when the object goes. It moves only model vertices that carry a [wind bend weight](#character-exports), whether that came from `_WIND_WEIGHT`, height or a vertex colour. Roots and models without `wind` stay where they are. It works in still air as well.
 
 Put a `BendVolume` on the object's entity:
 

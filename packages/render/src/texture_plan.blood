@@ -14,6 +14,8 @@ const PLAN_FADE: f32 = 0.995f32
 const PLAN_HELD: f32 = 2.0f32
 /// Ground and plants do not say how large they are on the screen, and count as this much of it.
 const PLAN_SHARED: f32 = 0.015625f32
+/// What a map that lies over a color counts beside it: as much as a color half as large on the screen
+const PLAN_OVER: f32 = 0.5f32
 
 /// How many pairs of 1024 and 2048 texels fit into `bytes`, for `count` surfaces that want them.
 /// `pair` has the size of one pair of maps, and `most` is how many pairs an array can hold.
@@ -40,6 +42,9 @@ pub struct TexturePlan {
     pub target: Vec<u32>
     /// Everything fits, so nothing is ever ranked.
     pub whole: bool
+    /// What lies over a color map, such as its relief, a second layer and the wrinkles of skin, with that map. No
+    /// piece asks for these by themselves.
+    over: Vec<(u32, u32)>
 }
 
 pub fn TexturePlan.new(layers: [art.MaterialLayer], layout: art.DetailLayout, bytes: u64, pair: [u64; 2], most: u32) -> TexturePlan {
@@ -51,9 +56,13 @@ pub fn TexturePlan.new(layers: [art.MaterialLayer], layout: art.DetailLayout, by
         room: [0u32; 2]
         target: Vec.filled<u32>(art.MAX_LAYERS, 0u32)
         whole: true
+        over: []
     }
     for i in 0u64..layers.len() {
         let slot = layers[i].slot.to_u64()
+        for more in [layers[i].relief, layers[i].layer, layers[i].stretched, layers[i].compressed] {
+            if more is .Some(n) && n.to_u64() < art.MAX_LAYERS { p.over.push((n, layers[i].slot)) }
+        }
         // What a game wants early counts as filling the screen until it is drawn.
         p.score[slot] = if layers[i].load_early { 1.0f32 } else { 0.0f32 }
         p.least[slot] = if layers[i].flags & art.MAT_FLAG_MODEL == 0u32 { PLAN_SHARED } else { 0.0f32 }
@@ -83,6 +92,10 @@ pub fn TexturePlan.rank(mut p: TexturePlan, demand: [f32], held: [u32]) {
         let now = if i < demand.len() { demand[i] } else { 0.0f32 }
         p.seen[i] = now > 0.0f32 || p.least[i] > 0.0f32
         p.score[i] = pe_math.f32_max(pe_math.f32_max(now, p.least[i]), p.score[i] * PLAN_FADE)
+    }
+    for (map, color) in p.over {
+        p.score[map.to_u64()] = pe_math.f32_max(p.score[map.to_u64()], p.score[color.to_u64()] * PLAN_OVER)
+        p.seen[map.to_u64()] = p.seen[map.to_u64()] || p.seen[color.to_u64()]
     }
     p.assign(held)
 }

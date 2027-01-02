@@ -1,0 +1,272 @@
+/// Makes one stage of all layers that say something of its prims.
+namespace pe_importers
+
+/// A prim of a layer that says something of a prim of the stage.
+@derive(Copy)
+priv struct UsdWord {
+    place: u32
+    layer: u32
+    prim: u32
+    /// How the times of the layer become those of the stage
+    offset: f64
+    scale: f64
+}
+
+/// The path of a file from the folder of the root layer, as if that one named it.
+fn usd_told(root: str, name: str) -> str {
+    let from = Vec.new<str>()
+    let to = Vec.new<str>()
+    for part in root.split("/") { from.push(part.clone()) }
+    for part in name.split("/") { to.push(part.clone()) }
+    let same = 0u64
+    while same + 1u64 < from.len() && same + 1u64 < to.len() && from[same] == to[same] { same += 1u64 }
+    let out = Vec.new<str>()
+    for _ in same + 1u64..from.len() { out.push("..") }
+    for i in same..to.len() { out.push(to[i].clone()) }
+    std.text.join(out, "/")
+}
+
+/// A picture that `layer` names, as the root layer would name it. A full path of another computer stays as it is.
+priv fn UsdShelf.picture_name(s: UsdShelf, layer: u32, asset: str) -> str {
+    if asset.is_empty() || asset.contains(":") || asset.starts_with("/") || asset.starts_with("\\") { return asset.clone() }
+    usd_told(s.root, usd_beside(s.names[layer.to_u64()], asset))
+}
+
+/// The words on a prim, strongest first.
+priv fn UsdShelf.words(s: UsdShelf, p: UsdPlaces) -> Vec<UsdWord> {
+    let out = Vec.new<UsdWord>()
+    for at in p.order() {
+        let place = p.all[at.to_u64()]
+        for (layer, prim, level) in s.says(place) {
+            let (_, offset, scale) = s.stacks[place.stack.to_u64()].layers[level]
+            out.push(UsdWord { place: at, layer, prim, offset: place.offset + offset * place.scale, scale: place.scale * scale })
+        }
+    }
+    move out
+}
+
+/// Whether the stage has the prim: it is written out somewhere, is no pattern, and is not turned off.
+priv fn UsdShelf.is_there(s: UsdShelf, p: UsdPlaces, words: [UsdWord]) -> bool {
+    for w in words { if s.layers[w.layer.to_u64()].stage.prims[w.prim.to_u64()].active is .Some(on) { if !on { return false }; break } }
+    for w in words {
+        let way = p.all[w.place.to_u64()].way
+        match s.layers[w.layer.to_u64()].stage.prims[w.prim.to_u64()].specifier {
+            .Def => return true
+            .Class => if way != .Inherit && way != .Specialize { return false }
+            .Over => {}
+        }
+    }
+    false
+}
+
+/// The names of the children: what weaker layers have comes first, unless a layer says an order.
+priv fn UsdShelf.children(s: UsdShelf, words: [UsdWord]) -> Vec<str> {
+    let out = Vec.new<str>()
+    let known = std.BTreeMap.new<str, bool>()
+    for k in 0u64..words.len() {
+        let w = words[words.len() - 1u64 - k]
+        let stage: view UsdStage = s.layers[w.layer.to_u64()].stage
+        for child in stage.prims[w.prim.to_u64()].children {
+            let name = stage.prims[child.to_u64()].name
+            if known.get_view(name) is .None { let _ = known.insert(name.clone(), true); out.push(name.clone()) }
+        }
+    }
+    for w in words {
+        let .Some(arcs) = s.layers[w.layer.to_u64()].arcs.get_view(w.prim) else { continue }
+        if arcs.order.is_empty() { continue }
+        // Each name that is in the order brings those behind it that are not
+        let sorted = Vec.with_capacity<str>(out.len())
+        let in_order = |name: str| -> bool { for x in arcs.order { if x == name { break true } } else { false } }
+        for name in out { if in_order(name) { break }; sorted.push(name.clone()) }
+        for name in arcs.order {
+            let .Some(at) = (for i in 0u64..out.len() { if out[i] == name { break Option<u64>.Some(i) } } else { Option<u64>.None }) else { continue }
+            sorted.push(name.clone())
+            for i in at + 1u64..out.len() { if in_order(out[i]) { break }; sorted.push(out[i].clone()) }
+        }
+        return move sorted
+    }
+    move out
+}
+
+/// Puts a prim together from the words on it.
+priv fn UsdShelf.merge(mut s: UsdShelf, p: UsdPlaces, words: [UsdWord], mut prim: UsdPrim) {
+    let places = Vec.new<str>()
+    let links = Vec.new<str>()
+    for w in words {
+        places.push("${w.layer}:${w.prim}")
+        if s.layers[w.layer.to_u64()].arcs.get_view(w.prim) is .Some(arcs) && arcs.clips { s.warn("${prim.path} of the USD stage takes its movement from other files (clips), which is not read. Save the movement in the stage itself") }
+        for i in 0u64..s.layers[w.layer.to_u64()].stage.prims[w.prim.to_u64()].attrs.len() {
+            std.fuel.charge(1u64)
+            let from = s.layers[w.layer.to_u64()].stage.prims[w.prim.to_u64()].attrs[i].clone()
+            if from.curve { s.warn("${prim.path}.${from.name} of the USD stage moves by a curve (spline), which is not read. Save it as timeSamples") }
+            let at = match prim.find_attr_idx(from.name) {
+                .Some(there) => there
+                .None => {
+                    prim.attrs.push(UsdAttr { name: from.name.clone(), value: .None, time_samples: [], interpolation: .None, element_size: .None, weight: .None, connection: .None })
+                    prim.attrs.len() - 1u64
+                }
+            }
+            let open = prim.attrs[at].value is .None && !prim.attrs[at].blocked
+            if open && prim.attrs[at].time_samples.is_empty() {
+                for sample in move from.time_samples {
+                    sample.time = w.offset + sample.time * w.scale
+                    if sample.value is .Asset { path } { sample.value = .Asset { path: s.picture_name(w.layer, path) } }
+                    prim.attrs[at].time_samples.push(move sample)
+                }
+            }
+            if open {
+                if from.blocked { prim.attrs[at].blocked = true }
+                else if from.value is .Some(v) { prim.attrs[at].value = .Some(if v is .Asset { path } { .Asset { path: s.picture_name(w.layer, path) } } else { v.clone() }) }
+            }
+            if prim.attrs[at].interpolation is .None { prim.attrs[at].interpolation = from.interpolation.clone() }
+            if prim.attrs[at].element_size is .None { prim.attrs[at].element_size = from.element_size }
+            if prim.attrs[at].weight is .None { prim.attrs[at].weight = from.weight }
+            if prim.attrs[at].connection is .None && from.connection is .Some(link) {
+                prim.attrs[at].connection = .Some(if link.is_empty() { "" } else { match p.outside(w.place, link) { .Some(there) => there, .None => { s.leads_out(prim.path, link); "" } } })
+            }
+        }
+        for rel in s.layers[w.layer.to_u64()].stage.prims[w.prim.to_u64()].rels { if !(for x in links { if x == rel.name { break true } } else { false }) { links.push(rel.name.clone()) } }
+    }
+    for i in 0u64..prim.attrs.len() { if prim.attrs[i].connection == .Some("") { prim.attrs[i].connection = .None } }
+    for name in links {
+        let list = Vec.new<str>()
+        for k in 0u64..words.len() {
+            let w = words[words.len() - 1u64 - k]
+            let source: view UsdPrim = s.layers[w.layer.to_u64()].stage.prims[w.prim.to_u64()]
+            let .Some(at) = source.find_rel_idx(name) else { continue }
+            let edit = source.rels[at].targets.clone()
+            let lost = Vec.new<str>()
+            let out = |all: [str], mut lost: Vec<str>| -> Vec<str> {
+                let there = Vec.new<str>()
+                for path in all { match p.outside(w.place, path) { .Some(x) => { there.push(x) }, .None => { lost.push(path.clone()) } } }
+                move there
+            }
+            let moved = UsdListEdit<str> {
+                whole: match edit.whole { .Some(all) => .Some(out(all.view_of(), mut lost)), .None => .None }
+                first: out(edit.first.view_of(), mut lost), last: out(edit.last.view_of(), mut lost), added: out(edit.added.view_of(), mut lost), gone: out(edit.gone.view_of(), mut lost)
+            }
+            list = moved.over(list.view_of())
+            for path in lost { s.leads_out(prim.path, path) }
+        }
+        prim.rels.push(UsdRel { name: name.clone(), targets: UsdListEdit.of<str>(move list) })
+    }
+    prim.origin = std.text.join(places, " ")
+}
+priv fn UsdShelf.leads_out(mut s: UsdShelf, prim: str, path: str) { s.warn("$prim of the USD stage names $path, which lies outside of what was taken from its layer. That is left out") }
+
+/// Reads a stage whose root layer is `bytes`, and takes its other layers from `files`. What the importer should say
+/// comes into `said`, and the variants that the stage offers into `offers`.
+fn read_usd_stage(
+    file: str, bytes: [u8], files: Option<view ArchiveMap>, wanted: std.json.Value, most: u64, mut said: Vec<str>, mut offers: Vec<UsdOffer>,
+) -> UsdStage fails { ImportError } {
+    let root = usd_beside("", file)
+    let s = UsdShelf.new(root, most)
+    s.choose_from(wanted)?
+    let first = s.add(root, read_usd_layer(bytes)?)
+    let stack = s.stack(first, files)?
+    let stage = UsdStage.new()
+    {
+        let top: view UsdStage = s.layers[0u64].stage
+        stage.up_axis = top.up_axis
+        stage.meters_per_unit = top.meters_per_unit
+        stage.time_codes_per_second = top.time_codes_per_second
+        stage.start_time_code = top.start_time_code
+    }
+    let top = s.places_of(stack, "/", files, 0u64)?
+    let waiting: Vec<(UsdPlaces, u32, str)> = []
+    let names = s.children(s.words(top).view_of())
+    for k in 0u64..names.len() { waiting.push((top.clone(), 0u32, names[names.len() - 1u64 - k].clone())) }
+    while !waiting.is_empty() {
+        std.fuel.charge(1u64)
+        let .Ok((p, parent, name)) = try waiting.pop() else { break }
+        p.descend(name)
+        if p.level > MOST_DEEP.to_i64() { fail .LimitExceeded { reason: "the USD stage nests its prims more than $MOST_DEEP deep" } }
+        s.follow(mut p, files, 0u64)?
+        p.drop_silent(s)
+        let words = s.words(p)
+        if !s.is_there(p, words.view_of()) { continue }
+        if stage.prims.len() >= MOST_PRIMS { fail .LimitExceeded { reason: "the USD stage has more than $MOST_PRIMS prims" } }
+        let at = stage.put(usd_child_path(stage.prims[parent.to_u64()].path, name), name, parent, true)
+        for w in words { let kind = s.layers[w.layer.to_u64()].stage.prims[w.prim.to_u64()].type_name; if !kind.is_empty() { stage.prims[at.to_u64()].type_name = kind.clone(); break } }
+        s.merge(p, words.view_of(), mut stage.prims[at.to_u64()])
+        let below = s.children(words.view_of())
+        for k in 0u64..below.len() { waiting.push((p.clone(), at, below[below.len() - 1u64 - k].clone())) }
+    }
+    if !s.lost.is_empty() && !(files is .Some(all) && all.whole) {
+        let missing = Vec.new<str>()
+        for (name, _) in s.lost { missing.push(name.clone()) }
+        fail .Beside { names: move missing }
+    }
+    for (name, by) in s.lost { said.push("$by takes a part of the model from the USD layer $name, which is neither beside the model nor in its archive. That part is missing") }
+    for w in s.warnings { said.push(w.clone()) }
+    for layer in s.layers { for word in layer.unread { said.push("The USD stage uses $word, which is not read") } }
+    offers = std.mem.replace(mut s.offers, Vec.new<UsdOffer>())
+    stage.packed = std.mem.replace(mut s.packed, pe_codec.SortedMap.new<Vec<u8>>())
+    // Without a value of its own it has the one of the first moment
+    for i in 0u64..stage.prims.len() {
+        for k in 0u64..stage.prims[i].attrs.len() {
+            let a: view UsdAttr = stage.prims[i].attrs[k]
+            if a.value is .Some(_) || a.blocked || a.time_samples.is_empty() { continue }
+            let first = a.time_samples[0u64].value.clone()
+            stage.prims[i].attrs[k].value = .Some(move first)
+        }
+    }
+    move stage
+}
+
+/// Forgets the places that say nothing of this prim and lead nowhere, so that they are not asked for its children.
+priv fn UsdPlaces.drop_silent(mut p: UsdPlaces, s: UsdShelf) {
+    let keep = Vec.filled<bool>(p.all.len(), false)
+    for i in 0u64..p.all.len() {
+        if s.says(p.all[i]).is_empty() { continue }
+        let at: Option<u32> = .Some(i.to_u32())
+        while at is .Some(k) { if keep[k.to_u64()] { break }; keep[k.to_u64()] = true; at = p.all[k.to_u64()].above }
+    }
+    if keep.is_empty() { return }
+    keep[0u64] = true
+    let number = Vec.filled<u32>(p.all.len(), 0u32)
+    let next = 0u32
+    for i in 0u64..keep.len() { if keep[i] { number[i] = next; next += 1u32 } }
+    if next.to_u64() == p.all.len() { return }
+    let old = std.mem.replace(mut p.all, Vec.with_capacity<UsdPlace>(next.to_u64()))
+    let i = 0u64
+    for x in move old {
+        if keep[i] {
+            let below = Vec.new<u32>()
+            for b in x.below { if keep[b.to_u64()] { below.push(number[b.to_u64()]) } }
+            x.below = move below
+            x.above = match x.above { .Some(k) => .Some(number[k.to_u64()]), .None => .None }
+            p.all.push(move x)
+        }
+        i += 1u64
+    }
+}
+
+/// The variants that a stage offers and the chosen ones, for the report of the import.
+fn variants_report(offers: [UsdOffer]) -> Option<std.json.Value> {
+    if offers.is_empty() { return .None }
+    let all = Vec.new<std.json.Value>()
+    for o in offers {
+        let out = std.json.object()
+        out.push("prim", text_json(o.prim))
+        out.push("set", text_json(o.set))
+        out.push("names", j_list([text_json(n) for n in o.names]))
+        out.push("chosen", if o.chosen.is_empty() { std.json.Value.Null } else { text_json(o.chosen) })
+        all.push(out.finish())
+    }
+    .Some(j_list(move all))
+}
+
+/// `settings.variants`: a variant for each set by its name, or for the sets of one prim: `{"/Chair": {"size": "big"}}`.
+priv fn UsdShelf.choose_from(mut s: UsdShelf, wanted: std.json.Value) fails { ImportError } {
+    if wanted is .Null { return }
+    let .Object { keys, values } = wanted else { fail .ValidationFailed { reason: "settings.variants must be an object such as {\"size\":\"big\"}" } }
+    for i in 0u64..keys.len() {
+        if values[i].as_str() is .Some(name) && !keys[i].starts_with("/") { let _ = s.wanted.insert(keys[i].clone(), name.clone()); continue }
+        let .Object { keys: sets, values: names } = values[i] else { fail .ValidationFailed { reason: "settings.variants.${keys[i]} must be the name of a variant, or sets and variants for a prim" } }
+        for k in 0u64..sets.len() {
+            let .Some(name) = names[k].as_str() else { fail .ValidationFailed { reason: "settings.variants.${keys[i]}.${sets[k]} must be the name of a variant" } }
+            let _ = s.wanted.insert("${keys[i]}{${sets[k]}}", name.clone())
+        }
+    }
+}

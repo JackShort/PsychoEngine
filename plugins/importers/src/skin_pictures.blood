@@ -1,0 +1,231 @@
+/// What skin brings beside its color: how far light scatters under each point, how much of a highlight its pores and
+/// creases keep, and the wrinkles that the shapes of a face fold.
+namespace pe_importers
+
+/// What one blend shape at full weight does to the four regions: it stretches them above zero and compresses them below.
+@derive(Eq, Show)
+pub struct WrinkleFold {
+    pub shape: str
+    pub regions: [f32; 4]
+}
+
+/// Its normal map with the face stretched and with it compressed, the regions that they cover, one in each channel, and
+/// the blend shapes that fold them.
+@derive(Eq, Show)
+pub struct WrinkleSource {
+    pub stretched: Option<TextureRef> = .None
+    pub compressed: Option<TextureRef> = .None
+    pub regions: Option<TextureRef> = .None
+    pub shapes: Vec<WrinkleFold> = []
+}
+
+priv fn skin_wrong(what: str, why: str) -> ImportError { ImportError.ValidationFailed { reason: "${what} ${why}" } }
+
+/// Reads `wrinkles`. `find` has the picture that lies under a key of it, or none as long as its file is not there yet.
+fn WrinkleSource.read(
+    v: std.json.Value, what: str, find: |std.json.Value, str, str| -> Result<Option<TextureRef>, ImportError>,
+) -> Option<WrinkleSource> fails { ImportError } {
+    if v is .Null { return .None }
+    let .Object { keys, values } = v else { fail skin_wrong(what, "must be an object, or null for none") }
+    let out = WrinkleSource {}
+    let maps = 0u64
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        let given = values[i]
+        let at = "${what}.${key}"
+        if given is .Null { continue }
+        if key == "stretched" { out.stretched = find(v, key, at)?; maps += 1u64 }
+        else if key == "compressed" { out.compressed = find(v, key, at)?; maps += 1u64 }
+        else if key == "regions" { out.regions = find(v, key, at)? }
+        else if key == "shapes" {
+            let .Object { keys: names, values: weights } = given else { fail skin_wrong(at, "must give each blend shape its weights for the regions") }
+            for k in 0u64..names.len() {
+                let wrong = "must list one to four weights from -1 to 1, one for each region"
+                let .List { items } = weights[k] else { fail skin_wrong("${at}.${names[k]}", wrong) }
+                if items.len() == 0u64 || items.len() > 4u64 { fail skin_wrong("${at}.${names[k]}", wrong) }
+                let row = [0.0f32; 4]
+                for n in 0u64..items.len() {
+                    let .Some(x) = mo_json_f64_opt(items[n]) else { fail skin_wrong("${at}.${names[k]}", wrong) }
+                    if x < -1.0 || x > 1.0 { fail skin_wrong("${at}.${names[k]}", wrong) }
+                    row[n] = x.to_f32()
+                }
+                out.shapes.push(WrinkleFold { shape: names[k].clone(), regions: row })
+            }
+        } else { fail skin_wrong(at, "is no setting. There is stretched, compressed, regions and shapes") }
+    }
+    if maps == 0u64 { fail skin_wrong(what, "needs a stretched or a compressed map") }
+    .Some(move out)
+}
+
+/// The maps of one skin, decoded.
+struct SkinMaps {
+    scattering: Option<DecodedModelImage>
+    cavity: Option<DecodedModelImage>
+    regions: Option<DecodedModelImage>
+    /// How much of the skin the painted layers hide, whose matter lets no light into it and has a relief of its own
+    hidden: Option<DecodedModelImage>
+    wrinkled: bool
+    /// The widest edge that the first two may have
+    edge: u32
+}
+
+priv fn skin_map_edge(settings: std.json.Value, name: str, cap: u32) -> u32 fails { ImportError } {
+    let .Some(v) = mo_mat_option(settings, name, "skinMapEdge") else { return cap }
+    if v is .Null { return cap }
+    if mo_json_f64_opt(v) is .Some(x) && (x == 512.0 || x == 1024.0 || x == 2048.0) { return x.to_u64().to_u32() }
+    fail .ValidationFailed { reason: "skinMapEdge must be 512, 1024 or 2048" }
+}
+
+/// The maps that the material with this finish gets, or none with a word why what was given is not used.
+fn SkinMaps.of(
+    pm: PbrMaterial, skin: bool, relief: bool, images: [EmbeddedImage], mut cache: ModelImageCache, move hidden: Option<DecodedModelImage>,
+    settings: std.json.Value, cap: u32, mut warnings: Vec<str>,
+) -> Option<SkinMaps> fails { ImportError } {
+    let name = pm.name
+    let edge = skin_map_edge(settings, name, cap)?
+    let asked = mo_has_explicit_mat_option(settings, name, "skinMapEdge")
+    let pores = pm.scattering_tex is .Some(_) || pm.cavity_tex is .Some(_)
+    let given = pores || pm.wrinkles is .Some(_)
+    let why = if !skin { "it is not skin" } else if pm.lightmap is .Some(_) { "its pictures lie in a lightmap" } else if !relief { "relief is false" } else { "" }
+    if !why.is_empty() {
+        if given { warnings.push("$name draws without its maps of scattering, cavity and wrinkles, since $why") }
+        else if asked { warnings.push("the skinMapEdge of $name is not used, since $why") }
+        return .None
+    }
+    if asked && !pores { warnings.push("the skinMapEdge of $name is not used, since it has no map of scattering or cavity") }
+    else if asked && edge > cap { warnings.push("the skinMapEdge of $name is lowered from $edge to its textureEdge of $cap") }
+    if !given && hidden is .None { return .None }
+    let out = SkinMaps {
+        scattering: cache.get_or_decode(images, pm.scattering_tex)?, cavity: cache.get_or_decode(images, pm.cavity_tex)?
+        regions: .None, hidden: move hidden, wrinkled: false, edge: mo_min_u32(edge, cap)
+    }
+    if pm.wrinkles is .Some(w) {
+        out.wrinkled = true
+        out.regions = cache.get_or_decode(images, w.regions)?
+        if w.shapes.is_empty() { warnings.push("the wrinkles of $name never show, since wrinkles.shapes names no blend shape that folds them") }
+        if out.regions is .None {
+            for s in w.shapes {
+                if s.regions[1u64] == 0.0f32 && s.regions[2u64] == 0.0f32 && s.regions[3u64] == 0.0f32 { continue }
+                warnings.push("the blend shape ${s.shape} folds more than the first region of $name, and without a map of regions there is only that one")
+            }
+        }
+    }
+    .Some(move out)
+}
+
+/// The colors and the response of the relief map of skin at `n` texels a side.
+priv fn SkinMaps.planes(s: SkinMaps, n: u32) -> (Vec<u8>, Vec<u8>) {
+    let many = n.to_u64() * n.to_u64()
+    let at_size = |img: Option<view DecodedModelImage>| -> Option<Vec<u8>> {
+        let .Some(one) = img else { return .None }
+        .Some(match mo_prepare_map(.Some(one), n, CutoutUsage {}, 1.0f32, 1.0f32) {
+            .Some(small) => mo_resize_rgba(small.rgba.view_of(), small.width, small.height, n, n)
+            .None => mo_resize_rgba(one.rgba.view_of(), one.width, one.height, n, n)
+        })
+    }
+    let (scattering, cavity) = (at_size(as_view(s.scattering)), at_size(as_view(s.cavity)))
+    let (regions, hidden) = (at_size(as_view(s.regions)), at_size(as_view(s.hidden)))
+    let (color, response) = (Vec.with_capacity<u8>(many * 4u64), Vec.with_capacity<u8>(many * 4u64))
+    let byte = |map: Option<Vec<u8>>, i: u64, none: f32| -> f32 { match map { .Some(m) => m[i].to_f32() / 255.0f32, .None => none } }
+    let plain = art.relief_texel(1.0f32, 0.0f32, 1.0f32, [1.0f32, 0.0f32], 0.0f32)
+    for i in 0u64..many {
+        let o = 4u64 * i
+        let open = 1.0f32 - byte(hidden, o, 0.0f32)
+        let (c, r) = plain
+        let (share, held) = art.relief_skin(byte(scattering, o, 1.0f32) * open, 1.0f32 - (1.0f32 - byte(cavity, o, 1.0f32)) * open)
+        c[2u64] = share
+        r[3u64] = held
+        if s.wrinkled {
+            let row = [open, 0.0f32, 0.0f32, 0.0f32]
+            if regions is .Some(m) { for k in 0u64..4u64 { row[k] = m[o + k].to_f32() / 255.0f32 * open } }
+            let (c2, r2) = art.relief_regions(mut c, mut r, row)
+            c = c2
+            r = r2
+        }
+        for k in 0u64..4u64 { color.push(c[k]); response.push(r[k]) }
+    }
+    (move color, move response)
+}
+
+/// The relief map: the usual sizes, and one finer that the maps of scattering and cavity fill. Also its edge and bytes.
+fn SkinMaps.stream(s: SkinMaps) -> (Vec<u8>, Option<(u32, u64)>) fails { ImportError } {
+    let out = Vec.new<u8>()
+    let packet = |n: u32| -> Result<Vec<u8>, ImportError> {
+        let (color, response) = s.planes(n)
+        match try art.encode_mat1_from_rgba(0u32, n, art.MAT_FLAG_MODEL, color.view_of(), response.view_of()) {
+            .Ok(bytes) => .Ok(move bytes)
+            .Err(e) => .Err(.InvalidData { reason: "the relief map of skin: $e" })
+        }
+    }
+    for n in art.EDGES { push_bytes(mut out, packet(n)?.view_of()) }
+    let fill = 0u32
+    for img in [as_view(s.scattering), as_view(s.cavity)] { if img is .Some(one) { fill = mo_max_u32(fill, mo_max_u32(one.width, one.height)) } }
+    for k in [1u64, 0u64] {
+        let n = art.DETAIL_EDGES[k]
+        if n > mo_min_u32(fill, s.edge) { continue }
+        let fine = packet(n)?
+        push_bytes(mut out, fine.view_of())
+        return (move out, .Some((n, fine.len())))
+    }
+    (move out, .None)
+}
+
+/// Cooks the relief map and the wrinkles of a skin into `pool` and names them in `finish`. Returns what the report says.
+fn SkinMaps.cook(
+    s: SkinMaps, pm: PbrMaterial, images: [EmbeddedImage], mut cache: ModelImageCache, mut pool: ModelMapPool, mut finish: art.Finish,
+    cap: u32, tiles: bool, flip: bool,
+) -> std.json.Value fails { ImportError } {
+    let (relief, finer) = s.stream()?
+    finish.relief_map = .Some(pool.insert(move relief)?)
+    let out = std.json.object()
+    out.push("occlusion", j_bool(false))
+    for key in ["heightMm", "displacement", "anisotropy"] { out.push(key, .Null) }
+    out.push("scattering", j_bool(s.scattering is .Some(_)))
+    out.push("cavity", j_bool(s.cavity is .Some(_)))
+    if finer is .Some((edge, bytes)) {
+        let row = std.json.object()
+        row.push("edge", j_u64(edge.to_u64()))
+        row.push("bytes", j_u64(bytes))
+        out.push("detail", row.finish())
+    }
+    let .Some(w) = pm.wrinkles else { return out.finish() }
+    let none: Option<view DecodedModelImage> = .None
+    for k in 0u64..2u64 {
+        let map = cache.get_or_decode(images, if k == 0u64 { w.stretched } else { w.compressed })?
+        if map is .None { continue }
+        // Folds are as deep as the relief of the skin that they take the place of
+        let (stream, _) = mo_encode_pbr_stream(
+            none, as_view(map), none, none, art.MAT_FLAG_MODEL, cap, tiles, flip, 1.0f32, false, CutoutUsage {}, pm.normal_scale, 1.0f32,
+        )?
+        let slot: Option<u32> = .Some(pool.insert(move stream)?)
+        if k == 0u64 { finish.stretched_map = slot } else { finish.compressed_map = slot }
+    }
+    let row = std.json.object()
+    row.push("stretched", j_bool(finish.stretched_map is .Some(_)))
+    row.push("compressed", j_bool(finish.compressed_map is .Some(_)))
+    row.push("regions", j_bool(s.regions is .Some(_)))
+    row.push("shapes", j_list([text_json(one.shape) for one in w.shapes]))
+    out.push("wrinkles", row.finish())
+    out.finish()
+}
+
+/// Gives the blend shapes of the model what they fold. `given` has the name of the material with each of them.
+fn fold_shapes(mut rig: world.Rig, given: [(str, WrinkleFold)]) fails { ImportError } {
+    for i in 0u64..given.len() {
+        let (material, fold) = given[i]
+        for k in 0u64..i {
+            if given[k].1.shape == fold.shape && given[k].1.regions != fold.regions {
+                fail .ValidationFailed { reason: "${given[k].0} and $material give the blend shape ${fold.shape} different weights in wrinkles.shapes" }
+            }
+        }
+        let found = false
+        for r in 0u64..rig.morphs.len() {
+            for t in 0u64..rig.morphs[r].targets.len() {
+                if rig.morphs[r].targets[t].name != fold.shape { continue }
+                rig.morphs[r].targets[t].wrinkle = fold.regions
+                found = true
+            }
+        }
+        if !found { fail .ValidationFailed { reason: "wrinkles.shapes of $material names ${fold.shape}, which is no blend shape of this model" } }
+    }
+}

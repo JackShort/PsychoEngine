@@ -11,7 +11,7 @@ fn zip_model_rank(name: str) -> Option<u32> {
     .None
 }
 
-priv fn file_ending(name: str) -> str {
+fn file_ending(name: str) -> str {
     let raw: [u8] = name
     let from = raw.len()
     while from > 0u64 && raw[from - 1u64] != 46u8 { from -= 1u64 }
@@ -34,10 +34,10 @@ priv fn zip_models(archive: ArchiveMap) -> Vec<str> {
     move names
 }
 
-/// The scene of an import, of which `settings` may select a part. When it needs files beside its own that the host
-/// has not `brought`, `wants` of the scene names them.
+/// The scene of an import, of which `settings` may select a part. When the host `asks` and has not `brought` all the
+/// files that the model needs beside its own, `wants` of the scene names the rest.
 fn import_selected_scene(
-    file: str, bytes: [u8], settings_json: str, limits: ImportLimits, brought: Option<view pe_codec.SortedMap<Vec<u8>>>,
+    file: str, bytes: [u8], settings_json: str, limits: ImportLimits, brought: Option<view pe_codec.SortedMap<Vec<u8>>>, asks: bool,
 ) -> ImportedScene fails { ImportError } {
     let settings = std.json.Value.parse(if settings_json.is_empty() { "{}" } else { settings_json }) catch {
         _ => fail .InvalidData { reason: "settings must be an object" }
@@ -60,14 +60,36 @@ fn import_selected_scene(
         }
         if zip_model_rank(member) is .None { fail .InvalidData { reason: "settings.file ${chosen} is no model" } }
         let inside = selected_scene(member, data.view_of(), .Some(archive), settings, limits)?
-        apply_own_pictures(mut inside, member, settings, .Some(archive), brought)?
+        give_pictures(mut inside, member, settings, .Some(archive), brought, asks)?
         move inside
     } else {
         if !chosen.is_empty() && file_basename(chosen) != file_basename(file) {
             fail .InvalidData { reason: "settings.file ${chosen} selects a file in a ZIP, and ${file} is none" }
         }
-        let whole = selected_scene(file, bytes, .None, settings, limits)?
-        apply_own_pictures(mut whole, file, settings, .None, brought)?
+        // Files beside the model may name further ones, so that it is read again with each of them
+        let near = ArchiveMap.new()
+        near.whole = false
+        let first = true
+        let whole = ImportedScene.new(.Gltf, file)
+        while true {
+            let missing = match try selected_scene(file, bytes, if first { .None } else { .Some(near) }, settings, limits) {
+                .Ok(ready) => { whole = move ready; break }
+                .Err(.Beside { names }) => { if near.whole { fail .Beside { names: move names } }; move names }
+                .Err(e) => fail e
+            }
+            first = false
+            let came = false
+            for name in missing {
+                let found: Option<view Vec<u8>> = match brought { .Some(all) => all.get_view(name), .None => .None }
+                match found {
+                    .Some(there) => if !there.is_empty() { let _ = near.files.insert(name.clone(), there.to_owned()); came = true }
+                    .None => if asks { whole.wants.push(name.clone()) }
+                }
+            }
+            if !whole.wants.is_empty() { return move whole }
+            if !came { near.whole = true }
+        }
+        give_pictures(mut whole, file, settings, .None, brought, asks)?
         move whole
     }
     if !import_preparation(settings) { select_import_clips(mut scene, settings)? }
@@ -82,7 +104,12 @@ priv fn selected_scene(
     let format = if is_alembic_source(file, bytes) { AssetFormat.Zip } else { detect_format(file, bytes) }
     let gltf = format is .Glb || format is .Gltf
     if setting_given(settings, "scene") && !gltf { fail .InvalidData { reason: "settings.scene selects a scene of a glTF or GLB file, and ${file} is none" } }
-    let scene = if gltf {
+    let usd = format is .Usda || format is .Usdc || format is .Usdz
+    if setting_given(settings, "variants") && !usd { fail .InvalidData { reason: "settings.variants chooses in a USD file, and ${file} is none" } }
+    let scene = if usd {
+        if picks { fail .InvalidData { reason: "settings.nodes, excludeNodes and allNodes select in a glTF, GLB or FBX file, and ${file} is none" } }
+        usd_scene_of(file, bytes, archive, settings, limits)?
+    } else if gltf {
         parse_gltf_scene(file, bytes, archive, limits, PureFallbackCodecSeam {}, .None, .Some(settings))?
     } else {
         let whole = import_scene_auto(file, bytes, archive, limits, PureFallbackCodecSeam {})?

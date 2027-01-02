@@ -1,0 +1,41 @@
+/// Tests that look at the finished model while a clip moves it, and not only at what was read from the file.
+namespace pe_importers
+
+/// A leg as GLB: a hip, a knee 1 m above it and a triangle that hangs on the knee. Its clip turns the hip by a quarter
+/// within a second. `hip` and `knee` place the two nodes.
+priv fn mvt_leg(hip: str, knee: str) -> Vec<u8> {
+    let bin = Vec.new<u8>()
+    for v in [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32] { push_f32_le(mut bin, v) }
+    for _ in 0u64..3u64 { for k in [1u8, 0u8, 0u8, 0u8] { bin.push(k) } }
+    for _ in 0u64..3u64 { for k in [1.0f32, 0.0f32, 0.0f32, 0.0f32] { push_f32_le(mut bin, k) } }
+    for v in [0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.70710677f32, 0.70710677f32] { push_f32_le(mut bin, v) }
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0,2]}],\"nodes\":[{\"name\":\"Hip\",\"children\":[1],$hip},{\"name\":\"Knee\",$knee},{\"name\":\"Body\",\"mesh\":0,\"skin\":0}],\"skins\":[{\"joints\":[0,1]}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"JOINTS_0\":1,\"WEIGHTS_0\":2}}]}],\"animations\":[{\"name\":\"Move\",\"samplers\":[{\"input\":3,\"output\":4}],\"channels\":[{\"sampler\":0,\"target\":{\"node\":0,\"path\":\"rotation\"}}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]},{\"bufferView\":1,\"componentType\":5121,\"count\":3,\"type\":\"VEC4\"},{\"bufferView\":2,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"},{\"bufferView\":3,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\",\"min\":[0],\"max\":[1]},{\"bufferView\":4,\"componentType\":5126,\"count\":2,\"type\":\"VEC4\"}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":12},{\"buffer\":0,\"byteOffset\":48,\"byteLength\":48},{\"buffer\":0,\"byteOffset\":96,\"byteLength\":8},{\"buffer\":0,\"byteOffset\":104,\"byteLength\":32}],\"buffers\":[{\"byteLength\":136}]}"
+    mmt_pack_glb(json, bin.view_of())
+}
+
+/// Where the knee of a finished model stands from its hip when the clip has run for a second, in lengths of the thigh.
+priv fn mvt_knee(made: CookedModelOutput) -> Option<[f32; 2]> {
+    let rig: view world.Rig = made.model_file.model.rig
+    let tracks = world.RigTracks { exact: made.model_file.stream.keys.clone(), packed: made.model_file.stream.packed.clone() }
+    let (.Some(clip), .Some(hip), .Some(knee)) = (rig.clip("Move"), rig.node("Hip"), rig.node("Knee")) else { return .None }
+    let pose = rig.pose(tracks, .Some(clip), 1.0f32, false)
+    let way = pose.nodes[knee].w_axis.truncate().sub(pose.nodes[hip].w_axis.truncate())
+    .Some([way.x / way.length(), way.y / way.length()])
+}
+
+test "the clip of a glTF moves the finished model, also where its bones are matrices" {
+    let moved = "\"translation\":[0,1,0]"
+    let as_matrix = "\"matrix\":[1,0,0,0, 0,1,0,0, 0,0,1,0, 0,1,0,1]"
+    for (hip, knee) in [("\"translation\":[0,0,0]", moved), ("\"matrix\":[1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]", as_matrix.clone()), ("\"matrix\":[0,0,-2,0, 0,2,0,0, 2,0,0,0, 0,3,0,1]", as_matrix)] {
+        let made = import_selected_model("leg.glb", mvt_leg(hip, knee).view_of(), "{}", ImportLimits.default())?
+        let .Some(way) = mvt_knee(made) else { assert false; return }
+        std.test.assert_eq("to the side with $hip: ${way[0u64]} ${way[1u64]}", std.f32.abs(way[0u64]) > 0.999f32, true)
+        // Scripts and physics can move both
+        for node in made.model_file.model.rig.nodes { assert node.matrix is .None }
+    }
+}
+
+test "a bone that is skewed stays as it is, and a warning names it" {
+    let made = import_selected_model("leg.glb", mvt_leg("\"matrix\":[1,0,0,0, 0.5,1,0,0, 0,0,1,0, 0,0,0,1]", "\"translation\":[0,1,0]").view_of(), "{}", ImportLimits.default())?
+    std.test.assert_eq(made.report_json, made.report_json.contains("No clip moves Hip"), true)
+}

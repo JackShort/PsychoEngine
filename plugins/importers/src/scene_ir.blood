@@ -95,6 +95,37 @@ pub struct TextureRef {
     pub tex_coord: u32
     pub scale: f32
     pub transform: Option<UvTransform>
+    /// Where a picture of one channel lies in the image: 0 red, 1 green, 2 blue, 3 alpha
+    pub channel: u32 = 0u32
+    /// Whether it says the opposite, such as gloss for roughness
+    pub invert: bool = false
+}
+
+/// How pictures lie on a surface: their scale, then a turn in radians, then an offset, from the lower left
+@derive(Copy, Eq, Show)
+pub struct PictureLie {
+    pub scale: [f32; 2] = [1.0f32; 2]
+    pub turn: f32 = 0.0f32
+    pub offset: [f32; 2] = [0.0f32; 2]
+}
+pub fn PictureLie.moves(l: PictureLie) -> bool { l != PictureLie {} }
+
+/// A picture that the file of a model names for one of its materials, before anybody has looked for it.
+pub struct PictureLink {
+    pub material: u32
+    /// What it shows, in the words of the settings, such as `color`. `bump` may be a normal map or a height.
+    pub slot: str
+    /// How the file spells its name, the best spelling first
+    pub names: Vec<str>
+    /// The picture itself, when it lies in the file of the model
+    pub bytes: Vec<u8> = []
+    pub channel: u32 = 0u32
+    pub invert: bool = false
+    /// The strength of a normal map, or where a surface ends at an alpha: 0 lets it fade instead
+    pub level: f32 = 1.0f32
+    /// What the picture is multiplied with
+    pub factor: [f32; 3] = [1.0f32; 3]
+    pub lie: PictureLie = PictureLie {}
 }
 
 /// Complete PBR metallic-roughness + KHR extension material IR.
@@ -130,14 +161,6 @@ pub struct PbrMaterial {
     pub occlusion_tex: Option<TextureRef>
     pub emissive_tex: Option<TextureRef>
     pub height_tex: Option<TextureRef>
-    pub height_mm: Option<f32>
-    pub carried_shading_json: Option<str>
-    pub carried_groom_json: Option<str>
-    pub carried_wetness: Option<f32>
-    pub carried_load_early: Option<bool>
-    pub carried_relief: Option<bool>
-    pub carried_displacement_json: Option<str>
-    pub carried_version: u32
     /// How the textures lie in a lightmap, for a material that is drawn in the atlas of one.
     pub lightmap: Option<LightmapLayout> = .None
     /// Single channels that the settings give as pictures of their own
@@ -147,6 +170,14 @@ pub struct PbrMaterial {
     /// The layer that stays one of its own in the game, and those that are painted into the pictures
     pub layer: Option<LayerSource> = .None
     pub layers: Vec<LayerSource> = []
+    /// What only skin has
+    pub scattering_tex: Option<TextureRef> = .None
+    pub cavity_tex: Option<TextureRef> = .None
+    pub wrinkles: Option<WrinkleSource> = .None
+    /// The settings in `extras.psychoengine`, as JSON
+    pub carried: Option<str> = .None
+    /// Whether the file gives its specular reflection pictures or a tint, which no shading here reads
+    pub specular_maps: bool = false
 }
 
 pub fn PbrMaterial.default_named(name: str) -> PbrMaterial {
@@ -181,63 +212,6 @@ pub fn PbrMaterial.default_named(name: str) -> PbrMaterial {
         occlusion_tex: .None
         emissive_tex: .None
         height_tex: .None
-        height_mm: .None
-        carried_shading_json: .None
-        carried_groom_json: .None
-        carried_wetness: .None
-        carried_load_early: .None
-        carried_relief: .None
-        carried_displacement_json: .None
-        carried_version: 0u32
-    }
-}
-
-pub fn PbrMaterial.clone_full(m: PbrMaterial) -> PbrMaterial {
-    PbrMaterial {
-        name: m.name.clone()
-        material_ref: match m.material_ref { .Some(r) => .Some(r.clone()), .None => .None }
-        base_color: m.base_color
-        metallic: m.metallic
-        roughness: m.roughness
-        emissive: m.emissive
-        emissive_strength: m.emissive_strength
-        alpha_mode: m.alpha_mode
-        alpha_cutoff: m.alpha_cutoff
-        double_sided: m.double_sided
-        shading_family: m.shading_family
-        ior: m.ior
-        unlit: m.unlit
-        transmission: m.transmission
-        clearcoat: m.clearcoat
-        clearcoat_roughness: m.clearcoat_roughness
-        sheen_color: m.sheen_color
-        sheen_roughness: m.sheen_roughness
-        anisotropy_strength: m.anisotropy_strength
-        anisotropy_rotation: m.anisotropy_rotation
-        anisotropy_tex: m.anisotropy_tex
-        specular_factor: m.specular_factor
-        normal_scale: m.normal_scale
-        occlusion_strength: m.occlusion_strength
-        base_color_tex: m.base_color_tex
-        normal_tex: m.normal_tex
-        metallic_roughness_tex: m.metallic_roughness_tex
-        occlusion_tex: m.occlusion_tex
-        emissive_tex: m.emissive_tex
-        height_tex: m.height_tex
-        height_mm: m.height_mm
-        carried_shading_json: match m.carried_shading_json { .Some(s) => .Some(s.clone()), .None => .None }
-        carried_groom_json: match m.carried_groom_json { .Some(s) => .Some(s.clone()), .None => .None }
-        carried_wetness: m.carried_wetness
-        carried_load_early: m.carried_load_early
-        carried_relief: m.carried_relief
-        carried_displacement_json: m.carried_displacement_json.clone()
-        carried_version: m.carried_version
-        lightmap: m.lightmap.clone()
-        roughness_tex: m.roughness_tex
-        metallic_tex: m.metallic_tex
-        alpha_tex: m.alpha_tex
-        layer: m.layer.clone()
-        layers: m.layers.clone()
     }
 }
 
@@ -249,6 +223,8 @@ pub struct EmbeddedImage {
     pub height: u32
     pub encoded_bytes: Vec<u8>
     pub rgba_pixels: Vec<u8>
+    /// Where a glTF file says that the picture lies, when it is not in it
+    pub uri: str = ""
 }
 
 pub fn EmbeddedImage.from_raw(name: str, mime: str, raw: [u8]) -> EmbeddedImage {
@@ -297,6 +273,8 @@ pub struct ImportMesh {
     pub joints: Vec<[u16; 4]>
     pub weights: Vec<[u8; 4]>
     pub spare_byte: Vec<i8>
+    /// `_WIND_WEIGHT` of a glTF file, 0 to 1 at each vertex
+    pub wind_weights: Vec<f32> = []
     pub indices: Vec<u32>
     pub morph_targets: Vec<MorphTargetData>
     pub min: [f32; 3]
@@ -472,6 +450,18 @@ pub fn SceneNode.new(name: str, parent: Option<u32>) -> SceneNode {
     }
 }
 
+/// Puts a node where a matrix has it. It is kept as a place, a turn and a size, which a clip can move. Only a matrix that
+/// is none of that, such as a skewed one, stays as it is, and a clip leaves such a node alone.
+fn SceneNode.stand(mut n: SceneNode, at: pe_math.Mat4) {
+    let (scale, turn, place) = at.to_scale_rotation_translation()
+    n.local = LocalTransform { translation: place.to_array(), rotation: turn.normalize_or_identity().to_array(), scale: scale.to_array() }
+    n.matrix = .None
+    let (told, made) = (at.to_cols_array(), n.local.to_mat4().to_cols_array())
+    let most = 0.0f32
+    for i in 0u64..12u64 { most = pe_math.f32_max(most, std.f32.abs(told[i])) }
+    for i in 0u64..12u64 { if !(std.f32.abs(told[i] - made[i]) <= 1.0e-5f32 * most) { n.matrix = .Some(told); return } }
+}
+
 @deterministic
 pub fn SceneNode.local_mat4(n: SceneNode) -> pe_math.Mat4 {
     match n.matrix {
@@ -579,6 +569,14 @@ pub struct ImportedScene {
     pub bounds_max: [f32; 3]
     /// Files that the scene needs beside its own, as it names them. The host may bring them.
     pub wants: Vec<str> = []
+    /// The pictures that the file names for its materials, until they are found
+    pub links: Vec<PictureLink> = []
+    /// Material libraries of an OBJ file that were not in its archive
+    pub libraries: Vec<str> = []
+    /// The variants that a USD stage offers
+    pub variants: Vec<UsdOffer> = []
+    /// The materials that no library of an OBJ file describes, or of which an FBX file may have lost the pictures
+    pub guess_pictures: Vec<u32> = []
 }
 
 pub fn ImportedScene.new(format: AssetFormat, source_file: str) -> ImportedScene {
@@ -631,6 +629,23 @@ pub fn ImportedScene.total_anim_keys(s: ImportedScene) -> u64 {
     let sum: u64 = 0u64
     for i in 0u64..s.animations.len() { sum += s.animations[i].keys.len() }
     sum
+}
+
+/// Frees the bones and everything that a clip moves from their matrix, so that clips, scripts and physics can move them.
+/// A skewed one cannot be freed, and a warning names those that a clip would have moved.
+fn ImportedScene.free_what_moves(mut s: ImportedScene) {
+    let moved = Vec.filled<bool>(s.nodes.len(), false)
+    for clip in s.animations { for c in clip.channels { if !(c.path is .Weights { .. }) && c.node.to_u64() < moved.len() { moved[c.node.to_u64()] = true } } }
+    let free = moved.clone()
+    for skin in s.skins { for joint in skin.joints { if joint.to_u64() < free.len() { free[joint.to_u64()] = true } } }
+    let stuck = Vec.new<str>()
+    for i in 0u64..free.len() {
+        if !free[i] { continue }
+        let .Some(own) = s.nodes[i].matrix else { continue }
+        s.nodes[i].stand(pe_math.Mat4.from_cols_array(own))
+        if moved[i] && s.nodes[i].matrix is .Some(_) { stuck.push(if s.nodes[i].name.is_empty() { "node $i" } else { s.nodes[i].name.clone() }) }
+    }
+    if !stuck.is_empty() { s.add_warning("No clip moves ${std.text.join(stuck, ", ")}: the file gives a skewed matrix for it, which has no place, turn and size") }
 }
 
 /// Computes world matrices for every node in `scene.nodes`.

@@ -24,6 +24,33 @@ pub struct UsdBasisCurves {
     pub bounds_max: [f32; 3]
 }
 
+/// The values that a curve of `count` points has when there is one for each joint of its segments (`varying`)
+priv fn UsdBasisCurves.joints(c: UsdBasisCurves, count: u64) -> u64 {
+    if c.curve_type == "linear" || c.basis == "linear" || c.wrap == "pinned" { count }
+    else if c.basis == "bezier" { if count < 4u64 { 2u64 } else { (count - 4u64) / 3u64 + 2u64 } }
+    else if count < 4u64 { 2u64 } else { count - 2u64 }
+}
+
+/// The widths, with those of the joints spread over the points
+fn UsdBasisCurves.widths_at_points(c: UsdBasisCurves) -> Vec<f32> {
+    let joints = 0u64
+    for count in c.curve_vertex_counts { joints += c.joints(count.to_u64()) }
+    if c.widths_interpolation != "varying" || c.widths.len() != joints || joints == c.points.len() { return c.widths.clone() }
+    let out = Vec.with_capacity<f32>(c.points.len())
+    let first = 0u64
+    for count in c.curve_vertex_counts {
+        let (points, here) = (count.to_u64(), c.joints(count.to_u64()))
+        for i in 0u64..points {
+            let at = i.to_f32() * (here - 1u64).to_f32() / (points - 1u64).to_f32()
+            let low = std.num.min(std.f32.floor(at).to_u64(), here - 2u64)
+            let part = at - low.to_f32()
+            out.push(c.widths[first + low] * (1.0f32 - part) + c.widths[first + low + 1u64] * part)
+        }
+        first += here
+    }
+    out
+}
+
 @deterministic
 priv fn usd_stage_prim_world_matrix(stage: view UsdStage, prim_idx: u32) -> pe_math.Mat4 {
     // Walk ancestors up to root or first `!resetXformStack!` and compose root-to-leaf
@@ -224,22 +251,12 @@ pub fn parse_usd_basis_curves(file: str, bytes: [u8], limits: ImportLimits) -> V
     if bytes.len() > limits.max_file_bytes {
         fail .LimitExceeded { reason: "USD file exceeds max_file_bytes" }
     }
-    let fmt = detect_format(file, bytes)
-    let stage = if fmt == .Usdz || bytes_starts_with(bytes, [80u8, 75u8, 3u8, 4u8]) {
-        let arch = parse_zip_archive(bytes, limits.max_file_bytes)?
-        let .Some(root_name) = zip_first_usd_member(bytes) else {
-            fail .InvalidFormat { reason: "USDZ archive contains no root USD layer" }
-        }
-        let .Some(layer_bytes) = arch.files.get_view(root_name) else {
-            fail .InvalidData { reason: "USDZ root layer missing after unpack" }
-        }
-        let inner = layer_bytes.view_of()
-        if bytes_starts_with_str(inner, "PXR-USDC") { parse_usdc_stage(inner)? }
-        else { parse_usda_stage(inner)? }
-    } else if fmt == .Usdc || bytes_starts_with_str(bytes, "PXR-USDC") {
-        parse_usdc_stage(bytes)?
-    } else {
-        parse_usda_stage(bytes)?
-    }
+    let said = Vec.new<str>()
+    let offers = Vec.new<UsdOffer>()
+    let stage = if detect_format(file, bytes) == .Usdz || bytes_starts_with(bytes, [80u8, 75u8, 3u8, 4u8]) {
+        let (root, files) = usd_package(bytes, limits)?
+        let .Some(first) = files.files.get_view(root) else { fail .InvalidData { reason: "the USDZ lost its first layer" } }
+        read_usd_stage(root, first.view_of(), .Some(files), std.json.Value.Null, limits.max_file_bytes, mut said, mut offers)?
+    } else { read_usd_stage(file, bytes, .None, std.json.Value.Null, limits.max_file_bytes, mut said, mut offers)? }
     extract_usd_basis_curves(stage, limits)?
 }

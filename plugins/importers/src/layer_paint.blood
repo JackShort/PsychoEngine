@@ -321,17 +321,18 @@ struct PaintedLayer {
 
 /// Paints `layers` into `maps`, from the bottom up. Color, normal, roughness and metal then have `edge` texels a side, and
 /// the factors of the material are in them. `height` is the height map, if there is one. Also returns which texels
-/// changed, for `BareSurface`. `glows` is false when the light of the material is not in these pictures, and then the
-/// layers leave it alone.
+/// changed, for `BareSurface`, and with `skin` how much of it lies under matter of its own. `glows` is false when the
+/// light of the material is not in these pictures, and then the layers leave it alone.
 fn paint_layers<E: ImpExec + Copy>(
     exec: E, mut maps: SurfaceImages, height: Option<view DecodedModelImage>, mut finish: art.Finish, normal_scale: f32, layers: [LayerSource],
-    images: [EmbeddedImage], mut cache: ModelImageCache, sites: LayerSites, flip: bool, glows: bool,
-) -> (Vec<PaintedLayer>, DecodedModelImage) fails { ImportError } {
+    images: [EmbeddedImage], mut cache: ModelImageCache, sites: LayerSites, flip: bool, glows: bool, skin: bool = false,
+) -> (Vec<PaintedLayer>, DecodedModelImage, Option<DecodedModelImage>) fails { ImportError } {
     let side = sites.edge
     let edge = side.to_u32()
     let many = side * side
     let relief = LayerRelief.of(height, as_view(maps.normal), as_view(maps.color), as_view(maps.occlusion), flip, sites)
     let (linear, table) = (linear_bytes(), stored_bytes())
+    let open = Vec.filled<f32>(if skin { many } else { 0u64 }, 1.0f32)
     let texels = Vec.with_capacity<PaintTexel>(many)
     {
         let color = sized(as_view(maps.color), edge, [255u8, 255u8, 255u8, 255u8])
@@ -403,6 +404,7 @@ fn paint_layers<E: ImpExec + Copy>(
             for i in 0u64..many { texels[i] = pairs[i].texel; covered[i] = pairs[i].cover }
             light.lay(work, covered.view_of(), match shine { .Some(s) => .Some(s), .None => .None })
         }
+        if skin && l.covers() { for i in 0u64..many { open[i] *= 1.0f32 - sure(covered[i]) } }
         let (sum, count) = (0.0f64, 0u64)
         for i in 0u64..many { if sites.repeats || sites.own(i) { sum += covered[i].to_f64(); count += 1u64 } }
         report.push(PaintedLayer { name: l.name.clone(), share: if count > 0u64 { (sum / count.to_f64()).to_f32() } else { 0.0f32 } })
@@ -438,7 +440,8 @@ fn paint_layers<E: ImpExec + Copy>(
         let (a, b) = (before[i], texels[i])
         if a.color == b.color && a.lean == b.lean && a.rough == b.rough && a.metal == b.metal { 0.0f32 } else { 1.0f32 }
     })
-    (move report, move touched)
+    let hidden: Option<DecodedModelImage> = if skin { .Some(bytes_of(side, |i: u64| -> f32 { 1.0f32 - open[i] })) } else { .None }
+    (move report, move touched, move hidden)
 }
 
 fn as_view(img: Option<DecodedModelImage>) -> Option<view DecodedModelImage> { match img { .Some(p) => .Some(p), .None => .None } }
@@ -640,7 +643,7 @@ fn second_layer<E: ImpExec + Copy>(
     let all: Vec<LayerSource> = [move whole]
     let own = maps.duplicate()
     own.occlusion = .None
-    let finish = mo_clone_finish(finish)
+    let finish = finish.clone()
     let _ = paint_layers<E>(exec, mut own, height, mut finish, normal_scale, all.view_of(), images, mut cache, sites, flip, false)?
     SecondLayer { maps: move own, mask: bytes_of(side, |i: u64| -> f32 { values[i] }), heights: move heights }
 }

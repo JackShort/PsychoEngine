@@ -4,9 +4,42 @@
 
 Every reader works on bytes already in memory. It opens no host path or URL, bounds each count, size and nesting depth, and returns an error that names the fault for malformed input. A ZIP resolves references between its own members only.
 
+## Files beside a model
+
+An FBX, an OBJ, a USD layer and a `.gltf` name their pictures, and an OBJ its library and a `.gltf` its geometry, instead of holding them. `asset.import` brings those files from the folder of the model. It looks for each picture under the name that the file gives, then by its bare name beside the model, in `textures/`, in `../textures/` and in `<model>.fbm/`. It never follows a full path such as `C:\work\wood.png`, and never leaves `assets/`. `report.files` lists what was used with a digest of each, and a changed file makes the next import a new one.
+
+A ZIP brings everything together, and is the only way for `fab.import`. There a picture is also found by its bare name in any folder.
+
+A picture that is nowhere leaves its material with its plain values, and the report warns with its name:
+
+```text
+wood names the normal picture maps/wood_n.png, which is neither beside the model nor in it. Put it there, or name one in settings.materials.wood.normal
+```
+
+Geometry that is nowhere stops the import. Only a USD comes in without its missing layers, and names each in a warning. What `settings.maps` and `settings.materials` say wins over the file, and nobody looks for a picture that they replace. `null` leaves one out.
+
+Many FBX files have lost their links. In a ZIP, a material without a picture therefore takes the one whose name belongs to it: `T_Wood_BaseColor_2k.png` for `wood`. Each slot has its endings, such as `_albedo`, `_diffuse`, `_orm`, `_n`, `_rough`, `_metallic`, `_ao`, `_opacity` and `_emissive`. Two sets that fit as well give none. The same holds for an OBJ material that no library describes.
+
+A normal map whose name ends in `dx`, `normaldx` or `directx` has its green pointing down and is turned round, unless `flipGreen` already says so.
+
+## FBX
+
+| Source | Result |
+|---|---|
+| Embedded files, `RelativeFilename`, `FileName` | The picture, in this order. The first picture of a layered texture. |
+| `DiffuseColor`, `BaseColor`, `NormalMap`, `Bump`, `EmissiveColor`, and the names of physical materials such as `Maya\|TEX_roughness_map` | Color, normal, glow, roughness, metal and occlusion. A grey picture under `Bump` is a height and becomes a normal map. |
+| `ShininessExponent`, `Shininess` | Roughness is `1 − √value / 10`. A picture there is a gloss, unless its name says roughness or Blender wrote the file. |
+| `ReflectionFactor` | Metal in a file that Blender wrote. Otherwise only a picture whose name says metal. |
+| `TransparentColor`, `TransparencyFactor`, `Opacity` | Holes, cut at half opacity. When it is the color picture, its alpha counts. |
+| A picture named `…_ORM` or `…_ARM` | Occlusion, roughness and metal from its red, green and blue, wherever it is linked. |
+| `ModelUVScaling`, `ModelUVTranslation`, `Rotation` | How the pictures lie. One way for each material. |
+| `LayerElementMaterial` | A mesh with several materials falls into one part for each. |
+
+A color picture with clear and solid texels cuts holes, also when nothing links its alpha. A material without values is plain grey, half rough and no metal. A picture that is linked to something else, such as `SpecularColor`, is named in a warning.
+
 ## Wavefront OBJ and MTL
 
-Import a bare `.obj`, or a ZIP holding the OBJ, its `.mtl` libraries and their textures. A ZIP is the only way to bring materials with maps, since a bare file cannot reach its library.
+Import an `.obj` with its `.mtl` libraries and their textures beside it, or a ZIP holding all of them.
 
 ```sh
 pe --session "$SID" asset.import --base "$REV" --id crate --path assets/source/crate.zip \
@@ -27,13 +60,15 @@ An OBJ carries no unit or up axis. The importer assumes metres and Y up. Set `me
 | `usemtl`, `mtllib` | One material per name. Up to 16 libraries and 1,024 materials. A missing library or undefined material adds a warning and uses a grey default. |
 | `Kd`, `d`, `Tr`, `Ke` | Base colour, opacity and emission. Opacity below one selects alpha blending. |
 | `Ns`, `Pr`, `Pm` | Roughness is `1 − √(Ns / 1000)`, the Blender convention. An explicit `Pr` wins. `Pm` sets the metallic factor. |
-| `map_Kd`, `map_d`, `map_Ke`, `map_Pr`, `map_Pm` | Colour, opacity, emission, roughness and metallic maps. `-s` and `-o` on `map_Kd` scale and offset the texture coordinates. |
-| `norm`, `map_Bump`, `bump` | A tangent-space normal map, scaled by `-bm`. A greyscale height map is dropped with a warning. |
-| `map_Ns`, `map_Ka` | Used as roughness or occlusion only when the linked filename states that role. |
+| `map_Kd`, `map_d`, `map_Ke`, `map_Pr`, `map_Pm` | Colour, opacity, emission, roughness and metallic maps. `-imfchan` picks the channel of a single value. `-s` and `-o` scale and offset the texture coordinates, one way for each material. |
+| `norm`, `map_Kn` | A tangent-space normal map, scaled by `-bm`. |
+| `map_Bump`, `bump` | The same. A grey picture is a height and becomes a normal map: at `-bm 1`, white lies one hundredth of the picture's width above black. |
+| `map_Ns` | A gloss, whose opposite is the roughness. It is the roughness itself when its name says so. |
+| `map_Ka` | The occlusion, only when its name says so. |
 
-Texture paths resolve relative to the library inside the archive, then by a unique matching filename. `settings.maps` and `settings.materials` override any channel, exactly as for FBX. A material with no library definition also searches the archive for an unambiguous texture set named after it.
+Texture paths resolve relative to the library. `settings.maps` and `settings.materials` override any channel, exactly as for FBX. A material with no library definition also searches the archive for an unambiguous texture set named after it.
 
-Lines, points, curves and free-form surfaces are skipped with a warning. Specular, displacement, decal and reflection maps have no cooked channel. An OBJ has no hierarchy, skin, blend shape or animation, and `lightmap` needs a glTF source.
+Lines, points, curves and free-form surfaces are skipped with a warning. Specular, displacement, decal and reflection maps have no cooked channel and are named in a warning. An OBJ has no hierarchy, skin, blend shape or animation, and `lightmap` needs a glTF source.
 
 Limits: 1 MiB per logical line, 200 million entries per `v`, `vt` and `vn` list, 4,096 objects and groups, and the shared limits of 100 million triangles and 200 million vertices. Errors name the line, for example `OBJ line 812: face index 9 is outside the 8 elements defined so far`.
 
@@ -69,21 +104,23 @@ pe --session "$SID" asset.import --base "$REV" --id kiosk --path assets/kiosk.us
   --settings '{"fitHeight":2.4,"clips":["Wave"]}'
 ```
 
-USD is a large format. The importer (`plugins/importers/src/usd*.blood`) parses the layers, composes them and reads this subset of the composed stage:
+A stage may be spread over many files. Those beside the model are brought along, as far as references lead. A layer or a prim that is nowhere gives a warning with its name, and the rest comes in. What the table calls left out gives a warning too.
 
 | Area | Read | Left out |
 |---|---|---|
-| Composition | Sublayers, references, payloads, inherits, variant selections and scene graph instances, between members of the archive. Every instance of a prototype shares its cooked material. | Layers outside the archive, which stop the import with the missing name. Value clips and nested `.usdz` packages. |
-| Stage | `upAxis` Y or Z and `metersPerUnit`, converted to Y up and metres. A stage that states no unit is in centimetres, as USD defines. `settings.up` and `settings.metresPerUnit` apply on top. `timeCodesPerSecond` and the start time code set clip time. | Cameras, lights, physics and render settings. |
-| Transforms | `xformOpOrder` with translate, scale, rotateX, rotateY, rotateZ, the six three-axis rotations, orient and transform ops in any precision, and `!invert!`. Each `Xform`, `Mesh`, `SkelRoot`, `Skeleton` or prim with ops becomes a node. | Animated ops. An attribute with time samples and no default value uses its earliest sample, with a warning. |
-| Meshes | `Mesh` points, polygons of up to 4,096 corners with ear clipping, holes, left-handed orientation, normals and `primvars:normals`, one texture coordinate set, and indexed primvars in constant, uniform, vertex, varying and face-varying interpolation. `GeomSubset` face sets with their own material. `visibility` and the `guide` and `proxy` purposes hide a subtree. | Subdivision: a mesh whose `subdivisionScheme` is not `none` imports as its control cage with smooth normals, with a warning. Creases and corners, which are ignored. Point caches, which use their earliest sample with a warning. `Cube`, `Sphere` and the other shape prims, curves, points, volumes and `PointInstancer`, each named in a warning. |
-| Materials | `material:binding`, inherited down the hierarchy, with the preview purpose preferred. `UsdPreviewSurface` diffuse color, emissive color, roughness, metallic, opacity, opacity threshold, normal and occlusion, as values or `UsdUVTexture` files, through material and node graph interfaces. A single channel output picks that channel. `UsdTransform2d` scale and translation and the `UsdPrimvarReader_float2` primvar name. A mesh without a surface shader shows `displayColor` and `displayOpacity` as vertex colors. | MaterialX, MDL and other shader networks, which import plain with a warning. The specular workflow, clearcoat, IOR and displacement. Texture rotation, wrap modes and `<UDIM>` tiles. Collection based bindings. |
+| Composition | Sublayers with their time offsets, inherits, variants, references, payloads and specializes, in the order of OpenUSD. List edits with `prepend`, `append`, `add`, `delete` and `reorder`. Packages inside packages. Scene graph instances, whose materials are cooked once. | Value clips, relocates and splines. Inactive prims, patterns (`class`) and prims that only a stronger layer speaks of (`over`), which are not part of a stage and give no warning. |
+| Stage | `upAxis` Y or Z and `metersPerUnit`, converted to Y up and metres. A stage that states no unit is in centimetres, as USD defines. `settings.up` and `settings.metresPerUnit` apply on top. `timeCodesPerSecond` and the start time code set clip time. | Lamps, in a warning. Cameras, physics and render settings, without one. |
+| Transforms | `xformOpOrder` with translate, scale, rotateX, rotateY, rotateZ, the six three-axis rotations, orient and transform ops in any precision, and `!invert!`. Each `Xform`, `Mesh`, `SkelRoot`, `Skeleton` or prim with ops becomes a node. | Animated ops, which stand as they do at the first moment, with a warning. |
+| Meshes | `Mesh` points, polygons of up to 4,096 corners with ear clipping, holes, left-handed orientation, normals and `primvars:normals`, one texture coordinate set, and indexed primvars in constant, uniform, vertex, varying and face-varying interpolation. `GeomSubset` face sets with their own material. `visibility` and the `guide` and `proxy` purposes hide a subtree. A skeleton in it still moves its mesh. | Subdivision: a mesh whose `subdivisionScheme` is not `none` imports as its control cage with round normals, with a warning. Creases and corners, which are ignored. Point caches, which use their earliest sample with a warning. `Cube`, `Sphere` and the other shape prims, points, volumes and `PointInstancer`, each named in a warning. Curves, which are hair and come in with `settings.hairGroom`. A stage without a mesh is taken for hair by itself. |
+| Materials | `material:binding`, inherited down the hierarchy, with the preview purpose first and `full` last. `UsdPreviewSurface` diffuse color, emissive color, roughness, metallic, opacity, opacity threshold, normal and occlusion, as values or `UsdUVTexture` files, through material and node graph interfaces. A single channel output picks that channel. `inputs:scale` tints a color and turns a value round. Clearcoat and IOR as values. `UsdTransform2d` scale, rotation and translation, one way for each material, and the `UsdPrimvarReader_float2` primvar name. A mesh without a surface shader shows `displayColor` and `displayOpacity` as vertex colors. | MaterialX and MDL shaders other than `ND_UsdPreviewSurface_surfaceshader`, which import plain with a warning. The specular workflow, displacement, collection based bindings, and all but the first `<UDIM>` tile, each with a warning. Wrap modes: a picture repeats. |
 | Skeletons & Blend Shapes | `Skeleton` joints with rest and bind transforms, either derived from the other when one is absent. `skel:skeleton`, inherited. Joint indices and weights of any element size in vertex or constant interpolation, reduced to the four strongest, a mesh's own `skel:joints` order and `geomBindTransform`. `skel:blendShapes` and `skel:blendShapeTargets` pointing to `BlendShape` prims (`offsets`, optional `normalOffsets`, sparse `pointIndices`, and progressive `inbetweens:<name>` attributes with `weight` metadata and optional `:normalOffsets`), honoring `settings.morphs:false` and matching cooked glTF/FBX morph budgets. | Sub-skeleton blend shape remapping beyond the bound mesh points. |
-| Animation | `SkelAnimation` translations, rotations, scales and `blendShapes` / `blendShapeWeights` time samples (on skinned meshes or morph-only meshes without a skeleton), one clip per `(skeleton, animationSource)`, selected with `settings.clips`. Samples keep their times, insert exact progressive in-between threshold crossings, and interpolate linearly. | Spline curves. |
+| Animation | `SkelAnimation` translations, rotations, scales and `blendShapes` / `blendShapeWeights` time samples (on skinned meshes or morph-only meshes without a skeleton), one clip for each `SkelAnimation`, which moves all that name it, selected with `settings.clips`. Samples keep their times, insert exact progressive in-between threshold crossings, and interpolate linearly. | Spline curves. |
 
-Texture files resolve against the layer that names them, then by the usual archive lookup. The texture coordinate primvar is the one the material's reader names, else `st`, `UVMap`, `st0`, `uv` or `map1`.
+Texture files lie in the package, or beside the layer as [above](#files-beside-a-model). The texture coordinate primvar is the one the material's reader names, else `st`, `UVMap`, `st0`, `uv` or `map1`.
 
-Limits: 64 layers and 256 MiB of them per archive, 64 MiB per text layer, 256 layers in one composed layer stack, 65,536 composed prims nested at most 64 deep, 4,096 nodes and joints together, 1,024 materials and 1,024 subsets per mesh, and the shared triangle, vertex, key and clip budgets. Before a binary crate is opened its header, section table and every value are checked: versions 0.4 to 0.12, at most 1,048,576 entries in a table, 256 MiB for one decoded array and 256 MiB for all samples of one attribute. A count that exceeds these is refused before anything is allocated for it. USD composes a sublayer once for every path that reaches it, so in an archive of several layers each layer stack is counted that way before the stage is composed. The text parser stops at 256 nested prims or dictionaries and runs on its own stack. A parse error is reported as one line without an excerpt of the file.
+`settings.variants` chooses variants, by set for the whole stage as in `{"size":"big"}`, or for one prim as in `{"/Chair":{"size":"big"}}`. Otherwise the file's own choice counts. The import report lists them below `variants`: the prim, the set, its names and the chosen one.
+
+Limits: 1,024 layers, 4,096 of them below one layer, 1,048,576 prims nested at most 256 deep, references that lead on at most 256 times, and the shared budgets for nodes, materials, triangles, vertices, keys and clips. Layers and pictures count against the [size of the source](#files-beside-a-model). Crates of version 0.4 to 0.12 open, with at most 1,048,576 entries in a table and 2 GiB in one list. Counts are checked before anything is allocated for them. A reference that leads back to itself gives a warning and ends there.
 
 ```sh
 ./scripts/with-env venom test --release plugins/importers/src/importers_tests.blood
