@@ -1,0 +1,636 @@
+/// Reaching with the whole body. Every joint between the root and the goals takes part. Of all poses that bring the goals
+/// to their places it takes the one nearest to the clip, so the spine bends a little, the arm more, and the hips follow.
+/// A joint stays within the limits that the figure has, and a hinge only turns round its own axis.
+///
+/// The turns are worked out in the frame of the pose that the clip gives: `bend` is what a joint adds to it, so no turn at
+/// all is exactly the clip. Each round solves the linear problem with one row for each number of a goal, which are few,
+/// and not with one for each joint.
+namespace world
+
+/// Where one node is to go, in the space of the model.
+struct ReachGoal {
+    node: u64
+    /// Only the joints from here on help. Without it that is the whole body
+    first: Option<u64> = .None
+    /// Without it the node is held where the clip has it
+    place: Option<pe_math.Vec3> = .None
+    /// The point of the node that arrives there, in its own frame, such as the palm of a hand
+    grip: pe_math.Vec3 = pe_math.Vec3.zero()
+    turn: Option<pe_math.Quat> = .None
+    turn_weight: f32 = 1.0f32
+    /// The joint above the node points its bend here
+    pole: Option<pe_math.Vec3> = .None
+    weight: f32 = 1.0f32
+    /// Goals with a higher one are kept first
+    priority: u32 = 0u32
+}
+
+struct ReachBody {
+    root: u64
+    /// How willingly the root shifts and turns, 0 not at all
+    shift: f32 = 1.0f32
+    turn: f32 = 1.0f32
+    rounds: u32 = 12u32
+}
+
+priv const NO_JOINT: u64 = 0xFFFF_FFFFu64
+pub const MAX_REACH_GOALS: u64 = 16u64
+pub const MAX_REACH_JOINTS: u64 = 128u64
+/// The most that a joint turns in one round
+priv const STEP: f32 = 0.7f32
+/// The most of a way to a goal that one round asks for, as a share of the longest limb
+priv const FAR: f32 = 0.4f32
+/// How willingly the root shifts, against a joint that turns by one radian
+priv const SHIFT: f32 = 0.5f32
+/// What keeps goals that no pose can reach from tearing at the body
+priv const EASE: f32 = 1.0e-5f32
+
+struct ReachJoint {
+    node: u64
+    up: u64 = NO_JOINT
+    /// From its parent in the clip
+    arm: pe_math.Vec3 = pe_math.Vec3.zero()
+    /// How it stands in the clip
+    frame: pe_math.Quat = pe_math.Quat.identity()
+    start: pe_math.Vec3 = pe_math.Vec3.zero()
+    bend: pe_math.Quat = pe_math.Quat.identity()
+    /// All bends from the root to here together
+    whole: pe_math.Quat = pe_math.Quat.identity()
+    place: pe_math.Vec3 = pe_math.Vec3.zero()
+    give: f32 = 1.0f32
+    /// The goals that it moves, a bit for each
+    moves: u32 = 0u32
+    limit: u64 = NO_JOINT
+    /// Of a hinge: its axis in the clip, and how far it may go from there
+    hinge: bool = false
+    axis: pe_math.Vec3 = pe_math.Vec3.zero()
+    angle: f32 = 0.0f32
+    low: f32 = 0.0f32
+    high: f32 = 0.0f32
+    /// Of any other joint with limits: back from its rest pose
+    rest: pe_math.Quat = pe_math.Quat.identity()
+    swing: f32 = 0.0f32
+    /// The directions that a limit stops, and how many there are
+    stops: [pe_math.Vec3; 2] = [pe_math.Vec3.zero(), pe_math.Vec3.zero()]
+    stopped: u32 = 0u32
+}
+
+/// Room that stays from one figure to the next.
+pub struct ReachRoom {
+    joints: Vec<ReachJoint> = Vec.new<ReachJoint>()
+    goals: Vec<ReachPull> = Vec.new<ReachPull>()
+    /// A row of numbers for each way to turn, and what it costs
+    ways: Vec<ReachWay> = Vec.new<ReachWay>()
+    row: Vec<f32> = Vec.new<f32>()
+    matrix: Vec<f32> = Vec.new<f32>()
+    wanted: Vec<f32> = Vec.new<f32>()
+    spots: Vec<u32> = Vec.new<u32>()
+}
+
+/// A goal with what the rounds need of it
+struct ReachPull {
+    joint: u64
+    first_row: u64
+    rows: u64
+    scale: f32
+    turn_scale: f32
+    grip: pe_math.Vec3
+    goal: pe_math.Vec3
+    turn: Option<pe_math.Quat>
+    /// The joints of the limb: where it hangs and where it bends
+    top: u64
+    mid: u64
+    pole: Option<pe_math.Vec3>
+    /// This round: what a turn of `top` does for the pole, and how far the bend is from it
+    toward: pe_math.Vec3 = pe_math.Vec3.zero()
+    beside: f32 = 0.0f32
+}
+
+/// One way in which a joint can turn, or the root shift.
+@derive(Copy)
+struct ReachWay {
+    joint: u32
+    shifts: bool
+    axis: pe_math.Vec3
+    give: f32
+    /// How far it already is from the clip
+    off: f32
+    /// Where its numbers begin in `row`, and the rows they belong to in `spots`
+    at: u32
+    spots: u32
+    count: u32
+}
+
+/// How near the goals came, in the units of the model, and how many rounds that took.
+@derive(Copy, Eq, Show)
+pub struct ReachResult {
+    pub miss: f32 = 0.0f32
+    pub rounds: u32 = 0u32
+    pub joints: u32 = 0u32
+}
+
+@deterministic
+fn frame_turn(m: pe_math.Mat4) -> pe_math.Quat {
+    let (x, y) = (m.x_axis.truncate().normalize_or_zero(), m.y_axis.truncate())
+    let side = y.sub(x.scale(x.dot(y))).normalize_or_zero()
+    let z = x.cross(side)
+    // A mirrored frame turns like the one with all its axes reversed
+    if z.dot(m.z_axis.truncate()) < 0.0f32 { return pe_math.Quat.from_rotation_axes(x.neg(), side.neg(), z) }
+    pe_math.Quat.from_rotation_axes(x, side, z)
+}
+
+@inline fn back(q: pe_math.Quat) -> pe_math.Quat { pe_math.Quat.from_xyzw(-q.x, -q.y, -q.z, q.w) }
+
+/// The axis of a turn times its angle.
+@deterministic
+fn turned_by(q: pe_math.Quat) -> pe_math.Vec3 {
+    let sign = if q.w < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    let v = pe_math.Vec3.new(q.x * sign, q.y * sign, q.z * sign)
+    let s = v.length()
+    if s < 1.0e-6f32 { return v.scale(2.0f32) }
+    v.scale(2.0f32 * std.f32.atan2(s, q.w * sign) / s)
+}
+
+@deterministic
+fn turning(v: pe_math.Vec3) -> pe_math.Quat {
+    let angle = v.length()
+    if angle < 1.0e-6f32 { return pe_math.Quat.from_xyzw(v.x * 0.5f32, v.y * 0.5f32, v.z * 0.5f32, 1.0f32).normalize() }
+    let s = std.f32.sin(angle * 0.5f32) / angle
+    pe_math.Quat.from_xyzw(v.x * s, v.y * s, v.z * s, std.f32.cos(angle * 0.5f32))
+}
+
+/// The angle of a turn round an axis, leaving out what leans the axis.
+@deterministic
+fn twist_of(q: pe_math.Quat, axis: pe_math.Vec3) -> f32 {
+    let s = q.x * axis.x + q.y * axis.y + q.z * axis.z
+    let angle = 2.0f32 * std.f32.atan2(s, q.w)
+    if angle > 3.1415927f32 { angle - 6.2831855f32 } else if angle < -3.1415927f32 { angle + 6.2831855f32 } else { angle }
+}
+
+/// The nodes between the goals and the root, parents first. False if one of the goals does not hang from the root.
+@deterministic
+priv fn ReachRoom.gather(mut m: ReachRoom, rig: Rig, root: u64, goals: [ReachGoal]) -> bool {
+    m.joints.clear()
+    let list = Vec.with_capacity<u64>(32u64)
+    for g in goals {
+        let at = g.node
+        while true {
+            let to = list.len()
+            while to > 0u64 && list[to - 1u64] > at { to -= 1u64 }
+            if to == 0u64 || list[to - 1u64] != at {
+                list.push(at)
+                let k = list.len() - 1u64
+                while k > to { list[k] = list[k - 1u64]; k -= 1u64 }
+                list[to] = at
+            }
+            if at == root { break }
+            let .Some(up) = rig.nodes[at].parent else { return false }
+            at = up
+        }
+    }
+    if list.len() > MAX_REACH_JOINTS { return false }
+    for node in list {
+        let up = NO_JOINT
+        if node != root && rig.nodes[node].parent is .Some(parent) { for i in 0u64..m.joints.len() { if m.joints[i].node == parent { up = i } } }
+        m.joints.push(ReachJoint { node, up })
+    }
+    true
+}
+
+@deterministic
+priv fn ReachRoom.index(m: ReachRoom, node: u64) -> u64 {
+    for i in 0u64..m.joints.len() { if m.joints[i].node == node { return i } }
+    NO_JOINT
+}
+
+/// The pose of the clip, and the limits of the figure seen from it.
+@deterministic
+priv fn ReachRoom.stand(mut m: ReachRoom, rig: Rig, limits: [JointLimit], locals: [BoneTrs], world: [pe_math.Mat4], body: ReachBody) {
+    for i in 0u64..m.joints.len() {
+        let node = m.joints[i].node
+        let start = world[node].w_axis.truncate()
+        m.joints[i].frame = frame_turn(world[node])
+        m.joints[i].start = start
+        m.joints[i].place = start
+        if m.joints[i].up != NO_JOINT { m.joints[i].arm = start.sub(m.joints[m.joints[i].up].start) } else { m.joints[i].give = body.turn }
+        // A skewed node goes with its parent
+        if rig.nodes[node].matrix is .Some(_) { m.joints[i].give = 0.0f32 }
+    }
+    for l in 0u64..limits.len() {
+        let i = m.index(limits[l].node)
+        if i == NO_JOINT || i == 0u64 || m.joints[i].give == 0.0f32 { continue }
+        let axis = pe_math.Vec3.from_array(limits[l].axis).normalize_or_zero()
+        let own = BoneTrs.turn(locals[limits[l].node])
+        let rest = BoneTrs.turn(rig.nodes[limits[l].node].rest)
+        let frame = m.joints[i].frame
+        let since = back(rest).mul_quat(own)
+        let now = twist_of(since, axis)
+        m.joints[i].limit = l
+        m.joints[i].give = 1.0f32 / pe_math.f32_max(limits[l].stiffness, 0.01f32)
+        // A clip that is already outside keeps what it has
+        m.joints[i].low = pe_math.f32_min(limits[l].from, now)
+        m.joints[i].high = pe_math.f32_max(limits[l].to, now)
+        m.joints[i].hinge = limits[l].swing <= 0.0f32
+        if m.joints[i].hinge {
+            m.joints[i].axis = frame.mul_vec3(axis)
+            m.joints[i].low -= now
+            m.joints[i].high -= now
+        } else {
+            m.joints[i].axis = axis
+            m.joints[i].rest = back(frame.mul_quat(back(own)).mul_quat(rest))
+            m.joints[i].swing = pe_math.f32_max(limits[l].swing, lean(axis, since.mul_vec3(axis)))
+        }
+    }
+}
+
+@inline fn BoneTrs.turn(b: BoneTrs) -> pe_math.Quat { pe_math.Quat.from_xyzw(b.rotation[0u64], b.rotation[1u64], b.rotation[2u64], b.rotation[3u64]).normalize() }
+
+/// The angle between two lines of length one.
+@deterministic
+fn lean(a: pe_math.Vec3, b: pe_math.Vec3) -> f32 { std.f32.atan2(a.cross(b).length(), a.dot(b)) }
+
+/// Puts every joint where the bends before it bring it.
+@deterministic
+priv fn ReachRoom.follow(mut m: ReachRoom) {
+    m.joints[0u64].whole = m.joints[0u64].bend
+    for i in 1u64..m.joints.len() {
+        let up = m.joints[i].up
+        let whole = m.joints[up].whole
+        m.joints[i].place = m.joints[up].place.add(whole.mul_vec3(m.joints[i].arm))
+        m.joints[i].whole = whole.mul_quat(m.joints[i].bend)
+    }
+}
+
+@inline priv fn ReachRoom.spot(m: ReachRoom, g: u64) -> pe_math.Vec3 {
+    let i = m.goals[g].joint
+    m.joints[i].place.add(m.joints[i].whole.mul_vec3(m.goals[g].grip))
+}
+
+@deterministic
+priv fn ReachRoom.miss(m: ReachRoom) -> f32 {
+    let most = 0.0f32
+    for g in 0u64..m.goals.len() { most = pe_math.f32_max(most, m.goals[g].goal.sub(m.spot(g)).length()) }
+    most
+}
+
+/// Adds a way to turn, with the numbers that it changes in every goal it moves.
+@deterministic
+priv fn ReachRoom.way(mut m: ReachRoom, joint: u64, axis: pe_math.Vec3, give: f32, off: f32, shifts: bool, unit: f32) {
+    let (at, spots) = (m.row.len().to_u32(), m.spots.len().to_u32())
+    let place = m.joints[joint].place
+    for g in 0u64..m.goals.len() {
+        if (m.joints[joint].moves >> g.to_u32()) & 1u32 == 0u32 { continue }
+        let first = m.goals[g].first_row.to_u32()
+        let scale = m.goals[g].scale
+        let v = if shifts { axis.scale(scale) } else { axis.cross(m.spot(g).sub(place)).scale(scale / unit) }
+        for (k, x) in [(0u32, v.x), (1u32, v.y), (2u32, v.z)] { m.row.push(x); m.spots.push(first + k) }
+        if shifts { continue }
+        if m.goals[g].pole is .Some(_) && joint == m.goals[g].top { m.row.push(axis.dot(m.goals[g].toward)); m.spots.push(first + m.goals[g].rows.to_u32() - 1u32) }
+        if m.goals[g].turn is .Some(_) {
+            let t = m.goals[g].turn_scale
+            for (k, x) in [(3u32, axis.x * t), (4u32, axis.y * t), (5u32, axis.z * t)] { m.row.push(x); m.spots.push(first + k) }
+        }
+    }
+    m.ways.push(ReachWay { joint: joint.to_u32(), shifts, axis, give, off, at, spots, count: m.row.len().to_u32() - at })
+}
+
+/// How far the bend of each limb is from its pole.
+@deterministic
+priv fn ReachRoom.look_at_poles(mut m: ReachRoom, unit: f32) {
+    for g in 0u64..m.goals.len() {
+        m.goals[g].toward = pe_math.Vec3.zero()
+        m.goals[g].beside = 0.0f32
+        let .Some(pole) = m.goals[g].pole else { continue }
+        let top = m.joints[m.goals[g].top].place
+        let .Some(line) = anim_try_normalize(m.spot(g).sub(top)) else { continue }
+        let out = m.joints[m.goals[g].mid].place.sub(top)
+        let bent = out.sub(line.scale(out.dot(line)))
+        let to = pole.sub(top)
+        let wide = bent.length()
+        let (.Some(now), .Some(want)) = (anim_try_normalize(bent), anim_try_normalize(to.sub(line.scale(to.dot(line))))) else { continue }
+        if wide < unit * 1.0e-3f32 { continue }
+        let side = line.cross(now)
+        let angle = std.f32.atan2(want.dot(side), want.dot(now))
+        let scale = m.goals[g].scale * 0.2f32 / unit
+        m.goals[g].toward = out.cross(side).scale(scale)
+        m.goals[g].beside = pe_math.f32_clamp(angle, -STEP, STEP) * wide * scale
+    }
+}
+
+/// The ways of all joints to move, without those that a limit stops.
+@deterministic
+priv fn ReachRoom.list_ways(mut m: ReachRoom, body: ReachBody, unit: f32) {
+    m.ways.clear()
+    m.row.clear()
+    m.spots.clear()
+    if body.shift > 0.0f32 && m.joints[0u64].moves != 0u32 {
+        let off = m.joints[0u64].place.sub(m.joints[0u64].start).scale(1.0f32 / unit)
+        m.way(0u64, pe_math.Vec3.unit_x(), body.shift * SHIFT, off.x, true, unit)
+        m.way(0u64, pe_math.Vec3.unit_y(), body.shift * SHIFT, off.y, true, unit)
+        m.way(0u64, pe_math.Vec3.unit_z(), body.shift * SHIFT, off.z, true, unit)
+    }
+    for i in 0u64..m.joints.len() {
+        let give = m.joints[i].give
+        if m.joints[i].moves == 0u32 || give <= 0.0f32 { continue }
+        if m.joints[i].hinge {
+            if m.joints[i].stopped == 0u32 { m.way(i, m.joints[i].whole.mul_vec3(m.joints[i].axis), give, m.joints[i].angle, false, unit) }
+            continue
+        }
+        let above = if m.joints[i].up == NO_JOINT { pe_math.Quat.identity() } else { m.joints[m.joints[i].up].whole }
+        let off = above.mul_vec3(turned_by(m.joints[i].bend))
+        let axes: [pe_math.Vec3; 3] = [pe_math.Vec3.unit_x(), pe_math.Vec3.unit_y(), pe_math.Vec3.unit_z()]
+        let count = 3u64
+        if m.joints[i].stopped == 1u32 {
+            let first = anim_any_orthonormal(m.joints[i].stops[0u64])
+            axes = [first, m.joints[i].stops[0u64].cross(first), first]
+            count = 2u64
+        } else if m.joints[i].stopped == 2u32 {
+            let .Some(only) = anim_try_normalize(m.joints[i].stops[0u64].cross(m.joints[i].stops[1u64])) else { continue }
+            axes[0u64] = only
+            count = 1u64
+        }
+        for k in 0u64..count { m.way(i, axes[k], give, off.dot(axes[k]), false, unit) }
+    }
+}
+
+/// What the goals still miss, in the same rows as the ways.
+@deterministic
+priv fn ReachRoom.list_wanted(mut m: ReachRoom, rows: u64, unit: f32) {
+    m.wanted.clear()
+    for _ in 0u64..rows { m.wanted.push(0.0f32) }
+    for g in 0u64..m.goals.len() {
+        let (at, scale) = (m.goals[g].first_row, m.goals[g].scale)
+        let e = m.goals[g].goal.sub(m.spot(g)).scale(1.0f32 / unit)
+        let long = e.length()
+        if long > FAR { e = e.scale(FAR / long) }
+        m.wanted[at] = e.x * scale
+        m.wanted[at + 1u64] = e.y * scale
+        m.wanted[at + 2u64] = e.z * scale
+        if m.goals[g].turn is .Some(goal) {
+            let v = turned_by(goal.mul_quat(back(m.joints[m.goals[g].joint].whole)))
+            let angle = v.length()
+            let t = m.goals[g].turn_scale * (if angle > STEP { STEP / angle } else { 1.0f32 })
+            m.wanted[at + 3u64] = v.x * t
+            m.wanted[at + 4u64] = v.y * t
+            m.wanted[at + 5u64] = v.z * t
+        }
+        if m.goals[g].pole is .Some(_) { m.wanted[at + m.goals[g].rows - 1u64] = m.goals[g].beside }
+    }
+}
+
+/// Solves the small system by Cholesky. `wanted` holds the pull of each row afterwards.
+@deterministic
+priv fn ReachRoom.solve(mut m: ReachRoom, rows: u64) {
+    m.matrix.clear()
+    for _ in 0u64..rows * rows { m.matrix.push(0.0f32) }
+    for w in 0u64..m.ways.len() {
+        let way = m.ways[w]
+        let (at, spots, count) = (way.at.to_u64(), way.spots.to_u64(), way.count.to_u64())
+        for a in 0u64..count {
+            let r = m.spots[spots + a].to_u64()
+            let x = m.row[at + a]
+            m.wanted[r] += x * way.off
+            let gx = x * way.give
+            for b in 0u64..(a + 1u64) { m.matrix[r * rows + m.spots[spots + b].to_u64()] += gx * m.row[at + b] }
+        }
+    }
+    let most = 0.0f32
+    for r in 0u64..rows { most = pe_math.f32_max(most, m.matrix[r * rows + r]) }
+    let ease = pe_math.f32_max(most * EASE, 1.0e-12f32)
+    for r in 0u64..rows { m.matrix[r * rows + r] += ease }
+    for c in 0u64..rows {
+        let d = m.matrix[c * rows + c]
+        for k in 0u64..c { let v = m.matrix[c * rows + k]; d -= v * v }
+        let root = std.f32.sqrt(pe_math.f32_max(d, ease * 0.01f32))
+        m.matrix[c * rows + c] = root
+        for r in (c + 1u64)..rows {
+            let v = m.matrix[r * rows + c]
+            if v == 0.0f32 && c == 0u64 { continue }
+            for k in 0u64..c { v -= m.matrix[r * rows + k] * m.matrix[c * rows + k] }
+            m.matrix[r * rows + c] = v / root
+        }
+    }
+    for r in 0u64..rows {
+        let v = m.wanted[r]
+        for k in 0u64..r { v -= m.matrix[r * rows + k] * m.wanted[k] }
+        m.wanted[r] = v / m.matrix[r * rows + r]
+    }
+    let r = rows
+    while r > 0u64 {
+        r -= 1u64
+        let v = m.wanted[r]
+        for k in (r + 1u64)..rows { v -= m.matrix[k * rows + r] * m.wanted[k] }
+        m.wanted[r] = v / m.matrix[r * rows + r]
+    }
+}
+
+/// How hard the goals would turn a joint round an axis.
+@deterministic
+priv fn ReachRoom.urge(m: ReachRoom, i: u64, axis: pe_math.Vec3, unit: f32) -> f32 {
+    let sum = 0.0f32
+    for g in 0u64..m.goals.len() {
+        if (m.joints[i].moves >> g.to_u32()) & 1u32 == 0u32 { continue }
+        let at = m.goals[g].first_row
+        let v = axis.cross(m.spot(g).sub(m.joints[i].place)).scale(m.goals[g].scale / unit)
+        sum += v.x * m.wanted[at] + v.y * m.wanted[at + 1u64] + v.z * m.wanted[at + 2u64]
+        if m.goals[g].turn is .Some(_) { sum += (axis.x * m.wanted[at + 3u64] + axis.y * m.wanted[at + 4u64] + axis.z * m.wanted[at + 5u64]) * m.goals[g].turn_scale }
+        if m.goals[g].pole is .Some(_) && i == m.goals[g].top { sum += axis.dot(m.goals[g].toward) * m.wanted[at + m.goals[g].rows - 1u64] }
+    }
+    sum * m.joints[i].give
+}
+
+/// Turns every joint as the solution says, and holds it within its limits. The answer is the largest turn.
+@deterministic
+priv fn ReachRoom.turn_joints(mut m: ReachRoom, rows: u64, unit: f32) -> f32 {
+    let most = 0.0f32
+    // What a limit stopped is free again as soon as nothing presses against it
+    for i in 1u64..m.joints.len() {
+        if m.joints[i].stopped == 0u32 { continue }
+        let above = m.joints[m.joints[i].up].whole
+        let off = if m.joints[i].hinge { pe_math.Vec3.zero() } else { above.mul_vec3(turned_by(m.joints[i].bend)) }
+        let kept = 0u32
+        for k in 0u64..m.joints[i].stopped.to_u64() {
+            let n = m.joints[i].stops[k]
+            let back_off = if m.joints[i].hinge { m.joints[i].angle * n.dot(m.joints[i].whole.mul_vec3(m.joints[i].axis)) } else { off.dot(n) }
+            if m.urge(i, n, unit) - back_off > 0.0f32 { m.joints[i].stops[kept.to_u64()] = n; kept += 1u32 }
+        }
+        m.joints[i].stopped = kept
+    }
+    let w = 0u64
+    while w < m.ways.len() {
+        let first = m.ways[w]
+        let i = first.joint.to_u64()
+        let sum = pe_math.Vec3.zero()
+        let alone = 0.0f32
+        while w < m.ways.len() && m.ways[w].joint == first.joint && m.ways[w].shifts == first.shifts {
+            let way = m.ways[w]
+            let v = 0.0f32
+            for a in 0u64..way.count.to_u64() { v += m.row[way.at.to_u64() + a] * m.wanted[m.spots[way.spots.to_u64() + a].to_u64()] }
+            alone = v * way.give - way.off
+            sum = sum.add(way.axis.scale(alone))
+            w += 1u64
+        }
+        let long = sum.length()
+        let share = if long > STEP { STEP / long } else { 1.0f32 }
+        most = pe_math.f32_max(most, long * share)
+        if first.shifts { m.joints[0u64].place = m.joints[0u64].place.add(sum.scale(unit * share)) }
+        else if m.joints[i].hinge { m.turn_hinge(i, alone * share, first.axis) }
+        else {
+            let above = if i == 0u64 { pe_math.Quat.identity() } else { m.joints[m.joints[i].up].whole }
+            m.joints[i].bend = turning(back(above).mul_vec3(sum.scale(share))).mul_quat(m.joints[i].bend).normalize()
+            if m.joints[i].limit != NO_JOINT { m.hold(i, above) }
+        }
+    }
+    most
+}
+
+@deterministic
+priv fn ReachRoom.turn_hinge(mut m: ReachRoom, i: u64, by: f32, axis: pe_math.Vec3) {
+    let to = m.joints[i].angle + by
+    let held = pe_math.f32_clamp(to, m.joints[i].low, m.joints[i].high)
+    if held != to {
+        m.joints[i].stops[0u64] = if to > held { axis } else { axis.neg() }
+        m.joints[i].stopped = 1u32
+    }
+    m.joints[i].angle = held
+    m.joints[i].bend = turning(m.joints[i].axis.scale(held))
+}
+
+/// Brings a joint back to where its limits let it lean and twist.
+@deterministic
+priv fn ReachRoom.hold(mut m: ReachRoom, i: u64, above: pe_math.Quat) {
+    let axis = m.joints[i].axis
+    let frame = m.joints[i].frame
+    let now = m.joints[i].rest.mul_quat(m.joints[i].bend).mul_quat(frame)
+    let twist = twist_of(now, axis)
+    let held = pe_math.f32_clamp(twist, m.joints[i].low, m.joints[i].high)
+    let line = now.mul_vec3(axis)
+    let angle = lean(axis, line)
+    let wide = angle > m.joints[i].swing
+    if held == twist && !wide { return }
+    let rest = back(m.joints[i].rest)
+    let world = above.mul_quat(rest)
+    let round = anim_try_normalize(axis.cross(line)) ?? anim_any_orthonormal(axis)
+    let leaning = turning(round.scale(pe_math.f32_min(angle, m.joints[i].swing)))
+    m.joints[i].bend = rest.mul_quat(leaning).mul_quat(turning(axis.scale(held))).mul_quat(back(frame)).normalize()
+    let stopped = 0u32
+    if wide { m.joints[i].stops[0u64] = world.mul_vec3(round); stopped = 1u32 }
+    if held != twist {
+        let line_now = world.mul_vec3(leaning.mul_vec3(axis))
+        m.joints[i].stops[stopped.to_u64()] = if twist > held { line_now } else { line_now.neg() }
+        stopped += 1u32
+    }
+    m.joints[i].stopped = stopped
+}
+
+/// The goals with their rows, and the joints that help each. The answer is the number of rows and the longest limb.
+@deterministic
+priv fn ReachRoom.aim(mut m: ReachRoom, world: [pe_math.Mat4], goals: [ReachGoal]) -> Option<(u64, f32)> {
+    m.goals.clear()
+    let (rows, unit, highest) = (0u64, 0.0f32, 0u32)
+    for g in goals { highest = std.num.max(highest, g.priority) }
+    for n in 0u64..goals.len() {
+        let g = goals[n]
+        let joint = m.index(g.node)
+        let first = match g.first { .Some(node) => m.index(node), .None => 0u64 }
+        if joint == NO_JOINT || first == NO_JOINT { return .None }
+        let start = m.joints[joint].start
+        let grip = world[g.node].transform_point3(g.grip).sub(start)
+        let long = grip.length()
+        let at = joint
+        while true {
+            m.joints[at].moves |= 1u32 << n.to_u32()
+            if at == first { break }
+            long += m.joints[at].arm.length()
+            at = m.joints[at].up
+            if at == NO_JOINT { return .None }
+        }
+        unit = pe_math.f32_max(unit, long)
+        let hand = start.add(grip)
+        let apart = |i: u64, from: pe_math.Vec3| -> bool { m.joints[i].start.sub(from).length() > long * 0.05f32 }
+        let mid = joint
+        while mid != first && !apart(mid, hand) { mid = m.joints[mid].up }
+        let top = mid
+        while top != first && !apart(top, m.joints[mid].start) { top = m.joints[top].up }
+        let limb = mid != top && mid != joint
+        let share = pe_math.f32_clamp(g.weight, 0.0f32, 1.0f32)
+        let scale = 1.0f32
+        for _ in g.priority..highest { scale *= 0.1f32 }
+        let turn: Option<pe_math.Quat> = match g.turn {
+            .Some(q) => .Some(pe_math.Quat.identity().slerp(q.normalize().mul_quat(back(m.joints[joint].frame)), share * pe_math.f32_clamp(g.turn_weight, 0.0f32, 1.0f32)))
+            .None => .None
+        }
+        let pole: Option<pe_math.Vec3> = if limb { g.pole } else { .None }
+        let count = 3u64 + (if turn is .Some(_) { 3u64 } else { 0u64 }) + (if pole is .Some(_) { 1u64 } else { 0u64 })
+        m.goals.push(ReachPull {
+            joint, first_row: rows, rows: count, scale, turn_scale: scale * 0.15f32, grip
+            goal: match g.place { .Some(p) => hand.lerp(p, share), .None => hand }
+            turn, top, mid: if limb { mid } else { top }, pole
+        })
+        rows += count
+    }
+    if unit > 1.0e-6f32 && std.f32.is_finite(unit) { .Some((rows, unit)) } else { .None }
+}
+
+/// A limb that is quite straight does not know which way to bend. It starts with a small bend the right way.
+@deterministic
+priv fn ReachRoom.unlock(mut m: ReachRoom, unit: f32) {
+    for g in 0u64..m.goals.len() {
+        let (top, mid) = (m.goals[g].top, m.goals[g].mid)
+        let hand = m.spot(g)
+        if top == mid || m.goals[g].goal.sub(hand).length() < unit * 1.0e-3f32 { continue }
+        let (.Some(one), .Some(two)) = (anim_try_normalize(m.joints[mid].place.sub(m.joints[top].place)), anim_try_normalize(hand.sub(m.joints[mid].place))) else { continue }
+        if one.cross(two).length() > 0.03f32 { continue }
+        if m.joints[mid].hinge {
+            let to = if m.joints[mid].high >= -m.joints[mid].low { pe_math.f32_min(m.joints[mid].high, 0.12f32) } else { pe_math.f32_max(m.joints[mid].low, -0.12f32) }
+            m.joints[mid].angle = to
+            m.joints[mid].bend = turning(m.joints[mid].axis.scale(to))
+        } else {
+            let to = match m.goals[g].pole { .Some(p) => p.sub(m.joints[top].place).cross(one), .None => anim_any_orthonormal(one) }
+            m.joints[mid].bend = turning((anim_try_normalize(to) ?? anim_any_orthonormal(one)).scale(0.12f32))
+            if m.joints[mid].limit != NO_JOINT { m.hold(mid, pe_math.Quat.identity()) }
+        }
+    }
+}
+
+/// Brings the goals to their places with all joints below `body.root`. Nothing moves if a goal does not hang from it.
+@deterministic
+pub fn rig_reach(
+    rig: Rig, limits: [JointLimit], mut locals: Vec<BoneTrs>, mut rig_world: Vec<pe_math.Mat4>, body: ReachBody, goals: [ReachGoal], mut room: ReachRoom,
+) -> Option<ReachResult> {
+    if goals.is_empty() || goals.len() > MAX_REACH_GOALS || body.root >= rig.nodes.len() { return .None }
+    for g in goals { if g.node >= rig.nodes.len() { return .None } }
+    if !room.gather(rig, body.root, goals) { return .None }
+    room.stand(rig, limits, locals.view_of(), rig_world.view_of(), body)
+    let .Some((rows, unit)) = room.aim(rig_world.view_of(), goals) else { return .None }
+    room.unlock(unit)
+    room.follow()
+    let done = 0u32
+    while done < body.rounds {
+        room.look_at_poles(unit)
+        room.list_ways(body, unit)
+        if room.ways.is_empty() { break }
+        room.list_wanted(rows, unit)
+        room.solve(rows)
+        let most = room.turn_joints(rows, unit)
+        room.follow()
+        done += 1u32
+        if most < 1.0e-3f32 { break }
+    }
+    let miss = room.miss()
+    if !std.f32.is_finite(miss) { return .None }
+    for i in 0u64..room.joints.len() {
+        let node = room.joints[i].node
+        if room.joints[i].give == 0.0f32 { continue }
+        let frame = room.joints[i].frame
+        let q = BoneTrs.turn(locals[node]).mul_quat(back(frame).mul_quat(room.joints[i].bend).mul_quat(frame)).normalize()
+        locals[node].rotation = [q.x, q.y, q.z, q.w]
+    }
+    let shift = room.joints[0u64].place.sub(room.joints[0u64].start)
+    if rig.nodes[body.root].matrix is .None && shift.length() > 0.0f32 {
+        let own = match rig.nodes[body.root].parent { .Some(up) => anim_mat4_inverse(rig_world[up]).transform_vector3(shift), .None => shift }
+        locals[body.root].translation = pe_math.Vec3.from_array(locals[body.root].translation).add(own).to_array()
+    }
+    compose_rig_world(rig, locals.view_of(), body.root, mut rig_world)
+    .Some(ReachResult { miss, rounds: done, joints: room.joints.len().to_u32() })
+}

@@ -1,0 +1,175 @@
+/// `animation.fbik`: where hands, feet or other nodes of a figure are to go, in the words of a game. The joints find
+/// the way in `body_reach.blood`.
+namespace world
+
+/// A node with its place in the world.
+@derive(Eq, Show)
+pub struct NodeGoal {
+    pub node: str
+    /// The first joint that helps. Empty for the whole body
+    pub first: str = ""
+    /// Without it the node stays where the clip has it
+    pub target: Option<[f32; 3]> = .None
+    /// The point of the node that arrives there, in its own frame
+    pub offset: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub rotation: Option<[f32; 4]> = .None
+    pub rotation_weight: f32 = 1.0f32
+    /// Where the joint above the node points, such as an elbow or a knee
+    pub pole: Option<[f32; 3]> = .None
+    pub weight: f32 = 1.0f32
+    pub priority: u32 = 0u32
+}
+
+@derive(Eq, Show)
+pub struct BodyGoals {
+    pub root: str
+    /// How far the root itself follows, from 0 to 1, by moving and by turning. Alone it turns where it stands
+    pub shift: f32 = 0.0f32
+    pub turn: f32 = 1.0f32
+    pub weight: f32 = 1.0f32
+    pub iterations: u32 = 12u32
+    pub effectors: Vec<NodeGoal> = []
+}
+
+fn BodyGoals.counts(g: BodyGoals) -> bool { g.weight > 0.0f32 && !g.effectors.is_empty() }
+
+fn goal_turn(v: std.json.Value, what: str, field: str) -> Result<Option<[f32; 4]>, str> {
+    let .Some(x) = v.get_view(field) else { return .Ok(.None) }
+    if x is .Null { return .Ok(.None) }
+    if x is .List { items } && items.len() == 4u64 {
+        let q: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        for i in 0u64..4u64 { q[i] = (items[i].as_f64() ?? std.f64.NAN).to_f32() }
+        let long = q[0u64] * q[0u64] + q[1u64] * q[1u64] + q[2u64] * q[2u64] + q[3u64] * q[3u64]
+        if std.f32.abs(long - 1.0f32) < 0.02f32 { return .Ok(.Some(q)) }
+    }
+    .Err("${what}.${field} must be a rotation, four numbers x, y, z, w of length 1")
+}
+
+fn goal_place(v: std.json.Value, what: str, field: str) -> Result<Option<[f32; 3]>, str> {
+    let .Some(x) = v.get_view(field) else { return .Ok(.None) }
+    if x is .Null { return .Ok(.None) }
+    .Ok(.Some(point_in(v, what, field)?))
+}
+
+fn read_body_goals(v: std.json.Value) -> Result<Option<BodyGoals>, str> {
+    let what = "animation.fbik"
+    only_fields(v, what, "enabled, root, hips, effectors, iterations, weight", "")?
+    if v.get_view("enabled") is .Some(.Bool { value: false }) { return .Ok(.None) }
+    let .Some(.List { items }) = v.get_view("effectors") else { return .Err("animation.fbik needs effectors, a list of {node, target}") }
+    if items.len() > MAX_REACH_GOALS { return .Err("animation.fbik has ${items.len()} effectors. A body takes $MAX_REACH_GOALS") }
+    let out = BodyGoals {
+        root: name_in(v, what, "root")?
+        weight: number_in(v, what, "weight", 1.0f32, 0.0f32, 1.0f32)?
+        iterations: number_in(v, what, "iterations", 12.0f32, 1.0f32, 64.0f32)?.to_u32()
+    }
+    match v.get_view("hips") {
+        .Some(.Bool { value }) => { out.shift = if value { 1.0f32 } else { 0.0f32 }; out.turn = out.shift }
+        .Some(h) if !(h is .Null) => {
+            only_fields(h, "animation.fbik.hips", "shift, turn", "")?
+            out.shift = number_in(h, "animation.fbik.hips", "shift", 1.0f32, 0.0f32, 1.0f32)?
+            out.turn = number_in(h, "animation.fbik.hips", "turn", 1.0f32, 0.0f32, 1.0f32)?
+        }
+        _ => {}
+    }
+    for i in 0u64..items.len() {
+        let one = "animation.fbik.effectors[${i}]"
+        only_fields(items[i], one, "node, chainRoot, target, offset, rotation, rotationWeight, pole, weight, priority", "")?
+        out.effectors.push(NodeGoal {
+            node: name_in(items[i], one, "node")?
+            first: if items[i].get_view("chainRoot") is .Some(.Str { .. }) { name_in(items[i], one, "chainRoot")? } else { "" }
+            target: goal_place(items[i], one, "target")?
+            offset: goal_place(items[i], one, "offset")? ?? [0.0f32, 0.0f32, 0.0f32]
+            rotation: goal_turn(items[i], one, "rotation")?
+            rotation_weight: number_in(items[i], one, "rotationWeight", 1.0f32, 0.0f32, 1.0f32)?
+            pole: goal_place(items[i], one, "pole")?
+            weight: number_in(items[i], one, "weight", 1.0f32, 0.0f32, 1.0f32)?
+            priority: number_in(items[i], one, "priority", 0.0f32, 0.0f32, 3.0f32)?.to_u32()
+        })
+    }
+    .Ok(.Some(out))
+}
+
+/// Only what is not as usual, so that a script sends back what it reads.
+fn push_body_goals(mut jb: JsonBuf, g: BodyGoals) {
+    jb.push_raw(",\"fbik\":{\"root\":")
+    jb.push_str(g.root)
+    push_field(mut jb, ",\"weight\":", g.weight)
+    jb.push_raw(",\"iterations\":")
+    jb.push_u32(g.iterations)
+    if g.shift != 0.0f32 || g.turn != 1.0f32 {
+        push_field(mut jb, ",\"hips\":{\"shift\":", g.shift)
+        push_field(mut jb, ",\"turn\":", g.turn)
+        jb.push_byte(125u8)
+    }
+    jb.push_raw(",\"effectors\":[")
+    for i in 0u64..g.effectors.len() {
+        let e = g.effectors[i]
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw("{\"node\":")
+        jb.push_str(e.node)
+        if !e.first.is_empty() { jb.push_raw(",\"chainRoot\":"); jb.push_str(e.first) }
+        if e.target is .Some(p) { push_place(mut jb, ",\"target\":", p) }
+        if e.offset != [0.0f32, 0.0f32, 0.0f32] { push_place(mut jb, ",\"offset\":", e.offset) }
+        if e.rotation is .Some(q) {
+            jb.push_raw(",\"rotation\":")
+            jb.push_raw(std.json.encode(q))
+            push_field(mut jb, ",\"rotationWeight\":", e.rotation_weight)
+        }
+        if e.pole is .Some(p) { push_place(mut jb, ",\"pole\":", p) }
+        push_field(mut jb, ",\"weight\":", e.weight)
+        if e.priority > 0u32 { jb.push_raw(",\"priority\":"); jb.push_u32(e.priority) }
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("]}")
+}
+
+/// Between two ticks a goal is between its two places.
+fn mix_body_goals(last: Option<view BodyGoals>, mut now: Option<BodyGoals>, t: f32) {
+    let .Some(old) = last else { return }
+    let .Some(g) = now else { return }
+    if old.root != g.root || old.effectors.len() != g.effectors.len() { return }
+    for i in 0u64..g.effectors.len() { if old.effectors[i].node != g.effectors[i].node || old.effectors[i].first != g.effectors[i].first { return } }
+    let out = g.clone()
+    out.weight = mixed(old.weight, out.weight, t)
+    out.shift = mixed(old.shift, out.shift, t)
+    out.turn = mixed(old.turn, out.turn, t)
+    for i in 0u64..out.effectors.len() {
+        let before = old.effectors[i]
+        if before.target is .Some(p) && out.effectors[i].target is .Some(q) { out.effectors[i].target = .Some(blend3(p, q, t)) }
+        if before.pole is .Some(p) && out.effectors[i].pole is .Some(q) { out.effectors[i].pole = .Some(blend3(p, q, t)) }
+        if before.rotation is .Some(p) && out.effectors[i].rotation is .Some(q) { out.effectors[i].rotation = .Some(pe_math.Quat.from_array(p).slerp(pe_math.Quat.from_array(q), t).normalize().to_array()) }
+        out.effectors[i].weight = mixed(before.weight, out.effectors[i].weight, t)
+        out.effectors[i].rotation_weight = mixed(before.rotation_weight, out.effectors[i].rotation_weight, t)
+    }
+    now = .Some(move out)
+}
+
+/// The goals in the space of the model. None if a name belongs to no node.
+@deterministic
+priv fn BodyGoals.resolved(g: BodyGoals, r: Rig, inverse: pe_math.Mat4) -> Option<(ReachBody, Vec<ReachGoal>)> {
+    let .Some(root) = r.node(g.root) else { return .None }
+    let goals = Vec.with_capacity<ReachGoal>(g.effectors.len())
+    let turn = frame_turn(inverse)
+    for e in g.effectors {
+        let .Some(node) = r.node(e.node) else { return .None }
+        let first: Option<u64> = if e.first.is_empty() { .None } else { let .Some(i) = r.node(e.first) else { return .None }; .Some(i) }
+        goals.push(ReachGoal {
+            node, first
+            place: match e.target { .Some(p) => .Some(inverse.transform_point3(pe_math.Vec3.from_array(p))), .None => .None }
+            grip: pe_math.Vec3.from_array(e.offset)
+            turn: match e.rotation { .Some(q) => .Some(turn.mul_quat(pe_math.Quat.from_array(q)).normalize()), .None => .None }
+            turn_weight: e.rotation_weight
+            pole: match e.pole { .Some(p) => .Some(inverse.transform_point3(pe_math.Vec3.from_array(p))), .None => .None }
+            weight: e.weight * g.weight, priority: e.priority
+        })
+    }
+    .Some((ReachBody { root, shift: g.shift, turn: g.turn, rounds: g.iterations }, goals))
+}
+
+/// Moves the bones so that the goals are reached. False if a name belongs to no node, or a goal does not hang from the root.
+@deterministic
+fn RigPose.reach(mut p: RigPose, r: Rig, g: BodyGoals, inverse: pe_math.Mat4) -> bool {
+    let .Some((body, goals)) = g.resolved(r, inverse) else { return false }
+    let room = ReachRoom {}
+    rig_reach(r, r.limits.view_of(), mut p.locals, mut p.nodes, body, goals.view_of(), mut room) is .Some(_)
+}

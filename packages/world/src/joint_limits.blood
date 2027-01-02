@@ -1,0 +1,61 @@
+/// How far the joints of a figure turn, kept once with its bones. A knee bends one way, a shoulder leans as far as a cone
+/// and twists a little. Whoever reaches with the whole body stays within them.
+namespace world
+
+/// A hinge turns round `axis` from `from` to `to`. Any other joint leans its axis by up to `swing` from where it is at rest
+/// and twists round it from `from` to `to`.
+@derive(Eq, Show)
+pub struct JointLimit {
+    pub node: u64
+    /// In the frame of the node. Of length 1
+    pub axis: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    /// In radians from the rest pose
+    pub from: f32 = -3.1415927f32
+    pub to: f32 = 3.1415927f32
+    /// A hinge has 0
+    pub swing: f32 = 0.0f32
+    /// A joint with 2 turns half as far as its neighbours
+    pub stiffness: f32 = 1.0f32
+}
+
+/// What is wrong with them, if anything is.
+fn Rig.limits_fault(r: Rig) -> Option<str> {
+    for i in 0u64..r.limits.len() {
+        let l = r.limits[i]
+        if l.node >= r.nodes.len() { return .Some("the limit of a joint belongs to no node") }
+        let name = r.nodes[l.node].name
+        let long = l.axis[0u64] * l.axis[0u64] + l.axis[1u64] * l.axis[1u64] + l.axis[2u64] * l.axis[2u64]
+        if !(std.f32.abs(long - 1.0f32) <= 0.001f32) { return .Some("the limit of $name has no axis of length 1") }
+        if !(l.from <= l.to && l.from >= -3.1416f32 && l.to <= 3.1416f32) { return .Some("the limit of $name turns from ${l.from} to ${l.to}") }
+        if !(l.swing >= 0.0f32 && l.swing <= 3.1416f32 && l.stiffness >= 0.01f32 && l.stiffness <= 1000.0f32) { return .Some("the limit of $name leans by ${l.swing} with a stiffness of ${l.stiffness}") }
+        if i > 0u64 && r.limits[i - 1u64].node >= l.node { return .Some("the limits of joints do not follow the order of their nodes") }
+    }
+    .None
+}
+
+fn read_limits(mut f: Fields) -> Vec<JointLimit> {
+    let out: Vec<JointLimit> = []
+    for g in move f.objects("limits") {
+        out.push(JointLimit {
+            node: g.count("node", 0u32).to_u64(), axis: g.triple("axis", [0.0f32, 1.0f32, 0.0f32])
+            from: g.number("from", -3.1415927f32), to: g.number("to", 3.1415927f32), swing: g.number("swing", 0.0f32), stiffness: g.number("stiffness", 1.0f32)
+        })
+        g.end([], mut f.found)
+    }
+    out
+}
+fn write_limits(mut o: Written, limits: [JointLimit]) {
+    if limits.is_empty() { return }
+    let rows = Vec.with_capacity<str>(limits.len())
+    for l in limits {
+        let p = Written.new()
+        p.count("node", l.node)
+        p.numbers("axis", l.axis)
+        p.number("from", l.from)
+        p.number("to", l.to)
+        if l.swing > 0.0f32 { p.number("swing", l.swing) }
+        if l.stiffness != 1.0f32 { p.number("stiffness", l.stiffness) }
+        rows.push(p.done())
+    }
+    o.list("limits", rows.view_of())
+}

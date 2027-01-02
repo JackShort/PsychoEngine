@@ -58,42 +58,54 @@ fn point_in(v: std.json.Value, what: str, field: str) -> Result<[f32; 3], str> {
     .Err("${what}.${field} must be three numbers")
 }
 
-/// Goals for chains of bones, as a list of chains or as one body with its effectors
-fn read_fbik(v: std.json.Value) -> Result<Vec<FabrikTarget>, str> {
-    let out: Vec<FabrikTarget> = []
-    if v is .List { items } {
-        for i in 0u64..items.len() {
-            let what = "animation.fbik[${i}]"
-            only_fields(items[i], what, "chain, target, weight, iterations", "")?
-            let chain: Vec<str> = []
-            if items[i].get_view("chain") is .Some(.List { items: names }) {
-                for k in 0u64..names.len() { if names[k] is .Str { value } { chain.push(value.clone()) } }
-            }
-            if chain.len() < 2u64 { return .Err("${what}.chain needs the names of its first and last node at least") }
-            out.push(FabrikTarget {
-                chain, target: point_in(items[i], what, "target")?
-                weight: number_in(items[i], what, "weight", 1.0f32, 0.0f32, 1.0f32)?
-                iterations: number_in(items[i], what, "iterations", 8.0f32, 1.0f32, 64.0f32)?.to_u32()
-            })
-        }
-        return .Ok(out)
+priv fn told_switch(v: std.json.Value, field: str, else_is: bool) -> bool { if v.get_view(field) is .Some(.Bool { value }) { value } else { else_is } }
+
+priv fn read_link_parents(v: std.json.Value, what: str) -> Result<Vec<LinkParent>, str> {
+    let out: Vec<LinkParent> = []
+    let read = |one: std.json.Value, name: str, where: str| -> Result<LinkParent, str> {
+        .Ok(LinkParent { node: name_in(one, where, name)?, weight: number_in(one, where, "weight", 1.0f32, 0.0f32, 1000.0f32)?, offset: goal_place(one, where, "offset")?, rotation: goal_turn(one, where, "rotation")? })
     }
-    if v.get_view("enabled") is .Some(.Bool { value: false }) { return .Ok(out) }
-    let what = "animation.fbik"
-    only_fields(v, what, "enabled, root, effectors, iterations, weight", "damping, pelvisShift, pelvisTwist, limits, tolerance")?
-    let weight = number_in(v, what, "weight", 1.0f32, 0.0f32, 1.0f32)?
-    let iterations = number_in(v, what, "iterations", 8.0f32, 1.0f32, 64.0f32)?.to_u32()
-    let .Some(.List { items }) = v.get_view("effectors") else { return .Err("animation.fbik needs effectors, a list of {node, target}") }
-    for i in 0u64..items.len() {
-        let one = "animation.fbik.effectors[${i}]"
-        only_fields(items[i], one, "node, chainRoot, target, weight", "rotation, rotationWeight, pole, pull, priority")?
-        let from = if items[i].get_view("chainRoot") is .Some(.Str { .. }) { name_in(items[i], one, "chainRoot")? } else { name_in(v, what, "root")? }
-        out.push(FabrikTarget {
-            chain: [from, name_in(items[i], one, "node")?], target: point_in(items[i], one, "target")?
-            weight: weight * number_in(items[i], one, "weight", 1.0f32, 0.0f32, 1.0f32)?, iterations
-        })
+    if v.get_view("parents") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let where = "${what}.parents[${i}]"
+            only_fields(items[i], where, "node, weight, offset, rotation", "")?
+            out.push(read(items[i], "node", where)?)
+        }
+    } else {
+        let one = read(v, "parent", what)?
+        // Its weight is that of the whole link
+        one.weight = 1.0f32
+        out.push(one)
+    }
+    if out.is_empty() { return .Err("${what}.parents names no node") }
+    .Ok(out)
+}
+
+priv fn read_link_bounds(v: std.json.Value, what: str) -> Result<LinkBounds, str> {
+    let out = LinkBounds { low: goal_place(v, what, "min")?, high: goal_place(v, what, "max")?, small: goal_place(v, what, "minScale")?, large: goal_place(v, what, "maxScale")? }
+    if v.get_view("swing") is .Some(x) && !(x is .Null) { out.swing = .Some(number_in(v, what, "swing", 0.0f32, 0.0f32, 3.1415927f32)?) }
+    if v.get_view("twist") is .Some(x) && !(x is .Null) {
+        let pair: [f32; 2] = [std.f32.NAN, std.f32.NAN]
+        if x is .List { items } && items.len() == 2u64 { for i in 0u64..2u64 { pair[i] = (items[i].as_f64() ?? std.f64.NAN).to_f32() } }
+        if !(pair[0u64] <= pair[1u64] && pair[0u64] >= -3.1415927f32 && pair[1u64] <= 3.1415927f32) { return .Err("${what}.twist must be two angles in radians, the smaller one first") }
+        out.twist = .Some(pair)
     }
     .Ok(out)
+}
+
+/// The fields of each kind, next to those that all have.
+priv fn link_fields(kind: str) -> Option<str> {
+    let own = match kind {
+        "aim" => "target, source, axis, limit, maxRad, upAxis, worldUp"
+        "cone" | "limit" => "limit, maxRad"
+        "copyRotation" | "coupled" => "source, target"
+        "twist" => "source, target, axis, factor, additive"
+        "parentSpace" => "parent, parents, offset, rotation, translate, rotate, scale"
+        "copyTransform" => "source, target, space, additive, translate, rotate, scale"
+        "clamp" => "axis, swing, twist, min, max, minScale, maxScale"
+        _ => return .None
+    }
+    .Some("type, kind, node, weight, $own")
 }
 
 fn read_rig_constraints(rows: std.json.Value) -> Result<Vec<RigConstraint>, str> {
@@ -102,35 +114,83 @@ fn read_rig_constraints(rows: std.json.Value) -> Result<Vec<RigConstraint>, str>
     for i in 0u64..items.len() {
         let v = items[i]
         let what = "animation.constraints[${i}]"
-        only_fields(v, what, "type, node, target, axis, limit, weight, kind, source, maxRad",
-            "upAxis, worldUp, translate, rotate, scale, additive, space, factor, offset")?
         let kind = match v.get_view(if v.get_view("type") is .Some(_) { "type" } else { "kind" }) {
             .Some(.Str { value }) => value.clone()
             _ => "cone"
         }
-        match kind {
-            "cone" | "limit" | "aim" | "copyRotation" | "coupled" => {}
-            "parentSpace" | "twist" | "copyTransform" | "clamp" => return .Err("${what}: ${kind} is not supported. There are aim, cone, which limits the turn from the rest pose, and copyRotation")
-            _ => return .Err("${what}: unknown type ${kind}. There are aim, cone and copyRotation")
-        }
-        let target = ""
-        if kind != "cone" && kind != "limit" {
-            target = match v.get_view(if v.get_view("target") is .Some(_) { "target" } else { "source" }) {
+        let .Some(fields) = link_fields(kind) else { return .Err("${what}: unknown type ${kind}. There are aim, cone, copyRotation, twist, parentSpace, copyTransform and clamp") }
+        only_fields(v, what, fields, "")?
+        let c = RigConstraint { kind: kind.clone(), node: name_in(v, what, "node")?, weight: number_in(v, what, "weight", 1.0f32, 0.0f32, 1.0f32)? }
+        if kind == "aim" || kind == "twist" || kind == "copyTransform" || kind == "copyRotation" || kind == "coupled" {
+            c.target = match v.get_view(if v.get_view("target") is .Some(_) { "target" } else { "source" }) {
                 .Some(.Str { value }) => value.clone()
                 .Some(.Object { keys, values }) if keys.len() == 1u64 && keys[0u64] == "node" => values[0u64].as_str() ?? ""
                 .Some(.List { .. }) if kind == "aim" => return .Err("${what}.target must be the name of a node. Use animation.look to turn a node toward a point")
                 _ => ""
             }
-            if target.is_empty() { return .Err("${what} needs target, the name of a node of the model") }
+            if c.target.is_empty() { return .Err("${what} needs ${if kind == "aim" { "target" } else { "source" }}, the name of a node of the model") }
         }
-        let axis = if v.get_view("axis") is .Some(.List { .. }) { point_in(v, what, "axis")? } else { [0.0f32, 0.0f32, 1.0f32] }
-        let limit = number_in(v, what, if v.get_view("limit") is .Some(_) { "limit" } else { "maxRad" }, 1.5707964f32, 0.0f32, 3.1415927f32)?
-        out.push(RigConstraint {
-            kind, node: name_in(v, what, "node")?, target, axis, max_rad: limit
-            weight: number_in(v, what, "weight", 1.0f32, 0.0f32, 1.0f32)?
-        })
+        c.axis = goal_place(v, what, "axis")?
+        c.max_rad = number_in(v, what, if v.get_view("limit") is .Some(_) { "limit" } else { "maxRad" }, 1.5707964f32, 0.0f32, 3.1415927f32)?
+        c.up_axis = goal_place(v, what, "upAxis")?
+        c.world_up = goal_place(v, what, "worldUp")? ?? c.world_up
+        c.factor = number_in(v, what, "factor", 0.5f32, -2.0f32, 2.0f32)?
+        c.additive = told_switch(v, "additive", false)
+        c.takes = [told_switch(v, "translate", true), told_switch(v, "rotate", true), told_switch(v, "scale", kind != "parentSpace")]
+        match kind {
+            // What the two are in the newer words
+            "copyRotation" | "coupled" => { c.kind = "copyTransform"; c.takes = [false, true, false] }
+            "limit" => { c.kind = "cone" }
+            "parentSpace" => { c.parents = read_link_parents(v, what)? }
+            "clamp" => { c.bounds = read_link_bounds(v, what)? }
+            "copyTransform" => match v.get_view("space") {
+                .Some(.Str { value }) => if value == "model" { c.in_model = true } else if value != "local" { return .Err("${what}.space is local or model") }
+                _ => {}
+            }
+            _ => {}
+        }
+        out.push(c)
     }
     .Ok(out)
+}
+
+priv fn push_link(mut jb: JsonBuf, c: RigConstraint) {
+    let place = |mut to: JsonBuf, name: str, v: Option<[f32; 3]>| { if v is .Some(p) { push_place(mut to, ",\"$name\":", p) } }
+    if !c.target.is_empty() { jb.push_raw(",\"target\":"); jb.push_str(c.target) }
+    place(mut jb, "axis", c.axis)
+    match c.kind {
+        "aim" => {
+            push_field(mut jb, ",\"maxRad\":", c.max_rad)
+            if !(c.up_axis is .None) { place(mut jb, "upAxis", c.up_axis); push_place(mut jb, ",\"worldUp\":", c.world_up) }
+        }
+        "cone" => push_field(mut jb, ",\"maxRad\":", c.max_rad)
+        "twist" => push_field(mut jb, ",\"factor\":", c.factor)
+        "parentSpace" => {
+            jb.push_raw(",\"parents\":[")
+            for i in 0u64..c.parents.len() {
+                let one = c.parents[i]
+                jb.push_raw(if i == 0u64 { "{\"node\":" } else { ",{\"node\":" })
+                jb.push_str(one.node)
+                push_field(mut jb, ",\"weight\":", one.weight)
+                place(mut jb, "offset", one.offset)
+                if one.rotation is .Some(q) { jb.push_raw(",\"rotation\":"); jb.push_raw(std.json.encode(q)) }
+                jb.push_byte(125u8)
+            }
+            jb.push_byte(93u8)
+        }
+        "clamp" => {
+            for (name, v) in [("min", c.bounds.low), ("max", c.bounds.high), ("minScale", c.bounds.small), ("maxScale", c.bounds.large)] { place(mut jb, name, v) }
+            if c.bounds.swing is .Some(x) { push_field(mut jb, ",\"swing\":", x) }
+            if c.bounds.twist is .Some(x) { jb.push_raw(",\"twist\":"); jb.push_raw(std.json.encode(x)) }
+        }
+        _ => {}
+    }
+    if c.in_model { jb.push_raw(",\"space\":\"model\"") }
+    if c.additive { jb.push_raw(",\"additive\":true") }
+    if c.kind != "copyTransform" && c.kind != "parentSpace" { return }
+    for (name, k) in [("translate", 0u64), ("rotate", 1u64), ("scale", 2u64)] {
+        jb.push_raw(",\"$name\":${c.takes[k]}")
+    }
 }
 
 fn push_bone_controls(mut jb: JsonBuf, a: Animation, whole: bool) {
@@ -144,29 +204,10 @@ fn push_bone_controls(mut jb: JsonBuf, a: Animation, whole: bool) {
             jb.push_raw(",\"node\":")
             jb.push_str(c.node)
             push_field(mut jb, ",\"weight\":", c.weight)
-            if whole {
-                if !c.target.is_empty() { jb.push_raw(",\"target\":"); jb.push_str(c.target) }
-                push_place(mut jb, ",\"axis\":", c.axis)
-                push_field(mut jb, ",\"maxRad\":", c.max_rad)
-            }
+            if whole { push_link(mut jb, c) }
             jb.push_byte(125u8)
         }
         jb.push_byte(93u8)
     }
-    if a.fbik.is_empty() { return }
-    jb.push_raw(",\"fbik\":[")
-    for i in 0u64..a.fbik.len() {
-        if i > 0u64 { jb.push_byte(44u8) }
-        jb.push_raw("{\"target\":")
-        jb.push_f32_3(a.fbik[i].target)
-        push_field(mut jb, ",\"weight\":", a.fbik[i].weight)
-        if whole {
-            jb.push_raw(",\"chain\":")
-            jb.push_raw(std.json.encode(a.fbik[i].chain))
-            jb.push_raw(",\"iterations\":")
-            jb.push_u32(a.fbik[i].iterations)
-        }
-        jb.push_byte(125u8)
-    }
-    jb.push_byte(93u8)
+    if a.fbik is .Some(g) { push_body_goals(mut jb, g) }
 }

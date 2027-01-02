@@ -131,67 +131,6 @@ priv fn rig_morph(r: Rig, mut dst: RigPose, m: MorphControl, mut near: u64) -> b
     false
 }
 
-/// The nodes of a chain from its first to its last, with those between two names. Empty if a name is not
-/// below the one before it.
-priv fn rig_chain(r: Rig, names: [str]) -> Vec<u64> {
-    let out: Vec<u64> = []
-    for name in names {
-        let .Some(end) = r.node(name) else { return [] }
-        let at = end
-        let way: Vec<u64> = [end]
-        while !out.is_empty() && r.nodes[at].parent != .Some(out[out.len() - 1u64]) {
-            let .Some(up) = r.nodes[at].parent else { return [] }
-            at = up
-            way.push(up)
-        }
-        for i in 0u64..way.len() {
-            let node = way[way.len() - 1u64 - i]
-            if !(r.nodes[node].matrix is .None) { return [] }
-            out.push(node)
-        }
-    }
-    out
-}
-
-priv fn rig_fabrik(r: Rig, mut out: RigPose, target: FabrikTarget, inverse: pe_math.Mat4) -> bool {
-    let nodes = rig_chain(r, target.chain.view_of())
-    if nodes.len() < 2u64 { return false }
-    let points = Vec.with_capacity<pe_math.Vec3>(nodes.len())
-    for index in nodes { points.push(out.nodes[index].w_axis.truncate()) }
-    let goal = inverse.transform_point3(pe_math.Vec3.from_array(target.target))
-    let path = solve_fabrik(points.view_of(), goal, target.iterations, 0.0001f32)
-    for i in 1u64..nodes.len() {
-        let axis = pe_math.Vec3.from_array(out.locals[nodes[i]].translation)
-        if !rig_aim_node(r, mut out.locals, mut out.nodes, nodes[i - 1u64], axis, path[i], target.weight, 3.14159265f32) { return false }
-    }
-    true
-}
-
-priv fn rig_constraint(r: Rig, mut out: RigPose, c: RigConstraint) -> bool {
-    let .Some(i) = r.node(c.node) else { return false }
-    if !(r.nodes[i].matrix is .None) { return false }
-    let base = pe_math.Quat.from_array(out.locals[i].rotation)
-    if c.kind == "cone" || c.kind == "limit" {
-        let rest = pe_math.Quat.from_array(r.nodes[i].rest.rotation)
-        let angle = 2.0f32 * anim_angle_from_dot(std.f32.abs(base.dot(rest)))
-        if angle <= c.max_rad || angle < 1e-7f32 { return true }
-        let w = c.weight * (1.0f32 - c.max_rad / angle)
-        out.locals[i].rotation = base.slerp(rest, w).normalize().to_array()
-    } else {
-        let .Some(to) = r.node(c.target) else { return false }
-        if c.kind == "aim" {
-            let target = out.nodes[to].w_axis.truncate()
-            return rig_aim_node(r, mut out.locals, mut out.nodes, i, pe_math.Vec3.from_array(c.axis), target, c.weight, c.max_rad)
-        }
-        if c.kind != "coupled" && c.kind != "copyRotation" { return false }
-        let delta = pe_math.Quat.from_array(r.nodes[to].rest.rotation).conjugate().mul_quat(pe_math.Quat.from_array(out.locals[to].rotation))
-        let rotated = pe_math.Quat.from_array(r.nodes[i].rest.rotation).mul_quat(delta)
-        out.locals[i].rotation = base.slerp(rotated, c.weight).normalize().to_array()
-    }
-    compose_rig_world(r, out.locals.view_of(), i, mut out.nodes)
-    true
-}
-
 /// An actor that plays a graph shows its clips, and no fade of its own clip. Returns whether it did.
 priv fn apply_graph(mut out: RigPose, r: Rig, tracks: RigTracks, a: Animation, speed: f32, mut stats: RigMotion) -> bool {
     let .Some(shared) = a.graph else { return false }
@@ -258,13 +197,12 @@ priv fn apply_animation_ik(mut out: RigPose, r: Rig, a: Animation, model: pe_mat
             stats.ik += 1u64
         } else { stats.unresolved += 1u64 }
     }
-    for goal in a.fbik {
-        if goal.weight <= 0.0f32 { continue }
-        if rig_fabrik(r, mut out, goal, inverse) { stats.fbik += 1u64 } else { stats.unresolved += 1u64 }
+    if a.fbik is .Some(goals) && goals.counts() {
+        if out.reach(r, goals, inverse) { stats.fbik += goals.effectors.len() } else { stats.unresolved += goals.effectors.len() }
     }
     for c in a.constraints {
         if c.weight <= 0.0f32 { continue }
-        if rig_constraint(r, mut out, c) { stats.constraints += 1u64 } else { stats.unresolved += 1u64 }
+        if out.link(r, c, inverse) { stats.constraints += 1u64 } else { stats.unresolved += 1u64 }
     }
 }
 

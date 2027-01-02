@@ -1,0 +1,192 @@
+/// A figure of 1.8 m that looks along +z, with its left on +x, and the limits that a person has.
+namespace world
+
+priv fn br_bone(name: str, parent: Option<u64>, at: [f32; 3]) -> RigNode {
+    RigNode { name: name.clone(), parent, rest: BoneTrs { translation: at, rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], scale: [1.0f32, 1.0f32, 1.0f32] }, matrix: .None }
+}
+
+/// hips 0, spine 1 to 3, neck 4, head 5, left arm 6 to 9, right arm 10 to 13, left leg 14 to 17, right leg 18 to 21.
+/// `more` further bones hang on the hands.
+fn br_figure(more: u64) -> Rig {
+    let r = Rig.none()
+    r.nodes.push(br_bone("hips", .None, [0.0f32, 0.95f32, 0.0f32]))
+    for (i, high) in [(0u64, 0.1f32), (1u64, 0.12f32), (2u64, 0.14f32), (3u64, 0.2f32), (4u64, 0.1f32)] { r.nodes.push(br_bone("spine$i", .Some(i), [0.0f32, high, 0.0f32])) }
+    for (side, x) in [("l", 1.0f32), ("r", -1.0f32)] {
+        let at = r.nodes.len()
+        r.nodes.push(br_bone("clavicle_$side", .Some(3u64), [0.03f32 * x, 0.16f32, 0.0f32]))
+        r.nodes.push(br_bone("upperarm_$side", .Some(at), [0.14f32 * x, 0.0f32, 0.0f32]))
+        r.nodes.push(br_bone("forearm_$side", .Some(at + 1u64), [0.28f32 * x, 0.0f32, 0.0f32]))
+        r.nodes.push(br_bone("hand_$side", .Some(at + 2u64), [0.26f32 * x, 0.0f32, 0.0f32]))
+    }
+    for (side, x) in [("l", 1.0f32), ("r", -1.0f32)] {
+        let at = r.nodes.len()
+        r.nodes.push(br_bone("thigh_$side", .Some(0u64), [0.09f32 * x, -0.05f32, 0.0f32]))
+        r.nodes.push(br_bone("shin_$side", .Some(at), [0.0f32, -0.42f32, 0.0f32]))
+        r.nodes.push(br_bone("foot_$side", .Some(at + 1u64), [0.0f32, -0.43f32, 0.0f32]))
+        r.nodes.push(br_bone("toe_$side", .Some(at + 2u64), [0.0f32, -0.05f32, 0.14f32]))
+    }
+    for i in 0u64..more { r.nodes.push(br_bone("more$i", .Some(if i % 2u64 == 0u64 { 9u64 } else { 13u64 }), [0.02f32, 0.0f32, 0.01f32])) }
+    r
+}
+
+fn br_limits() -> Vec<JointLimit> {
+    let out = Vec.new<JointLimit>()
+    for i in 1u64..4u64 { out.push(JointLimit { node: i, axis: [0.0f32, 1.0f32, 0.0f32], from: -0.35f32, to: 0.35f32, swing: 0.6f32, stiffness: 1.5f32 }) }
+    for (clavicle, x) in [(6u64, 1.0f32), (10u64, -1.0f32)] {
+        out.push(JointLimit { node: clavicle, axis: [x, 0.0f32, 0.0f32], from: -0.1f32, to: 0.1f32, swing: 0.45f32, stiffness: 3.0f32 })
+        out.push(JointLimit { node: clavicle + 1u64, axis: [x, 0.0f32, 0.0f32], from: -1.4f32, to: 1.4f32, swing: 1.8f32 })
+        out.push(JointLimit { node: clavicle + 2u64, axis: [0.0f32, -x, 0.0f32], from: 0.0f32, to: 2.5f32 })
+        out.push(JointLimit { node: clavicle + 3u64, axis: [x, 0.0f32, 0.0f32], from: -1.4f32, to: 1.4f32, swing: 1.1f32 })
+    }
+    for thigh in [14u64, 18u64] {
+        out.push(JointLimit { node: thigh, axis: [0.0f32, -1.0f32, 0.0f32], from: -0.7f32, to: 0.7f32, swing: 2.1f32 })
+        out.push(JointLimit { node: thigh + 1u64, axis: [1.0f32, 0.0f32, 0.0f32], from: 0.0f32, to: 2.6f32 })
+        out.push(JointLimit { node: thigh + 2u64, axis: [0.0f32, -1.0f32, 0.0f32], from: -0.3f32, to: 0.3f32, swing: 0.8f32 })
+    }
+    out
+}
+
+/// It stands with its arms down.
+fn br_stand(r: Rig) -> (Vec<BoneTrs>, Vec<pe_math.Mat4>) {
+    let locals = [n.rest for n in r.nodes]
+    let hang = pe_math.Quat.from_rotation_z(-1.3f32)
+    locals[7u64].rotation = [hang.x, hang.y, hang.z, hang.w]
+    locals[11u64].rotation = [hang.x, hang.y, -hang.z, hang.w]
+    for elbow in [(8u64, -0.15f32), (12u64, 0.15f32)] { let q = pe_math.Quat.from_rotation_y(elbow.1); locals[elbow.0].rotation = [q.x, q.y, q.z, q.w] }
+    let world = Vec.new<pe_math.Mat4>()
+    compose_rig_world(r, locals.view_of(), 0u64, mut world)
+    (move locals, move world)
+}
+
+fn br_at(world: [pe_math.Mat4], node: u64) -> pe_math.Vec3 { world[node].w_axis.truncate() }
+fn br_feet() -> Vec<ReachGoal> { [ReachGoal { node: 16u64, turn: .Some(pe_math.Quat.identity()), priority: 1u32 }, ReachGoal { node: 20u64, turn: .Some(pe_math.Quat.identity()), priority: 1u32 }] }
+
+/// How a hinge stands: its angle, and how much it turned in any other way.
+fn br_hinge(locals: [BoneTrs], limit: JointLimit) -> (f32, f32) {
+    let q = locals[limit.node].rotation
+    let along = q[0u64] * limit.axis[0u64] + q[1u64] * limit.axis[1u64] + q[2u64] * limit.axis[2u64]
+    let rest = std.f32.sqrt(pe_math.f32_max(q[0u64] * q[0u64] + q[1u64] * q[1u64] + q[2u64] * q[2u64] - along * along, 0.0f32))
+    (2.0f32 * std.f32.atan2(along * (if q[3u64] < 0.0f32 { -1.0f32 } else { 1.0f32 }), std.f32.abs(q[3u64])), rest)
+}
+
+fn br_say(what: str, world: [pe_math.Mat4], got: ReachResult, goal: pe_math.Vec3, hand: u64) -> str {
+    let p = br_at(world, hand)
+    ("$what: hand ${p.x} ${p.y} ${p.z} misses ${p.sub(goal).length() * 1000.0f32} mm, worst ${got.miss * 1000.0f32} mm, ${got.rounds} rounds, ${got.joints} joints, hips ${world[0u64].w_axis.x} ${world[0u64].w_axis.y} ${world[0u64].w_axis.z}")
+}
+
+test "a hand reaches to the floor, overhead and across the body while the feet stay" {
+    let r = br_figure(0u64)
+    let limits = br_limits()
+    let room = ReachRoom {}
+    let say = ""
+    for (what, x, y, z) in [("floor", -0.25f32, 0.12f32, 0.45f32), ("overhead", -0.3f32, 2.05f32, 0.15f32), ("across", 0.45f32, 1.1f32, 0.35f32), ("behind", -0.5f32, 0.9f32, -0.35f32)] {
+        let (locals, world) = br_stand(r)
+        let goal = pe_math.Vec3.new(x, y, z)
+        let goals = br_feet()
+        goals.push(ReachGoal { node: 13u64, place: .Some(goal) })
+        let .Some(got) = rig_reach(r, limits.view_of(), mut locals, mut world, ReachBody { root: 0u64 }, goals.view_of(), mut room) else { assert false; return }
+        say = "$say\n${br_say(what, world.view_of(), got, goal, 13u64)}"
+        for l in limits { if l.swing <= 0.0f32 { let (angle, other) = br_hinge(locals.view_of(), l); say = "$say\n   hinge ${l.node} at ${angle * 57.29578f32} degrees, beside ${other}" } }
+    }
+    std.test.assert_eq(say, 1u32, 0u32)
+}
+
+/// Places all round the figure, always the same ones.
+fn br_place(n: u64) -> pe_math.Vec3 {
+    let part = |k: u64| -> f32 { ((n * k) % 997u64).to_f32() / 997.0f32 }
+    pe_math.Vec3.new((part(37u64) - 0.5f32) * 2.0f32, part(211u64) * 2.2f32, (part(563u64) - 0.5f32) * 2.0f32)
+}
+
+test "no joint leaves its limits, whatever the hands are asked for" {
+    let r = br_figure(0u64)
+    let limits = br_limits()
+    let room = ReachRoom {}
+    let (near, missed, rounds) = (0u64, 0u64, 0u64)
+    for n in 0u64..300u64 {
+        let (locals, world) = br_stand(r)
+        let goals = br_feet()
+        goals.push(ReachGoal { node: 13u64, place: .Some(br_place(n + 1u64)) })
+        if n % 2u64 == 0u64 { goals.push(ReachGoal { node: 9u64, place: .Some(br_place(n * 3u64 + 500u64)), pole: .Some(pe_math.Vec3.new(0.8f32, 0.6f32, -0.8f32)) }) }
+        let .Some(got) = rig_reach(r, limits.view_of(), mut locals, mut world, ReachBody { root: 0u64 }, goals.view_of(), mut room) else { assert false; return }
+        rounds += got.rounds.to_u64()
+        let hand = br_at(world.view_of(), 13u64).sub(br_place(n + 1u64)).length()
+        let reach = br_place(n + 1u64).sub(pe_math.Vec3.new(-0.17f32, 1.47f32, 0.0f32)).length()
+        if reach < 0.6f32 && n % 2u64 == 1u64 { near += 1u64; if hand > 0.005f32 { missed += 1u64 } }
+        for l in limits {
+            if l.swing <= 0.0f32 {
+                let (angle, other) = br_hinge(locals.view_of(), l)
+                std.test.assert_eq("goal $n: hinge ${l.node} at $angle beside $other", angle >= l.from - 1.0e-3f32 && angle <= l.to + 1.0e-3f32 && other < 1.0e-3f32, true)
+                continue
+            }
+            let (q, axis) = (BoneTrs.turn(locals[l.node]), pe_math.Vec3.from_array(l.axis))
+            let (leaning, twist) = (lean(axis, q.mul_vec3(axis)), twist_of(q, axis))
+            let start = br_stand(r).0[l.node]
+            let most = pe_math.f32_max(l.swing, lean(axis, BoneTrs.turn(start).mul_vec3(axis)))
+            std.test.assert_eq("goal $n: joint ${l.node} leans $leaning twists $twist", leaning <= most + 2.0e-3f32 && twist >= l.from - 2.0e-3f32 && twist <= l.to + 2.0e-3f32, true)
+        }
+        // The bones keep their lengths
+        for i in 1u64..r.nodes.len() {
+            let .Some(up) = r.nodes[i].parent else { continue }
+            let long = br_at(world.view_of(), i).sub(br_at(world.view_of(), up)).length()
+            assert std.f32.abs(long - pe_math.Vec3.from_array(r.nodes[i].rest.translation).length()) < 1.0e-4f32
+        }
+    }
+    std.test.assert_eq("$near goals near the shoulder, $missed missed, $rounds rounds", missed == 0u64 && near > 10u64, true)
+}
+
+test "the same goals give the same bits, and a goal without weight leaves the clip" {
+    let r = br_figure(0u64)
+    let limits = br_limits()
+    let goals = br_feet()
+    goals.push(ReachGoal { node: 13u64, place: .Some(pe_math.Vec3.new(-0.2f32, 0.3f32, 0.5f32)), turn: .Some(pe_math.Quat.from_rotation_x(0.5f32)) })
+    let (one, two) = (br_stand(r), br_stand(r))
+    let (fresh, used) = (ReachRoom {}, ReachRoom {})
+    let _ = rig_reach(r, limits.view_of(), mut two.0, mut two.1, ReachBody { root: 0u64 }, goals.view_of(), mut used)
+    two = br_stand(r)
+    let _ = rig_reach(r, limits.view_of(), mut two.0, mut two.1, ReachBody { root: 0u64 }, goals.view_of(), mut used)
+    let _ = rig_reach(r, limits.view_of(), mut one.0, mut one.1, ReachBody { root: 0u64 }, goals.view_of(), mut fresh)
+    for i in 0u64..r.nodes.len() { assert one.0[i] == two.0[i]; assert one.1[i] == two.1[i] }
+    for i in 0u64..goals.len() { goals[i].weight = 0.0f32 }
+    let (still, before) = (br_stand(r), br_stand(r))
+    let _ = rig_reach(r, limits.view_of(), mut still.0, mut still.1, ReachBody { root: 0u64 }, goals.view_of(), mut used)
+    for i in 0u64..r.nodes.len() {
+        for k in 0u64..4u64 { assert std.f32.abs(still.0[i].rotation[k] - before.0[i].rotation[k]) < 1.0e-5f32 }
+        assert br_at(still.1.view_of(), i).sub(br_at(before.1.view_of(), i)).length() < 1.0e-4f32
+    }
+}
+
+test "a hand turns to the handle, and an elbow points to its pole" {
+    let r = br_figure(0u64)
+    let limits = br_limits()
+    let room = ReachRoom {}
+    for (what, side) in [("out", -1.0f32), ("down", 0.0f32)] {
+        let (locals, world) = br_stand(r)
+        let goal = pe_math.Vec3.new(-0.15f32, 1.2f32, 0.4f32)
+        let turn = pe_math.Quat.from_rotation_y(1.2f32).mul_quat(pe_math.Quat.from_rotation_x(0.6f32))
+        let pole = pe_math.Vec3.new(-0.3f32 + side, if side == 0.0f32 { 0.0f32 } else { 1.4f32 }, 0.1f32)
+        let goals = br_feet()
+        goals.push(ReachGoal { node: 13u64, place: .Some(goal), turn: .Some(turn), pole: .Some(pole) })
+        let .Some(got) = rig_reach(r, limits.view_of(), mut locals, mut world, ReachBody { root: 0u64 }, goals.view_of(), mut room) else { assert false; return }
+        let (shoulder, elbow, hand) = (br_at(world.view_of(), 11u64), br_at(world.view_of(), 12u64), br_at(world.view_of(), 13u64))
+        let line = hand.sub(shoulder).normalize()
+        let (bent, want) = (elbow.sub(shoulder), pole.sub(shoulder))
+        let apart = lean(bent.sub(line.scale(bent.dot(line))).normalize(), want.sub(line.scale(want.dot(line))).normalize())
+        let off = turned_by(turn.mul_quat(back(frame_turn(world[13u64])))).length()
+        std.test.assert_eq("$what: hand misses ${hand.sub(goal).length()}, turned $off beside the handle, elbow $apart beside the pole, ${got.rounds} rounds", hand.sub(goal).length() < 0.002f32 && off < 0.03f32 && apart < 0.35f32, true)
+    }
+}
+
+test "of two goals that pull against each other the one with the higher priority holds" {
+    let r = br_figure(0u64)
+    let limits = br_limits()
+    let room = ReachRoom {}
+    for (first, second) in [(1u32, 0u32), (0u32, 1u32)] {
+        let (locals, world) = br_stand(r)
+        let (left, right) = (pe_math.Vec3.new(1.6f32, 1.3f32, 0.2f32), pe_math.Vec3.new(-1.6f32, 1.3f32, 0.2f32))
+        // Without the feet, as somebody who is pulled from both sides
+        let goals: Vec<ReachGoal> = [ReachGoal { node: 9u64, place: .Some(left), priority: first }, ReachGoal { node: 13u64, place: .Some(right), priority: second }]
+        let _ = rig_reach(r, limits.view_of(), mut locals, mut world, ReachBody { root: 0u64, rounds: 24u32 }, goals.view_of(), mut room)
+        let (a, b) = (br_at(world.view_of(), 9u64).sub(left).length(), br_at(world.view_of(), 13u64).sub(right).length())
+        std.test.assert_eq("left $a right $b", if first > second { a < 0.02f32 && b > 0.5f32 } else { b < 0.02f32 && a > 0.5f32 }, true)
+    }
+}

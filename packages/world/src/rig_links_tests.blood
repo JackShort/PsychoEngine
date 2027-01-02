@@ -1,0 +1,111 @@
+/// Bones that follow other bones, as a game asks for it.
+namespace world
+
+priv fn rl_node(name: str, parent: Option<u64>, at: [f32; 3]) -> RigNode {
+    RigNode { name: name.clone(), parent, rest: BoneTrs { translation: at, rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], scale: [1.0f32, 1.0f32, 1.0f32] }, matrix: .None }
+}
+
+/// An arm along x with a twist bone in the middle of the forearm, the other hand, and a staff on a node of its own.
+priv fn rl_rig() -> Rig {
+    let r = Rig.none()
+    for (name, parent, at) in [
+        ("root", 99u64, [0.0f32, 1.0f32, 0.0f32]), ("forearm", 0u64, [0.5f32, 0.0f32, 0.0f32]), ("twist", 1u64, [0.15f32, 0.0f32, 0.0f32]), ("hand", 1u64, [0.3f32, 0.0f32, 0.0f32])
+        ("left", 0u64, [-0.5f32, 0.0f32, 0.0f32]), ("staff", 0u64, [0.0f32, 0.0f32, 0.4f32]),
+    ] { r.nodes.push(rl_node(name, if parent == 99u64 { .None } else { .Some(parent) }, at)) }
+    r
+}
+
+/// The bones after the links of a text, with `turned` turned and `moved` moved beforehand, as a clip would.
+priv fn rl_pose(r: Rig, links: str, turned: [(u64, pe_math.Quat)], moved: [(u64, [f32; 3])]) -> RigPose needs { std.test.Asserts } {
+    let look = ActorPose.new(Presentation.default()).look
+    match look.apply_animation_json("{\"constraints\":[$links]}") { .Ok(_) => {}, .Err(e) => { std.test.assert_eq(e, "", "x") } }
+    let pose = r.pose(RigTracks { exact: [], packed: [] }, .None, 0.0f32, false)
+    for (node, q) in turned { pose.locals[node].rotation = q.to_array() }
+    for (node, at) in moved { pose.locals[node].translation = at }
+    compose_rig_world(r, pose.locals.view_of(), 0u64, mut pose.nodes)
+    let .Some(a) = look.animation else { return pose }
+    for c in a.view().constraints { assert pose.link(r, c, pe_math.Mat4.identity()) }
+    pose
+}
+priv fn rl_apart(a: pe_math.Quat, b: pe_math.Quat) -> f32 { turned_by(a.mul_quat(back(b))).length() }
+
+test "a twist bone takes its share of the turn of the hand, and none of its bend" {
+    let r = rl_rig()
+    let bend = pe_math.Quat.from_rotation_z(0.9f32)
+    for (share, hand) in [(0.5f32, 1.4f32), (-0.5f32, 1.4f32), (0.5f32, -2.8f32), (1.0f32, 0.3f32)] {
+        let whole = bend.mul_quat(pe_math.Quat.from_rotation_x(hand))
+        let p = rl_pose(r, "{\"type\":\"twist\",\"node\":\"twist\",\"source\":\"hand\",\"factor\":$share}", [(3u64, whole)], [])
+        let want = pe_math.Quat.from_rotation_x(hand * share)
+        std.test.assert_eq("$share of $hand: ${rl_apart(BoneTrs.turn(p.locals[2u64]), want)}", rl_apart(BoneTrs.turn(p.locals[2u64]), want) < 1.0e-3f32, true)
+        // The hand itself stays as it is
+        assert rl_apart(BoneTrs.turn(p.locals[3u64]), whole) < 1.0e-4f32
+    }
+}
+
+test "a hand hangs on the staff, or between two parents" {
+    let r = rl_rig()
+    let turned: [(u64, pe_math.Quat); 1] = [(5u64, pe_math.Quat.from_rotation_y(0.7f32))]
+    let moved: [(u64, [f32; 3]); 1] = [(5u64, [0.1f32, 0.2f32, 0.6f32])]
+    // Held at a place on the staff
+    let held = rl_pose(r, "{\"type\":\"parentSpace\",\"node\":\"left\",\"parent\":\"staff\",\"offset\":[0,0.3,0],\"rotation\":[0,0,0,1]}", turned, moved)
+    let want = held.nodes[5u64].transform_point3(pe_math.Vec3.new(0.0f32, 0.3f32, 0.0f32))
+    assert br_at(held.nodes.view_of(), 4u64).sub(want).length() < 1.0e-4f32
+    assert rl_apart(frame_turn(held.nodes[4u64]), turned[0u64].1) < 1.0e-3f32
+    // Without an offset it keeps the place that it has at rest beside each
+    let both = rl_pose(r, "{\"type\":\"parentSpace\",\"node\":\"left\",\"parents\":[{\"node\":\"root\"},{\"node\":\"staff\",\"weight\":3}]}", [], moved)
+    let by_staff = pe_math.Vec3.new(-0.5f32 + 0.1f32, 1.2f32, 0.2f32)
+    let by_root = pe_math.Vec3.new(-0.5f32, 1.0f32, 0.0f32)
+    assert br_at(both.nodes.view_of(), 4u64).sub(by_root.lerp(by_staff, 0.75f32)).length() < 1.0e-4f32
+    // At rest it does not move at all
+    let still = rl_pose(r, "{\"type\":\"parentSpace\",\"node\":\"left\",\"parents\":[{\"node\":\"staff\"},{\"node\":\"hand\"}]}", [], [])
+    assert br_at(still.nodes.view_of(), 4u64).sub(by_root).length() < 1.0e-5f32
+}
+
+test "a bone copies a place, or only how another has changed" {
+    let r = rl_rig()
+    let q = pe_math.Quat.from_rotation_z(0.6f32)
+    let model = rl_pose(r, "{\"type\":\"copyTransform\",\"node\":\"staff\",\"source\":\"hand\",\"space\":\"model\"}", [(1u64, q)], [])
+    assert br_at(model.nodes.view_of(), 5u64).sub(br_at(model.nodes.view_of(), 3u64)).length() < 1.0e-4f32 && rl_apart(frame_turn(model.nodes[5u64]), q) < 1.0e-3f32
+    let change = rl_pose(r, "{\"type\":\"copyTransform\",\"node\":\"left\",\"source\":\"staff\"}", [(5u64, q)], [(5u64, [0.1f32, 0.0f32, 0.4f32])])
+    assert br_at(change.nodes.view_of(), 4u64).sub(pe_math.Vec3.new(-0.4f32, 1.0f32, 0.0f32)).length() < 1.0e-4f32 && rl_apart(BoneTrs.turn(change.locals[4u64]), q) < 1.0e-3f32
+    let turn = rl_pose(r, "{\"type\":\"copyRotation\",\"node\":\"left\",\"source\":\"staff\",\"weight\":0.5}", [(5u64, q)], [(5u64, [0.1f32, 0.0f32, 0.4f32])])
+    assert br_at(turn.nodes.view_of(), 4u64).sub(pe_math.Vec3.new(-0.5f32, 1.0f32, 0.0f32)).length() < 1.0e-4f32 && rl_apart(BoneTrs.turn(turn.locals[4u64]), pe_math.Quat.from_rotation_z(0.3f32)) < 1.0e-3f32
+}
+
+test "a bone stays within its bounds, or within those of the figure" {
+    let r = rl_rig()
+    let far = pe_math.Quat.from_rotation_z(1.5f32).mul_quat(pe_math.Quat.from_rotation_x(1.0f32))
+    let p = rl_pose(r, "{\"type\":\"clamp\",\"node\":\"hand\",\"axis\":[1,0,0],\"swing\":0.5,\"twist\":[-0.2,0.25],\"max\":[0.05,0,0]}", [(3u64, far)], [(3u64, [0.6f32, 0.3f32, 0.0f32])])
+    assert rl_apart(BoneTrs.turn(p.locals[3u64]), pe_math.Quat.from_rotation_z(0.5f32).mul_quat(pe_math.Quat.from_rotation_x(0.25f32))) < 1.0e-3f32
+    assert p.locals[3u64].translation == [0.35f32, 0.0f32, 0.0f32]
+    // A knee that a clip bends the wrong way
+    r.limits.push(JointLimit { node: 3u64, axis: [0.0f32, 0.0f32, 1.0f32], from: 0.0f32, to: 2.0f32 })
+    let own = rl_pose(r, "{\"type\":\"clamp\",\"node\":\"hand\"}", [(3u64, pe_math.Quat.from_rotation_z(-0.4f32))], [])
+    assert rl_apart(BoneTrs.turn(own.locals[3u64]), pe_math.Quat.identity()) < 1.0e-3f32
+}
+
+test "a node that aims keeps its upper side up" {
+    let r = rl_rig()
+    let links = "{\"type\":\"aim\",\"node\":\"left\",\"target\":\"hand\",\"axis\":[0,0,1],\"limit\":3.1,\"upAxis\":[0,1,0]}"
+    let p = rl_pose(r, links, [(4u64, pe_math.Quat.from_rotation_z(1.2f32))], [(3u64, [0.3f32, 0.4f32, 0.2f32])])
+    let frame = frame_turn(p.nodes[4u64])
+    let line = br_at(p.nodes.view_of(), 3u64).sub(br_at(p.nodes.view_of(), 4u64)).normalize()
+    assert frame.mul_vec3(pe_math.Vec3.unit_z()).dot(line) > 0.9999f32
+    // Its side lies level
+    assert std.f32.abs(frame.mul_vec3(pe_math.Vec3.unit_x()).y) < 1.0e-3f32 && frame.mul_vec3(pe_math.Vec3.unit_y()).y > 0.8f32
+}
+
+test "what a script reads of its links it can send back" {
+    let text = "{\"constraints\":[{\"type\":\"twist\",\"node\":\"twist\",\"source\":\"hand\",\"factor\":0.4},{\"type\":\"parentSpace\",\"node\":\"left\",\"parents\":[{\"node\":\"staff\",\"offset\":[0,1,0]},{\"node\":\"root\",\"weight\":2}]},{\"type\":\"clamp\",\"node\":\"hand\",\"swing\":0.5,\"twist\":[-1,1],\"min\":[0,0,0]},{\"type\":\"copyTransform\",\"node\":\"left\",\"source\":\"hand\",\"space\":\"model\",\"scale\":false}],\"fbik\":{\"root\":\"root\",\"hips\":true,\"effectors\":[{\"node\":\"hand\",\"target\":[1,2,3],\"rotation\":[0,0,0,1],\"pole\":[0,1,0],\"priority\":2,\"offset\":[0.1,0,0]},{\"node\":\"left\"}]}}"
+    let one = ActorPose.new(Presentation.default()).look
+    assert one.apply_animation_json(text) is .Ok(_)
+    let .Some(a) = one.animation else { assert false; return }
+    let jb = JsonBuf.with_capacity(256u64)
+    push_bone_controls(mut jb, a.view(), true)
+    let said = jb.into_str()
+    let out = "{${said[1u64..said.len()]}}"
+    let two = ActorPose.new(Presentation.default()).look
+    match two.apply_animation_json(out) { .Ok(_) => {}, .Err(e) => { std.test.assert_eq("$e in $out", "", "x") } }
+    let .Some(b) = two.animation else { assert false; return }
+    std.test.assert_eq("$out", a.view().constraints == b.view().constraints && a.view().fbik == b.view().fbik, true)
+}

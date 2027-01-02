@@ -1,0 +1,210 @@
+/// `animation.constraints`: bones that follow other bones. They are worked through in their order after everything else
+/// has moved the bones, so a later one sees what an earlier one did.
+namespace world
+
+/// One of the parents that a node hangs from, and where the node is on it.
+@derive(Eq, Show)
+pub struct LinkParent {
+    pub node: str
+    pub weight: f32 = 1.0f32
+    /// In the frame of the parent. Without them it is where the figure at rest has the node
+    pub offset: Option<[f32; 3]> = .None
+    pub rotation: Option<[f32; 4]> = .None
+}
+
+/// Within which bounds a node stays, seen from its rest pose. What is not said has no bounds.
+@derive(Eq, Show)
+pub struct LinkBounds {
+    pub low: Option<[f32; 3]> = .None
+    pub high: Option<[f32; 3]> = .None
+    pub small: Option<[f32; 3]> = .None
+    pub large: Option<[f32; 3]> = .None
+    pub swing: Option<f32> = .None
+    pub twist: Option<[f32; 2]> = .None
+}
+
+/// A node that is tied to others.
+@derive(Eq, Show)
+pub struct RigConstraint {
+    pub kind: str
+    pub node: str
+    pub target: str = ""
+    /// `twist` goes by the bone that leads to the source without it
+    pub axis: Option<[f32; 3]> = .None
+    pub max_rad: f32 = 1.5707964f32
+    pub weight: f32 = 1.0f32
+    /// `aim` turns this side of the node toward `world_up`
+    pub up_axis: Option<[f32; 3]> = .None
+    pub world_up: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    /// How much of the twist the node takes. Below 0 it turns back
+    pub factor: f32 = 0.5f32
+    pub parents: Vec<LinkParent> = []
+    /// Whether it takes the place, the turn and the size
+    pub takes: [bool; 3] = [true, true, true]
+    /// On top of the clip instead of in its place
+    pub additive: bool = false
+    /// Whether `copyTransform` goes by the place in the model and not by the change since the rest pose
+    pub in_model: bool = false
+    pub bounds: LinkBounds = LinkBounds {}
+}
+
+priv const PI_F: f32 = 3.1415927f32
+
+/// Where a node stands in the model at rest.
+@deterministic
+priv fn Rig.rest_place(r: Rig, node: u64) -> pe_math.Mat4 {
+    let own = r.nodes[node].matrix ?? standing(r.nodes[node].rest)
+    match r.nodes[node].parent { .Some(up) => r.rest_place(up).mul_mat4(own), .None => own }
+}
+
+@deterministic
+priv fn RigPose.above(p: RigPose, r: Rig, node: u64) -> pe_math.Mat4 { match r.nodes[node].parent { .Some(up) => p.nodes[up], .None => pe_math.Mat4.identity() } }
+
+/// Brings a turn back to what the limits of its joint let it lean and twist.
+@deterministic
+fn JointLimit.held(l: JointLimit, rest: pe_math.Quat, own: pe_math.Quat) -> pe_math.Quat {
+    let axis = pe_math.Vec3.from_array(l.axis)
+    let since = back(rest).mul_quat(own)
+    let (twist, line) = (twist_of(since, axis), since.mul_vec3(axis))
+    let angle = lean(axis, line)
+    let held = pe_math.f32_clamp(twist, l.from, l.to)
+    if held == twist && angle <= l.swing { return own }
+    let round = anim_try_normalize(axis.cross(line)) ?? pe_math.Vec3.zero()
+    rest.mul_quat(turning(round.scale(pe_math.f32_min(angle, l.swing)))).mul_quat(turning(axis.scale(held))).normalize()
+}
+
+/// The turn of `source` since rest round a line, given to `node` by its share.
+@deterministic
+priv fn RigPose.twist_link(p: RigPose, r: Rig, c: RigConstraint, i: u64, from: u64) -> Option<BoneTrs> {
+    let rest = BoneTrs.turn(r.nodes[from].rest)
+    let since = BoneTrs.turn(p.locals[from]).mul_quat(back(rest))
+    let .Some(axis) = anim_try_normalize(pe_math.Vec3.from_array(c.axis ?? r.nodes[from].rest.translation)) else { return .None }
+    // The same line, as the parent of the node sees it
+    let line = back(frame_turn(p.above(r, i))).mul_quat(frame_turn(p.above(r, from))).mul_vec3(axis)
+    let base = if c.additive { BoneTrs.turn(p.locals[i]) } else { BoneTrs.turn(r.nodes[i].rest) }
+    let out = p.locals[i]
+    out.rotation = turning(line.scale(twist_of(since, axis) * c.factor)).mul_quat(base).normalize().to_array()
+    .Some(out)
+}
+
+/// A node between its parents, each of which would carry it along.
+@deterministic
+priv fn RigPose.parents_link(p: RigPose, r: Rig, c: RigConstraint, i: u64) -> Option<BoneTrs> {
+    let (place, turn, size, sum) = (pe_math.Vec3.zero(), pe_math.Quat.identity(), pe_math.Vec3.zero(), 0.0f32)
+    let rest = r.rest_place(i)
+    for one in c.parents {
+        let .Some(from) = r.node(one.node) else { return .None }
+        if one.weight <= 0.0f32 { continue }
+        let (own_size, own_turn, own_place) = anim_mat4_inverse(r.rest_place(from)).mul_mat4(rest).to_scale_rotation_translation()
+        let at = pe_math.Mat4.from_scale_rotation_translation(
+            own_size, match one.rotation { .Some(q) => pe_math.Quat.from_array(q), .None => own_turn }, match one.offset { .Some(v) => pe_math.Vec3.from_array(v), .None => own_place },
+        )
+        let (s, q, t) = p.nodes[from].mul_mat4(at).to_scale_rotation_translation()
+        sum += one.weight
+        let share = one.weight / sum
+        place = place.lerp(t, share)
+        size = size.lerp(s, share)
+        turn = turn.slerp(q, share).normalize()
+    }
+    if sum <= 0.0f32 { return .None }
+    let (s, q, t) = anim_mat4_inverse(p.above(r, i)).mul_mat4(pe_math.Mat4.from_scale_rotation_translation(size, turn, place)).to_scale_rotation_translation()
+    .Some(BoneTrs { translation: t.to_array(), rotation: q.normalize().to_array(), scale: s.to_array() })
+}
+
+/// What a source has: its place in the model, or how it changed since the rest pose.
+@deterministic
+priv fn RigPose.copy_link(p: RigPose, r: Rig, c: RigConstraint, i: u64, from: u64) -> BoneTrs {
+    if c.in_model {
+        let (s, q, t) = anim_mat4_inverse(p.above(r, i)).mul_mat4(p.nodes[from]).to_scale_rotation_translation()
+        return BoneTrs { translation: t.to_array(), rotation: q.normalize().to_array(), scale: s.to_array() }
+    }
+    let (now, rest) = (p.locals[from], r.nodes[from].rest)
+    let out = if c.additive { p.locals[i] } else { r.nodes[i].rest }
+    for k in 0u64..3u64 {
+        out.translation[k] += now.translation[k] - rest.translation[k]
+        if std.f32.abs(rest.scale[k]) > 1.0e-6f32 { out.scale[k] *= now.scale[k] / rest.scale[k] }
+    }
+    out.rotation = BoneTrs.turn(out).mul_quat(back(BoneTrs.turn(rest))).mul_quat(BoneTrs.turn(now)).normalize().to_array()
+    out
+}
+
+/// A node within its bounds. Without any it is held by the limits that the figure has for it.
+@deterministic
+priv fn RigPose.bounds_link(p: RigPose, r: Rig, c: RigConstraint, i: u64) -> Option<BoneTrs> {
+    let (out, rest) = (p.locals[i], r.nodes[i].rest)
+    let b: view LinkBounds = c.bounds
+    if b == (LinkBounds {}) {
+        for l in r.limits {
+            if l.node != i { continue }
+            out.rotation = l.held(BoneTrs.turn(rest), BoneTrs.turn(out)).to_array()
+            return .Some(out)
+        }
+        return .None
+    }
+    for k in 0u64..3u64 {
+        if b.low is .Some(v) { out.translation[k] = pe_math.f32_max(out.translation[k], rest.translation[k] + v[k]) }
+        if b.high is .Some(v) { out.translation[k] = pe_math.f32_min(out.translation[k], rest.translation[k] + v[k]) }
+        if b.small is .Some(v) { out.scale[k] = pe_math.f32_max(out.scale[k], v[k]) }
+        if b.large is .Some(v) { out.scale[k] = pe_math.f32_min(out.scale[k], v[k]) }
+    }
+    if b.swing is .None && b.twist is .None { return .Some(out) }
+    let twist = b.twist ?? [-PI_F, PI_F]
+    let .Some(axis) = anim_try_normalize(pe_math.Vec3.from_array(c.axis ?? [0.0f32, 1.0f32, 0.0f32])) else { return .None }
+    let l = JointLimit { node: i, axis: axis.to_array(), from: twist[0u64], to: twist[1u64], swing: b.swing ?? PI_F }
+    out.rotation = l.held(BoneTrs.turn(rest), BoneTrs.turn(out)).to_array()
+    .Some(out)
+}
+
+/// Turns one side of a node toward the sky, round the line that it aims along.
+@deterministic
+priv fn RigPose.roll_up(mut p: RigPose, r: Rig, c: RigConstraint, i: u64, inverse: pe_math.Mat4) {
+    let .Some(side) = c.up_axis else { return }
+    let frame = frame_turn(p.nodes[i])
+    let line = frame.mul_vec3(pe_math.Vec3.from_array(c.axis ?? [0.0f32, 0.0f32, 1.0f32]).normalize_or_zero())
+    let (now, want) = (frame.mul_vec3(pe_math.Vec3.from_array(side)), inverse.transform_vector3(pe_math.Vec3.from_array(c.world_up)))
+    let flat = |v: pe_math.Vec3| -> Option<pe_math.Vec3> { anim_try_normalize(v.sub(line.scale(v.dot(line)))) }
+    let .Some(a) = flat(now) else { return }
+    let .Some(b) = flat(want) else { return }
+    let angle = std.f32.atan2(line.dot(a.cross(b)), a.dot(b)) * c.weight
+    let turn = turning(back(frame_turn(p.above(r, i))).mul_vec3(line).scale(angle))
+    p.locals[i].rotation = turn.mul_quat(BoneTrs.turn(p.locals[i])).normalize().to_array()
+    compose_rig_world(r, p.locals.view_of(), i, mut p.nodes)
+}
+
+/// Ties one node. False if a name belongs to no node, or a figure has no limits for it.
+@deterministic
+fn RigPose.link(mut p: RigPose, r: Rig, c: RigConstraint, inverse: pe_math.Mat4) -> bool {
+    let .Some(i) = r.node(c.node) else { return false }
+    if !(r.nodes[i].matrix is .None) { return false }
+    let from = if c.target.is_empty() { i } else { let .Some(to) = r.node(c.target) else { return false }; to }
+    let base = p.locals[i]
+    let goal: Option<BoneTrs> = match c.kind {
+        "aim" => {
+            let target = p.nodes[from].w_axis.truncate()
+            if !rig_aim_node(r, mut p.locals, mut p.nodes, i, pe_math.Vec3.from_array(c.axis ?? [0.0f32, 0.0f32, 1.0f32]), target, c.weight, c.max_rad) { return false }
+            p.roll_up(r, c, i, inverse)
+            return true
+        }
+        "cone" => {
+            let rest = BoneTrs.turn(r.nodes[i].rest)
+            let angle = 2.0f32 * anim_angle_from_dot(std.f32.abs(BoneTrs.turn(base).dot(rest)))
+            if angle <= c.max_rad || angle < 1e-7f32 { return true }
+            let out = base
+            out.rotation = BoneTrs.turn(base).slerp(rest, 1.0f32 - c.max_rad / angle).normalize().to_array()
+            .Some(out)
+        }
+        "twist" => p.twist_link(r, c, i, from)
+        "parentSpace" => p.parents_link(r, c, i)
+        "copyTransform" => .Some(p.copy_link(r, c, i, from))
+        "clamp" => p.bounds_link(r, c, i)
+        _ => .None
+    }
+    let .Some(to) = goal else { return false }
+    let out = base
+    if c.takes[0u64] { out.translation = pe_math.Vec3.from_array(base.translation).lerp(pe_math.Vec3.from_array(to.translation), c.weight).to_array() }
+    if c.takes[1u64] { out.rotation = BoneTrs.turn(base).slerp(pe_math.Quat.from_array(to.rotation), c.weight).normalize().to_array() }
+    if c.takes[2u64] { out.scale = pe_math.Vec3.from_array(base.scale).lerp(pe_math.Vec3.from_array(to.scale), c.weight).to_array() }
+    p.locals[i] = out
+    compose_rig_world(r, p.locals.view_of(), i, mut p.nodes)
+    true
+}
