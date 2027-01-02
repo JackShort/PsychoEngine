@@ -45,6 +45,55 @@ priv fn sm_lone(light: [f32]) -> u64 {
     lone
 }
 
+/// A white corner with a glowing panel on one wall, which lights the other wall and the floor from nearby.
+priv fn sm_corner() -> GlassRoom {
+    let r = GlassRoom { model: art.Model.none(), base: art.Geometry.new(), far_first: false }
+    glass_box_faces(mut r, glass_paint([0.8f32, 0.8f32, 0.8f32], [0.0f32, 0.0f32, 0.0f32]), [
+        [0.0f32, 0.95f32, 0.0f32, 6.0f32, 0.05f32, 6.0f32], [0.0f32, 3.0f32, -1.2f32, 6.0f32, 3.0f32, 0.05f32]
+    ])
+    glass_box_faces(mut r, glass_paint([1.0f32, 0.9f32, 0.7f32], [6.0f32, 5.2f32, 4.0f32]), [
+        [-0.9f32, 2.0f32, -0.6f32, 0.04f32, 0.5f32, 0.3f32]
+    ])
+    move r
+}
+
+/// The strongest stripes on the free part of the wall as a share of its light, among those 9 to 13 pixels apart.
+/// Each pixel counts by how much it differs from the mean of the 25 x 25 around it, so a smooth rise is no stripe.
+priv fn sm_stripes(light: [f32]) -> f32 {
+    let wide = SM_WIDTH.to_u64()
+    let (left, top, across, down) = (280u64, 12u64, 180u64, 158u64)
+    let differs = Vec.with_capacity<f32>(across * down)
+    let weight = 0.0f32
+    for y in 0u64..down {
+        for x in 0u64..across {
+            let mean = 0.0f32
+            for dy in 0u64..25u64 {
+                for dx in 0u64..25u64 { mean += light[((top + y + dy - 12u64) * wide + left + x + dx - 12u64) * 3u64 + 1u64] }
+            }
+            let fade = std.f32.sin(std.f32.PI * (x.to_f32() + 0.5f32) / across.to_f32())
+                * std.f32.sin(std.f32.PI * (y.to_f32() + 0.5f32) / down.to_f32())
+            weight += fade * fade
+            differs.push((light[((top + y) * wide + left + x) * 3u64 + 1u64] * 625.0f32 / mean - 1.0f32) * fade * fade)
+        }
+    }
+    let most = 0.0f32
+    for apart in 9u64..14u64 {
+        for d in 0u64..36u64 {
+            let way = std.f32.PI * d.to_f32() / 36.0f32
+            let turn = std.f32.PI * 2.0f32 / apart.to_f32()
+            let (fx, fy) = (std.f32.cos(way) * turn, std.f32.sin(way) * turn)
+            let (even, odd) = (0.0f32, 0.0f32)
+            for i in 0u64..differs.len() {
+                let phase = fx * (i % across).to_f32() + fy * (i / across).to_f32()
+                even += differs[i] * std.f32.cos(phase)
+                odd += differs[i] * std.f32.sin(phase)
+            }
+            most = std.num.max(most, 2.0f32 * std.f32.sqrt(even * even + odd * odd) / weight)
+        }
+    }
+    most
+}
+
 /// How much of the light of the floor is grain: what a pixel has more or less than the mean of the two beside it
 /// and of the two above and below, over all pixels where the mirrored things are smooth.
 priv fn sm_grain(light: [f32]) -> f32 {
@@ -89,6 +138,20 @@ test "a mirrored wall shows no bright dots where it lies behind a lamp" {
                 let lone = sm_lone(light.view_of())
                 std.sys.Stdio.eprintln("bright dots: ${lone}")
                 assert lone <= 3u64
+            }
+            .Err(why) => { std.sys.Stdio.eprintln(why); assert false }
+        }
+    }
+}
+
+test "light that a wall takes from a lamp beside it leaves no stripes" {
+    provide { std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw, card_turn.Shared, pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        match move glass_shot(sm_corner(), false) {
+            .Ok(light) => {
+                let waves = sm_stripes(light.view_of())
+                std.sys.Stdio.eprintln("striped is ${waves * 100.0f32} % of the light")
+                assert waves < 0.004f32
             }
             .Err(why) => { std.sys.Stdio.eprintln(why); assert false }
         }
