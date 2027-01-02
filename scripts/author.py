@@ -59,9 +59,11 @@ class Client:
         # Windows limits a command line to 32,767 characters. A bare "-" would name the source of
         # script.run, so long arguments go through --args.
         long = len(data) > 16000
+        # A command that was asked to wait gets that long, and a minute to answer.
+        wait = max(300, arguments.get("waitMs", 0) / 1000 + 60, arguments.get("timeoutMs", 0) / 1000 + 60)
         proc = subprocess.run(
             [self.binary, operation, *(["--args", "-"] if long else [data])], text=True, cwd=root,
-            env=self.env, input=data if long else None, capture_output=True, timeout=300,
+            env=self.env, input=data if long else None, capture_output=True, timeout=wait,
         )
         if proc.returncode:
             try:

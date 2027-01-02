@@ -16,7 +16,9 @@ and `scripts/native.sh`.
     python3 scripts/author.py tests/fixtures/bench-courtyard.venom --out target/bench-courtyard
     python3 tests/e2e/ray_queries.py target/bench-courtyard target/v030-showcase
 """
+from concurrent.futures import ProcessPoolExecutor
 import json
+from operator import sub
 import os
 from pathlib import Path
 import shutil
@@ -74,22 +76,24 @@ def pixels(path):
     return w, h, ch, bytes(out)
 
 
+def every_third(path):
+    """Width, height, and the red, green and blue of every third pixel."""
+    w, h, ch, data = pixels(path)
+    return w, h, [data[c::3*ch] for c in range(3)]
+
+
+# Reading a capture takes seconds, so each is read once, beside the run that comes after it.
+READERS = None
 DECODED = {}
 
 
 def difference(a, b):
     """Mean absolute difference of two captures in 8-bit steps, and the share over 8,
     over every third pixel."""
-    wa, ha, ca, pa = DECODED.setdefault(a, pixels(a))
-    wb, hb, cb, pb = DECODED.setdefault(b, pixels(b))
+    (wa, ha, pa), (wb, hb, pb) = DECODED[a].result(), DECODED[b].result()
     assert (wa, ha) == (wb, hb)
-    total = big = n = 0
-    for k in range(0, wa*ha, 3):
-        d = (abs(pa[k*ca]-pb[k*cb])+abs(pa[k*ca+1]-pb[k*cb+1])+abs(pa[k*ca+2]-pb[k*cb+2]))/3
-        total += d
-        big += d > 8
-        n += 1
-    return total/n, big/n
+    apart = [sum(d) for d in zip(*(map(abs, map(sub, x, y)) for x, y in zip(pa, pb)))]
+    return sum(apart)/3/len(apart), sum(d > 3*8 for d in apart)/len(apart)
 
 
 def play(binary, work, switch=None):
@@ -111,6 +115,7 @@ def play(binary, work, switch=None):
     proc = subprocess.run([str(binary), "--size", "1280x720", "--audio", "null", "--data", str(work/"data"),
                            "--script", str(work/"script.json")], capture_output=True, text=True, timeout=600, cwd=work, env=env)
     assert not proc.returncode, proc.stderr[-4000:]
+    DECODED[work/"view.png"] = READERS.submit(every_third, work/"view.png")
     states = [json.loads((work/f"t{i}.json").read_text()) for i in range(SAMPLES)]
     assert states[-1]["tick"] < 1200, "The player ran too slowly to capture every run at one tick"
     rows = {}
@@ -123,6 +128,12 @@ def play(binary, work, switch=None):
 
 
 def main(folders):
+    global READERS
+    with ProcessPoolExecutor(2) as READERS:
+        compare(folders)
+
+
+def compare(folders):
     results = {}
     shutil.rmtree(OUT, ignore_errors=True)
     for folder in folders:

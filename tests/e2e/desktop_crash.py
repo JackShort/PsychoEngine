@@ -196,8 +196,12 @@ if __name__ == "__main__":
     if not WINDOWS and sys.platform != "darwin":
         sys.exit("this checks crash reports on Windows and macOS. Run it there")
     if not WINDOWS and "DESKTOP_PLAYER" not in os.environ:
-        # An ordinary build leaves the names out. This does nothing when the player has them.
-        subprocess.run(["scripts/native.sh", "--symbols", "--game-only"], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+        # An ordinary build leaves the names out. The one with names gets a folder of its own, because other
+        # tests may be exporting the ordinary one right now. This does nothing when it is there already.
+        own = ROOT/"target/native-symbols"
+        subprocess.run(["scripts/native.sh", "--symbols", "--game-only"], cwd=ROOT, check=True, stdout=subprocess.DEVNULL,
+                       env={**os.environ, "PE_PLAYER_OUT": str(own)})
+        PLAYER = own/PLAYER.name
     assert PLAYER.is_file(), "build the desktop player with scripts/native.sh"
     SYMBOLS = crash_symbols.Pdb(PLAYER.with_name("psychoengine_player.pdb").resolve()) if WINDOWS else crash_symbols.Mach(PLAYER.with_name("psychoengine-player.symbols"))
     with fixture("desktop-crash") as (p, _):

@@ -256,6 +256,9 @@ pub fn report(_data: Level, s: State) -> str { std.json.encode(s.n) }
             mock.patch.object(player.subprocess, "run", side_effect=run_fn),
             mock.patch.object(player, "source_digest", side_effect=lambda: digest(self.root)),
             mock.patch.object(player, "version", side_effect=lambda: orig_version(self.root)),
+            # The player here is no real program, so say which libraries it asks for.
+            mock.patch.object(player.native_libraries, "ROOT", self.root),
+            mock.patch("vc_runtime.pe_imports", return_value={"sdl3.dll", "kernel32.dll"}),
             mock.patch.dict(os.environ, {"PSYCHOENGINE_BUILD_VERSION": ""}),
         ]
         orig_version = player.version
@@ -268,8 +271,11 @@ pub fn report(_data: Level, s: State) -> str { std.json.encode(s.n) }
                 p.stop()
 
     def test_windows_player_has_a_receipt_that_pins_it(self):
+        for package, name in (("sdl3", "SDL3.dll"), ("net-tls", "libssl-3.dll")):
+            self.write(f"ffi/{package}/vendor/windows-x64/lib/{name}", "the library")
         out = self.build("macos-arm64", "windows-x64")
         folder = self.root / "target/native/windows-x64"
+        self.assertEqual([file.name for file in folder.glob("*.dll")], ["SDL3.dll"], "only what the player asks for")
         record = json.loads((folder / "psychoengine-player.json").read_text())
         self.assertEqual(out.pop("player"), str(folder / "psychoengine-player.exe"))
         self.assertEqual(out, record)

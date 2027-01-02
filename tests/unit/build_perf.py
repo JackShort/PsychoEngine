@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for local build-time, cache, Wasm direct-build, parallel C++, and fast test-lane speedups."""
 import contextlib
+import importlib.util
 import io
 import json
 import os
@@ -658,6 +659,34 @@ class ParallelCppAndNativePlayerTests(unittest.TestCase):
             self.assertFalse(raw_player.with_name(raw_player.name + ".publish.lock").exists())
             self.assertEqual(player_sources.read(out_player), player_sources.digest(root))
             self.assertEqual(player_sources.read(out_auth), player_sources.digest(root))
+
+    def test_end_to_end_tests_run_side_by_side(self):
+        spec = importlib.util.spec_from_file_location("run_tests", ROOT / "scripts/run-tests.py")
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        kinds = ["graphics", "processor", None]
+        items = [(f"t{i:02}", {"tier": "e2e", **({"heavy": kinds[i % 3]} if i % 3 < 2 else {})}, [kinds[i % 3]])
+                 for i in range(18)]
+        lock, now, most, started, passed = threading.Lock(), {}, {}, [], []
+
+        def start(name, cmd, seconds, company):
+            self.assertTrue(company)
+            with lock:
+                started.append(name)
+                now[cmd[0]] = now.get(cmd[0], 0) + 1
+                most[cmd[0]] = max(most.get(cmd[0], 0), now[cmd[0]])
+            time.sleep(0.01)
+            with lock:
+                now[cmd[0]] -= 1
+            return int(name == "t04"), "why", "", 0.01
+
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            again = runner.side_by_side(items, 4, start, lambda name, *_: passed.append(name))
+        self.assertEqual(sorted(started), [item[0] for item in items], "each test starts once")
+        self.assertEqual((most["graphics"], most["processor"]), (1, 1), "two tests shared what each needs whole")
+        self.assertEqual([item[0] for item in again], ["t04"])
+        self.assertEqual(len(passed), len(items) - 1)
+        self.assertIn("  | why", out.getvalue())
 
     def test_run_tests_dry_run_dev_vm_and_slot(self):
         env = {k: v for k, v in os.environ.items() if k != "VENOM_DB"}
