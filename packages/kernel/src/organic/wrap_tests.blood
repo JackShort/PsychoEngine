@@ -150,3 +150,47 @@ test "a blade through a sheet is found and one beside it is not" {
     let found = pairs(bent, [[0, 1, 2], [0, 3, 4]])
     assert found.len() == 1 && found[0] == [0u32, 1u32]
 }
+
+/// A box whose sides run exactly through the nodes of its grid. Every other place takes it for a hair larger
+/// than the rest does, as shapes that melt are reckoned from the ones near by.
+priv struct Doubt { half: f64, cell: f64 }
+impl Distance for Doubt {
+    @deterministic
+    fn at(f: Self, p: DVec3, items: [u32], mut _scratch: Scratch) -> Value {
+        let (x, y, z) = (std.f64.abs(p.x), std.f64.abs(p.y), std.f64.abs(p.z))
+        let most = kernel.max(kernel.max(x, y), z)
+        let normal = if most == x { DVec3.new(std.f64.copysign(1.0, p.x), 0.0, 0.0) } else if most == y { DVec3.new(0.0, std.f64.copysign(1.0, p.y), 0.0) } else { DVec3.new(0.0, 0.0, std.f64.copysign(1.0, p.z)) }
+        Value { distance: most - f.half + (if items.len() > 1 { 1.0e-7 } else { -1.0e-7 }), normal, item: 0, triangle: 0 }
+    }
+    @deterministic
+    fn relevant(f: Self, p: DVec3, reach: f64, _items: [Item]) -> Option<Vec<Item>> {
+        let most = kernel.max(kernel.max(std.f64.abs(p.x), std.f64.abs(p.y)), std.f64.abs(p.z))
+        if most > f.half + reach { return .None }
+        let n = Spot.below(kernel.over(p, 4.0 * f.cell))
+        if (n.x + n.y + n.z) % 2 == 0 { .Some([Item { source: 0, hint: NONE }, Item { source: 1, hint: NONE }]) } else { .Some([Item { source: 0, hint: NONE }]) }
+    }
+    @deterministic
+    fn everything(_f: Self) -> Vec<u32> { [0, 1] }
+    @deterministic
+    fn bulge(_f: Self) -> f64 { 0.0 }
+    @deterministic
+    fn loose(_f: Self, _items: [u32]) -> f64 { 1.0e-6 }
+}
+test "blocks that disagree about a node still give a closed surface" {
+    let cell = 0.01f64
+    for half in [6.5f64, 8.5, 9.5, 12.5] {
+        let f = Doubt { half: half * cell, cell }
+        let b = DVec3.splat(half * cell)
+        let grid = Grid.new<Doubt>(f, kernel.Bounds { min: -b, max: b }, cell)
+        let skin = Contour.new<Doubt>(f, grid)
+        assert skin.gaps(grid) == 0
+        let (points, triangles) = skin.mesh(grid)
+        assert triangles.len() > 500
+        let n = points.len()
+        let .Some(web) = Web.new(move points, move triangles) else { assert false; return }
+        // Every point belongs to it, and all lie on the box.
+        let (kept, _) = web.finish()
+        assert kept.len() == n
+        for p in kept { assert std.f64.abs(kernel.max(kernel.max(std.f64.abs(p.x), std.f64.abs(p.y)), std.f64.abs(p.z)) - half * cell) < 0.1 * cell }
+    }
+}
