@@ -41,6 +41,16 @@ class NativePaceTests(unittest.TestCase):
         self.assertIsNone(found["card"])
         self.assertIn("-", native_pace.text("1.1", {"size": [4, 3], **found, "parts": [found]}))
 
+    def test_the_triangles_of_the_last_picture(self):
+        self.assertIsNone(native_pace.triangles({"geometry": {}}))
+        rows = [{"model": "coat", "opaque": 900, "transparent": 100, "sun": [1, 2, 3, 0, 0], "piecesByLevel": [4]}]
+        drawn = native_pace.triangles({"geometry": {"visuals": {"triangles": 1500, "shadowTriangles": 2500, "heaviest": rows}}})
+        self.assertEqual(drawn, {"view": 1500, "shadows": 2500, "heaviest": [["coat", 1000, 6]]})
+        found = native_pace.summary(native_pace.pictures([span("Frame", 1, 10, 1)]).values())
+        told = native_pace.text("1.1", {"size": [4, 3], **found, "parts": [found], "triangles": drawn})
+        self.assertIn("1,500 in view, 2,500 in", told)
+        self.assertIn("coat", told)
+
     def test_the_program_of_an_app_or_a_folder(self):
         with tempfile.TemporaryDirectory() as tmp:
             inside = Path(tmp).resolve() / "game.app/Contents/MacOS"

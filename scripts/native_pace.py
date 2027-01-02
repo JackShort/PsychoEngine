@@ -90,6 +90,17 @@ def parts(rows):
     return [summary(part) for part in found if part]
 
 
+def triangles(graphics):
+    """What the last picture drew: all triangles of its models in view and in the shadow maps of the sun, and
+    the models with the most, `[name, in view, in shadow maps]`."""
+    drawn = graphics.get("geometry", {}).get("visuals")
+    if not drawn:
+        return None
+    return {"view": drawn.get("triangles", 0), "shadows": drawn.get("shadowTriangles", 0),
+            "heaviest": [[row["model"], row["opaque"] + row["transparent"], sum(row["sun"])]
+                         for row in drawn.get("heaviest", [])]}
+
+
 def play(player, report, folder, args):
     """The times of one run."""
     run = json.loads(Path(report).read_text(encoding="utf-8"))
@@ -110,8 +121,8 @@ def play(player, report, folder, args):
     rows = pictures(json.loads((folder / "frames.json").read_text(encoding="utf-8"))["traceEvents"])
     if not rows:
         raise ValueError(f"{player} drew no picture of the run")
-    size = json.loads(times.read_text(encoding="utf-8"))["metrics"]["graphics"]["internal"]
-    return {"size": size, **summary(rows.values()), "parts": parts(rows)}
+    graphics = json.loads(times.read_text(encoding="utf-8"))["metrics"]["graphics"]
+    return {"size": graphics["internal"], **summary(rows.values()), "parts": parts(rows), "triangles": triangles(graphics)}
 
 
 def text(name, row):
@@ -126,6 +137,9 @@ def text(name, row):
     if last["passes"]:
         lines.append(f"  the card in the last part, {last['unnamed']:.2f} ms of it without a name")
         lines += [f"  {ms:9.3f}  {what}" for what, ms in last["passes"].items()]
+    if drawn := row.get("triangles"):
+        lines.append(f"  triangles of the last picture: {drawn['view']:,} in view, {drawn['shadows']:,} in the sun's shadow maps")
+        lines += [f"  {seen:11,} {cast:12,}  {model}" for model, seen, cast in drawn["heaviest"][:8]]
     return "\n".join(lines)
 
 
