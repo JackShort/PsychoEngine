@@ -36,7 +36,7 @@ recipes/sounds.venom        pub fn sounds() needs { Scene } { … }
 
 ## building
 
-Change a file in the project's folder. The engine makes the scene again when it opens the project, and while a game runs about a second after the file was saved. Or call `scene.build {base, source}`, which stores the program of the scene as its file. `dryRun: true` tells what would change. The answer lists what was `added`, `changed` and `removed`, and which `settings` are new. A mistake names its file and line, and nothing is saved. `scene.recipe` gives the stored program.
+Change a file in the project's folder. The engine makes the scene again when it opens the project, and while a game runs about a second after the file was saved. Or call `scene.build {base, source}`, which stores the program of the scene as its file. `dryRun: true` tells what would change. The answer lists what was `added`, `changed` and `removed`, and which `settings` are new. It makes and checks only what is another than the last time, and `all: true` makes everything again. A mistake names its file and line, and nothing is saved. `scene.recipe` gives the stored program.
 
 What the code no longer places or names goes away. Things that somebody added by hand stay. When the code begins to place one of those, it keeps how it is, and the answer names it under `taken`.
 

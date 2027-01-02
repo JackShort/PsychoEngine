@@ -48,6 +48,8 @@ If the files of a folder don't agree, as after a merge in Git, the recipe and th
 3. The list has the changes that were made by hand.
 4. The new scene is what the recipe makes now with those changes on top. It is stored as one revision, so `revision.revert` takes a build back.
 
+A build makes, checks and writes only what is another than the last time. `recipes/<scene>.built.json` has a print of what the code said about each thing and of what the engine made of it. If nothing is new, the answer says `"unchanged": true` and no revision is made. Things whose model, ground or plugin settings changed are made again too. `"all": true` makes everything again, and then must find nothing different.
+
 Changes count value by value. A moved lamp keeps its place and still gets a new colour from the recipe. A list, such as a position, is one value.
 
 | Since the last build | After the next build |
@@ -87,6 +89,12 @@ Correct a mistake in the list before you go on. While the engine cannot read it,
     "code": ["setting(\"environment.fog\", r#\"0.1\"#)"]
   }
 }
+```
+
+A word or an option that does not exist is told with its line, the nearest one that does, and all options of the word:
+
+```text
+script_refused: Line 12: `shape` has no option `colour`. Did you mean `color`?
 ```
 
 `code` has a line for the recipe for each change. Commands that make something else as well, such as the sheet of a baked fire, save that. Their answer has the lines for the scene under `forRecipe`. `kit.generate` has the lines for what it proposes under `code`. `scene.patch` is there for game scripts, routes and the files of the interface.
