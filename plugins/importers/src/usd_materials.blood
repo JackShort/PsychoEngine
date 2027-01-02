@@ -125,6 +125,26 @@ priv struct UsdLook {
     prim: u32
     material: u32
     reads: str
+    /// Where it comes from. Two that come from the same places are one. Empty when it takes a part from elsewhere.
+    source: str
+}
+
+/// Where a material and all in it come from.
+priv fn UsdStage.look_source(s: UsdStage, prim: u32) -> str {
+    let out = Vec.new<str>()
+    let inside = "${s.prims[prim.to_u64()].path}/"
+    let own = "${s.prims[prim.to_u64()].path}."
+    let open: Vec<u32> = [prim]
+    while !open.is_empty() {
+        std.fuel.charge(1u64)
+        let .Ok(at) = try open.pop() else { break }
+        let p = s.prims[at.to_u64()]
+        if p.origin.is_empty() { return "" }
+        for a in p.attrs { if a.connection is .Some(link) && !link.starts_with(inside) && !link.starts_with(own) { return "" } }
+        out.push(p.origin.clone())
+        for child in p.children { open.push(child) }
+    }
+    std.text.join(out, "|")
 }
 
 /// The number of a material in `known`, which reads it the first time.
@@ -132,6 +152,8 @@ fn usd_look(
     stage: UsdStage, prim: u32, mut known: Vec<UsdLook>, package: Option<view ArchiveMap>, root: str, mut scene: ImportedScene,
 ) -> u64 {
     for i in 0u64..known.len() { if known[i].prim == prim { return i } }
+    let source = stage.look_source(prim)
+    if !source.is_empty() { for i in 0u64..known.len() { if known[i].source == source { return i } } }
     let mp = stage.prims[prim.to_u64()]
     let name = mp.name.clone()
     let again = 2u64
@@ -145,11 +167,24 @@ fn usd_look(
 
     // The shader that the surface is connected to, or else the first one below the material
     let surface: Option<u32> = .None
-    if mp.find_attr_idx("outputs:surface") is .Some(ai) && mp.attrs[ai].connection is .Some(link) {
-        surface = stage.find_prim(match str_rfind_byte(link, 46u8) { .Some(dot) => str_slice(link, 0u64, dot), .None => link.clone() })
+    let (from, output) = (prim, "outputs:surface")
+    for _ in 0u64..16u64 {
+        let p = stage.prims[from.to_u64()]
+        let .Some(ai) = p.find_attr_idx(output) else { break }
+        let .Some(link) = p.attrs[ai].connection else { break }
+        let .Some(dot) = str_rfind_byte(link, 46u8) else { break }
+        let .Some(there) = stage.find_prim(str_slice(link, 0u64, dot)) else { break }
+        if stage.prims[there.to_u64()].type_name == "Shader" { surface = .Some(there); break }
+        // A graph of nodes, which passes it on
+        from = there
+        output = str_slice(link, dot + 1u64, link.len())
     }
     if surface is .None { for child in mp.children { if stage.prims[child.to_u64()].type_name == "Shader" { surface = .Some(child); break } } }
 
+    let made = match surface { .Some(sh) => stage.shader_kind(sh), .None => "" }
+    if surface is .None || !made.is_empty() && made != "UsdPreviewSurface" && made != "ND_UsdPreviewSurface_surfaceshader" {
+        scene.add_warning("The material $name is ${if surface is .None { "without a surface" } else { "made with $made" }}, which is not read. It is plain grey. Save it with a UsdPreviewSurface, or fill it in settings.materials.$name")
+    }
     if surface is .Some(sh) {
         let unit = |input: str, usual: f32| -> f32 { pe_math.f32_clamp(stage.number_of(sh, input) ?? usual, 0.0f32, 1.0f32) }
         if stage.color_of(sh, "diffuseColor") is .Some(c) { for k in 0u64..3u64 { mat.base_color[k] = pe_math.f32_clamp(c[k], 0.0f32, 1.0f32) } }
@@ -159,6 +194,8 @@ fn usd_look(
         mat.ior = pe_math.f32_clamp(stage.number_of(sh, "ior") ?? 1.5f32, 1.0f32, 2.5f32)
         mat.clearcoat = unit("clearcoat", 0.0f32)
         if mat.clearcoat > 0.0f32 { mat.shading_family = .Clearcoat; mat.clearcoat_roughness = unit("clearcoatRoughness", 0.01f32) }
+        if (stage.number_of(sh, "useSpecularWorkflow") ?? 0.0f32) > 0.5f32 { scene.add_warning("The material $name says with a specular color what is metal, which is not read. Nothing in it is metal unless settings.materials.$name names a metallic picture") }
+        if (stage.number_of(sh, "displacement") ?? 0.0f32) != 0.0f32 || stage.source_of(sh, "displacement").shader is .Some(_) { scene.add_warning("The material $name moves its surface (displacement), which is not read. Name its height picture in settings.materials.$name.relief") }
         let cutoff = unit("opacityThreshold", 0.0f32)
         mat.base_color[3u64] = unit("opacity", 1.0f32)
         if mat.base_color[3u64] < 0.999f32 {
@@ -171,6 +208,6 @@ fn usd_look(
         }
     }
     scene.materials.push(move mat)
-    known.push(UsdLook { prim, material: at, reads })
+    known.push(UsdLook { prim, material: at, reads, source })
     known.len() - 1u64
 }

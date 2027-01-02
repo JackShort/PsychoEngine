@@ -1,8 +1,32 @@
 /// Turns a USD stage into an imported scene.
 namespace pe_importers
 
-/// Extracts an `ImportedScene` from a parsed `UsdStage` (whether USDA, USDC, or USDZ).
-/// `package` has the files beside the stage in its USDZ.
+/// What a stage may show and no import reads
+/// Curves are hair, which has an import of its own. Lamps belong to the scene that the model stands in.
+priv const CURVES: str = " BasisCurves NurbsCurves HermiteCurves "
+priv const LAMPS: str = " SphereLight DistantLight DomeLight DomeLight_1 RectLight DiskLight CylinderLight GeometryLight PortalLight "
+priv const UNREAD_SHAPES: str = " Cube Sphere Cylinder Cylinder_1 Cone Capsule Capsule_1 Plane Points NurbsPatch PointInstancer Volume TetMesh "
+
+/// The normal of each point, from the faces around it. A large face counts more than a small one.
+priv fn usd_round_normals(points: [[f32; 3]], counts: [i64], corners: [i64]) -> Vec<[f32; 3]> {
+    let sums = Vec.filled<pe_math.Vec3>(points.len(), pe_math.Vec3.zero())
+    let from = 0u64
+    for count in counts {
+        let n = count.to_u64()
+        let face = pe_math.Vec3.zero()
+        for k in 0u64..n {
+            let (a, b) = (pe_math.Vec3.from_array(points[corners[from + k].to_u64()]), pe_math.Vec3.from_array(points[corners[from + (k + 1u64) % n].to_u64()]))
+            face = face.add(a.cross(b))
+        }
+        for k in 0u64..n { let at = corners[from + k].to_u64(); sums[at] = sums[at].add(face) }
+        from += n
+    }
+    let out = Vec.with_capacity<[f32; 3]>(sums.len())
+    for sum in sums { out.push(art.vec3_normalize_or(sum, pe_math.Vec3.unit_y()).to_array()) }
+    move out
+}
+
+/// The scene of a finished stage. `package` has the files beside the stage in its USDZ.
 pub fn extract_usd_scene(
     stage: UsdStage,
     format: AssetFormat,
@@ -17,27 +41,38 @@ pub fn extract_usd_scene(
 
     // Map prim_idx -> scene.nodes index
     let prim_to_node = Vec.filled<i64>(stage.prims.len(), -1i64)
-    // Track skeletons: (prim_idx, joint_names, joint_node_indices, bind_mats)
-    let skel_prim_ids = Vec.new<u32>()
-    let skel_joint_names = Vec.new<Vec<str>>()
-    let skel_joint_nodes = Vec.new<Vec<u32>>()
-    let skel_bind_mats = Vec.new<Vec<pe_math.Mat4>>()
 
     // Pass 1: build node hierarchy for Xform, Mesh, SkelRoot, Skeleton, Camera, Light prims
+    // What is hidden hides everything below it. What a prim is for counts below it until another one says it again.
+    let hidden = Vec.filled<bool>(stage.prims.len(), false)
+    let helps = Vec.filled<bool>(stage.prims.len(), false)
+    let absent = Vec.new<str>()
     for pi in 1u64..stage.prims.len() {
         std.fuel.charge(1u64)
         let pr = stage.prims[pi]
         let tn = pr.type_name
+        let word = |name: str| -> str { match pr.find_attr_idx(name) { .Some(ai) => match pr.attrs[ai].value { .Some(v) => usd_val_as_str(v) ?? "", .None => "" }, .None => "" } }
+        let (above, purpose) = (pr.parent ?? 0u32, word("purpose"))
+        hidden[pi] = hidden[above.to_u64()] || word("visibility") == "invisible"
+        helps[pi] = if purpose.is_empty() { helps[above.to_u64()] } else { purpose == "proxy" || purpose == "guide" }
         if tn == "Material" || tn == "Shader" || tn == "NodeGraph" || tn == "GeomSubset" || tn == "SkelAnimation" || tn == "BlendShape" {
             continue
         }
-        // Skip invisible/guide/proxy prims
-        if pr.find_attr_idx("visibility") is .Some(ai) {
-            if pr.attrs[ai].value is .Some(v) {
-                if usd_val_as_str(v) is .Some(vs) {
-                    if vs == "invisible" { continue }
-                }
-            }
+        // A skeleton moves its mesh, and is itself never to be seen
+        if (hidden[pi] || helps[pi]) && tn != "Skeleton" { continue }
+        let left_out = if tn.is_empty() { "" } else if UNREAD_SHAPES.contains(" $tn ") { "which is not read. Save it as a Mesh" }
+            else if CURVES.contains(" $tn ") { "which is left out of a mesh. Hair of curves comes in with settings.hairGroom" }
+            else if LAMPS.contains(" $tn ") { "which does not come with a model. Set lamps in the scene" } else { "" }
+        if !left_out.is_empty() {
+            if !(for x in absent { if x == tn { break true } } else { false }) { absent.push(tn.clone()); scene.add_warning("${pr.path} of the USD stage is a $tn, $left_out") }
+            continue
+        }
+        for r in pr.rels {
+            if r.name.starts_with("material:binding:collection:") { scene.add_warning("${pr.path} of the USD stage gives its materials to a collection, which is not read. Bind them to the meshes, or name them in settings.materials"); break }
+        }
+        for a in pr.attrs {
+            if a.time_samples.len() < 2u64 || !(a.name.starts_with("xformOp:") || tn == "Mesh" && a.name == "points") { continue }
+            if !(for x in absent { if x == a.name { break true } } else { false }) { absent.push(a.name.clone()); scene.add_warning("${pr.path} of the USD stage moves by ${a.name}, which is not read. It stands as it does at the first moment. Move it with a skeleton") }
         }
         let (mat4, reset) = eval_usd_xform(pr)
         let par_node: Option<u32> = if reset {
@@ -90,98 +125,11 @@ pub fn extract_usd_scene(
         scene.nodes.push(move sn)
     }
 
-    // Pass 2: UsdSkel Skeleton prims
-    for pi in 1u64..stage.prims.len() {
-        let pr = stage.prims[pi]
-        if pr.type_name != "Skeleton" || prim_to_node[pi] < 0i64 { continue }
-        let skel_node = prim_to_node[pi].to_u32()
-        let jnames = match pr.find_attr_idx("joints") {
-            .Some(ai) => match pr.attrs[ai].value {
-                .Some(.StrList { items }) => {
-                    let cp = Vec.with_capacity<str>(items.len())
-                    for k in 0u64..items.len() { cp.push(items[k].clone()) }
-                    move cp
-                }
-                _ => Vec.new<str>()
-            }
-            .None => Vec.new<str>()
-        }
-        let binds = match pr.find_attr_idx("bindTransforms") {
-            .Some(ai) => match pr.attrs[ai].value {
-                .Some(.Mat4List { items }) => {
-                    let cp = Vec.with_capacity<pe_math.Mat4>(items.len())
-                    for k in 0u64..items.len() { cp.push(pe_math.Mat4.from_cols_array(items[k])) }
-                    move cp
-                }
-                _ => Vec.new<pe_math.Mat4>()
-            }
-            .None => Vec.new<pe_math.Mat4>()
-        }
-        let rests = match pr.find_attr_idx("restTransforms") {
-            .Some(ai) => match pr.attrs[ai].value {
-                .Some(.Mat4List { items }) => {
-                    let cp = Vec.with_capacity<pe_math.Mat4>(items.len())
-                    for k in 0u64..items.len() { cp.push(pe_math.Mat4.from_cols_array(items[k])) }
-                    move cp
-                }
-                _ => Vec.new<pe_math.Mat4>()
-            }
-            .None => Vec.new<pe_math.Mat4>()
-        }
-        let jcount = jnames.len()
-        let jnodes = Vec.with_capacity<u32>(jcount)
-        let jb_out = Vec.with_capacity<pe_math.Mat4>(jcount)
-        let posed = Vec.with_capacity<pe_math.Mat4>(jcount)
-        for ji in 0u64..jcount {
-            let jn = jnames[ji]
-            let par_j: Option<u64> = match str_rfind_byte(jn, 47u8) {
-                .Some(sl) => {
-                    let above = str_slice(jn, 0u64, sl)
-                    let found: Option<u64> = .None
-                    for prev_i in 0u64..ji {
-                        if jnames[prev_i] == above { found = .Some(prev_i); break }
-                    }
-                    found
-                }
-                .None => .None
-            }
-            let local_m = if ji < rests.len() {
-                rests[ji]
-            } else if ji < binds.len() {
-                match par_j {
-                    .Some(pj) => mat4_inverse(binds[pj]).mul_mat4(binds[ji])
-                    .None => binds[ji]
-                }
-            } else {
-                pe_math.Mat4.identity()
-            }
-            let world_m = match par_j {
-                .Some(pj) => posed[pj].mul_mat4(local_m)
-                .None => local_m
-            }
-            posed.push(world_m)
-            jb_out.push(if ji < binds.len() { binds[ji] } else { world_m })
-            let leaf = match str_rfind_byte(jn, 47u8) {
-                .Some(sl) => str_slice(jn, sl + 1u64, jn.len())
-                .None => jn.clone()
-            }
-            let parent_node = match par_j {
-                .Some(pj) => jnodes[pj]
-                .None => skel_node
-            }
-            let jni = scene.nodes.len().to_u32()
-            let jsn = SceneNode.new(leaf, .Some(parent_node))
-            jsn.matrix = .Some(local_m.to_cols_array())
-            scene.nodes.push(move jsn)
-            jnodes.push(jni)
-        }
-        skel_prim_ids.push(pi.to_u32())
-        skel_joint_names.push(move jnames)
-        skel_joint_nodes.push(move jnodes)
-        skel_bind_mats.push(move jb_out)
-    }
+    let bones = Vec.new<UsdBones>()
+    for pi in 1u64..stage.prims.len() { if stage.prims[pi].type_name == "Skeleton" && prim_to_node[pi] >= 0i64 { bones.push(usd_bones(stage, pi.to_u32(), prim_to_node[pi].to_u32(), mut scene)) } }
 
     // Pass 3: UsdGeomMesh prims
+    let faces = Vec.new<UsdFace>()
     let outline = Vec.new<pe_math.Vec3>()
     let tri_order = Vec.new<[u64; 3]>()
     for pi in 1u64..stage.prims.len() {
@@ -231,7 +179,7 @@ pub fn extract_usd_scene(
         // The material of the mesh, which may come from above it, and of each of its parts
         let bound = |prim: u32| -> Option<u32> {
             let p = stage.prims[prim.to_u64()]
-            for name in ["material:binding:preview", "material:binding"] { if p.find_rel_idx(name) is .Some(ri) && !p.rels[ri].targets.is_empty() { return stage.find_prim(p.rels[ri].targets[0u64]) } }
+            for name in ["material:binding:preview", "material:binding", "material:binding:full"] { if p.find_rel_idx(name) is .Some(_) && p.target(name) is .Some(there) { return stage.find_prim(there) } }
             .None
         }
         let look: Option<u64> = .None
@@ -251,6 +199,8 @@ pub fn extract_usd_scene(
             }
         }
         let face_mats = Vec.filled<u32>(fcounts.len(), mat_idx)
+        let holes = Vec.filled<bool>(fcounts.len(), false)
+        if pr.find_attr_idx("holeIndices") is .Some(ai) && pr.attrs[ai].value is .Some(.IntList { items }) { for f in items { if f >= 0i64 && f.to_u64() < holes.len() { holes[f.to_u64()] = true } } }
         for child in pr.children {
             let part = stage.prims[child.to_u64()]
             if part.type_name != "GeomSubset" { continue }
@@ -266,6 +216,8 @@ pub fn extract_usd_scene(
             .Some(ai) => .Some(ai)
             .None => pr.find_attr_idx("normals")
         }
+        // A surface that is meant to be round has round light also where the file names no normals
+        let round = if smooth_subdiv && nrm_attr is .None { usd_round_normals(pts.view_of(), fcounts.view_of(), findices.view_of()) } else { Vec.new<[f32; 3]>() }
         // Optional UVs (`primvars:st`, `primvars:UVMap`, `primvars:st0`, `primvars:uv`)
         let asked: Option<u64> = match look { .Some(l) => if looks[l].reads.is_empty() { .None } else { pr.find_attr_idx("primvars:${looks[l].reads}") }, .None => .None }
         let uv_attr: Option<u64> = if asked is .Some(_) { asked } else { match pr.find_attr_idx("primvars:st") {
@@ -274,76 +226,25 @@ pub fn extract_usd_scene(
                 .Some(ai) => .Some(ai)
                 .None => match pr.find_attr_idx("primvars:st0") {
                     .Some(ai) => .Some(ai)
-                    .None => pr.find_attr_idx("primvars:uv")
+                    .None => match pr.find_attr_idx("primvars:uv") { .Some(ai) => .Some(ai), .None => pr.find_attr_idx("primvars:map1") }
                 }
             }
         } }
+        let clear_attr = pr.find_attr_idx("primvars:displayOpacity")
         // Optional displayColor
         let col_attr = pr.find_attr_idx("primvars:displayColor")
 
-        // Optional UsdSkel binding
-        let bound_skel_slot: Option<u64> = .None
-        let sk_anc: Option<u32> = .Some(pi.to_u32())
-        while sk_anc is .Some(ap) {
-            let aprim = stage.prims[ap.to_u64()]
-            if aprim.find_rel_idx("skel:skeleton") is .Some(ri) {
-                if !aprim.rels[ri].targets.is_empty() {
-                    if stage.find_prim(aprim.rels[ri].targets[0u64]) is .Some(sp_id) {
-                        for k in 0u64..skel_prim_ids.len() {
-                            if skel_prim_ids[k] == sp_id { bound_skel_slot = .Some(k); break }
-                        }
-                    }
-                    break
-                }
-            }
-            sk_anc = aprim.parent
-        }
-        let skin_out_idx: Option<u32> = .None
-        let sk_jindices = Vec.new<i64>()
-        let sk_jweights = Vec.new<f32>()
-        let sk_elem_size: u64 = 1u64
-        if bound_skel_slot is .Some(slot) {
-            if pr.find_attr_idx("primvars:skel:jointIndices") is .Some(ji_ai)
-                && pr.find_attr_idx("primvars:skel:jointWeights") is .Some(jw_ai)
-            {
-                if pr.attrs[ji_ai].value is .Some(.IntList { items: jil })
-                    && pr.attrs[jw_ai].value is .Some(.FloatList { items: jwl })
-                {
-                    sk_elem_size = (pr.attrs[ji_ai].element_size ?? 1u32).to_u64()
-                    for k in 0u64..jil.len() { sk_jindices.push(jil[k]) }
-                    for k in 0u64..jwl.len() { sk_jweights.push(jwl[k]) }
-                    let gbind = match pr.find_attr_idx("primvars:skel:geomBindTransform") {
-                        .Some(gb_ai) => match pr.attrs[gb_ai].value {
-                            .Some(.Mat4 { v }) => pe_math.Mat4.from_cols_array(v)
-                            _ => pe_math.Mat4.identity()
-                        }
-                        .None => pe_math.Mat4.identity()
-                    }
-                    let jcount = skel_joint_nodes[slot].len()
-                    let joints_out = Vec.with_capacity<u32>(jcount)
-                    let ibms_out = Vec.with_capacity<[f32; 16]>(jcount)
-                    for k in 0u64..jcount {
-                        joints_out.push(skel_joint_nodes[slot][k])
-                        ibms_out.push(mat4_inverse(skel_bind_mats[slot][k]).mul_mat4(gbind).to_cols_array())
-                    }
-                    skin_out_idx = .Some(scene.skins.len().to_u32())
-                    scene.skins.push(SkinData {
-                        name: "${pr.name}_skin"
-                        joints: move joints_out
-                        inverse_bind_matrices: move ibms_out
-                    })
-                }
-            }
-        }
+        let skin = usd_skin(stage, pi.to_u32(), bones.view_of(), mut scene)
 
         // Build triangulated ImportMesh
         let im = ImportMesh.new(pr.name)
         im.node_index = .Some(node_idx)
-        im.skin_index = skin_out_idx
+        im.skin_index = match skin { .Some(k) => .Some(k.skin), .None => .None }
         let tri_mats = Vec.new<u32>()
         let nrm_index: Option<view Vec<i64>> = match nrm_attr { .Some(ai) => pr.primvar_index(ai), .None => .None }
         let uv_index: Option<view Vec<i64>> = match uv_attr { .Some(ai) => pr.primvar_index(ai), .None => .None }
         let col_index: Option<view Vec<i64>> = match col_attr { .Some(ai) => pr.primvar_index(ai), .None => .None }
+        let clear_index: Option<view Vec<i64>> = match clear_attr { .Some(ai) => pr.primvar_index(ai), .None => .None }
         let through = |index: Option<view Vec<i64>>, at: u64| -> u64 {
             match index { .Some(all) => if at < all.len() && all[at] >= 0i64 { all[at].to_u64() } else { u64.MAX }, .None => at }
         }
@@ -354,7 +255,7 @@ pub fn extract_usd_scene(
             let fc = fcounts[face_i].to_u64()
             let f0 = corner_start
             corner_start += fc
-            if fc < 3u64 { continue }
+            if fc < 3u64 || holes[face_i] { continue }
             outline.clear()
             for k in 0u64..fc {
                 let p_i = findices[f0 + k].to_u64()
@@ -377,7 +278,7 @@ pub fn extract_usd_scene(
                     vert_point_map.push(pt_idx)
 
                     // Normal
-                    let n_val = facet
+                    let n_val = if round.is_empty() { facet } else { let n = pe_math.Vec3.from_array(round[pt_idx]); if left_handed { n.neg() } else { n } }
                     if nrm_attr is .Some(nai) {
                         if pr.attrs[nai].value is .Some(.Vec3List { items: nlist }) {
                             let mode = pr.attrs[nai].interpolation ?? "vertex"
@@ -387,7 +288,7 @@ pub fn extract_usd_scene(
                                 else { pt_idx })
                             if idx_n < nlist.len() {
                                 let nv = pe_math.Vec3.from_array(nlist[idx_n])
-                                n_val = if left_handed { nv.neg() } else { nv }
+                                n_val = nv // The file says them as they are. Its orientation is only about its corners.
                             }
                         }
                     }
@@ -409,39 +310,22 @@ pub fn extract_usd_scene(
                     }
                     im.uv0.push(uv_val)
 
-                    // displayColor
-                    if col_attr is .Some(cai) {
-                        if pr.attrs[cai].value is .Some(.Vec3List { items: clist }) {
-                            let mode = pr.attrs[cai].interpolation ?? "constant"
-                            let idx_c = through(col_index, if mode == "faceVarying" { corner_idx }
-                                else if mode == "vertex" || mode == "varying" { pt_idx }
-                                else if mode == "uniform" { face_i }
-                                else { 0u64 })
-                            if idx_c < clist.len() {
-                                let c3 = clist[idx_c]
-                                im.colors.push([
-                                    std.f32.round(pe_math.f32_clamp(c3[0u64], 0.0f32, 1.0f32) * 255.0f32).to_u8(),
-                                    std.f32.round(pe_math.f32_clamp(c3[1u64], 0.0f32, 1.0f32) * 255.0f32).to_u8(),
-                                    std.f32.round(pe_math.f32_clamp(c3[2u64], 0.0f32, 1.0f32) * 255.0f32).to_u8(),
-                                    255u8,
-                                ])
-                            }
+                    if col_attr is .Some(_) || clear_attr is .Some(_) {
+                        // A color, and how much of it one sees, each for a corner, a point, a face or the whole mesh
+                        let place = |ai: u64, index: Option<view Vec<i64>>| -> u64 {
+                            let mode = pr.attrs[ai].interpolation ?? "constant"
+                            through(index, if mode == "faceVarying" { corner_idx } else if mode == "vertex" || mode == "varying" { pt_idx } else if mode == "uniform" { face_i } else { 0u64 })
                         }
+                        let shade = [1.0f32; 4]
+                        if col_attr is .Some(ai) && pr.attrs[ai].value is .Some(.Vec3List { items }) { let k = place(ai, col_index); if k < items.len() { for c in 0u64..3u64 { shade[c] = items[k][c] } } }
+                        if clear_attr is .Some(ai) && pr.attrs[ai].value is .Some(.FloatList { items }) { let k = place(ai, clear_index); if k < items.len() { shade[3u64] = items[k] } }
+                        let bytes = [255u8; 4]
+                        for c in 0u64..4u64 { bytes[c] = std.f32.round(pe_math.f32_clamp(shade[c], 0.0f32, 1.0f32) * 255.0f32).to_u8() }
+                        im.colors.push(bytes)
                     }
 
-                    // Skin weights
-                    if skin_out_idx is .Some(si_u32) {
-                        let jcount = scene.skins[si_u32.to_u64()].joints.len()
-                        let base = pt_idx * sk_elem_size
-                        let tmp_j = Vec.with_capacity<u16>(sk_elem_size)
-                        let tmp_w = Vec.with_capacity<f32>(sk_elem_size)
-                        for wi in 0u64..sk_elem_size {
-                            if base + wi < sk_jindices.len() && base + wi < sk_jweights.len() {
-                                tmp_j.push(sk_jindices[base + wi].to_u16())
-                                tmp_w.push(sk_jweights[base + wi])
-                            }
-                        }
-                        let (pj, pw) = pack_skin_weights(tmp_j.view_of(), tmp_w.view_of(), jcount)?
+                    if skin is .Some(k) {
+                        let (pj, pw) = k.at(pt_idx, scene.skins[k.skin.to_u64()].joints.len())?
                         im.joints.push(pj)
                         im.weights.push(pw)
                     }
@@ -450,172 +334,46 @@ pub fn extract_usd_scene(
             }
         }
 
-        // Optional BlendShapes (`skel:blendShapes` + `skel:blendShapeTargets`)
-        if pr.find_attr_idx("skel:blendShapes") is .Some(bs_ai)
-            && pr.find_rel_idx("skel:blendShapeTargets") is .Some(bt_ri)
-        {
-            if pr.attrs[bs_ai].value is .Some(.StrList { items: bs_names }) {
-                let targets = pr.rels[bt_ri].targets
-                let bcount = if bs_names.len() < targets.len() { bs_names.len() } else { targets.len() }
-                for bi in 0u64..bcount {
-                    let .Some(bpi) = stage.find_prim(targets[bi]) else { continue }
-                    let bprim = stage.prims[bpi.to_u64()]
-                    if bprim.type_name != "BlendShape" { continue }
-                    let .Some(off_ai) = bprim.find_attr_idx("offsets") else { continue }
-                    let .Some(.Vec3List { items: offs }) = bprim.attrs[off_ai].value else { continue }
-                    let pt_ids_opt: Option<Vec<u64>> = match bprim.find_attr_idx("pointIndices") {
-                        .Some(pi_ai) => match bprim.attrs[pi_ai].value {
-                            .Some(.IntList { items: pil }) => {
-                                let ids = Vec.with_capacity<u64>(pil.len())
-                                for k in 0u64..pil.len() { ids.push(pil[k].to_u64()) }
-                                .Some(move ids)
-                            }
-                            _ => .None
-                        }
-                        .None => .None
-                    }
-                    let deltas = Vec.filled<MorphDeltaRaw>(im.positions.len(), MorphDeltaRaw.zero())
-                    for vi in 0u64..vert_point_map.len() {
-                        let orig_pt = vert_point_map[vi]
-                        match pt_ids_opt {
-                            .Some(ids) => {
-                                for k in 0u64..ids.len() {
-                                    if ids[k] == orig_pt && k < offs.len() {
-                                        deltas[vi].position = offs[k]
-                                        break
-                                    }
-                                }
-                            }
-                            .None => {
-                                if orig_pt < offs.len() { deltas[vi].position = offs[orig_pt] }
-                            }
-                        }
-                    }
-                    im.morph_targets.push(MorphTargetData {
-                        name: bs_names[bi].clone(), rest_weight: 0.0f32, deltas: move deltas,
-                    })
-                }
-            }
-        }
+        if usd_face(stage, pi.to_u32(), node_idx, bones.view_of(), vert_point_map.view_of(), pts.len(), mut im) is .Some(face) { faces.push(move face) }
 
         im.recompute_bounds()
         let parts = im.by_material(tri_mats.view_of(), scene.materials.view_of())
         for part in move parts { scene.meshes.push(move part) }
     }
 
-    // Pass 4: UsdSkel SkelAnimation clips
-    for pi in 1u64..stage.prims.len() {
-        let pr = stage.prims[pi]
-        if pr.type_name != "SkelAnimation" { continue }
-        if skel_prim_ids.is_empty() { continue }
-        let slot: u64 = 0u64
-        let anim_joints = match pr.find_attr_idx("joints") {
-            .Some(ai) => match pr.attrs[ai].value {
-                .Some(.StrList { items }) => {
-                    let cp = Vec.with_capacity<str>(items.len())
-                    for k in 0u64..items.len() { cp.push(items[k].clone()) }
-                    move cp
-                }
-                _ => Vec.new<str>()
-            }
-            .None => Vec.new<str>()
-        }
-        if anim_joints.is_empty() { continue }
-        let rate = stage.time_codes_per_second
-        let origin = stage.start_time_code ?? 0.0
-        let clip = AnimationClip {
-            name: pr.name.clone()
-            duration: 0.0f32
-            channels: Vec.new<AnimChannel>()
-            keys: Vec.new<AnimKey>()
-        }
-
-        let track_names: [str; 3] = ["translations", "rotations", "scales"]
-        let track_paths: [AnimPath; 3] = [.Translation, .Rotation, .Scale]
-        for ti in 0u64..3u64 {
-            let .Some(ai) = pr.find_attr_idx(track_names[ti]) else { continue }
-            let samples = pr.attrs[ai].time_samples
-            if samples.is_empty() { continue }
-            for ji in 0u64..anim_joints.len() {
-                let target_node: Option<u32> = .None
-                for sj in 0u64..skel_joint_names[slot].len() {
-                    if skel_joint_names[slot][sj] == anim_joints[ji] {
-                        target_node = .Some(skel_joint_nodes[slot][sj])
-                        break
-                    }
-                }
-                let .Some(tnode) = target_node else { continue }
-                let first_key = clip.keys.len().to_u32()
-                let pushed: u32 = 0u32
-                for si in 0u64..samples.len() {
-                    let t = ((samples[si].time - origin) / rate).to_f32()
-                    let t_clamped = if t < 0.0f32 { 0.0f32 } else { t }
-                    match samples[si].value {
-                        .Vec3List { items } => {
-                            if ji < items.len() {
-                                let v = items[ji]
-                                clip.keys.push(AnimKey { time: t_clamped, value: [v[0u64], v[1u64], v[2u64], 0.0f32] })
-                                pushed += 1u32
-                                if t_clamped > clip.duration { clip.duration = t_clamped }
-                            }
-                        }
-                        .Vec4List { items } => {
-                            if ji < items.len() {
-                                let q = pe_math.Quat.from_array(items[ji]).normalize_or_identity()
-                                clip.keys.push(AnimKey { time: t_clamped, value: q.to_array() })
-                                pushed += 1u32
-                                if t_clamped > clip.duration { clip.duration = t_clamped }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if pushed > 0u32 {
-                    clip.channels.push(AnimChannel {
-                        node: tnode
-                        path: track_paths[ti]
-                        curve: .Linear
-                        first_key
-                        key_count: pushed
-                    })
-                }
-            }
-        }
-        if !clip.channels.is_empty() {
-            scene.animations.push(move clip)
-        }
-    }
-
+    usd_clips(stage, bones.view_of(), faces.view_of(), mut scene)
     let _ = normalize_scene_bounds(mut scene, NormalizeSettings.default())?
     scene
 }
 
-/// Top-level pure-Blood OpenUSD reader handling `.usda`, `.usdc`, and `.usdz` archives.
+/// Reads a stage and its scene. Its other layers and its pictures come from `archive`, or from a USDZ itself.
+fn usd_scene_of(file: str, bytes: [u8], archive: Option<view ArchiveMap>, settings: std.json.Value, limits: ImportLimits) -> ImportedScene fails { ImportError } {
+    if bytes.len() > limits.max_file_bytes { fail .LimitExceeded { reason: "USD file exceeds max_file_bytes" } }
+    let wanted = match settings.get_view("variants") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+    let said = Vec.new<str>()
+    let offers = Vec.new<UsdOffer>()
+    let scene = if detect_format(file, bytes) == .Usdz || bytes_starts_with(bytes, [80u8, 75u8, 3u8, 4u8]) {
+        let (root, files) = usd_package(bytes, limits)?
+        let .Some(first) = files.files.get_view(root) else { fail .InvalidData { reason: "the USDZ lost its first layer" } }
+        let stage = read_usd_stage(root, first.view_of(), .Some(files), wanted, limits.max_file_bytes, mut said, mut offers)?
+        extract_usd_scene(stage, .Usdz, root, limits, .Some(files))?
+    } else {
+        let stage = read_usd_stage(file, bytes, archive, wanted, limits.max_file_bytes, mut said, mut offers)?
+        extract_usd_scene(stage, if bytes_starts_with_str(bytes, "PXR-USDC") { .Usdc } else { .Usda }, file, limits, .None)?
+    }
+    for text in said { scene.add_warning(text) }
+    scene.variants = move offers
+    move scene
+}
+
+/// The files of a USDZ and the name of its first one, which is the stage.
+fn usd_package(bytes: [u8], limits: ImportLimits) -> (str, ArchiveMap) fails { ImportError } {
+    let files = parse_zip_archive(bytes, limits.max_file_bytes)?
+    let .Some(root) = zip_first_usd_member(bytes) else { fail .InvalidFormat { reason: "the first file of the USDZ is no USD layer" } }
+    (root, move files)
+}
+
+/// Reads a `.usda`, `.usdc`, `.usd` or `.usdz` that needs no other file.
 pub fn parse_usd_scene(file: str, bytes: [u8], limits: ImportLimits) -> ImportedScene fails { ImportError } {
-    if bytes.len() > limits.max_file_bytes {
-        fail .LimitExceeded { reason: "USD file exceeds max_file_bytes" }
-    }
-    let fmt = detect_format(file, bytes)
-    if fmt == .Usdz || bytes_starts_with(bytes, [80u8, 75u8, 3u8, 4u8]) {
-        let arch = parse_zip_archive(bytes, limits.max_file_bytes)?
-        let .Some(root_name) = zip_first_usd_member(bytes) else {
-            fail .InvalidFormat { reason: "USDZ archive contains no root USD layer" }
-        }
-        let .Some(layer_bytes) = arch.files.get_view(root_name) else {
-            fail .InvalidData { reason: "USDZ root layer missing after unpack" }
-        }
-        let inner = layer_bytes.view_of()
-        let stage = if bytes_starts_with_str(inner, "PXR-USDC") {
-            parse_usdc_stage(inner)?
-        } else {
-            parse_usda_stage(inner)?
-        }
-        return extract_usd_scene(stage, .Usdz, root_name, limits, .Some(arch))?
-    }
-    if fmt == .Usdc || bytes_starts_with_str(bytes, "PXR-USDC") {
-        let stage = parse_usdc_stage(bytes)?
-        return extract_usd_scene(stage, .Usdc, file, limits, .None)?
-    }
-    let stage = parse_usda_stage(bytes)?
-    extract_usd_scene(stage, .Usda, file, limits, .None)?
+    usd_scene_of(file, bytes, .None, std.json.object().finish(), limits)?
 }

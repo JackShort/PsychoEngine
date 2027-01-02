@@ -10,7 +10,7 @@ priv struct UsdaCursor {
     pos: u64
 }
 
-priv fn UsdaCursor.skip_ws(mut c: UsdaCursor) {
+fn UsdaCursor.skip_ws(mut c: UsdaCursor) {
     let n = c.bytes.len()
     while c.pos < n {
         let ch = c.bytes[c.pos]
@@ -26,21 +26,26 @@ priv fn UsdaCursor.skip_ws(mut c: UsdaCursor) {
     }
 }
 
-priv fn UsdaCursor.peek(mut c: UsdaCursor) -> Option<u8> {
+fn UsdaCursor.peek(mut c: UsdaCursor) -> Option<u8> {
     c.skip_ws()
     if c.pos < c.bytes.len() { .Some(c.bytes[c.pos]) } else { .None }
 }
 
-priv fn UsdaCursor.read_quoted(mut c: UsdaCursor, quote: u8) -> str fails { ImportError } {
+fn UsdaCursor.at_three(c: UsdaCursor, quote: u8) -> bool { c.pos + 2u64 < c.bytes.len() && c.bytes[c.pos] == quote && c.bytes[c.pos + 1u64] == quote && c.bytes[c.pos + 2u64] == quote }
+
+fn UsdaCursor.read_quoted(mut c: UsdaCursor, quote: u8) -> str fails { ImportError } {
     c.skip_ws()
     if c.pos >= c.bytes.len() || c.bytes[c.pos] != quote {
         fail .InvalidFormat { reason: "expected quoted USDA string" }
     }
-    c.pos += 1u64
     let out = Vec.new<u8>()
     let n = c.bytes.len()
+    // A text over several lines stands between three quotes
+    let long = c.at_three(quote)
+    c.pos += if long { 3u64 } else { 1u64 }
     while c.pos < n {
         let ch = c.bytes[c.pos]
+        if long && c.at_three(quote) { c.pos += 3u64; return std.text.from_utf8_lossy(out.view_of()) }
         c.pos += 1u64
         if ch == 92u8 && c.pos < n {
             let esc = c.bytes[c.pos]
@@ -48,7 +53,7 @@ priv fn UsdaCursor.read_quoted(mut c: UsdaCursor, quote: u8) -> str fails { Impo
             if esc == 110u8 { out.push(10u8) }
             else if esc == 116u8 { out.push(9u8) }
             else { out.push(esc) }
-        } else if ch == quote {
+        } else if ch == quote && !long {
             return std.text.from_utf8_lossy(out.view_of())
         } else {
             out.push(ch)
@@ -57,7 +62,7 @@ priv fn UsdaCursor.read_quoted(mut c: UsdaCursor, quote: u8) -> str fails { Impo
     fail .Truncated { reason: "unterminated USDA string literal" }
 }
 
-priv fn UsdaCursor.read_angle_path(mut c: UsdaCursor) -> str fails { ImportError } {
+fn UsdaCursor.read_angle_path(mut c: UsdaCursor) -> str fails { ImportError } {
     c.skip_ws()
     if c.pos >= c.bytes.len() || c.bytes[c.pos] != 60u8 { // '<'
         fail .InvalidFormat { reason: "expected USDA <path>" }
@@ -71,7 +76,7 @@ priv fn UsdaCursor.read_angle_path(mut c: UsdaCursor) -> str fails { ImportError
     s
 }
 
-priv fn UsdaCursor.read_asset_path(mut c: UsdaCursor) -> str fails { ImportError } {
+fn UsdaCursor.read_asset_path(mut c: UsdaCursor) -> str fails { ImportError } {
     c.skip_ws()
     if c.pos >= c.bytes.len() || c.bytes[c.pos] != 64u8 { // '@'
         fail .InvalidFormat { reason: "expected USDA @asset@" }
@@ -87,12 +92,12 @@ priv fn UsdaCursor.read_asset_path(mut c: UsdaCursor) -> str fails { ImportError
     s
 }
 
-priv fn is_ident_char(b: u8) -> bool {
+fn is_ident_char(b: u8) -> bool {
     (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
-        || b == 95u8 || b == 58u8 || b == 46u8 || b == 45u8 || b == 43u8
+        || b == 95u8 || b == 58u8 || b == 46u8 || b == 45u8 || b == 43u8 || b >= 128u8
 }
 
-priv fn UsdaCursor.read_word(mut c: UsdaCursor) -> str {
+fn UsdaCursor.read_word(mut c: UsdaCursor) -> str {
     c.skip_ws()
     let start = c.pos
     while c.pos < c.bytes.len() && is_ident_char(c.bytes[c.pos]) {
@@ -101,7 +106,7 @@ priv fn UsdaCursor.read_word(mut c: UsdaCursor) -> str {
     std.text.from_utf8_lossy(c.bytes.view_of()[start..c.pos])
 }
 
-priv fn UsdaCursor.skip_balanced(mut c: UsdaCursor, open_ch: u8, close_ch: u8) fails { ImportError } {
+fn UsdaCursor.skip_balanced(mut c: UsdaCursor, open_ch: u8, close_ch: u8) fails { ImportError } {
     c.skip_ws()
     if c.pos >= c.bytes.len() || c.bytes[c.pos] != open_ch { return }
     let depth: u64 = 0u64
@@ -126,17 +131,25 @@ priv fn UsdaCursor.skip_balanced(mut c: UsdaCursor, open_ch: u8, close_ch: u8) f
     fail .Truncated { reason: "unterminated balanced USDA block" }
 }
 
-priv fn UsdaCursor.read_number(mut c: UsdaCursor) -> f64 fails { ImportError } {
-    let w = c.read_word()
+fn UsdaCursor.read_number(mut c: UsdaCursor) -> f64 fails { ImportError } {
+    c.skip_ws()
+    let start = c.pos
+    // A word may hold a colon, and a number ends before one
+    while c.pos < c.bytes.len() && is_ident_char(c.bytes[c.pos]) && c.bytes[c.pos] != 58u8 { c.pos += 1u64 }
+    let w = std.text.from_utf8_lossy(c.bytes.view_of()[start..c.pos])
     if w.is_empty() { fail .InvalidFormat { reason: "expected USDA numeric literal" } }
-    parse_f64_finite(w)?
+    usd_number(w)?
+}
+/// A number as USD writes it, which may be endless. Such a one becomes the largest that there is, and no number zero.
+priv fn usd_number(w: str) -> f64 fails { ImportError } {
+    match w { "inf" | "+inf" => f32.MAX.to_f64(), "-inf" => -f32.MAX.to_f64(), "nan" | "-nan" => 0.0, _ => parse_f64_finite(w)? }
 }
 
-priv fn UsdaCursor.read_tuple_f32(mut c: UsdaCursor) -> Vec<f32> fails { ImportError } {
+fn UsdaCursor.read_tuple_f32(mut c: UsdaCursor) -> Vec<f32> fails { ImportError } {
     c.read_tuple_f32_depth(0u64)?
 }
 
-priv fn UsdaCursor.read_tuple_f32_depth(mut c: UsdaCursor, depth: u64) -> Vec<f32> fails { ImportError } {
+fn UsdaCursor.read_tuple_f32_depth(mut c: UsdaCursor, depth: u64) -> Vec<f32> fails { ImportError } {
     if depth > 16u64 {
         fail .LimitExceeded { reason: "USDA tuple nesting exceeds limit" }
     }
@@ -162,7 +175,7 @@ priv fn UsdaCursor.read_tuple_f32_depth(mut c: UsdaCursor, depth: u64) -> Vec<f3
     nums
 }
 
-priv fn UsdaCursor.read_value(mut c: UsdaCursor, type_hint: str) -> UsdValue fails { ImportError } {
+fn UsdaCursor.read_value(mut c: UsdaCursor, type_hint: str) -> UsdValue fails { ImportError } {
     let .Some(ch) = c.peek() else { fail .Truncated { reason: "unexpected EOF reading USDA value" } }
     if ch == 34u8 || ch == 39u8 {
         return .Str { v: c.read_quoted(ch)? }
@@ -197,7 +210,7 @@ priv fn UsdaCursor.read_value(mut c: UsdaCursor, type_hint: str) -> UsdValue fai
     }
     if ch == 91u8 { // '[' array literal
         c.pos += 1u64
-        let is_int = type_hint == "int[]" || type_hint == "uint[]" || type_hint == "int64[]" || type_hint == "uchar[]"
+        let is_int = type_hint == "int[]" || type_hint == "uint[]" || type_hint == "int64[]" || type_hint == "uchar[]" || type_hint == "bool[]"
         let is_str = type_hint == "token[]" || type_hint == "string[]" || type_hint == "asset[]"
         let is_v2 = type_hint.starts_with("float2") || type_hint.starts_with("double2") || type_hint.starts_with("half2") || type_hint.starts_with("texCoord2") || type_hint.starts_with("vec2")
         let is_v3 = type_hint.starts_with("point3") || type_hint.starts_with("normal3") || type_hint.starts_with("vector3") || type_hint.starts_with("color3") || type_hint.starts_with("float3") || type_hint.starts_with("double3") || type_hint.starts_with("half3") || type_hint.starts_with("vec3")
@@ -213,7 +226,7 @@ priv fn UsdaCursor.read_value(mut c: UsdaCursor, type_hint: str) -> UsdValue fai
                 if p == 44u8 { c.pos += 1u64; continue }
                 let w = c.read_word()
                 if w.is_empty() { fail .InvalidFormat { reason: "unexpected token in USDA int[]" } }
-                arr.push(parse_i64_strict(w)?)
+                arr.push(if w == "true" { 1i64 } else if w == "false" { 0i64 } else { parse_i64_strict(w)? })
             }
             return .IntList { items: move arr }
         }
@@ -324,7 +337,14 @@ priv fn UsdaCursor.read_value(mut c: UsdaCursor, type_hint: str) -> UsdValue fai
             let .Some(p) = c.peek() else { fail .Truncated { reason: "unterminated USDA float[]" } }
             if p == 93u8 { c.pos += 1u64; break }
             if p == 44u8 { c.pos += 1u64; continue }
-            arr.push(c.read_number()?.to_f32())
+            if p == 40u8 {
+                // Matrices of 2 or 3 rows, and other tuples that no import needs
+                for x in c.read_tuple_f32()? { arr.push(x) }
+                continue
+            }
+            let w = c.read_word()
+            if w.is_empty() { fail .InvalidFormat { reason: "unexpected token in USDA float[]" } }
+            arr.push(usd_number(w)?.to_f32())
         }
         return .FloatList { items: move arr }
     }
@@ -344,277 +364,4 @@ priv fn UsdaCursor.read_value(mut c: UsdaCursor, type_hint: str) -> UsdValue fai
         .Ok(f) => .Float { v: f }
         .Err(_) => .Str { v: word }
     }
-}
-
-priv fn parse_usda_prim_body(mut c: UsdaCursor, mut stage: UsdStage, prim_idx: u32, depth: u64) fails { ImportError } {
-    if depth > MAX_LEGACY_DEPTH {
-        fail .LimitExceeded { reason: "USDA prim nesting exceeds depth limit" }
-    }
-    while true {
-        std.fuel.charge(1u64)
-        let .Some(ch) = c.peek() else { break }
-        let iter_start = c.pos
-        if ch == 125u8 { c.pos += 1u64; break } // '}'
-        if ch == 59u8 { c.pos += 1u64; continue } // ';'
-
-        let w = c.read_word()
-        if w.is_empty() {
-            c.pos += 1u64
-            continue
-        }
-
-        // Nested prim: `def [Type] "Name" (...) { ... }` or `over` / `class`
-        if w == "def" || w == "over" || w == "class" {
-            let type_name: str = ""
-            let .Some(nc) = c.peek() else { fail .Truncated { reason: "truncated USDA prim header" } }
-            let prim_name = if nc == 34u8 {
-                c.read_quoted(34u8)?
-            } else {
-                type_name = c.read_word()
-                c.read_quoted(34u8)?
-            }
-            if c.peek() is .Some(40u8) {
-                c.skip_balanced(40u8, 41u8)?
-            }
-            let parent_path = stage.prims[prim_idx.to_u64()].path
-            let full_path = if parent_path == "/" { "/${prim_name}" } else { "${parent_path}/${prim_name}" }
-            let child_idx = stage.prims.len().to_u32()
-            stage.prims.push(UsdPrim {
-                path: full_path
-                name: prim_name
-                type_name
-                parent: .Some(prim_idx)
-                children: Vec.new<u32>()
-                attrs: Vec.new<UsdAttr>()
-                rels: Vec.new<UsdRel>()
-            })
-            stage.prims[prim_idx.to_u64()].children.push(child_idx)
-            if c.peek() is .Some(123u8) {
-                c.pos += 1u64
-                parse_usda_prim_body(mut c, mut stage, child_idx, depth + 1u64)?
-            }
-            continue
-        }
-
-        // Relationship: `[prepend|append] rel name = </Path> | [</A>, </B>]`
-        let is_rel = w == "rel"
-        if !is_rel && (w == "prepend" || w == "append" || w == "add" || w == "delete") {
-            let w2 = c.read_word()
-            if w2 == "rel" { is_rel = true }
-            else { w = move w2 }
-        }
-        if is_rel {
-            let rname = c.read_word()
-            let targets = Vec.new<str>()
-            if c.peek() is .Some(61u8) { // '='
-                c.pos += 1u64
-                if c.peek() is .Some(60u8) {
-                    targets.push(c.read_angle_path()?)
-                } else if c.peek() is .Some(91u8) {
-                    c.pos += 1u64
-                    while true {
-                        std.fuel.charge(1u64)
-                        let .Some(p) = c.peek() else { fail .Truncated { reason: "unterminated USDA relationship list" } }
-                        if p == 93u8 { c.pos += 1u64; break }
-                        if p == 44u8 { c.pos += 1u64; continue }
-                        if p == 60u8 { targets.push(c.read_angle_path()?) }
-                        else {
-                            let rw = c.read_word()
-                            if rw.is_empty() { fail .InvalidFormat { reason: "unexpected token in USDA relationship target list" } }
-                        }
-                    }
-                }
-            }
-            stage.prims[prim_idx.to_u64()].rels.push(UsdRel { name: rname, targets: move targets })
-            continue
-        }
-
-        // Attribute modifiers: `uniform`, `custom`, `varying`
-        let type_tok = move w
-        while type_tok == "uniform" || type_tok == "custom" || type_tok == "varying" {
-            std.fuel.charge(1u64)
-            type_tok = c.read_word()
-        }
-        if type_tok == "rel" {
-            let rname = c.read_word()
-            let targets = Vec.new<str>()
-            if c.peek() is .Some(61u8) {
-                c.pos += 1u64
-                if c.peek() is .Some(60u8) { targets.push(c.read_angle_path()?) }
-                else if c.peek() is .Some(91u8) {
-                    c.pos += 1u64
-                    while true {
-                        std.fuel.charge(1u64)
-                        let .Some(p) = c.peek() else { fail .Truncated { reason: "unterminated USDA relationship list" } }
-                        if p == 93u8 { c.pos += 1u64; break }
-                        if p == 44u8 { c.pos += 1u64; continue }
-                        if p == 60u8 { targets.push(c.read_angle_path()?) }
-                        else {
-                            let rw = c.read_word()
-                            if rw.is_empty() { fail .InvalidFormat { reason: "unexpected token in USDA relationship target list" } }
-                        }
-                    }
-                }
-            }
-            stage.prims[prim_idx.to_u64()].rels.push(UsdRel { name: rname, targets: move targets })
-            continue
-        }
-        // Check for array suffix `[]` right after type token
-        if c.pos + 1u64 < c.bytes.len() && c.bytes[c.pos] == 91u8 && c.bytes[c.pos + 1u64] == 93u8 {
-            c.pos += 2u64
-            type_tok = "${type_tok}[]"
-        }
-        let attr_name = c.read_word()
-        if attr_name.is_empty() {
-            if c.pos <= iter_start {
-                if c.pos < c.bytes.len() { c.pos += 1u64 } else { break }
-            }
-            continue
-        }
-
-        // Check `.connect` or `.timeSamples` suffix
-        let is_connect = attr_name.ends_with(".connect")
-        let is_timesamples = attr_name.ends_with(".timeSamples")
-        let base_attr = if is_connect {
-            str_slice(attr_name, 0u64, attr_name.len() - 8u64)
-        } else if is_timesamples {
-            str_slice(attr_name, 0u64, attr_name.len() - 12u64)
-        } else {
-            attr_name.clone()
-        }
-
-        let attr_val: Option<UsdValue> = .None
-        let samples = Vec.new<UsdTimeSample>()
-        let conn: Option<str> = .None
-        let interp: Option<str> = .None
-        let elem_sz: Option<u32> = .None
-        let wt: Option<f64> = .None
-
-        if c.peek() is .Some(61u8) { // '='
-            c.pos += 1u64
-            if is_connect {
-                if c.peek() is .Some(60u8) { conn = .Some(c.read_angle_path()?) }
-            } else if is_timesamples {
-                if c.peek() is .Some(123u8) { // '{'
-                    c.pos += 1u64
-                    while true {
-                        std.fuel.charge(1u64)
-                        let .Some(p) = c.peek() else { break }
-                        let ts_start = c.pos
-                        if p == 125u8 { c.pos += 1u64; break }
-                        if p == 44u8 { c.pos += 1u64; continue }
-                        let t_num = c.read_number()?
-                        if c.peek() is .Some(58u8) { c.pos += 1u64 }
-                        let sv = c.read_value(type_tok)?
-                        samples.push(UsdTimeSample { time: t_num, value: move sv })
-                        if c.pos <= ts_start { fail .InvalidFormat { reason: "USDA timeSamples stalled" } }
-                    }
-                }
-            } else {
-                attr_val = .Some(c.read_value(type_tok)?)
-            }
-        }
-
-        // Optional trailing attribute metadata `(...)`
-        if c.peek() is .Some(40u8) {
-            c.pos += 1u64
-            while true {
-                std.fuel.charge(1u64)
-                let .Some(p) = c.peek() else { break }
-                let meta_start = c.pos
-                if p == 41u8 { c.pos += 1u64; break }
-                if p == 44u8 || p == 59u8 { c.pos += 1u64; continue }
-                let mk = c.read_word()
-                if mk.is_empty() { c.pos += 1u64; continue }
-                if c.peek() is .Some(61u8) {
-                    c.pos += 1u64
-                    let mv = c.read_value("")?
-                    if mk == "interpolation" { interp = usd_val_as_str(mv) }
-                    else if mk == "elementSize" {
-                        if usd_val_as_f64(mv) is .Some(f) { elem_sz = .Some(f.to_u32()) }
-                    } else if mk == "weight" {
-                        wt = usd_val_as_f64(mv)
-                    }
-                }
-                if c.pos <= meta_start { fail .InvalidFormat { reason: "USDA attribute metadata stalled" } }
-            }
-        }
-
-        // Merge with existing attribute on this prim (e.g., value + .timeSamples or .connect)
-        match stage.prims[prim_idx.to_u64()].find_attr_idx(base_attr) {
-            .Some(ai) => {
-                if attr_val is .Some(v) { stage.prims[prim_idx.to_u64()].attrs[ai].value = .Some(move v) }
-                for samp in move samples { stage.prims[prim_idx.to_u64()].attrs[ai].time_samples.push(move samp) }
-                if conn is .Some(cn) { stage.prims[prim_idx.to_u64()].attrs[ai].connection = .Some(move cn) }
-                if interp is .Some(ip) { stage.prims[prim_idx.to_u64()].attrs[ai].interpolation = .Some(move ip) }
-                if elem_sz is .Some(es) { stage.prims[prim_idx.to_u64()].attrs[ai].element_size = .Some(es) }
-                if wt is .Some(wv) { stage.prims[prim_idx.to_u64()].attrs[ai].weight = .Some(wv) }
-            }
-            .None => {
-                stage.prims[prim_idx.to_u64()].attrs.push(UsdAttr {
-                    name: base_attr
-                    value: attr_val
-                    time_samples: move samples
-                    interpolation: interp
-                    element_size: elem_sz
-                    weight: wt
-                    connection: conn
-                })
-            }
-        }
-    }
-}
-
-/// Parses a `#usda 1.0` text layer into a `UsdStage`.
-pub fn parse_usda_stage(bytes: [u8]) -> UsdStage fails { ImportError } {
-    let copy = Vec.with_capacity<u8>(bytes.len())
-    push_bytes(mut copy, bytes)
-    let c = UsdaCursor { bytes: move copy, pos: 0u64 }
-    let stage = UsdStage.new()
-
-    // Parse stage-level header metadata `(...)`
-    if c.peek() is .Some(40u8) {
-        c.pos += 1u64
-        while true {
-            std.fuel.charge(1u64)
-            let .Some(p) = c.peek() else { break }
-            let hdr_start = c.pos
-            if p == 41u8 { c.pos += 1u64; break }
-            if p == 44u8 || p == 59u8 { c.pos += 1u64; continue }
-            let mk = c.read_word()
-            if mk.is_empty() { c.pos += 1u64; continue }
-            if c.peek() is .Some(61u8) {
-                c.pos += 1u64
-                if c.peek() is .Some(123u8) {
-                    c.skip_balanced(123u8, 125u8)?
-                    continue
-                }
-                let mv = c.read_value("")?
-                if mk == "upAxis" {
-                    if usd_val_as_str(mv) is .Some(ax) {
-                        if ax == "Z" { stage.up_axis = .Z }
-                        else if ax == "Y" { stage.up_axis = .Y }
-                        else { fail .ValidationFailed { reason: "USD upAxis must be Y or Z" } }
-                    }
-                } else if mk == "metersPerUnit" {
-                    if usd_val_as_f64(mv) is .Some(mpu) {
-                        if mpu < 0.000001 || mpu > 10_000.0 {
-                            fail .ValidationFailed { reason: "USD metersPerUnit out of range" }
-                        }
-                        stage.meters_per_unit = mpu.to_f32()
-                    }
-                } else if mk == "timeCodesPerSecond" {
-                    if usd_val_as_f64(mv) is .Some(tps) {
-                        if tps > 0.0 { stage.time_codes_per_second = tps }
-                    }
-                } else if mk == "startTimeCode" {
-                    stage.start_time_code = usd_val_as_f64(mv)
-                }
-            }
-            if c.pos <= hdr_start { fail .InvalidFormat { reason: "USDA stage metadata stalled" } }
-        }
-    }
-
-    parse_usda_prim_body(mut c, mut stage, 0u32, 0u64)?
-    stage
 }

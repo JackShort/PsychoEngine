@@ -66,26 +66,28 @@ fn import_selected_scene(
         if !chosen.is_empty() && file_basename(chosen) != file_basename(file) {
             fail .InvalidData { reason: "settings.file ${chosen} selects a file in a ZIP, and ${file} is none" }
         }
-        let whole = match try selected_scene(file, bytes, .None, settings, limits) {
-            .Ok(ready) => move ready
-            .Err(.Beside { names }) => {
-                let near = ArchiveMap.new()
-                let wants = Vec.new<str>()
-                for name in names {
-                    let found: Option<view Vec<u8>> = match brought { .Some(all) => all.get_view(name), .None => .None }
-                    match found {
-                        .Some(there) => if !there.is_empty() { near.insert(name, there.view_of()) }
-                        .None => if asks { wants.push(name.clone()) }
-                    }
-                }
-                if !wants.is_empty() {
-                    let waiting = ImportedScene.new(.Gltf, file)
-                    waiting.wants = move wants
-                    return move waiting
-                }
-                selected_scene(file, bytes, .Some(near), settings, limits)?
+        // Files beside the model may name further ones, so that it is read again with each of them
+        let near = ArchiveMap.new()
+        near.whole = false
+        let first = true
+        let whole = ImportedScene.new(.Gltf, file)
+        while true {
+            let missing = match try selected_scene(file, bytes, if first { .None } else { .Some(near) }, settings, limits) {
+                .Ok(ready) => { whole = move ready; break }
+                .Err(.Beside { names }) => { if near.whole { fail .Beside { names: move names } }; move names }
+                .Err(e) => fail e
             }
-            .Err(e) => fail e
+            first = false
+            let came = false
+            for name in missing {
+                let found: Option<view Vec<u8>> = match brought { .Some(all) => all.get_view(name), .None => .None }
+                match found {
+                    .Some(there) => if !there.is_empty() { let _ = near.files.insert(name.clone(), there.to_owned()); came = true }
+                    .None => if asks { whole.wants.push(name.clone()) }
+                }
+            }
+            if !whole.wants.is_empty() { return move whole }
+            if !came { near.whole = true }
         }
         give_pictures(mut whole, file, settings, .None, brought, asks)?
         move whole
@@ -102,7 +104,12 @@ priv fn selected_scene(
     let format = if is_alembic_source(file, bytes) { AssetFormat.Zip } else { detect_format(file, bytes) }
     let gltf = format is .Glb || format is .Gltf
     if setting_given(settings, "scene") && !gltf { fail .InvalidData { reason: "settings.scene selects a scene of a glTF or GLB file, and ${file} is none" } }
-    let scene = if gltf {
+    let usd = format is .Usda || format is .Usdc || format is .Usdz
+    if setting_given(settings, "variants") && !usd { fail .InvalidData { reason: "settings.variants chooses in a USD file, and ${file} is none" } }
+    let scene = if usd {
+        if picks { fail .InvalidData { reason: "settings.nodes, excludeNodes and allNodes select in a glTF, GLB or FBX file, and ${file} is none" } }
+        usd_scene_of(file, bytes, archive, settings, limits)?
+    } else if gltf {
         parse_gltf_scene(file, bytes, archive, limits, PureFallbackCodecSeam {}, .None, .Some(settings))?
     } else {
         let whole = import_scene_auto(file, bytes, archive, limits, PureFallbackCodecSeam {})?

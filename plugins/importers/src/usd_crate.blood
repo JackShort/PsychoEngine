@@ -1,30 +1,12 @@
-/// Reads binary USD stages, and writes a small mesh crate.
+/// Reads a binary USD layer, a crate: tables of words, paths, fields and prims, and values that lie anywhere.
 namespace pe_importers
 
-// ============================================================================
-// Pure-Blood Binary USDC Crate (`PXR-USDC`) Reader & Writer (v0.4..0.12)
-// ============================================================================
-
-pub const USDC_TYPE_BOOL: u8       = 1u8
-pub const USDC_TYPE_INT: u8        = 3u8
-pub const USDC_TYPE_UINT: u8       = 4u8
-pub const USDC_TYPE_INT64: u8      = 5u8
-pub const USDC_TYPE_HALF: u8       = 7u8
-pub const USDC_TYPE_FLOAT: u8      = 8u8
-pub const USDC_TYPE_DOUBLE: u8     = 9u8
-pub const USDC_TYPE_STRING: u8     = 10u8
-pub const USDC_TYPE_TOKEN: u8      = 11u8
-pub const USDC_TYPE_ASSET: u8      = 12u8
-pub const USDC_TYPE_MATRIX4D: u8   = 16u8
-pub const USDC_TYPE_QUATF: u8      = 19u8
-pub const USDC_TYPE_VEC2F: u8      = 23u8
-pub const USDC_TYPE_VEC3F: u8      = 26u8
-pub const USDC_TYPE_VEC4F: u8      = 29u8
-
-pub const USDC_SPEC_ATTRIBUTE: u32    = 1u32
-pub const USDC_SPEC_PRIM: u32         = 6u32
-pub const USDC_SPEC_PSEUDOROOT: u32   = 5u32
-pub const USDC_SPEC_RELATIONSHIP: u32 = 7u32
+/// What a spec describes, by the numbers of OpenUSD
+priv const SPEC_ATTRIBUTE: u32 = 1u32
+priv const SPEC_PRIM: u32 = 6u32
+priv const SPEC_ROOT: u32 = 7u32
+priv const SPEC_RELATIONSHIP: u32 = 8u32
+priv const SPEC_VARIANT: u32 = 10u32
 
 @derive(Copy, Eq, Show)
 priv struct UsdcSection {
@@ -45,221 +27,9 @@ priv struct UsdcSpec {
     spec_type: u32
 }
 
-priv fn decode_usdc_value(
-    bytes: [u8],
-    rep: u64,
-    tokens: [str],
-    strings: [u32],
-    narrow_count: bool,
-) -> Option<UsdValue> fails { ImportError } {
-    let is_array = (rep & (1u64 << 63u64)) != 0u64
-    let is_inlined = (rep & (1u64 << 62u64)) != 0u64
-    let is_compressed = (rep & (1u64 << 61u64)) != 0u64
-    let type_id = ((rep >> 48u64) & 0xffu64).to_u8()
-    let payload = rep & ((1u64 << 48u64) - 1u64)
-
-    if !is_array {
-        if is_inlined {
-            if type_id == USDC_TYPE_BOOL { return .Some(.Bool { v: payload != 0u64 }) }
-            if type_id == USDC_TYPE_INT { return .Some(.Int { v: payload.to_u32().to_i32().to_i64() }) }
-            if type_id == USDC_TYPE_UINT { return .Some(.Int { v: payload.to_u32().to_i64() }) }
-            if type_id == USDC_TYPE_INT64 { return .Some(.Int { v: payload.to_i64() }) }
-            if type_id == USDC_TYPE_FLOAT { return .Some(.Float { v: std.f32.from_bits(payload.to_u32()).to_f64() }) }
-            if type_id == USDC_TYPE_HALF { return .Some(.Float { v: pe_math.f16_to_f32(payload.to_u16()).to_f64() }) }
-            if type_id == USDC_TYPE_DOUBLE { return .Some(.Float { v: std.f32.from_bits(payload.to_u32()).to_f64() }) }
-            if type_id == USDC_TYPE_TOKEN {
-                let ti = payload
-                if ti < tokens.len() { return .Some(.Str { v: tokens[ti].clone() }) }
-            }
-            if type_id == USDC_TYPE_STRING {
-                let si = payload
-                if si < strings.len() && strings[si].to_u64() < tokens.len() {
-                    return .Some(.Str { v: tokens[strings[si].to_u64()].clone() })
-                }
-            }
-            if type_id == USDC_TYPE_ASSET {
-                let ti = payload
-                if ti < tokens.len() { return .Some(.Asset { path: tokens[ti].clone() }) }
-            }
-            if type_id == USDC_TYPE_VEC3F {
-                let x = (payload & 0xffu64).to_u8().to_i8().to_f32()
-                let y = ((payload >> 8u64) & 0xffu64).to_u8().to_i8().to_f32()
-                let z = ((payload >> 16u64) & 0xffu64).to_u8().to_i8().to_f32()
-                return .Some(.Vec3 { v: [x, y, z] })
-            }
-            return .None
-        }
-        // Out-of-line scalar
-        if payload == 0u64 || payload >= bytes.len() { return .None }
-        if type_id == USDC_TYPE_DOUBLE { return .Some(.Float { v: read_f64_le(bytes, payload)? }) }
-        if type_id == USDC_TYPE_FLOAT { return .Some(.Float { v: read_f32_le(bytes, payload)?.to_f64() }) }
-        if type_id == USDC_TYPE_INT64 { return .Some(.Int { v: read_u64_le(bytes, payload)?.to_i64() }) }
-        if type_id == USDC_TYPE_VEC2F {
-            return .Some(.Vec2 { v: [read_f32_le(bytes, payload)?, read_f32_le(bytes, payload + 4u64)?] })
-        }
-        if type_id == USDC_TYPE_VEC3F {
-            return .Some(.Vec3 { v: [read_f32_le(bytes, payload)?, read_f32_le(bytes, payload + 4u64)?, read_f32_le(bytes, payload + 8u64)?] })
-        }
-        if type_id == USDC_TYPE_VEC4F || type_id == USDC_TYPE_QUATF {
-            let a = read_f32_le(bytes, payload)?
-            let b = read_f32_le(bytes, payload + 4u64)?
-            let c = read_f32_le(bytes, payload + 8u64)?
-            let d = read_f32_le(bytes, payload + 12u64)?
-            // OpenUSD Quatf stores (real, i, j, k) or (i, j, k, real); standard GfQuatf in crate is (real, i, j, k)
-            if type_id == USDC_TYPE_QUATF { return .Some(.Vec4 { v: [b, c, d, a] }) }
-            return .Some(.Vec4 { v: [a, b, c, d] })
-        }
-        if type_id == USDC_TYPE_MATRIX4D {
-            let m: [f32; 16] = [0.0f32; 16]
-            for k in 0u64..16u64 { m[k] = read_f64_le(bytes, payload + k * 8u64)?.to_f32() }
-            return .Some(.Mat4 { v: m })
-        }
-        return .None
-    }
-
-    // Array payload
-    if payload == 0u64 {
-        if type_id == USDC_TYPE_INT { return .Some(.IntList { items: Vec.new<i64>() }) }
-        if type_id == USDC_TYPE_FLOAT { return .Some(.FloatList { items: Vec.new<f32>() }) }
-        if type_id == USDC_TYPE_TOKEN || type_id == USDC_TYPE_STRING { return .Some(.StrList { items: Vec.new<str>() }) }
-        if type_id == USDC_TYPE_VEC2F { return .Some(.Vec2List { items: Vec.new<[f32; 2]>() }) }
-        if type_id == USDC_TYPE_VEC3F { return .Some(.Vec3List { items: Vec.new<[f32; 3]>() }) }
-        if type_id == USDC_TYPE_MATRIX4D { return .Some(.Mat4List { items: Vec.new<[f32; 16]>() }) }
-        return .None
-    }
-    let count_hdr_len: u64 = if narrow_count { 4u64 } else { 8u64 }
-    check_usd_bounds(bytes.len(), payload, count_hdr_len, "USDC array count header out of bounds")?
-    let count = if narrow_count { read_u32_le(bytes, payload)?.to_u64() } else { read_u64_le(bytes, payload)? }
-    if count > USDC_MAX_ARRAY_ELEMS {
-        fail .LimitExceeded { reason: "USDC array element count exceeds safety budget" }
-    }
-    let data_at = payload + count_hdr_len
-
-    if type_id == USDC_TYPE_INT {
-        if is_compressed {
-            check_usd_bounds(bytes.len(), data_at, 8u64, "USDC compressed int[] length header out of bounds")?
-            let clen = read_u64_le(bytes, data_at)?
-            let payload_at = data_at + 8u64
-            check_usd_bounds(bytes.len(), payload_at, clen, "USDC compressed int[] payload out of bounds")?
-            let ints = usd_decode_ints(bytes[payload_at..payload_at + clen], count)?
-            if ints.len() < count { fail .Truncated { reason: "USDC compressed int[] decoded fewer items than declared" } }
-            let out = Vec.with_capacity<i64>(count)
-            for i in 0u64..count { out.push(ints[i].to_i64()) }
-            return .Some(.IntList { items: move out })
-        }
-        check_usd_bounds(bytes.len(), data_at, count * 4u64, "USDC int[] payload out of bounds")?
-        let out = Vec.with_capacity<i64>(count)
-        for i in 0u64..count { out.push(read_i32_le(bytes, data_at + i * 4u64)?.to_i64()) }
-        return .Some(.IntList { items: move out })
-    }
-    if type_id == USDC_TYPE_FLOAT {
-        let raw_bytes = count * 4u64
-        if raw_bytes > USDC_MAX_ARRAY_BYTES {
-            fail .LimitExceeded { reason: "USDC float[] byte size exceeds safety budget" }
-        }
-        if is_compressed {
-            check_usd_bounds(bytes.len(), data_at, 8u64, "USDC compressed float[] length header out of bounds")?
-            let clen = read_u64_le(bytes, data_at)?
-            let payload_at = data_at + 8u64
-            check_usd_bounds(bytes.len(), payload_at, clen, "USDC compressed float[] payload out of bounds")?
-            let raw = usd_lz4_decompress(bytes[payload_at..payload_at + clen], raw_bytes)?
-            let out = Vec.with_capacity<f32>(count)
-            for i in 0u64..count { out.push(read_f32_le(raw.view_of(), i * 4u64)?) }
-            return .Some(.FloatList { items: move out })
-        }
-        check_usd_bounds(bytes.len(), data_at, raw_bytes, "USDC float[] payload out of bounds")?
-        let out = Vec.with_capacity<f32>(count)
-        for i in 0u64..count { out.push(read_f32_le(bytes, data_at + i * 4u64)?) }
-        return .Some(.FloatList { items: move out })
-    }
-    if type_id == USDC_TYPE_VEC2F {
-        let raw_bytes = count * 8u64
-        if raw_bytes > USDC_MAX_ARRAY_BYTES {
-            fail .LimitExceeded { reason: "USDC vec2f[] byte size exceeds safety budget" }
-        }
-        if is_compressed {
-            check_usd_bounds(bytes.len(), data_at, 8u64, "USDC compressed vec2f[] length header out of bounds")?
-            let clen = read_u64_le(bytes, data_at)?
-            let payload_at = data_at + 8u64
-            check_usd_bounds(bytes.len(), payload_at, clen, "USDC compressed vec2f[] payload out of bounds")?
-            let raw = usd_lz4_decompress(bytes[payload_at..payload_at + clen], raw_bytes)?
-            let out = Vec.with_capacity<[f32; 2]>(count)
-            for i in 0u64..count {
-                out.push([read_f32_le(raw.view_of(), i * 8u64)?, read_f32_le(raw.view_of(), i * 8u64 + 4u64)?])
-            }
-            return .Some(.Vec2List { items: move out })
-        }
-        check_usd_bounds(bytes.len(), data_at, raw_bytes, "USDC vec2f[] payload out of bounds")?
-        let out = Vec.with_capacity<[f32; 2]>(count)
-        for i in 0u64..count {
-            out.push([read_f32_le(bytes, data_at + i * 8u64)?, read_f32_le(bytes, data_at + i * 8u64 + 4u64)?])
-        }
-        return .Some(.Vec2List { items: move out })
-    }
-    if type_id == USDC_TYPE_VEC3F {
-        let raw_bytes = count * 12u64
-        if raw_bytes > USDC_MAX_ARRAY_BYTES {
-            fail .LimitExceeded { reason: "USDC vec3f[] byte size exceeds safety budget" }
-        }
-        if is_compressed {
-            check_usd_bounds(bytes.len(), data_at, 8u64, "USDC compressed vec3f[] length header out of bounds")?
-            let clen = read_u64_le(bytes, data_at)?
-            let payload_at = data_at + 8u64
-            check_usd_bounds(bytes.len(), payload_at, clen, "USDC compressed vec3f[] payload out of bounds")?
-            let raw = usd_lz4_decompress(bytes[payload_at..payload_at + clen], raw_bytes)?
-            let out = Vec.with_capacity<[f32; 3]>(count)
-            for i in 0u64..count {
-                out.push([
-                    read_f32_le(raw.view_of(), i * 12u64)?,
-                    read_f32_le(raw.view_of(), i * 12u64 + 4u64)?,
-                    read_f32_le(raw.view_of(), i * 12u64 + 8u64)?,
-                ])
-            }
-            return .Some(.Vec3List { items: move out })
-        }
-        check_usd_bounds(bytes.len(), data_at, raw_bytes, "USDC vec3f[] payload out of bounds")?
-        let out = Vec.with_capacity<[f32; 3]>(count)
-        for i in 0u64..count {
-            out.push([
-                read_f32_le(bytes, data_at + i * 12u64)?,
-                read_f32_le(bytes, data_at + i * 12u64 + 4u64)?,
-                read_f32_le(bytes, data_at + i * 12u64 + 8u64)?,
-            ])
-        }
-        return .Some(.Vec3List { items: move out })
-    }
-    if type_id == USDC_TYPE_TOKEN {
-        check_usd_bounds(bytes.len(), data_at, count * 4u64, "USDC token[] payload out of bounds")?
-        let out = Vec.with_capacity<str>(count)
-        for i in 0u64..count {
-            let ti = read_u32_le(bytes, data_at + i * 4u64)?.to_u64()
-            if ti < tokens.len() { out.push(tokens[ti].clone()) } else { out.push("") }
-        }
-        return .Some(.StrList { items: move out })
-    }
-    if type_id == USDC_TYPE_MATRIX4D {
-        let raw_bytes = count * 128u64
-        if raw_bytes > USDC_MAX_ARRAY_BYTES {
-            fail .LimitExceeded { reason: "USDC matrix4d[] byte size exceeds safety budget" }
-        }
-        check_usd_bounds(bytes.len(), data_at, raw_bytes, "USDC matrix4d[] payload out of bounds")?
-        let out = Vec.with_capacity<[f32; 16]>(count)
-        for i in 0u64..count {
-            let m: [f32; 16] = [0.0f32; 16]
-            for k in 0u64..16u64 { m[k] = read_f64_le(bytes, data_at + i * 128u64 + k * 8u64)?.to_f32() }
-            out.push(m)
-        }
-        return .Some(.Mat4List { items: move out })
-    }
-    .None
-}
-
-/// Parses a binary OpenUSD Crate (`PXR-USDC`) file into a `UsdStage` in 100% pure Blood,
-/// including LZ4-compressed `TOKENS`, integer-coded `FIELDS`/`FIELDSETS`/`PATHS`/`SPECS`,
-/// and both compressed & uncompressed `ValueRep` payloads.
-pub fn parse_usdc_stage(bytes: [u8]) -> UsdStage fails { ImportError } {
+/// Reads a crate of version 0.4 to 0.12.
+pub fn parse_usdc_layer(bytes: [u8]) -> UsdLayer fails { ImportError } {
     let hdr = validate_usdc_budget(bytes)?
-    let narrow_count = hdr.minor < 7u8
 
     // Read section directory
     let sec_tokens: Option<UsdcSection> = .None
@@ -424,7 +194,7 @@ pub fn parse_usdc_stage(bytes: [u8]) -> UsdStage fails { ImportError } {
                 } else {
                     let ti = et.to_u64()
                     let child = if ti < tokens.len() { tokens[ti] } else { "" }
-                    if parent_str.is_empty() || parent_str == "/" { "/${child}" } else { "${parent_str}/${child}" }
+                    if parent_str.is_empty() || parent_str == "/" { "/${child}" } else if child.starts_with("{") || parent_str.ends_with("}") { "${parent_str}${child}" } else { "${parent_str}/${child}" }
                 }
                 if p_idx < paths.len() { paths[p_idx] = full_p.clone() }
                 let jump = jumps[cur]
@@ -481,120 +251,148 @@ pub fn parse_usdc_stage(bytes: [u8]) -> UsdStage fails { ImportError } {
         }
     }
 
-    // 7. Assemble UsdStage from specs & fieldsets
-    let stage = UsdStage.new()
-    // First pass: create prim specs & root metadata
-    for si in 0u64..specs.len() {
-        let sp = specs[si]
-        if sp.path_idx.to_u64() >= paths.len() { continue }
-        let ppath = paths[sp.path_idx.to_u64()]
-        if sp.spec_type == USDC_SPEC_PSEUDOROOT {
-            let fi = sp.fieldset_idx.to_u64()
-            while fi < fieldset_indices.len() && fieldset_indices[fi] >= 0i32 {
-                let fld_idx = fieldset_indices[fi].to_u64()
-                fi += 1u64
-                if fld_idx >= fields.len() { continue }
-                let fld = fields[fld_idx]
-                let fname = if fld.token_idx.to_u64() < tokens.len() { tokens[fld.token_idx.to_u64()] } else { "" }
-                if decode_usdc_value(bytes, fld.value_rep, tokens.view_of(), strings.view_of(), narrow_count)? is .Some(val) {
-                    if fname == "upAxis" {
-                        if usd_val_as_str(val) is .Some(ax) {
-                            if ax == "Z" { stage.up_axis = .Z } else if ax == "Y" { stage.up_axis = .Y }
-                        }
-                    } else if fname == "metersPerUnit" {
-                        if usd_val_as_f64(val) is .Some(mpu) { stage.meters_per_unit = mpu.to_f32() }
-                    }
-                }
-            }
-        } else if sp.spec_type == USDC_SPEC_PRIM {
-            let type_name: str = ""
-            let fi = sp.fieldset_idx.to_u64()
-            while fi < fieldset_indices.len() && fieldset_indices[fi] >= 0i32 {
-                let fld_idx = fieldset_indices[fi].to_u64()
-                fi += 1u64
-                if fld_idx >= fields.len() { continue }
-                let fld = fields[fld_idx]
-                let fname = if fld.token_idx.to_u64() < tokens.len() { tokens[fld.token_idx.to_u64()] } else { "" }
-                if fname == "typeName" {
-                    if decode_usdc_value(bytes, fld.value_rep, tokens.view_of(), strings.view_of(), narrow_count)? is .Some(val) {
-                        if usd_val_as_str(val) is .Some(tn) { type_name = move tn }
-                    }
-                }
-            }
-            let par_path = match str_rfind_byte(ppath, 47u8) {
-                .Some(pos) => if pos == 0u64 { "/" } else { str_slice(ppath, 0u64, pos) }
-                .None => "/"
-            }
-            let pname = match str_rfind_byte(ppath, 47u8) {
-                .Some(pos) => str_slice(ppath, pos + 1u64, ppath.len())
-                .None => ppath.clone()
-            }
-            let parent_idx = stage.find_prim(par_path) ?? 0u32
-            let new_idx = stage.prims.len().to_u32()
-            stage.prims.push(UsdPrim {
-                path: ppath.clone()
-                name: pname
-                type_name
-                parent: .Some(parent_idx)
-                children: Vec.new<u32>()
-                attrs: Vec.new<UsdAttr>()
-                rels: Vec.new<UsdRel>()
-            })
-            stage.prims[parent_idx.to_u64()].children.push(new_idx)
+    let tables = UsdTables { minor: hdr.minor, tokens: move tokens, strings: move strings, paths: move paths }
+    usd_layer_of(bytes, tables, fields.view_of(), fieldset_indices.view_of(), specs.view_of())?
+}
+
+/// The prim of a property, and its name: `/World/Chair.points`. Nothing for a path that is no property.
+priv fn usd_property(path: str) -> Option<(str, str)> {
+    if path.contains("[") { return .None }
+    let .Some(dot) = str_rfind_byte(path, 46u8) else { return .None }
+    // The name of a variant may have a dot
+    if str_rfind_byte(path, 125u8) is .Some(brace) && brace > dot { return .None }
+    .Some((str_slice(path, 0u64, dot), str_slice(path, dot + 1u64, path.len())))
+}
+
+/// The path above a prim and its name. A prim in a variant follows the brace: `/Chair{size=big}Leg`.
+priv fn usd_above(path: str) -> (str, str) {
+    let slash = str_rfind_byte(path, 47u8) ?? 0u64
+    let brace = str_rfind_byte(path, 125u8) ?? 0u64
+    if brace > slash { (str_slice(path, 0u64, brace + 1u64), str_slice(path, brace + 1u64, path.len())) }
+    else { (if slash == 0u64 { "/" } else { str_slice(path, 0u64, slash) }, str_slice(path, slash + 1u64, path.len())) }
+}
+
+/// Makes the layer of the specs of a crate.
+priv fn usd_layer_of(bytes: [u8], t: UsdTables, fields: [UsdcField], sets: [i32], specs: [UsdcSpec]) -> UsdLayer fails { ImportError } {
+    let layer = UsdLayer.new()
+    // The prims first, with what stands above them before them
+    let order = Vec.with_capacity<u32>(specs.len())
+    for i in 0u64..specs.len() {
+        if specs[i].path_idx.to_u64() >= t.paths.len() { fail .InvalidData { reason: "a USD crate describes path ${specs[i].path_idx} of ${t.paths.len()}" } }
+        if specs[i].spec_type == SPEC_PRIM || specs[i].spec_type == SPEC_VARIANT { order.push(i.to_u32()) }
+    }
+    order.sort_by_key(|i: u32| -> u64 { t.paths[specs[i.to_u64()].path_idx.to_u64()].len() })
+    for i in order {
+        std.fuel.charge(1u64)
+        let path = t.paths[specs[i.to_u64()].path_idx.to_u64()]
+        if specs[i.to_u64()].spec_type == SPEC_PRIM {
+            let (above, name) = usd_above(path)
+            let .Some(parent) = layer.stage.find_prim(above) else { continue }
+            let _ = layer.stage.put(path, name, parent, true)
+            continue
+        }
+        // `/Chair{size=big}`, and a variant in a variant `/Chair{size=big}{color=red}`
+        let .Some(open) = str_rfind_byte(path, 123u8) else { continue }
+        let choice = str_slice(path, open + 1u64, usd_most(path.len() - 1u64, open + 1u64))
+        let .Some(equal) = str_find_byte(choice, 61u8) else { continue }
+        let .Some(owner) = layer.stage.find_prim(str_slice(path, 0u64, open)) else { continue }
+        let name = str_slice(choice, equal + 1u64, choice.len())
+        let inside = layer.stage.put(path, name, owner, false)
+        layer.stage.prims[inside.to_u64()].specifier = .Over
+        let arcs = match layer.arcs.remove(owner) { .Some(there) => move there, .None => UsdArcs.none() }
+        arcs.variants.push((str_slice(choice, 0u64, equal), name, inside))
+        let _ = layer.arcs.insert(owner, arcs)
+    }
+    for spec in specs {
+        std.fuel.charge(1u64)
+        let path = t.paths[spec.path_idx.to_u64()]
+        let own = Vec.new<UsdcField>()
+        let at = spec.fieldset_idx.to_u64()
+        while at < sets.len() && sets[at] >= 0i32 {
+            if sets[at].to_u64() < fields.len() { own.push(fields[sets[at].to_u64()]) }
+            at += 1u64
+        }
+        if spec.spec_type == SPEC_ROOT || spec.spec_type == SPEC_PRIM || spec.spec_type == SPEC_VARIANT {
+            if layer.stage.find_prim(path) is .Some(prim) { layer.take_prim(bytes, t, prim, own.view_of())? }
+        } else if spec.spec_type == SPEC_ATTRIBUTE || spec.spec_type == SPEC_RELATIONSHIP {
+            let .Some((owner, name)) = usd_property(path) else { continue }
+            let .Some(prim) = layer.stage.find_prim(owner) else { continue }
+            layer.take_property(bytes, t, prim, name, spec.spec_type == SPEC_RELATIONSHIP, own.view_of())?
         }
     }
+    move layer
+}
 
-    // Second pass: populate attribute & relationship specs
-    for si in 0u64..specs.len() {
-        let sp = specs[si]
-        if sp.path_idx.to_u64() >= paths.len() { continue }
-        let ppath = paths[sp.path_idx.to_u64()]
-        if sp.spec_type != USDC_SPEC_ATTRIBUTE && sp.spec_type != USDC_SPEC_RELATIONSHIP { continue }
-        let .Some(dot) = str_find_byte(ppath, 46u8) else { continue }
-        let owner_path = str_slice(ppath, 0u64, dot)
-        let prop_name = str_slice(ppath, dot + 1u64, ppath.len())
-        let .Some(owner_idx) = stage.find_prim(owner_path) else { continue }
-
-        let default_val: Option<UsdValue> = .None
-        let interp: Option<str> = .None
-        let rel_targets = Vec.new<str>()
-        let fi = sp.fieldset_idx.to_u64()
-        while fi < fieldset_indices.len() && fieldset_indices[fi] >= 0i32 {
-            let fld_idx = fieldset_indices[fi].to_u64()
-            fi += 1u64
-            if fld_idx >= fields.len() { continue }
-            let fld = fields[fld_idx]
-            let fname = if fld.token_idx.to_u64() < tokens.len() { tokens[fld.token_idx.to_u64()] } else { "" }
-            if decode_usdc_value(bytes, fld.value_rep, tokens.view_of(), strings.view_of(), narrow_count)? is .Some(val) {
-                if fname == "default" {
-                    default_val = .Some(move val)
-                } else if fname == "interpolation" {
-                    interp = usd_val_as_str(val)
-                } else if fname == "targetPaths" {
-                    if val is .StrList { items } {
-                        for k in 0u64..items.len() { rel_targets.push(items[k].clone()) }
-                    } else if usd_val_as_str(val) is .Some(s) {
-                        rel_targets.push(move s)
-                    }
+priv fn UsdLayer.take_prim(mut layer: UsdLayer, bytes: [u8], t: UsdTables, prim: u32, fields: [UsdcField]) fails { ImportError } {
+    let arcs = match layer.arcs.remove(prim) { .Some(there) => move there, .None => UsdArcs.none() }
+    let times = Vec.new<(f64, f64)>()
+    for f in fields {
+        if f.token_idx.to_u64() >= t.tokens.len() { continue }
+        let name = t.tokens[f.token_idx.to_u64()]
+        let rep = f.value_rep
+        match name {
+            "references" => { arcs.references = t.arc_edit(bytes, rep)? }
+            "payload" => { arcs.payloads = t.arc_edit(bytes, rep)? }
+            "inheritPaths" | "specializes" => {
+                let edit = t.path_edit(bytes, rep)?
+                let of = |list: [str]| -> Vec<UsdArc> { let out = Vec.new<UsdArc>(); for path in list { out.push(UsdArc { asset: "", prim: path.clone() }) }; move out }
+                let all = UsdListEdit<UsdArc> {
+                    whole: match edit.whole { .Some(list) => .Some(of(list.view_of())), .None => .None }
+                    first: of(edit.first.view_of()), last: of(edit.last.view_of()), added: of(edit.added.view_of()), gone: of(edit.gone.view_of())
                 }
+                if name == "inheritPaths" { arcs.inherits = move all } else { arcs.specializes = move all }
+            }
+            "variantSetNames" => { arcs.sets = t.word_edit(bytes, rep, 50u64)? }
+            "variantSelection" => { arcs.choices = t.choices(bytes, rep)? }
+            "clips" => { arcs.clips = true }
+            "layerRelocates" => { layer.unread.push("relocates") }
+            "subLayerOffsets" => { times = usd_layer_times(bytes, rep)? }
+            "specifier" => {
+                let n = rep & 0xffu64
+                layer.stage.prims[prim.to_u64()].specifier = if n == 0u64 { .Def } else if n == 1u64 { .Over } else { .Class }
+            }
+            "typeName" => if t.value(bytes, rep)? is .Some(v) { layer.stage.prims[prim.to_u64()].type_name = usd_val_as_str(v) ?? "" }
+            "active" => if t.value(bytes, rep)? is .Some(v) { layer.stage.prims[prim.to_u64()].active = .Some(usd_val_as_f64(v) != .Some(0.0)) }
+            "primOrder" => if t.value(bytes, rep)? is .Some(.StrList { items }) { arcs.order = items.clone() }
+            "subLayers" => if t.value(bytes, rep)? is .Some(.StrList { items }) { for asset in items { layer.sublayers.push(UsdArc { asset: asset.clone(), prim: "" }) } }
+            "primChildren" => if t.value(bytes, rep)? is .Some(.StrList { items }) {
+                // The children in their order
+                let above = layer.stage.prims[prim.to_u64()].path.clone()
+                let sorted = Vec.with_capacity<u32>(items.len())
+                for child in items { if layer.stage.find_prim(usd_child_path(above, child)) is .Some(at) { sorted.push(at) } }
+                if sorted.len() == layer.stage.prims[prim.to_u64()].children.len() { layer.stage.prims[prim.to_u64()].children = move sorted }
+            }
+            _ => if prim == 0u32 && "upAxis metersPerUnit timeCodesPerSecond framesPerSecond startTimeCode defaultPrim".contains(name) {
+                if t.value(bytes, rep)? is .Some(v) { layer.describe(name, v)? }
             }
         }
-        if sp.spec_type == USDC_SPEC_ATTRIBUTE {
-            stage.prims[owner_idx.to_u64()].attrs.push(UsdAttr {
-                name: prop_name
-                value: default_val
-                time_samples: Vec.new<UsdTimeSample>()
-                interpolation: interp
-                element_size: .None
-                weight: .None
-                connection: .None
-            })
-        } else {
-            stage.prims[owner_idx.to_u64()].rels.push(UsdRel {
-                name: prop_name
-                targets: move rel_targets
-            })
+    }
+    for i in 0u64..usd_least(times.len(), layer.sublayers.len()) { layer.sublayers[i].offset = times[i].0; layer.sublayers[i].scale = times[i].1 }
+    layer.keep_arcs(prim, move arcs)
+}
+
+priv fn UsdLayer.take_property(mut layer: UsdLayer, bytes: [u8], t: UsdTables, prim: u32, name: str, linked: bool, fields: [UsdcField]) fails { ImportError } {
+    let a = UsdAttr { name: name.clone(), value: .None, time_samples: [], interpolation: .None, element_size: .None, weight: .None, connection: .None }
+    let targets = UsdListEdit.none<str>()
+    for f in fields {
+        if f.token_idx.to_u64() >= t.tokens.len() { continue }
+        let rep = f.value_rep
+        match t.tokens[f.token_idx.to_u64()] {
+            "targetPaths" => { targets = t.path_edit(bytes, rep)? }
+            "connectionPaths" => {
+                let list = t.path_edit(bytes, rep)?.over([])
+                a.connection = .Some(if list.is_empty() { "" } else { list[0u64].clone() })
+            }
+            // The value that says that there is none
+            "default" => { if (rep >> 48u64) & 0xffu64 == 51u64 { a.blocked = true } else { a.value = t.value(bytes, rep)? } }
+            "spline" => { a.curve = true }
+            "timeSamples" => { a.time_samples = t.samples(bytes, rep)? }
+            "interpolation" => if t.value(bytes, rep)? is .Some(v) { a.interpolation = usd_val_as_str(v) }
+            "elementSize" => if t.value(bytes, rep)? is .Some(v) && usd_val_as_f64(v) is .Some(n) { a.element_size = .Some(pe_math.f64_clamp(n, 0.0, 4096.0).to_u32()) }
+            "weight" => if t.value(bytes, rep)? is .Some(v) { a.weight = usd_val_as_f64(v) }
+            _ => {}
         }
     }
-    stage
+    if linked { layer.stage.prims[prim.to_u64()].rels.push(UsdRel { name: name.clone(), targets: move targets }) }
+    else { layer.stage.prims[prim.to_u64()].attrs.push(move a) }
 }

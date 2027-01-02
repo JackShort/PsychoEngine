@@ -1,0 +1,292 @@
+/// The skeletons of a USD stage, the skin and the forms of its meshes, and the clips that move them.
+namespace pe_importers
+
+/// A skeleton that the scene has.
+struct UsdBones {
+    prim: u32
+    names: Vec<str>
+    nodes: Vec<u32>
+    binds: Vec<pe_math.Mat4>
+    /// The path of the movement that it or something above it names
+    moves: str
+}
+
+/// How a mesh hangs on a skeleton: some joints and weights for each point, or the same ones for all.
+struct UsdSkin {
+    skin: u32
+    joints: Vec<u16>
+    weights: Vec<f32>
+    wide: u64
+    same: bool
+}
+
+/// A form of a face. It has a target for each of its steps, and a step says at which strength that one is full.
+struct UsdForm {
+    name: str
+    steps: Vec<f64>
+}
+/// The forms of a mesh, and the movement that they follow.
+struct UsdFace {
+    node: u32
+    moves: str
+    forms: Vec<UsdForm>
+}
+
+priv fn UsdPrim.words_of(p: UsdPrim, name: str) -> Vec<str> {
+    match p.find_attr_idx(name) { .Some(ai) => match p.attrs[ai].value { .Some(.StrList { items }) => items.clone(), _ => [] }, .None => [] }
+}
+priv fn UsdPrim.places_of(p: UsdPrim, name: str) -> Vec<pe_math.Mat4> {
+    let out = Vec.new<pe_math.Mat4>()
+    if p.find_attr_idx(name) is .Some(ai) && p.attrs[ai].value is .Some(.Mat4List { items }) { for m in items { out.push(pe_math.Mat4.from_cols_array(m)) } }
+    move out
+}
+/// What a prim or the nearest one above it names, or nothing.
+priv fn UsdStage.named_above(s: UsdStage, prim: u32, name: str) -> str {
+    let at: Option<u32> = .Some(prim)
+    while at is .Some(up) {
+        if s.prims[up.to_u64()].target(name) is .Some(there) { return there }
+        at = s.prims[up.to_u64()].parent
+    }
+    ""
+}
+
+/// Adds the joints of a skeleton to the scene.
+fn usd_bones(stage: UsdStage, prim: u32, node: u32, mut scene: ImportedScene) -> UsdBones {
+    let p = stage.prims[prim.to_u64()]
+    let names = p.words_of("joints")
+    let binds = p.places_of("bindTransforms")
+    let rests = p.places_of("restTransforms")
+    let nodes = Vec.with_capacity<u32>(names.len())
+    let bound = Vec.with_capacity<pe_math.Mat4>(names.len())
+    let posed = Vec.with_capacity<pe_math.Mat4>(names.len())
+    let known = std.BTreeMap.new<str, u64>()
+    for j in 0u64..names.len() {
+        let cut = str_rfind_byte(names[j], 47u8)
+        let above: Option<u64> = match cut { .Some(at) => known.get_cloned(str_slice(names[j], 0u64, at)), .None => .None }
+        // Either of the two gives the other one when it is absent
+        let local = if j < rests.len() { rests[j] } else if j < binds.len() {
+            match above { .Some(up) => if up < binds.len() { mat4_inverse(binds[up]).mul_mat4(binds[j]) } else { binds[j] }, .None => binds[j] }
+        } else { pe_math.Mat4.identity() }
+        let world = match above { .Some(up) => posed[up].mul_mat4(local), .None => local }
+        posed.push(world)
+        bound.push(if j < binds.len() { binds[j] } else { world })
+        let leaf = match cut { .Some(at) => str_slice(names[j], at + 1u64, names[j].len()), .None => names[j].clone() }
+        let joint = SceneNode.new(leaf, .Some(match above { .Some(up) => nodes[up], .None => node }))
+        joint.matrix = .Some(local.to_cols_array())
+        nodes.push(scene.nodes.len().to_u32())
+        scene.nodes.push(move joint)
+        let _ = known.insert(names[j].clone(), j)
+    }
+    UsdBones { prim, names: move names, nodes: move nodes, binds: move bound, moves: stage.named_above(prim, "skel:animationSource") }
+}
+
+/// The skin of a mesh, which the scene gets. Nothing when it hangs on no skeleton.
+fn usd_skin(stage: UsdStage, prim: u32, bones: [UsdBones], mut scene: ImportedScene) -> Option<UsdSkin> {
+    let of = stage.named_above(prim, "skel:skeleton")
+    if of.is_empty() { return .None }
+    let .Some(found) = stage.find_prim(of) else { return .None }
+    let p = stage.prims[prim.to_u64()]
+    let .Some(ji) = p.find_attr_idx("primvars:skel:jointIndices") else { return .None }
+    let .Some(wi) = p.find_attr_idx("primvars:skel:jointWeights") else { return .None }
+    let .Some(.IntList { items: joints }) = p.attrs[ji].value else { return .None }
+    let .Some(.FloatList { items: weights }) = p.attrs[wi].value else { return .None }
+    for b in bones {
+        if b.prim != found { continue }
+        let place = match p.find_attr_idx("primvars:skel:geomBindTransform") { .Some(ai) => match p.attrs[ai].value { .Some(.Mat4 { v }) => pe_math.Mat4.from_cols_array(v), _ => pe_math.Mat4.identity() }, .None => pe_math.Mat4.identity() }
+        let inverse = Vec.with_capacity<[f32; 16]>(b.binds.len())
+        for m in b.binds { inverse.push(mat4_inverse(m).mul_mat4(place).to_cols_array()) }
+        // A mesh may count the joints in an order of its own
+        let own = p.words_of("skel:joints")
+        let order = Vec.with_capacity<u16>(own.len())
+        for name in own { order.push(for k in 0u64..b.names.len() { if b.names[k] == name { break k.to_u16() } } else { u16.MAX }) }
+        let out = UsdSkin {
+            skin: scene.skins.len().to_u32(), joints: Vec.with_capacity<u16>(joints.len()), weights: weights.clone()
+            wide: (p.attrs[ji].element_size ?? 1u32).to_u64(), same: p.attrs[ji].interpolation == .Some("constant")
+        }
+        if out.wide == 0u64 { out.wide = 1u64 }
+        for k in 0u64..joints.len() {
+            let j = if joints[k] < 0i64 { u16.MAX } else if order.is_empty() { joints[k].to_u16() } else if joints[k].to_u64() < order.len() { order[joints[k].to_u64()] } else { u16.MAX }
+            // A joint that the skeleton doesn't have carries nothing
+            if j.to_u64() >= b.names.len() && k < out.weights.len() { out.weights[k] = 0.0f32; j = 0u16 }
+            out.joints.push(j)
+        }
+        scene.skins.push(SkinData { name: "${p.name}_skin", joints: b.nodes.clone(), inverse_bind_matrices: move inverse })
+        return .Some(move out)
+    }
+    .None
+}
+/// The four strongest joints of a point.
+fn UsdSkin.at(s: UsdSkin, point: u64, joints: u64) -> ([u16; 4], [u8; 4]) fails { ImportError } {
+    let from = if s.same { 0u64 } else { point * s.wide }
+    let to = usd_least(from + s.wide, usd_least(s.joints.len(), s.weights.len()))
+    if from >= to { return pack_skin_weights([], [], joints)? }
+    pack_skin_weights(s.joints.view_of()[from..to], s.weights.view_of()[from..to], joints)?
+}
+
+/// Gives a mesh the forms that its prim names. `origins` has the point of each of its vertices.
+fn usd_face(stage: UsdStage, prim: u32, node: u32, bones: [UsdBones], origins: [u64], points: u64, mut mesh: ImportMesh) -> Option<UsdFace> {
+    let p = stage.prims[prim.to_u64()]
+    let names = p.words_of("skel:blendShapes")
+    let .Some(ri) = p.find_rel_idx("skel:blendShapeTargets") else { return .None }
+    let targets = p.rels[ri].targets.over([])
+    let forms = Vec.new<UsdForm>()
+    for i in 0u64..usd_least(names.len(), targets.len()) {
+        let .Some(at) = stage.find_prim(targets[i]) else { continue }
+        let shape = stage.prims[at.to_u64()]
+        if shape.type_name != "BlendShape" { continue }
+        // The full form, and those on the way to it
+        let steps: Vec<(f64, str)> = []
+        for a in shape.attrs {
+            let between = a.name.starts_with("inbetweens:") && !a.name.ends_with(":normalOffsets")
+            if a.name != "offsets" && !between { continue }
+            let when = if between { a.weight ?? 0.5 } else { 1.0 }
+            if when == 0.0 { continue }
+            steps.push((when, a.name.clone()))
+            let k = steps.len() - 1u64
+            while k > 0u64 && steps[k - 1u64].0 > when { steps[k] = steps[k - 1u64].clone(); k -= 1u64 }
+            steps[k] = (when, a.name.clone())
+        }
+        // Where the offset of a point stands in the lists
+        let place = Vec.filled<u32>(points, u32.MAX)
+        let sparse: Option<view Vec<i64>> = match shape.find_attr_idx("pointIndices") { .Some(ai) => match shape.attrs[ai].value { .Some(.IntList { items }) => .Some(items), _ => .None }, .None => .None }
+        match sparse {
+            .Some(all) => for k in 0u64..all.len() { if all[k] >= 0i64 && all[k].to_u64() < points { place[all[k].to_u64()] = k.to_u32() } }
+            .None => for k in 0u64..points { place[k] = k.to_u32() }
+        }
+        let form = UsdForm { name: names[i].clone(), steps: [] }
+        for (when, name) in steps {
+            let moved = shape.offsets_of(name)
+            let turned = shape.offsets_of(if name == "offsets" { "normalOffsets" } else { "$name:normalOffsets" })
+            let deltas = Vec.filled<MorphDeltaRaw>(origins.len(), MorphDeltaRaw.zero())
+            for v in 0u64..origins.len() {
+                let k = place[origins[v]].to_u64()
+                if k < moved.len() { deltas[v].position = moved[k] }
+                if k < turned.len() { deltas[v].normal = turned[k] }
+            }
+            form.steps.push(when)
+            let title = if name == "offsets" { names[i].clone() } else { "${names[i]} ${str_slice(name, 11u64, name.len())}" }
+            mesh.morph_targets.push(MorphTargetData { name: title, rest_weight: 0.0f32, deltas: move deltas })
+        }
+        if !form.steps.is_empty() { forms.push(move form) }
+    }
+    if forms.is_empty() { return .None }
+    let of = stage.named_above(prim, "skel:skeleton")
+    let moves = for b in bones { if !b.moves.is_empty() && stage.prims[b.prim.to_u64()].path == of { break b.moves.clone() } } else { stage.named_above(prim, "skel:animationSource") }
+    .Some(UsdFace { node, moves, forms: move forms })
+}
+priv fn UsdPrim.offsets_of(p: UsdPrim, name: str) -> Vec<[f32; 3]> {
+    match p.find_attr_idx(name) { .Some(ai) => match p.attrs[ai].value { .Some(.Vec3List { items }) => items.clone(), _ => [] }, .None => [] }
+}
+
+/// Makes a clip of each movement of the stage, for all that names it. What stands still in it is where it stays.
+fn usd_clips(stage: UsdStage, bones: [UsdBones], faces: [UsdFace], mut scene: ImportedScene) {
+    let named = for b in bones { if !b.moves.is_empty() { break true } } else { for f in faces { if !f.moves.is_empty() { break true } } else { false } }
+    for p in stage.prims {
+        if p.type_name != "SkelAnimation" { continue }
+        std.fuel.charge(1u64)
+        let clip = AnimationClip { name: p.name.clone(), duration: 0.0f32, channels: [], keys: [] }
+        let again = 2u64
+        while (for a in scene.animations { if a.name == clip.name { break true } } else { false }) { clip.name = "${p.name}-$again"; again += 1u64 }
+        // Without a name anywhere it is for the first skeleton
+        for i in 0u64..bones.len() { if bones[i].moves == p.path || !named && i == 0u64 { stage.move_bones(p, bones[i], mut clip, mut scene) } }
+        for f in faces { if f.moves == p.path || !named { stage.move_face(p, f, mut clip) } }
+        if clip.duration > 0.0f32 { scene.animations.push(move clip) }
+    }
+}
+
+priv fn UsdStage.seconds(s: UsdStage, time: f64) -> f32 { pe_math.f32_max(((time - (s.start_time_code ?? 0.0)) / s.time_codes_per_second).to_f32(), 0.0f32) }
+
+priv fn UsdStage.move_bones(s: UsdStage, p: UsdPrim, b: UsdBones, mut clip: AnimationClip, mut scene: ImportedScene) {
+    let joints = p.words_of("joints")
+    for j in 0u64..joints.len() {
+        let .Some(at) = (for k in 0u64..b.names.len() { if b.names[k] == joints[j] { break Option<u64>.Some(k) } } else { Option<u64>.None }) else { continue }
+        let node = b.nodes[at]
+        // As it stands at the first moment: what the movement says, and nothing of the rest pose
+        let first: [[f32; 4]; 3] = [[0.0f32; 4], [0.0f32, 0.0f32, 0.0f32, 1.0f32], [1.0f32, 1.0f32, 1.0f32, 0.0f32]]
+        for track in 0u64..3u64 {
+            let .Some(ai) = p.find_attr_idx(["translations", "rotations", "scales"][track]) else { continue }
+            if p.attrs[ai].value is .Some(v) && usd_lane(v, j) is .Some(x) { first[track] = x }
+            if p.attrs[ai].time_samples.len() < 2u64 && first[track] == [0.0f32; 4] { continue }
+            let first_key = clip.keys.len().to_u32()
+            for sample in p.attrs[ai].time_samples {
+                let .Some(value) = usd_lane(sample.value, j) else { continue }
+                let time = s.seconds(sample.time)
+                clip.keys.push(AnimKey { time, value: if track == 1u64 { pe_math.Quat.from_array(value).normalize_or_identity().to_array() } else { value } })
+                clip.duration = pe_math.f32_max(clip.duration, time)
+            }
+            // One that stands still has its place all the same
+            if clip.keys.len().to_u32() == first_key { clip.keys.push(AnimKey { time: 0.0f32, value: first[track] }) }
+            clip.channels.push(AnimChannel { node, path: [AnimPath.Translation, AnimPath.Rotation, AnimPath.Scale][track], curve: .Linear, first_key, key_count: clip.keys.len().to_u32() - first_key })
+        }
+        let (t, r, k) = (first[0u64], first[1u64], first[2u64])
+        scene.nodes[node.to_u64()].matrix = .Some(pe_math.Mat4.from_scale_rotation_translation(
+            pe_math.Vec3.new(k[0u64], k[1u64], k[2u64]), pe_math.Quat.from_array(r).normalize_or_identity(), pe_math.Vec3.new(t[0u64], t[1u64], t[2u64]),
+        ).to_cols_array())
+    }
+}
+priv fn usd_lane(v: UsdValue, at: u64) -> Option<[f32; 4]> {
+    match v {
+        .Vec3List { items } => if at < items.len() { .Some([items[at][0u64], items[at][1u64], items[at][2u64], 0.0f32]) } else { .None }
+        .Vec4List { items } => if at < items.len() { .Some(items[at]) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn usd_in_order(mut list: Vec<f64>, x: f64) {
+    list.push(x)
+    let k = list.len() - 1u64
+    while k > 0u64 && list[k - 1u64] > x { list[k] = list[k - 1u64]; k -= 1u64 }
+    list[k] = x
+}
+
+priv fn UsdStage.move_face(s: UsdStage, p: UsdPrim, face: UsdFace, mut clip: AnimationClip) {
+    let moved = p.words_of("blendShapes")
+    let .Some(ai) = p.find_attr_idx("blendShapeWeights") else { return }
+    let samples: view Vec<UsdTimeSample> = p.attrs[ai].time_samples
+    if samples.is_empty() { return }
+    let weight = |k: u64, lane: u64| -> f64 { match samples[k].value { .FloatList { items } => if lane < items.len() { items[lane].to_f64() } else { 0.0 }, _ => 0.0 } }
+    // Which weight each form follows, and the moments: those of the file, and where a weight passes a step of its form
+    let lanes = Vec.new<u64>()
+    for form in face.forms { lanes.push(for k in 0u64..moved.len() { if moved[k] == form.name { break k } } else { u64.MAX }) }
+    let times: Vec<(u64, f64)> = []
+    for k in 0u64..samples.len() {
+        times.push((k, 0.0))
+        if k + 1u64 >= samples.len() { break }
+        let between: Vec<f64> = []
+        for i in 0u64..lanes.len() {
+            if face.forms[i].steps.len() < 2u64 || lanes[i] == u64.MAX { continue }
+            let (a, b) = (weight(k, lanes[i]), weight(k + 1u64, lanes[i]))
+            for step in face.forms[i].steps { if (step - a) * (step - b) < 0.0 { usd_in_order(mut between, (step - a) / (b - a)) } }
+            if a * b < 0.0 { usd_in_order(mut between, a / (a - b)) }
+        }
+        for part in between { times.push((k, part)) }
+    }
+    let rows = Vec.new<Vec<f32>>()
+    for (k, part) in times {
+        let row = Vec.new<f32>()
+        for i in 0u64..lanes.len() {
+            let a = if lanes[i] == u64.MAX { 0.0 } else { weight(k, lanes[i]) }
+            if part > 0.0 && lanes[i] != u64.MAX { a += (weight(k + 1u64, lanes[i]) - a) * part }
+            let out = Vec.filled<f32>(face.forms[i].steps.len(), 0.0f32)
+            fbx_morph_effective(face.forms[i].steps.view_of(), a, mut out)
+            for x in out { row.push(x) }
+        }
+        rows.push(move row)
+    }
+    let count = rows[0u64].len()
+    // Four targets share a track
+    for group in 0u64..(count + 3u64) / 4u64 {
+        let first_key = clip.keys.len().to_u32()
+        for i in 0u64..rows.len() {
+            let (k, part) = times[i]
+            let at = samples[k].time
+            if part > 0.0 { at += (samples[k + 1u64].time - at) * part }
+            let value = [0.0f32; 4]
+            for lane in 0u64..4u64 { if group * 4u64 + lane < count { value[lane] = rows[i][group * 4u64 + lane] } }
+            let time = s.seconds(at)
+            clip.keys.push(AnimKey { time, value })
+            clip.duration = pe_math.f32_max(clip.duration, time)
+        }
+        clip.channels.push(AnimChannel { node: face.node, path: .Weights { first_target: (group * 4u64).to_u16() }, curve: .Linear, first_key, key_count: clip.keys.len().to_u32() - first_key })
+    }
+}

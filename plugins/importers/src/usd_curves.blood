@@ -224,22 +224,12 @@ pub fn parse_usd_basis_curves(file: str, bytes: [u8], limits: ImportLimits) -> V
     if bytes.len() > limits.max_file_bytes {
         fail .LimitExceeded { reason: "USD file exceeds max_file_bytes" }
     }
-    let fmt = detect_format(file, bytes)
-    let stage = if fmt == .Usdz || bytes_starts_with(bytes, [80u8, 75u8, 3u8, 4u8]) {
-        let arch = parse_zip_archive(bytes, limits.max_file_bytes)?
-        let .Some(root_name) = zip_first_usd_member(bytes) else {
-            fail .InvalidFormat { reason: "USDZ archive contains no root USD layer" }
-        }
-        let .Some(layer_bytes) = arch.files.get_view(root_name) else {
-            fail .InvalidData { reason: "USDZ root layer missing after unpack" }
-        }
-        let inner = layer_bytes.view_of()
-        if bytes_starts_with_str(inner, "PXR-USDC") { parse_usdc_stage(inner)? }
-        else { parse_usda_stage(inner)? }
-    } else if fmt == .Usdc || bytes_starts_with_str(bytes, "PXR-USDC") {
-        parse_usdc_stage(bytes)?
-    } else {
-        parse_usda_stage(bytes)?
-    }
+    let said = Vec.new<str>()
+    let offers = Vec.new<UsdOffer>()
+    let stage = if detect_format(file, bytes) == .Usdz || bytes_starts_with(bytes, [80u8, 75u8, 3u8, 4u8]) {
+        let (root, files) = usd_package(bytes, limits)?
+        let .Some(first) = files.files.get_view(root) else { fail .InvalidData { reason: "the USDZ lost its first layer" } }
+        read_usd_stage(root, first.view_of(), .Some(files), std.json.Value.Null, limits.max_file_bytes, mut said, mut offers)?
+    } else { read_usd_stage(file, bytes, .None, std.json.Value.Null, limits.max_file_bytes, mut said, mut offers)? }
     extract_usd_basis_curves(stage, limits)?
 }

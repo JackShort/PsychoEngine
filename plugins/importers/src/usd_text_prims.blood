@@ -1,0 +1,349 @@
+/// The prims, variants, arcs and properties of a USD layer in its text form.
+namespace pe_importers
+
+/// Where a list says what it does to the weaker ones: `prepend references = …`
+priv fn is_list_word(w: str) -> bool { w == "prepend" || w == "append" || w == "add" || w == "delete" || w == "reorder" }
+
+/// Puts what a layer writes into the part of the list that `how` names, or makes it the whole list.
+fn UsdListEdit.take<T>(mut e: UsdListEdit<T>, how: str, move items: Vec<T>) {
+    if how == "prepend" { e.first = move items }
+    else if how == "append" { e.last = move items }
+    else if how == "add" { e.added = move items }
+    else if how == "delete" { e.gone = move items }
+    else if how.is_empty() { e.whole = .Some(move items) }
+}
+
+/// Passes a value whose meaning no import needs.
+priv fn UsdaCursor.skip_value(mut c: UsdaCursor) fails { ImportError } {
+    let .Some(ch) = c.peek() else { fail .Truncated { reason: "the USD layer ends in the middle of a value" } }
+    if ch == 123u8 { c.skip_balanced(123u8, 125u8)?; return }
+    if ch == 91u8 { c.skip_balanced(91u8, 93u8)?; return }
+    if ch == 40u8 { c.skip_balanced(40u8, 41u8)?; return }
+    if ch == 34u8 || ch == 39u8 { let _ = c.read_quoted(ch)?; return }
+    if ch == 64u8 { let _ = c.read_asset_path()?; return }
+    if ch == 60u8 { let _ = c.read_angle_path()?; return }
+    if c.read_word().is_empty() { fail .InvalidFormat { reason: "the USD layer has a value that can't be read" } }
+}
+
+/// The next sign, which has to be this one.
+priv fn UsdaCursor.expect(mut c: UsdaCursor, sign: u8, what: str) fails { ImportError } {
+    if c.peek() != .Some(sign) { fail .InvalidFormat { reason: "the USD layer misses $what" } }
+    c.pos += 1u64
+}
+priv fn UsdaCursor.accept(mut c: UsdaCursor, sign: u8) -> bool {
+    if c.peek() != .Some(sign) { return false }
+    c.pos += 1u64
+    true
+}
+
+/// `(offset = 10; scale = 2)` behind a layer, which moves its times.
+priv fn UsdaCursor.read_times(mut c: UsdaCursor, mut arc: UsdArc) fails { ImportError } {
+    if !c.accept(40u8) { return }
+    while !c.accept(41u8) {
+        std.fuel.charge(1u64)
+        if c.accept(44u8) || c.accept(59u8) { continue }
+        let key = c.read_word()
+        c.expect(61u8, "a value behind $key")?
+        if key == "offset" { arc.offset = c.read_number()? } else if key == "scale" { arc.scale = c.read_number()? } else { c.skip_value()? }
+    }
+}
+priv fn UsdaCursor.read_arc(mut c: UsdaCursor) -> UsdArc fails { ImportError } {
+    let arc = UsdArc { asset: "", prim: "" }
+    if c.peek() == .Some(64u8) { arc.asset = c.read_asset_path()? }
+    if c.peek() == .Some(60u8) { arc.prim = c.read_angle_path()? }
+    if arc.asset.is_empty() && arc.prim.is_empty() { fail .InvalidFormat { reason: "the USD layer has a reference to nothing" } }
+    c.read_times(mut arc)?
+    arc
+}
+/// One arc, a list of them, or `None`.
+priv fn UsdaCursor.read_arcs(mut c: UsdaCursor) -> Vec<UsdArc> fails { ImportError } {
+    let out = Vec.new<UsdArc>()
+    if c.accept(91u8) {
+        while !c.accept(93u8) { std.fuel.charge(1u64); if !c.accept(44u8) { out.push(c.read_arc()?) } }
+    } else if c.peek() == .Some(64u8) || c.peek() == .Some(60u8) { out.push(c.read_arc()?) }
+    else if c.read_word() != "None" { fail .InvalidFormat { reason: "the USD layer has a reference that can't be read" } }
+    move out
+}
+/// One path or name. `None` is none.
+priv fn UsdaCursor.read_name(mut c: UsdaCursor) -> Option<str> fails { ImportError } {
+    let .Some(ch) = c.peek() else { fail .Truncated { reason: "the USD layer ends in the middle of a list" } }
+    if ch == 60u8 { return .Some(c.read_angle_path()?) }
+    if ch == 34u8 || ch == 39u8 { return .Some(c.read_quoted(ch)?) }
+    let word = c.read_word()
+    if word.is_empty() { fail .InvalidFormat { reason: "the USD layer has a list that can't be read" } }
+    if word == "None" { .None } else { .Some(word) }
+}
+/// One path or name, a list of them, or `None`.
+priv fn UsdaCursor.read_names(mut c: UsdaCursor) -> Vec<str> fails { ImportError } {
+    let out = Vec.new<str>()
+    if c.accept(91u8) {
+        while !c.accept(93u8) { std.fuel.charge(1u64); if !c.accept(44u8) { if c.read_name()? is .Some(x) { out.push(move x) } } }
+    } else if c.read_name()? is .Some(x) { out.push(move x) }
+    move out
+}
+
+/// The same paths, seen from the root of the layer. `<../Oak>` in `/Chair/Leg` is `/Chair/Oak`.
+priv fn UsdaCursor.read_paths(mut c: UsdaCursor, from: str) -> Vec<str> fails { ImportError } {
+    let all = c.read_names()?
+    for i in 0u64..all.len() {
+        let path = all[i]
+        if path.is_empty() || path.starts_with("/") { continue }
+        let parts = usd_plain(from).split("/")
+        let rest = path.clone()
+        while rest == ".." || rest.starts_with("../") {
+            if !parts.is_empty() { parts.truncate(parts.len() - 1u64) }
+            rest = if rest.len() <= 3u64 { "" } else { str_slice(rest, 3u64, rest.len()) }
+        }
+        let above = std.text.join(parts, "/")
+        all[i] = if rest.is_empty() { if above.is_empty() { "/" } else { above.clone() } } else if rest.starts_with(".") { "$above$rest" } else { "$above/$rest" }
+    }
+    move all
+}
+
+/// What stands in parentheses behind the name of a prim.
+priv fn UsdaCursor.read_prim_words(mut c: UsdaCursor, mut prim: UsdPrim, mut arcs: UsdArcs) fails { ImportError } {
+    if !c.accept(40u8) { return }
+    while !c.accept(41u8) {
+        std.fuel.charge(1u64)
+        if c.accept(44u8) || c.accept(59u8) { continue }
+        let .Some(ch) = c.peek() else { fail .Truncated { reason: "the USD layer ends in the middle of ${prim.name}" } }
+        if ch == 34u8 || ch == 39u8 { let _ = c.read_quoted(ch)?; continue }
+        let how = ""
+        let key = c.read_word()
+        if is_list_word(key) { how = move key; key = c.read_word() }
+        if key.is_empty() { fail .InvalidFormat { reason: "the USD layer has words about ${prim.name} that can't be read" } }
+        if !c.accept(61u8) { continue }
+        match key {
+            "references" => { arcs.references.take(how, c.read_arcs()?) }
+            "payload" => { arcs.payloads.take(how, c.read_arcs()?) }
+            "inherits" | "specializes" => {
+                let all = Vec.new<UsdArc>()
+                for path in c.read_paths(prim.path)? { all.push(UsdArc { asset: "", prim: path.clone() }) }
+                if key == "inherits" { arcs.inherits.take(how, move all) } else { arcs.specializes.take(how, move all) }
+            }
+            "variantSets" => { arcs.sets.take(how, c.read_names()?) }
+            "variants" => {
+                c.expect(123u8, "the choices of ${prim.name}")?
+                while !c.accept(125u8) {
+                    std.fuel.charge(1u64)
+                    if c.accept(44u8) || c.accept(59u8) { continue }
+                    if c.peek() != .Some(34u8) && c.peek() != .Some(39u8) { let _ = c.read_word() }
+                    let set = match c.peek() { .Some(q) => if q == 34u8 || q == 39u8 { c.read_quoted(q)? } else { c.read_word() }, .None => "" }
+                    c.expect(61u8, "the choice for $set")?
+                    let .Some(q) = c.peek() else { fail .Truncated { reason: "the USD layer ends in the middle of ${prim.name}" } }
+                    arcs.choices.push((set, if q == 34u8 || q == 39u8 { c.read_quoted(q)? } else { c.read_word() }))
+                }
+            }
+            "clips" => { arcs.clips = true; c.skip_value()? }
+            "active" => { prim.active = .Some(c.read_word() != "false") }
+            _ => { c.skip_value()? }
+        }
+    }
+}
+
+/// Reads what stands between the braces of a prim or a variant.
+priv fn UsdaCursor.read_prim_body(mut c: UsdaCursor, mut layer: UsdLayer, at: u32, mut arcs: UsdArcs, depth: u64) fails { ImportError } {
+    if depth > MAX_LEGACY_DEPTH { fail .LimitExceeded { reason: "the USD layer nests its prims more than $MAX_LEGACY_DEPTH deep" } }
+    while true {
+        std.fuel.charge(1u64)
+        let .Some(ch) = c.peek() else {
+            if at != 0u32 { fail .Truncated { reason: "the USD layer ends in the middle of ${layer.stage.prims[at.to_u64()].path}" } }
+            break
+        }
+        if ch == 125u8 { c.pos += 1u64; break }
+        if ch == 59u8 { c.pos += 1u64; continue }
+        let word = c.read_word()
+        if word.is_empty() { fail .InvalidFormat { reason: "the USD layer has the sign ${ch} where a prim or a property should begin" } }
+        if word == "def" || word == "over" || word == "class" {
+            let kind = if c.peek() == .Some(34u8) { "" } else { c.read_word() }
+            let name = c.read_quoted(34u8)?
+            let above = layer.stage.prims[at.to_u64()].path.clone()
+            let child = layer.stage.put(usd_child_path(above, name), name, at, true)
+            let own = UsdArcs.none()
+            let prim = UsdPrim.new("", name, .None)
+            prim.path = usd_child_path(above, name)
+            c.read_prim_words(mut prim, mut own)?
+            layer.stage.prims[child.to_u64()].type_name = kind
+            layer.stage.prims[child.to_u64()].active = prim.active
+            layer.stage.prims[child.to_u64()].specifier = if word == "def" { .Def } else if word == "over" { .Over } else { .Class }
+            if c.accept(123u8) { c.read_prim_body(mut layer, child, mut own, depth + 1u64)? }
+            layer.keep_arcs(child, move own)
+            continue
+        }
+        if word == "variantSet" {
+            let set = c.read_quoted(34u8)?
+            c.expect(61u8, "the variants of $set")?
+            c.expect(123u8, "the variants of $set")?
+            while !c.accept(125u8) {
+                std.fuel.charge(1u64)
+                let name = c.read_quoted(34u8)?
+                let path = "${layer.stage.prims[at.to_u64()].path}{$set=$name}"
+                let inside = layer.stage.put(path, name, at, false)
+                let own = UsdArcs.none()
+                let prim = UsdPrim.new("", name, .None)
+                prim.path = path.clone()
+                c.read_prim_words(mut prim, mut own)?
+                layer.stage.prims[inside.to_u64()].specifier = .Over
+                layer.stage.prims[inside.to_u64()].active = prim.active
+                if c.accept(123u8) { c.read_prim_body(mut layer, inside, mut own, depth + 1u64)? }
+                layer.keep_arcs(inside, move own)
+                arcs.variants.push((set.clone(), name, inside))
+            }
+            continue
+        }
+        if word == "reorder" {
+            let what = c.read_word()
+            c.expect(61u8, "the order of $what")?
+            let names = c.read_names()?
+            if what == "nameChildren" || what == "rootPrims" { arcs.order = move names }
+            continue
+        }
+        c.read_property(mut layer.stage.prims[at.to_u64()], word)?
+    }
+}
+
+fn usd_child_path(above: str, name: str) -> str { if above == "/" || above.ends_with("}") { "$above$name" } else { "$above/$name" } }
+
+fn UsdLayer.keep_arcs(mut layer: UsdLayer, prim: u32, move arcs: UsdArcs) {
+    let empty = !arcs.references.says() && !arcs.payloads.says() && !arcs.inherits.says() && !arcs.specializes.says() && !arcs.sets.says()
+    if empty && arcs.choices.is_empty() && arcs.variants.is_empty() && arcs.order.is_empty() && !arcs.clips { return }
+    let _ = layer.arcs.insert(prim, arcs)
+}
+
+/// What stands in parentheses behind a value.
+priv struct UsdaPropertyWords {
+    interpolation: Option<str> = .None
+    element_size: Option<u32> = .None
+    weight: Option<f64> = .None
+}
+priv fn UsdaCursor.read_property_words(mut c: UsdaCursor) -> UsdaPropertyWords fails { ImportError } {
+    let out = UsdaPropertyWords {}
+    if !c.accept(40u8) { return move out }
+    while !c.accept(41u8) {
+        std.fuel.charge(1u64)
+        if c.accept(44u8) || c.accept(59u8) { continue }
+        let .Some(ch) = c.peek() else { fail .Truncated { reason: "the USD layer ends in the middle of a property" } }
+        if ch == 34u8 || ch == 39u8 { let _ = c.read_quoted(ch)?; continue }
+        let key = c.read_word()
+        if is_list_word(key) { key = c.read_word() }
+        if key.is_empty() { fail .InvalidFormat { reason: "the USD layer has words about a property that can't be read" } }
+        if !c.accept(61u8) { continue }
+        if key == "interpolation" { out.interpolation = usd_val_as_str(c.read_value("")?) }
+        else if key == "elementSize" { if usd_val_as_f64(c.read_value("")?) is .Some(n) { out.element_size = .Some(pe_math.f64_clamp(n, 0.0, 4096.0).to_u32()) } }
+        else if key == "weight" { out.weight = usd_val_as_f64(c.read_value("")?) }
+        else { c.skip_value()? }
+    }
+    move out
+}
+
+/// Reads a relationship or an attribute, of which `word` is the first word.
+priv fn UsdaCursor.read_property(mut c: UsdaCursor, mut prim: UsdPrim, word: str) fails { ImportError } {
+    let how = ""
+    let kind = word.clone()
+    while kind == "uniform" || kind == "custom" || kind == "varying" || kind == "config" || is_list_word(kind) {
+        if is_list_word(kind) { how = kind.clone() }
+        kind = c.read_word()
+    }
+    if kind == "rel" {
+        let name = c.read_word()
+        if name.is_empty() { fail .InvalidFormat { reason: "${prim.path} has a relationship without a name" } }
+        let at = match prim.find_rel_idx(name) { .Some(there) => there, .None => { prim.rels.push(UsdRel { name, targets: UsdListEdit.none<str>() }); prim.rels.len() - 1u64 } }
+        if c.accept(61u8) { let list = c.read_paths(prim.path)?; prim.rels[at].targets.take(how, move list) }
+        let _ = c.read_property_words()?
+        return
+    }
+    if c.accept(91u8) { c.expect(93u8, "the end of a list type")?; kind = "$kind[]" }
+    let name = c.read_word()
+    if name.is_empty() { fail .InvalidFormat { reason: "${prim.path} has an attribute without a name" } }
+    let part = ""
+    for ending in [".connect", ".timeSamples", ".spline"] { if name.ends_with(ending) { part = ending.clone(); name = str_slice(name, 0u64, name.len() - ending.len()); break } }
+    let at = match prim.find_attr_idx(name) {
+        .Some(there) => there
+        .None => {
+            prim.attrs.push(UsdAttr { name: name.clone(), value: .None, time_samples: [], interpolation: .None, element_size: .None, weight: .None, connection: .None })
+            prim.attrs.len() - 1u64
+        }
+    }
+    if c.accept(61u8) {
+        if part == ".connect" {
+            let list = c.read_paths(prim.path)?
+            if how != "delete" { prim.attrs[at].connection = .Some(if list.is_empty() { "" } else { list[0u64].clone() }) }
+        } else if part == ".timeSamples" {
+            c.expect(123u8, "the values of $name over time")?
+            while !c.accept(125u8) {
+                std.fuel.charge(1u64)
+                if c.accept(44u8) { continue }
+                let time = c.read_number()?
+                c.expect(58u8, "the value of $name at $time")?
+                // A gap in the animation is no value
+                if c.starts_none() { let _ = c.read_word(); continue }
+                let value = c.read_value(kind)?
+                prim.attrs[at].time_samples.push(UsdTimeSample { time, value: move value })
+            }
+        } else if part == ".spline" { prim.attrs[at].curve = true; c.skip_value()? }
+        else if c.starts_none() { let _ = c.read_word(); prim.attrs[at].blocked = true }
+        else { prim.attrs[at].value = .Some(c.read_value(kind)?) }
+    }
+    let words = c.read_property_words()?
+    if words.interpolation is .Some(x) { prim.attrs[at].interpolation = .Some(x.clone()) }
+    if words.element_size is .Some(x) { prim.attrs[at].element_size = .Some(x) }
+    if words.weight is .Some(x) { prim.attrs[at].weight = .Some(x) }
+}
+priv fn UsdaCursor.starts_none(mut c: UsdaCursor) -> bool {
+    if c.peek() != .Some(78u8) { return false }
+    let from = c.pos
+    let none = c.read_word() == "None"
+    c.pos = from
+    none
+}
+
+/// Reads a `#usda 1.0` text layer.
+pub fn parse_usda_layer(bytes: [u8]) -> UsdLayer fails { ImportError } {
+    let c = UsdaCursor { bytes: bytes.to_vec(), pos: 0u64 }
+    let layer = UsdLayer.new()
+    if c.accept(40u8) {
+        while !c.accept(41u8) {
+            std.fuel.charge(1u64)
+            if c.accept(44u8) || c.accept(59u8) { continue }
+            let .Some(ch) = c.peek() else { fail .Truncated { reason: "the USD layer ends in its first lines" } }
+            if ch == 34u8 || ch == 39u8 { let _ = c.read_quoted(ch)?; continue }
+            let key = c.read_word()
+            if is_list_word(key) { key = c.read_word() }
+            if key.is_empty() { fail .InvalidFormat { reason: "the USD layer has first lines that can't be read" } }
+            if !c.accept(61u8) { continue }
+            if key == "subLayers" { layer.sublayers = c.read_arcs()?; continue }
+            if key == "relocates" { layer.unread.push("relocates") }
+            if !("upAxis metersPerUnit timeCodesPerSecond framesPerSecond startTimeCode defaultPrim".contains(key)) { c.skip_value()?; continue }
+            let value = c.read_value("")?
+            layer.describe(key, value)?
+        }
+    }
+    let own = UsdArcs.none()
+    c.read_prim_body(mut layer, 0u32, mut own, 0u64)?
+    layer.keep_arcs(0u32, move own)
+    move layer
+}
+
+/// Takes one of the words that a layer says about the whole stage.
+fn UsdLayer.describe(mut layer: UsdLayer, key: str, value: UsdValue) fails { ImportError } {
+    let number = usd_val_as_f64(value)
+    let positive = |what: str| -> Result<f64, ImportError> {
+        match number { .Some(n) => if n > 0.0 && std.f64.is_finite(n) { .Ok(n) } else { .Err(.ValidationFailed { reason: "USD $what must be above 0" }) }, .None => .Err(.ValidationFailed { reason: "USD $what must be a number" }) }
+    }
+    match key {
+        "upAxis" => {
+            layer.stage.up_axis = match usd_val_as_str(value) ?? "" { "Y" => .Y, "Z" => .Z, _ => fail .ValidationFailed { reason: "USD upAxis must be Y or Z" } }
+        }
+        "metersPerUnit" => {
+            let n = positive(key)?
+            if n < 0.000001 || n > 10000.0 { fail .ValidationFailed { reason: "USD metersPerUnit must be from 0.000001 to 10000" } }
+            layer.stage.meters_per_unit = n.to_f32()
+        }
+        "timeCodesPerSecond" => { layer.stage.time_codes_per_second = positive(key)?; layer.timed = true }
+        // Counts only where nothing says how long a time code is
+        "framesPerSecond" => { if !layer.timed { layer.stage.time_codes_per_second = positive(key)? } }
+        "startTimeCode" => { layer.stage.start_time_code = number }
+        "defaultPrim" => { layer.default_prim = usd_val_as_str(value) ?? "" }
+        _ => {}
+    }
+}
