@@ -298,7 +298,7 @@ priv fn ImpactRun.solve(mut run: ImpactRun, f: ImpactField, next: AwaitedHit, hi
             let pair = run.pairs[p]
             run.expect(f, pair.a, t)?
             run.expect(f, pair.b, t)?
-            run.sweeps += 1u64
+            run.looks += 1u64
     let a = run.body_at(f, pair.a, t)
             let b = run.body_at(f, pair.b, t)
             let witness: Option<Feature> = if pair == next.pair { .Some(hit.feature) } else { .None }
@@ -584,9 +584,11 @@ priv fn ImpactRun.sweep_pair(mut run: ImpactRun, f: ImpactField, pair: BodyPair,
     let sensor = a.senses(b)
     if sensor && f.watch.is_sensed(pair) { return }
     if !ground && !ccd_box_ahead(f, a, left).intersects(ccd_box_ahead(f, b, left)) { return }
-    let .Some(hit) = ccd_cast_pair(f.entries, a, b, ground, f.terrain, left, f.config.plane, f.watch.pair_gives(pair.a, pair.b), solved) else { return }
-    if hit.fraction <= 1.0e-10 { return }
     let passthrough = sensor || (!a.is_dynamic() && !b.is_dynamic())
+    let found = ccd_cast_pair(f.entries, a, b, ground, f.terrain, left, f.config.plane, f.watch.pair_gives(pair.a, pair.b), solved)
+    run.sweeps += 1u64
+    let .Some(hit) = found else { return }
+    if hit.fraction <= 1.0e-10 { return }
     run.awaited.push(AwaitedHit {
         t: t + left * hit.fraction, pair, stamp_a: run.stamp_of(f, pair.a), stamp_b: run.stamp_of(f, pair.b)
         hit: .Some(hit), sensor, passthrough,
@@ -686,13 +688,13 @@ priv fn ImpactRun.finish(move run: ImpactRun, f: ImpactField, move crews: Vec<u3
     let swept_bounds = if count == 0u64 { none } else { union_of(member_swept.view_of()) }
     let impacts = 0u64
     for c in 0u64..run.clocks.len() { impacts += run.clocks[c].impacts }
-    let sweeps = run.sweeps
+    let (looks, sweeps) = (run.looks, run.sweeps)
     IslandDone {
         crews: move crews, members: move members, swept_bounds, member_swept: move member_swept
         observations: move run.observations
         // #if pe-contact-witnesses
         witnesses: move run.witnesses
         // #endif pe-contact-witnesses
-        supports: move run.supports, impacts, sweeps
+        supports: move run.supports, impacts, looks, sweeps
     }
 }

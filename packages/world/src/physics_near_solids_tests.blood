@@ -1,0 +1,129 @@
+/// Solids that all but touch. They are apart, so they have one widest gap, and its direction is known from the search
+/// for their nearest points. Trying every side of both as well may cost a hundred times as much, and must say the same.
+namespace world
+
+/// Numbers that look thrown, and are the same on every computer.
+struct NearDice { state: u64 }
+
+fn NearDice.next(mut d: NearDice) -> f64 {
+    d.state = (d.state ^ (d.state >> 12u64))
+    d.state = d.state ^ ((d.state & 0x7fffffu64) << 25u64)
+    d.state = d.state ^ (d.state >> 27u64)
+    (d.state & 0xffffffu64).to_f64() / 16777216.0
+}
+
+fn NearDice.within(mut d: NearDice, lo: f64, hi: f64) -> f64 { lo + (hi - lo) * d.next() }
+
+fn NearDice.turn(mut d: NearDice) -> pe_math.DQuat {
+    let axis = pe_math.DVec3.new(d.within(-1.0, 1.0), d.within(-1.0, 1.0), d.within(0.1, 1.0)).normalize()
+    dquat_from_axis_angle(axis, d.within(0.0, 6.28))
+}
+
+/// A column with `sides` corners above and below, `narrow` of its width on top, and every axis stretched on its own.
+fn near_column(sides: u64, narrow: f64, half: [f64; 3]) -> Shape {
+    let points: Vec<[f32; 3]> = []
+    for ring in 0u64..2u64 {
+        let (wide, y) = if ring == 0u64 { (1.0f64, -1.0f64) } else { (narrow, 1.0f64) }
+        for i in 0u64..sides {
+            let at = 6.283185307179586 * (i.to_f64() + 0.5) / sides.to_f64()
+            points.push([(half[0u64] * wide * std.f64.cos(at)).to_f32(), (half[1u64] * y).to_f32(), (half[2u64] * wide * std.f64.sin(at)).to_f32()])
+        }
+    }
+    let faces: Vec<[u16; 3]> = []
+    for i in 0u64..sides {
+        let (a, b) = (i.to_u16(), ((i + 1u64) % sides).to_u16())
+        let (c, d) = (a + sides.to_u16(), b + sides.to_u16())
+        faces.push([a, c, d])
+        faces.push([a, d, b])
+        if i > 0u64 && i + 1u64 < sides {
+            faces.push([0u16, a, b])
+            faces.push([sides.to_u16(), d, c])
+        }
+    }
+    .Convex { vertices: move points, triangles: move faces }
+}
+
+priv fn near_hull(sides: u64, narrow: f64, half: [f64; 3]) -> Option<Hull> {
+    let .Convex { vertices, triangles } = near_column(sides, narrow, half) else { return .None }
+    Hull.new(vertices, triangles).ok()
+}
+
+/// Two solids with `gap` between them, as `b` comes from `side`.
+priv fn near_pair(a: Hull, qa: pe_math.DQuat, b: Hull, qb: pe_math.DQuat, side: pe_math.DVec3, gap: f64) -> (SupSolid, SupSolid) {
+    let none = pe_math.DVec3.zero()
+    let first = SupSolid.from_hull(a, none, qa, none)
+    let at = side.scale(50.0)
+    // Brought closer along the widest gap until only `gap` is left. That changes its direction, so more than once.
+    for _ in 0u64..40u64 {
+        let hit = sup_solve(first, SupSolid.from_hull(b, at, qb, none))
+        if std.f64.abs(hit.gap - gap) < 1.0e-13 { break }
+        at = at.add(hit.n.scale(hit.gap - gap))
+    }
+    (move first, SupSolid.from_hull(b, at, qb, none))
+}
+
+/// Whether the nearest points alone give the widest gap of both.
+priv fn near_is_short(a: SupSolid, b: SupSolid) -> bool {
+    let .Some((near, lower, n)) = gjk_run(a, b, pe_math.DVec3.zero()) else { return false }
+    lower > 0.0 && sup_widest(a, b, near.w.length(), sup_along(a, b, n)) is .Some(_)
+}
+
+test "solids that are apart have the widest gap of all their sides" {
+    let gaps: [f64; 9] = [1.0e-8, 1.0e-7, 2.0e-6, 3.0e-5, 1.0e-4, 0.000499, 0.000501, 0.002, 0.03]
+    // Blocks, limbs, a blade, a needle, a plate, a grain, a floor of a hall and a spike
+    let shapes: [(u64, f64, [f64; 3]); 8] = [
+        (4u64, 1.0, [0.07, 0.05, 0.09]), (12u64, 0.8, [0.05, 0.16, 0.06]), (4u64, 0.3, [0.03, 0.45, 0.0015]),
+        (6u64, 1.0, [0.002, 0.9, 0.002]), (8u64, 1.0, [0.4, 0.001, 0.4]), (5u64, 0.7, [0.003, 0.002, 0.003]),
+        (4u64, 1.0, [20.0, 0.5, 30.0]), (16u64, 0.05, [0.2, 0.3, 0.2]),
+    ]
+    let solids: Vec<Hull> = []
+    for (sides, narrow, half) in shapes {
+        let .Some(h) = near_hull(sides, narrow, half) else { assert false; return }
+        solids.push(move h)
+    }
+    for (r, top, h) in [(0.1f64, 0.1f64, 0.3f64), (0.5, 0.1, 0.02)] {
+        solids.push(Hull.revolved(Frustum { c: pe_math.DVec3.zero(), a: pe_math.DVec3.unit_y(), x: pe_math.DVec3.unit_x(), h, r, top }))
+    }
+    let dice = NearDice { state: 0x9e3779b97f4a7c15u64 }
+    let (pairs, short) = (0u64, 0u64)
+    for i in 0u64..solids.len() {
+        for j in 0u64..solids.len() {
+            for k in 0u64..4u64 * gaps.len() {
+                let gap = gaps[k % gaps.len()]
+                let side = pe_math.DVec3.new(dice.within(-1.0, 1.0), dice.within(-1.0, 1.0), dice.within(-1.0, 1.0)).normalize_or_zero()
+                let (a, b) = near_pair(solids[i], dice.turn(), solids[j], dice.turn(), side, gap)
+                pairs += 1u64
+                if !near_is_short(a, b) { continue }
+                short += 1u64
+                let found = sup_solve(a, b)
+                // Every side of both as a start, and nothing known from the nearest points
+                let full = sup_after_gjk(a, b, .None)
+                let held = found.gap >= full.gap - 1.0e-5 * gap - 1.0e-12
+                if !held { std.test.assert_eq("solids $i and $j, $gap apart: ${found.gap} of ${full.gap}", false, true) }
+            }
+        }
+    }
+    // Nearly all have to take the short way, or a fall of a whole body costs twice as much.
+    if short * 100u64 < pairs * 95u64 { std.test.assert_eq("$short short ways of $pairs", false, true) }
+}
+
+test "parallel faces are as far apart as their planes" {
+    let .Some(slab) = near_hull(4u64, 1.0, [0.3, 0.02, 0.2]) else { assert false; return }
+    let .Some(post) = near_hull(12u64, 1.0, [0.06, 0.4, 0.06]) else { assert false; return }
+    let up = pe_math.DVec3.unit_y()
+    let none = pe_math.DVec3.zero()
+    let dice = NearDice { state: 0x1234567u64 }
+    // Just below and just above half a millimetre the search takes different ways.
+    for gap in [1.0e-8f64, 1.0e-6, 0.0001, 0.0004999999, 0.0005000001, 0.01] {
+        for (top, under) in [(post.clone(), slab.clone()), (slab.clone(), slab.clone()), (slab.clone(), post.clone())] {
+            let high = under.corners.farthest(up).y + top.corners.farthest(up).y + gap
+            for _ in 0u64..12u64 {
+                let spin = dquat_from_axis_angle(up, dice.within(0.0, 6.28))
+                let at = pe_math.DVec3.new(dice.within(-0.05, 0.05), high, dice.within(-0.05, 0.05))
+                let hit = sup_solve(SupSolid.from_hull(under, none, pe_math.DQuat.identity(), none), SupSolid.from_hull(top, at, spin, none))
+                assert std.f64.abs(hit.gap - gap) < 1.0e-12
+                assert std.f64.abs(hit.n.y) > 1.0 - 1.0e-9
+            }
+        }
+    }
+}
