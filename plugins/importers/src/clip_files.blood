@@ -42,8 +42,9 @@ fn clip_files_report(joined: [JoinedClips]) -> Option<std.json.Value> {
 }
 
 fn said_names(names: [str]) -> str {
-    if names.len() <= SAID_NAMES { return std.text.join(names, ", ") }
-    "${std.text.join(names[0u64..SAID_NAMES], ", ")} and ${names.len() - SAID_NAMES} more"
+    let few = [name.clone() for name in names[0u64..std.num.min(SAID_NAMES, names.len())]]
+    if names.len() <= SAID_NAMES { return std.text.join(few, ", ") }
+    "${std.text.join(few, ", ")} and ${names.len() - SAID_NAMES} more"
 }
 
 priv fn clip_files_of(settings: std.json.Value) -> Vec<ClipFile> fails { ImportError } {
@@ -106,7 +107,13 @@ fn join_clip_files(
             continue
         }
         if bytes.is_empty() { fail .InvalidData { reason: "${one.file} is not there. settings.clipFiles names it" } }
-        match try scene_with_files(one.file, file_folder(one.file), bytes.view_of(), std.json.object().finish(), limits, .None, brought, asks) {
+        let whole = std.json.object().finish()
+        let other = if inside is .Some(_) {
+            try selected_scene(normalize_archive_path(one.file), bytes.view_of(), .Some(archive), whole, limits, brought)
+        } else {
+            try scene_with_files(one.file, file_folder(one.file), bytes.view_of(), whole, limits, brought, asks)
+        }
+        match move other {
             .Ok(whole) => {
                 for name in whole.wants { scene.wants.push(name.clone()) }
                 read.push(move whole)
@@ -262,11 +269,16 @@ priv fn ImportedScene.bones(scene: ImportedScene) -> Vec<bool> {
     move all
 }
 
+/// The names of the shapes that the mesh of a node can take.
+priv fn ImportedScene.shapes_at(scene: ImportedScene, node: u64) -> Vec<str> {
+    for m in scene.meshes { if m.node_index == .Some(node.to_u32()) { return [t.name.clone() for t in m.morph_targets] } }
+    Vec.new<str>()
+}
+
 /// The same node in the model, when it has the same shapes in the same order.
 priv fn ImportedScene.same_shapes(scene: ImportedScene, other: ImportedScene, of: u64, to: Option<u64>) -> Option<u64> {
     let .Some(at) = to else { return .None }
-    let .Some(a) = (for m in other.meshes { if m.node_index == .Some(of.to_u32()) { break .Some([t.name.clone() for t in m.morph_targets]) } } else { .None }) else { return .None }
-    let .Some(b) = (for m in scene.meshes { if m.node_index == .Some(at.to_u32()) { break .Some([t.name.clone() for t in m.morph_targets]) } } else { .None }) else { return .None }
+    let (a, b) = (other.shapes_at(of), scene.shapes_at(at))
     if a == b && !a.is_empty() { .Some(at) } else { .None }
 }
 
@@ -442,7 +454,7 @@ priv fn ImportedScene.size_beside(scene: ImportedScene, other: ImportedScene, sa
     }
     if pairs.is_empty() { return 1.0f32 }
     let shares = [p.0.length() / p.1.length() for p in pairs]
-    std.sort.sort_by(mut shares, |a: f32, b: f32| -> std.cmp.Ordering { a.total_cmp(b) })
+    shares.sort_by(|a: f32, b: f32| -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } })
     let middle = shares[shares.len() / 2u64]
     let odd = Vec.new<str>()
     for (own, told, i) in pairs {
