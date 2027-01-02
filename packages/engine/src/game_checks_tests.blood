@@ -156,6 +156,29 @@ test "a control without a key and one that no script reads are told" {
 }
 
 /// The first game with this code of an interface, and with this config and style
+test "the controls of the interface replace those of the game, and a field that nobody knows is told" {
+    provide { std.sys.SystemFs } {
+        let config = |controls: str| -> str { "{\"version\":1,\"presentation\":{\"controls\":${controls}}}" }
+        let game = game_with_controls("\"actions\":[{\"id\":\"jump\",\"key\":\"Space\"}]", r##"f.pressed("wave")"##)
+        assert game.put_record("ui/game.jsx", .Some("function view(ui) { return <screen id='hud'><text>Hello</text></screen> }")) is .Ok(_)
+        let waving = game.clone_project()
+        assert waving.put_record("ui/config.json", .Some(config("{\"actions\":[{\"id\":\"wave\",\"key\":\"KeyV\"}]}"))) is .Ok(_)
+        let answer = checked(waving, "")
+        told(answer, ["warning unread_controls game.play.controls"])
+        // `wave` has its key in the interface
+        assert !answer.contains("controls/wave") && !answer.contains("controls_unchecked")
+
+        let odd = game.clone_project()
+        assert odd.put_record("ui/config.json", .Some(config("{\"actions\":[{\"id\":\"wave\",\"key\":\"KeyV\",\"colour\":\"red\"}],\"sneak\":true}"))) is .Ok(_)
+        let told_of = checked(odd, "")
+        assert finds(told_of, "error", "unread_control_field", "ui.presentation.controls.sneak")
+        assert finds(told_of, "error", "unread_control_field", "ui.presentation.controls.actions[0].colour") || finds(told_of, "error", "unread_control_field", "ui.presentation.controls.actions/0.colour")
+        // The same field in the game itself
+        let own = game_with_controls("\"sneak\":true,\"actions\":[]", "()")
+        assert checked(own, "").contains("\"kind\":\"unread_control_field\",\"target\":\"game.play.controls.sneak\"")
+    }
+}
+
 priv fn game_with_screen(code: str, config: str, css: str) -> Project needs { std.sys.Fs, std.test.Asserts } {
     game_with("", [("ui/game.jsx", code.clone()), ("ui/config.json", config.clone()), ("ui/game.css", css.clone())])
 }
@@ -163,11 +186,12 @@ priv fn game_with_screen(code: str, config: str, css: str) -> Project needs { st
 test "buttons that do nothing or cannot be reached are told with their place" {
     provide { std.sys.SystemFs } {
         let code = r##"// <button id="old"/>
+function handle(e) { emit(e.action, {}) }
 function Key(p) { return <button id={p.id} onPress={p.action || p.id}>{p.children}</button> }
 function view(ui) {
   const text = "<button id='quoted'/>"
   return <screen id="hud">
-    <Key id="begin"/>
+    <Key id="begin">Begin</Key>
     <button id="dead">Go</button>
     <panel>{ui.open && <button id="far" onPress="go" tabIndex={-1}>{"Far"}</button>}</panel>
     <button id="blank" action="go"/>
@@ -178,10 +202,10 @@ function view(ui) {
   </screen>
 }
 "##
-        let answer = checked(game_with_screen(code, "{\"version\":1}", ""), "")
+        let answer = checked(game_with_screen(code, "{\"version\":1}", "button,input{width:90px;height:30px}"), "")
         told(answer, [
             "error dead_ui_control ui/dead",
-            "error dead_ui_control ui/game.jsx:11:5",
+            "error dead_ui_control ui/game.jsx:12:5",
             "error unfocusable_ui_node ui/far",
             "warning ui_missing_label ui/blank",
         ])
@@ -253,9 +277,14 @@ test "a script or scene that nobody looked at is a warning" {
         assert checked(q, ",\"level\":\"cave\"").contains("has no levels")
 
         // Unread progress warning when a script writes progress sections without any reader
-        let prog = game_with("", [("scripts/save.venom", "pub fn step(f: str) -> str { let out = progress:{sections:{a:1}}; out }")])
+        let prog = game_with("", [("scripts/save.venom", "pub fn step(mut s: State, mut f: pe.Frame) { // f.progress<Kept>() comes later\n f.set_progress(s.kept) }")])
         let prog_ans = checked(prog, "")
-        assert finds(prog_ans, "warning", "unread_progress", "script/save")
+        assert finds(prog_ans, "warning", "progress_never_read", "script/save")
+        let both = game_with("", [
+            ("scripts/save.venom", "pub fn save(mut f: pe.Frame, k: Kept) { f.set_progress(k) }"),
+            ("scripts/load.venom", "pub fn load(mut f: pe.Frame) -> Option<Kept> { f.progress<Kept>() }"),
+        ])
+        assert !checked(both, "").contains("progress_never_read")
 
         // Single-level qa.check runs real scoped audit on configured levels
         let lp = game_with("", [])

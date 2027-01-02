@@ -386,33 +386,34 @@ pub fn ControlPlan.with_input_context_sources(plan: ControlPlan, specs: [InputCo
     out
 }
 
-/// Resolves the effective `ControlPlan` for `project`, honoring `game.play.controls`,
-/// falling back to `presentation.controls` inside `project.ui` when present, augmenting
-/// standalone `game.inputContexts` physical key/button sources, and applying player-chosen
-/// rebindings (`overrides_json`).
-pub fn resolve_project_controls(project: Project, overrides_json: str) -> Result<ControlPlan, str> {
-    let base = match project.game.play {
-        .Some(p) => p.controls.clone_plan()
-        .None => ControlPlan.none()
+/// The controls that the interface brings along, `presentation.controls` in `ui/config.json`. They replace those of
+/// `game.play.controls`. `.None` if it brings none.
+pub fn Project.presentation_controls(p: Project) -> Option<Result<ControlPlan, Vec<Issue>>> {
+    if p.ui.is_empty() { return .None }
+    let config = match try std.json.Value.parse(p.ui) {
+        .Ok(given) => move given
+        .Err(_) => return .Some(.Err([Issue { path: "ui", message: "is no JSON" }]))
     }
-    // Check `presentation.controls` in `project.ui` when base has no bindings (or as fallback)
-    if base.bindings.is_empty() && !project.ui.is_empty() {
-        let parsed_ui = try std.json.Value.parse(project.ui)
-        if parsed_ui is .Ok(ui_v) {
-            let pres_ctrl: Option<std.json.Value> = if ui_v.get_view("presentation") is .Some(pr) {
-                match pr.get_view("controls") { .Some(cv) => .Some(cv.to_owned()), .None => .None }
-            } else {
-                match ui_v.get_view("controls") { .Some(cv) => .Some(cv.to_owned()), .None => .None }
-            }
-            if pres_ctrl is .Some(cv) {
-                let issues = Vec.new<Issue>()
-                if Fields.of(move cv, "presentation.controls", mut issues) is .Some(cf) {
-                    let parsed = read_controls(move cf, mut issues)
-                    if issues.is_empty() {
-                        base = move parsed
-                    }
-                }
-            }
+    let .Some(presentation) = config.get_view("presentation") else { return .None }
+    let .Some(given) = presentation.get_view("controls") else { return .None }
+    if given is .Null { return .None }
+    let issues = Vec.new<Issue>()
+    let .Some(fields) = Fields.of(given.to_owned(), "ui.presentation.controls", mut issues) else { return .Some(.Err(move issues)) }
+    let plan = read_controls(move fields, mut issues)
+    if !issues.is_empty() { return .Some(.Err(move issues)) }
+    .Some(.Ok(move plan))
+}
+
+/// Resolves the effective `ControlPlan` for `project`: `presentation.controls` of the interface, or else
+/// `game.play.controls`, with the keys and buttons of standalone `game.inputContexts` and what the player chose
+/// (`overrides_json`).
+pub fn resolve_project_controls(project: Project, overrides_json: str) -> Result<ControlPlan, str> {
+    let base = match project.presentation_controls() {
+        .Some(.Ok(plan)) => move plan
+        .Some(.Err(issues)) => return .Err("${issues[0u64].path}: ${issues[0u64].message}")
+        .None => match project.game.play {
+            .Some(p) => p.controls.clone_plan()
+            .None => ControlPlan.none()
         }
     }
     if !project.game.input_contexts.is_empty() {

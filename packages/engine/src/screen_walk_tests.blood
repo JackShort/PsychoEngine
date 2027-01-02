@@ -1,0 +1,129 @@
+/// `qa.check` opens the screens of an interface and uses them. These are faults that only show when the code runs.
+namespace engine
+
+priv fn walked(code: str, css: str) -> str needs { std.sys.Fs, std.test.Asserts } { checked(game_with_screen(code, "{\"version\":1}", css), "") }
+
+test "what only shows on an open screen is told: covered, cut off, made in a loop, and dead" {
+    provide { std.sys.SystemFs } {
+        let code = r##"function handle(e, s, ui) {
+  if (e.action === "low" || e.action === "high") s.quality = e.action
+  if (e.action === "open") s.open = true
+  if (e.action === "go") emit("go", {})
+}
+function view(ui) {
+  const rows = ["one", "two"]
+  return <screen id="menu">
+    <button id="under" action="go">Under</button>
+    <panel id="veil" onPointerDown="go"></panel>
+    <button id="low" action="low">Low</button>
+    <button id="high" action="high">High</button>
+    <button id="forgotten" action="nobody hears this">Forgotten</button>
+    {rows.map(name => <button id={name}>{name}</button>)}
+    <button id="open" action="open">Open</button>
+    {ui.state.open && <dialog id="settings"><button id="deep" action="nothing">Deep</button></dialog>}
+  </screen>
+}
+"##
+        let css = "#under,#veil{position:absolute;left:0;top:0;width:200px;height:60px} #veil{z-index:3}"
+        let answer = walked(code, css)
+        told(answer, [
+            "error occluded_ui_node ui/under",
+            "error unfocusable_ui_node ui/veil",
+            "warning ui_missing_label ui/veil",
+            "error dead_ui_control ui/forgotten",
+            "error dead_ui_control ui/one",
+            "error dead_ui_control ui/two",
+            // It is there only after another button
+            "error dead_ui_control ui/deep",
+        ])
+        // The choice that is on does nothing, but the other one does. So neither is dead
+        for right in ["ui/low", "ui/high", "ui/open", "ui_runtime_error", "interface_unchecked"] { assert !answer.contains(right) }
+    }
+}
+
+test "code that fails on a screen is told with the button that leads there" {
+    provide { std.sys.SystemFs } {
+        let code = r##"function count(n) { let all = 0; while (n !== 0) { all += n; n -= 2 } return all }
+function handle(e, s, ui) {
+  if (e.action === "add") s.total = count(3)
+  if (e.action === "show") s.odd = true
+}
+function view(ui) {
+  if (ui.game.phase === "playing") return <screen id="hud"><text>{count(1)}</text></screen>
+  return <screen id="menu">
+    <text>{ui.state.odd ? count(5) : count(4)}</text>
+    <button id="handler" action="add">Add</button>
+    <button id="sight" action="show">Show</button>
+  </screen>
+}
+"##
+        let answer = walked(code, "")
+        assert answer.contains("looks like an endless loop")
+        told(answer, ["error ui_runtime_error ui/phase/playing", "error ui_runtime_error ui/handler", "error ui_runtime_error ui/sight"])
+    }
+}
+
+test "a control without any room is told, one in a closed drawer or behind a dialog is not" {
+    provide { std.sys.SystemFs } {
+        let code = r##"function view(ui) {
+  return <screen id="menu">
+    <button id="flat" action="go">Flat</button>
+    <panel id="drawer"><button id="parked" action="go">Parked</button></panel>
+    <panel id="closed"><button id="inside" action="go">Inside</button></panel>
+    <button id="start" action="go">Start</button>
+  </screen>
+}
+function handle(e) { emit("go", {}) }
+"##
+        let css = "#flat{width:0;height:0;padding:0;min-width:0;min-height:0} #drawer{position:absolute;left:-600px;width:400px;height:300px} #closed{display:none}"
+        let answer = walked(code, css)
+        told(answer, ["error zero_area_ui_node ui/flat"])
+        assert !answer.contains("ui/parked") && !answer.contains("ui/inside")
+    }
+}
+
+test "a screen with more letters than its pages hold is told, by the check and by a build" {
+    provide { std.sys.SystemFs } {
+        let code = r##"function view(ui) {
+  const sizes = Array.from({length: ui.state.big ? 30 : 1}, (_, i) => 250 + i * 3)
+  return <screen id="menu">
+    <button id="more" action="more">More</button>
+    {sizes.map(size => <text key={size} style={{fontSize: size, lineHeight: 1, position: "absolute", left: 0, top: 0}}>ABCDEFGH</text>)}
+  </screen>
+}
+function handle(e, s) { if (e.action === "more") s.big = true }
+"##
+        let p = game_with_screen(code, "{\"version\":1}", "")
+        let answer = checked(p, "")
+        told(answer, ["warning ui_dropped_draws ui/menu/menu"])
+        assert answer.contains("opened with more") && answer.contains("at pixel ratio 3") && !answer.contains("at pixel ratio 1")
+        let built = match cook_project_interface_pui_mem(p, pe_codec.SortedMap.new<Vec<u8>>(), false) { .Ok(.Some(b)) => b, _ => { assert false; return } }
+        let .Some(warning) = lost_text_of_build(p, built.pui_bytes.view_of()) else { assert false; return }
+        let row = object_value(warning)
+        assert j_opt_str(row, "kind") == .Some("ui_dropped_draws") && warning.contains("\"opened\":[\"more\"]") && warning.contains("\"unfit\":{\"3\"")
+        // The list of a build holds it as it is, beside warnings that are only a text
+        std.test.assert_eq("list", format_warnings_json_array(["plain", warning.clone()]), "[\"plain\",${warning}]")
+
+        let calm = game_with_screen("function view(ui) { return <screen id='menu'><text>Hello</text></screen> }", "{\"version\":1}", "")
+        let small = match cook_project_interface_pui_mem(calm, pe_codec.SortedMap.new<Vec<u8>>(), false) { .Ok(.Some(b)) => b, _ => { assert false; return } }
+        assert lost_text_of_build(calm, small.pui_bytes.view_of()) is .None
+    }
+}
+
+test "what is only covered or silent in one phase is not told" {
+    provide { std.sys.SystemFs } {
+        let code = r##"function handle(e, s, ui) { if (e.action === "halt" && ui.game.phase === "playing") command("pause", {}) }
+function view(ui) {
+  return <screen id="hud">
+    <button id="halt" action="halt">Pause</button>
+    <button id="late" action="halt">{ui.game.phase === "playing" ? "Stop" : ""}</button>
+    {ui.game.phase === "loading" && <panel id="curtain"></panel>}
+  </screen>
+}
+"##
+        let css = "#curtain{position:absolute;left:0;top:0;width:1280px;height:720px;z-index:9} button{width:90px;height:30px}"
+        let answer = walked(code, css)
+        told(answer, [])
+        assert part_of(answer, "verdict") == "pass"
+    }
+}
