@@ -209,6 +209,7 @@ priv fn triangulate_shapes(
     conform: bool,
     uv: [f32; 2],
     terrain: Terrain,
+    meshes: Option<GroundMeshes>,
 ) -> Mesh fails { PcgError } {
     if !std.f32.is_finite(height) || std.f32.abs(height) > 4096.0f32
         || !std.f32.is_finite(uv[0u64]) || uv[0u64] < 0.0001f32 || uv[0u64] > 4096.0f32
@@ -218,8 +219,8 @@ priv fn triangulate_shapes(
     }
     if conform {
         terrain.validate()?
-        if terrain.form == .Void {
-            fail pcg_err("Cannot drape a polygon on void terrain")
+        if terrain.form == .Void && meshes is .None {
+            fail pcg_err("There is no ground that the area could lie on. The scene needs land or sculpted ground")
         }
     }
     let mesh = Mesh.default()
@@ -234,6 +235,8 @@ priv fn triangulate_shapes(
             for k in 0u64..ring.len() { points.push(ring[k]) }
             expected += ring2_signed_area(ring)
         }
+        let ground: Vec<f64> = []
+        if conform && meshes is .Some(g) { ground = g.heights([[p[0u64].to_f32(), p[1u64].to_f32()] for p in points], terrain)? }
         let flat = Vec.with_capacity<f64>(points.len() * 2u64)
         for k in 0u64..points.len() {
             flat.push(points[k][0u64])
@@ -259,7 +262,7 @@ priv fn triangulate_shapes(
                 } else {
                     let x = points[idx][0u64].to_f32()
                     let z = points[idx][1u64].to_f32()
-                    let y = height + if conform { terrain.height(x, z) } else { 0.0f32 }
+                    let y = height + if !conform { 0.0f32 } else if ground.is_empty() { terrain.height(x, z) } else { ground[idx].to_f32() }
                     let vid = mesh.positions.len().to_u32()
                     mesh.positions.push([canonical_f32(x), canonical_f32(y), canonical_f32(z)])
                     mesh.uv.push([canonical_f32(x / uv[0u64]), canonical_f32(z / uv[1u64])])
@@ -283,7 +286,7 @@ priv fn triangulate_shapes(
 }
 
 @deterministic
-pub fn Polygon.build(poly: Polygon, terrain: Terrain) -> PolygonResult fails { PcgError } {
+pub fn Polygon.build(poly: Polygon, terrain: Terrain, meshes: Option<GroundMeshes> = .None) -> PolygonResult fails { PcgError } {
     let paths = Vec.new<Ring2>()
     let mesh = Option<Mesh>.None
     let collapsed = false
@@ -366,7 +369,7 @@ pub fn Polygon.build(poly: Polygon, terrain: Terrain) -> PolygonResult fails { P
         }
         .Triangulate { regions, height, conform, uv_meters } => {
             let s = regions_to_shapes(regions.view_of())?
-            mesh = .Some(triangulate_shapes(s.view_of(), height, conform, uv_meters, terrain)?)
+            mesh = .Some(triangulate_shapes(s.view_of(), height, conform, uv_meters, terrain, meshes)?)
             s
         }
     }

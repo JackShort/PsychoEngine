@@ -1,0 +1,98 @@
+/// Curves and areas that lie on the terrain meshes of a project.
+///
+/// A place on a curve has one x and one z, so the ground under a curve is one line of heights. The terrain plugin
+/// prepares every terrain again for each call, so the whole line is sampled at once, a hand's width apart, before the
+/// curve is divided. The height field of a game needs no line: it answers anywhere.
+namespace pe_pcg
+
+priv const LAID_STEP: f64 = 0.1
+priv const MOST_LAID: u64 = 65_536u64
+
+/// The ground under a curve that conforms.
+pub struct GroundLine {
+    priv terrain: Terrain
+    priv meshes: Option<GroundMeshes>
+    /// Over terrain meshes, the heights at equal steps of each span. Otherwise empty.
+    priv heights: Vec<f64>
+    priv per_span: f64
+}
+
+/// The height at each place: the highest surface of the meshes, and beside them the height field of the game.
+fn GroundMeshes.heights(g: GroundMeshes, places: [[f32; 2]], terrain: Terrain) -> Vec<f64> fails { PcgError } {
+    let sample = g.reader.columns
+    let found = sample(g.documents, places)
+    let out = Vec.with_capacity<f64>(places.len())
+    for i in 0u64..places.len() {
+        let (x, z) = (places[i][0u64], places[i][1u64])
+        let tops = if i < found.len() { select_surface_hit_indices(found[i].view_of(), .Top) } else { [] }
+        if !tops.is_empty() { out.push(found[i][tops[0u64]].point[1u64].to_f64()) }
+        else if terrain.form != .Void { out.push(terrain.height(x, z).to_f64()) }
+        else { fail pcg_err("There is no ground at x $x and z $z. What follows the ground has to stay above it") }
+    }
+    out
+}
+
+/// Looks up the ground under the curve.
+@deterministic
+fn GroundLine.under(c: Curve, terrain: Terrain, meshes: Option<GroundMeshes>) -> GroundLine fails { PcgError } {
+    let out = GroundLine { terrain: terrain.clone_terrain(), meshes: .None, heights: [], per_span: 0.0 }
+    if !c.conform { return out }
+    let .Some(ground) = meshes else {
+        terrain.validate()?
+        if terrain.form == .Void { fail pcg_err("There is no ground that the curve could follow. The scene needs land or sculpted ground") }
+        return out
+    }
+    let spans = c.spans()
+    let far = 0.0
+    for i in 0u64..spans {
+        let (before, _) = c.base(i.to_f64())
+        let length = 0.0
+        for k in 1u64..17u64 {
+            let (p, _) = c.base(i.to_f64() + k.to_f64() / 16.0)
+            length += pe_math.DVec2.new(p.x - before.x, p.z - before.z).length()
+            before = p
+        }
+        far = pe_math.f64_max(far, length)
+    }
+    let steps = pe_math.f64_max(1.0, pe_math.f64_min(std.f64.ceil(far / LAID_STEP), std.f64.floor(MOST_LAID.to_f64() / spans.to_f64())))
+    let places = Vec.new<[f32; 2]>()
+    for i in 0u64..(spans * steps.to_u64() + 1u64) {
+        let (p, _) = c.base(i.to_f64() / steps)
+        places.push([p.x.to_f32(), p.z.to_f32()])
+    }
+    out.heights = ground.heights(places, terrain)?
+    out.per_span = steps
+    out.meshes = .Some(ground.clone_meshes())
+    out
+}
+
+/// The height of the ground at `u` of the curve, which is over `x` and `z` there.
+@deterministic
+fn GroundLine.height(g: GroundLine, u: f64, x: f64, z: f64) -> f64 {
+    if g.heights.is_empty() { return g.terrain.height(x.to_f32(), z.to_f32()).to_f64() }
+    let last = g.heights.len() - 1u64
+    let at = pe_math.f64_min(pe_math.f64_max(u * g.per_span, 0.0), last.to_f64())
+    let i = min_u64(at.to_u64(), last)
+    if i == last { return g.heights[last] }
+    g.heights[i] + (g.heights[i + 1u64] - g.heights[i]) * (at - i.to_f64())
+}
+
+/// The heights of the ground at places beside the curve.
+@deterministic
+fn GroundLine.beside(g: GroundLine, places: [pe_math.DVec3]) -> Vec<f64> fails { PcgError } {
+    if g.meshes is .Some(m) { return m.heights([[p.x.to_f32(), p.z.to_f32()] for p in places], g.terrain)? }
+    [g.terrain.height(p.x.to_f32(), p.z.to_f32()).to_f64() for p in places]
+}
+
+/// How fast the ground rises with `u`, where the curve moves by `along`.
+@deterministic
+fn GroundLine.rise(g: GroundLine, u: f64, x: f64, z: f64, along: pe_math.DVec3) -> f64 {
+    if g.heights.is_empty() {
+        let n = g.terrain.normal(x.to_f32(), z.to_f32()).as_dvec3()
+        return -(along.x * n.x + along.z * n.z) / n.y
+    }
+    let step = 1.0 / g.per_span
+    let end = (g.heights.len() - 1u64).to_f64() * step
+    let (lo, hi) = (pe_math.f64_max(u - step, 0.0), pe_math.f64_min(u + step, end))
+    (g.height(hi, x, z) - g.height(lo, x, z)) / (hi - lo)
+}

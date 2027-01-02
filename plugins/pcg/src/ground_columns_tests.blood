@@ -72,3 +72,51 @@ test "a mode that reads only the height field is refused over terrain meshes" {
     stood.terrain.form = .Flat
     assert (try inspect_at(stood, "r", "geometry.scatter", parse_json_str(ask(",\"gpuPlan\":true"))?)).is_ok()
 }
+
+priv fn hill(x: f32, z: f32) -> f32 { 0.02f32 * x * x + 0.1f32 * z }
+
+/// A hill over a cellar. Beyond 20 m there is nothing.
+priv fn hill_columns(_docs: pe_codec.SortedMap<str>, places: [[f32; 2]]) -> Vec<Vec<pe_plugin.TerrainSurfaceSample>> {
+    let out: Vec<Vec<pe_plugin.TerrainSurfaceSample>> = []
+    for at in places {
+        if at[0u64] > 20.0f32 { out.push([]); continue }
+        let low = sample_mesh_terrain_column(.SyntheticCave, 0.0f32, 0.0f32)[0u64].clone_sample()
+        low.point = [at[0u64], -5.0f32, at[1u64]]
+        low.normal = [0.0f32, 1.0f32, 0.0f32]
+        let top = low.clone_sample()
+        top.point[1u64] = hill(at[0u64], at[1u64])
+        out.push([move low, move top])
+    }
+    out
+}
+
+test "a road and a square lie on terrain meshes as they do on a height field" {
+    let docs = pe_codec.SortedMap.new<str>()
+    let _ = docs.insert("terrain.mesh.hill", "{}")
+    let p = PcgProject.blank()
+    p.terrain.form = .Void
+    p.stand_on(pe_plugin.TerrainReader { floors: |_docs: pe_codec.SortedMap<str>, _x: f32, _z: f32| -> Vec<f32> { [] }, columns: hill_columns }, docs)
+    let curve = Curve.from_json(parse_json_str("{\"kind\":\"catmullRom\",\"points\":[[-12,0.1,-4],[0,0.1,3],[12,0.1,-2]],\"conform\":true}")?)?
+    let road = Sweep.from_json(parse_json_str("{\"curve\":{\"kind\":\"catmullRom\",\"points\":[[-12,0.1,-4],[0,0.1,3],[12,0.1,-2]],\"conform\":true},\"profile\":[[-1,0],[0,0],[1,0]],\"segments\":48}")?)?
+    let swept = road.build(p.terrain, p.ground)?
+    for i in 0u64..49u64 {
+        let at = swept.levels[0u64].positions[i * 3u64 + 1u64]
+        let (x, above) = (at[0u64], at[1u64] - hill(at[0u64], at[2u64]))
+        std.test.assert_eq("the middle of the road at $x is $above above the ground", std.f32.abs(above - 0.1f32) < 0.002f32, true)
+    }
+    // Its edges lie on the ground too, where it slopes across the road.
+    for at in swept.levels[0u64].positions { assert std.f32.abs(at[1u64] - hill(at[0u64], at[2u64]) - 0.1f32) < 0.005f32 }
+    let samples = curve.prepare(p.terrain, p.ground)?.samples(Sampling.default())?
+    for s in samples {
+        // Straight across the road it is level, and along it follows the slope.
+        let (x, slope) = (s.position[0u64], s.tangent[1u64] - (0.04f32 * s.position[0u64] * s.tangent[0u64] + 0.1f32 * s.tangent[2u64]))
+        std.test.assert_eq("the slope at $x is off by $slope", std.f32.abs(slope) < 0.005f32 && std.f32.abs(s.right[1u64]) < 0.001f32, true)
+    }
+    let square = Polygon.from_json(parse_json_str("{\"op\":\"triangulate\",\"regions\":[{\"outer\":[[0,0],[6,0],[6,4],[0,4]]}],\"height\":0.25,\"conform\":true}")?)?.build(p.terrain, p.ground)?
+    let .Some(mesh) = square.mesh else { assert false; return }
+    for at in mesh.positions { assert std.f32.abs(at[1u64] - hill(at[0u64], at[2u64]) - 0.25f32) < 1e-4f32 }
+    // Beside the ground there is nothing to follow.
+    let away = Curve.from_json(parse_json_str("{\"kind\":\"linear\",\"points\":[[10,0,0],[30,0,0]],\"conform\":true}")?)?
+    assert try { let _ = away.prepare(p.terrain, p.ground)?; false } catch { PcgError { message } => message.contains("There is no ground at x 2") }
+    assert try { let _ = away.prepare(p.terrain)?; false } catch { PcgError { message } => message.contains("There is no ground") }
+}

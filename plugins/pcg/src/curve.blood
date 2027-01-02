@@ -200,7 +200,7 @@ priv struct ArcNode {
 
 pub struct ArcTable {
     pub curve: Curve
-    pub terrain: Terrain
+    ground: GroundLine
     priv nodes: Vec<ArcNode>
     priv seam: f64
 }
@@ -277,7 +277,7 @@ pub fn Curve.channel(c: Curve, values: [f32], u: f64, default_val: f64) -> (f64,
 }
 
 @deterministic
-priv fn Curve.base(c: Curve, u: f64) -> (pe_math.DVec3, pe_math.DVec3) {
+fn Curve.base(c: Curve, u: f64) -> (pe_math.DVec3, pe_math.DVec3) {
     let (i, t) = c.split_u(u)
     let v = 1.0 - t
     match c.kind {
@@ -321,31 +321,30 @@ priv fn Curve.base(c: Curve, u: f64) -> (pe_math.DVec3, pe_math.DVec3) {
 }
 
 @deterministic
-pub fn Curve.position(c: Curve, terrain: Terrain, u: f64) -> pe_math.DVec3 {
+priv fn Curve.position(c: Curve, ground: GroundLine, u: f64) -> pe_math.DVec3 {
     let (p, _d) = c.base(u)
     let (elev, _de) = c.channel(c.elevation.view_of(), u, 0.0)
     p.y = p.y + elev
     if c.conform {
-        p.y = p.y + terrain.height(p.x.to_f32(), p.z.to_f32()).to_f64()
+        p.y = p.y + ground.height(u, p.x, p.z)
     }
     p
 }
 
 @deterministic
-pub fn Curve.tangent(c: Curve, terrain: Terrain, u: f64) -> pe_math.DVec3 fails { PcgError } {
+priv fn Curve.tangent(c: Curve, ground: GroundLine, u: f64) -> pe_math.DVec3 fails { PcgError } {
     let (p, d) = c.base(u)
     let (_elev, de) = c.channel(c.elevation.view_of(), u, 0.0)
     d.y = d.y + de
     if c.conform {
-        let n = terrain.normal(p.x.to_f32(), p.z.to_f32()).as_dvec3()
-        d.y = d.y - (d.x * n.x + d.z * n.z) / n.y
+        d.y = d.y + ground.rise(u, p.x, p.z, d)
     }
     if d.length_squared() > EPS_F64 {
         return d.normalize()
     }
-    let pos = c.position(terrain, u)
-    let start = c.position(terrain, pe_math.f64_max(u - 1.0e-4, 0.0))
-    let end = c.position(terrain, pe_math.f64_min(u + 1.0e-4, c.spans().to_f64()))
+    let pos = c.position(ground, u)
+    let start = c.position(ground, pe_math.f64_max(u - 1.0e-4, 0.0))
+    let end = c.position(ground, pe_math.f64_min(u + 1.0e-4, c.spans().to_f64()))
     if dvec3_try_normalize(end.sub(pos)) is .Some(v) { return v }
     if dvec3_try_normalize(pos.sub(start)) is .Some(v) { return v }
     fail pcg_err("Curve has no tangent at span $u")
@@ -408,7 +407,7 @@ priv fn ArcTable.subdivide(
         fail pcg_err("Curve exceeds 32768 arc intervals. Split it or increase tolerance")
     }
     let mid = (lo + hi) * 0.5
-    let point = table.curve.position(table.terrain, mid)
+    let point = table.curve.position(table.ground, mid)
     let tol = table.curve.tolerance.to_f64()
     let chord = end.sub(start)
     let too_long = table.curve.conform && (chord.x * chord.x + chord.z * chord.z > 0.0625)
@@ -418,7 +417,7 @@ priv fn ArcTable.subdivide(
         table.subdivide(mid, hi, point, end, depth + 1u64)?
     } else {
         let last = table.nodes[table.nodes.len() - 1u64]
-        let tangent = table.curve.tangent(table.terrain, hi)?
+        let tangent = table.curve.tangent(table.ground, hi)?
         let right = table.right_for(last, tangent)
         let distance = last.distance + chord.length()
         table.nodes.push(ArcNode { u: hi, distance, tangent, right })
@@ -426,29 +425,23 @@ priv fn ArcTable.subdivide(
 }
 
 @deterministic
-pub fn Curve.prepare(c: Curve, terrain: Terrain) -> ArcTable fails { PcgError } {
+pub fn Curve.prepare(c: Curve, terrain: Terrain, meshes: Option<GroundMeshes> = .None) -> ArcTable fails { PcgError } {
     c.validate()?
-    if c.conform {
-        terrain.validate()?
-        if terrain.form == .Void {
-            fail pcg_err("Cannot conform a curve to void terrain")
-        }
-    }
     let table = ArcTable {
         curve: c.clone_curve()
-        terrain: terrain.clone_terrain()
+        ground: GroundLine.under(c, terrain, meshes)?
         nodes: Vec.new<ArcNode>()
         seam: 0.0
     }
-    let tangent = table.curve.tangent(table.terrain, 0.0)?
+    let tangent = table.curve.tangent(table.ground, 0.0)?
     let right = dvec3_try_normalize(tangent.cross(vector(table.curve.up))) ?? dvec3_any_orthonormal(tangent)
     table.nodes.push(ArcNode { u: 0.0, distance: 0.0, tangent, right })
-    let p = table.curve.position(table.terrain, 0.0)
+    let p = table.curve.position(table.ground, 0.0)
     for seg in 0u64..table.curve.spans() {
         let initial = table.length()
         for j in 0u64..8u64 {
             let lo = seg.to_f64() + j.to_f64() * 0.125
-            let end = table.curve.position(table.terrain, lo + 0.125)
+            let end = table.curve.position(table.ground, lo + 0.125)
             table.subdivide(lo, lo + 0.125, p, end, 0u64)?
             p = end
         }
@@ -468,6 +461,8 @@ pub fn Curve.prepare(c: Curve, terrain: Terrain) -> ArcTable fails { PcgError } 
     table
 }
 
+/// The height of the ground in the middle of the curve.
+fn ArcTable.ground_at(t: ArcTable, u: f64, at: pe_math.DVec3) -> f64 { t.ground.height(u, at.x, at.z) }
 @inline pub fn ArcTable.length(t: ArcTable) -> f64 { t.nodes[t.nodes.len() - 1u64].distance }
 @inline pub fn ArcTable.intervals(t: ArcTable) -> u64 { t.nodes.len() - 1u64 }
 
@@ -478,9 +473,9 @@ priv fn ArcTable.sample_at(table: ArcTable, u: f64, distance: f64, near: ArcNode
     let fraction = distance / len
     let parameter = u / c.spans().to_f64()
     let (twist, _) = c.channel(c.twist.view_of(), u, 0.0)
-    let position = c.position(table.terrain, u)
+    let position = c.position(table.ground, u)
     let is_seam = c.closed && fraction == 1.0
-    let tangent = if is_seam { table.nodes[0u64].tangent } else { c.tangent(table.terrain, u)? }
+    let tangent = if is_seam { table.nodes[0u64].tangent } else { c.tangent(table.ground, u)? }
     let right = if is_seam {
         spin(tangent, f64_to_rad(twist)).mul_vec3(table.nodes[0u64].right)
     } else {

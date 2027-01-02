@@ -129,6 +129,19 @@ priv fn lies_on_ground(recipe: std.json.Value) -> bool {
     false
 }
 
+/// Whether the code has sculpted ground that is made only after this build. The engine then builds once more, so until
+/// then what follows the ground may lie on a plain.
+priv fn ground_waits(mut ctx: pe_plugin.AuthorCtx, r: scene_recipe.Report) -> bool fails { pe_plugin.PluginError } {
+    for f in r.files {
+        if !f.path.starts_with(GROUND_PLAN) { continue }
+        let .Some(made) = ctx.record("documents/terrain.mesh.${f.path[GROUND_PLAN.len()..]}")? else { return true }
+        if text_arg(parsed_json(made, f.path)?, "plan") != .Some(pe_codec.digest_str(std.json.encode(f.value))) { return true }
+    }
+    false
+}
+
+priv const GROUND_PLAN: str = "documents/terrain.plan."
+
 /// Without ground the plugin places a form by its own middle alone, so that is added again.
 priv fn finish_forms(mut ctx: pe_plugin.AuthorCtx, all: Vec<Shaped>, ground: Vec<scene_recipe.Setting>, files: scene_edits.RecipeFiles, game: std.json.Value, r: scene_recipe.Report, mut done: Map<str, Finished>) fails { pe_plugin.PluginError } {
     if all.is_empty() { return }
@@ -148,6 +161,9 @@ priv fn finish_forms(mut ctx: pe_plugin.AuthorCtx, all: Vec<Shaped>, ground: Vec
         lines.push(all[i].line)
     }
     let ops: Vec<std.json.Value> = [step("terrain.configure", [("value", s.value.clone())]) for s in ground]
+    if on_ground && ground_waits(mut ctx, r)? && !ground.any({ s => text_arg(s.value, "form") != .Some("void") }) {
+        ops = [step("terrain.configure", [("value", scene_edits.json_object("{\"form\":\"flat\",\"water\":\"dry\"}") ?? std.json.Value.Null)])]
+    }
     if !on_ground { ops = [step("terrain.configure", [("value", scene_edits.json_object("{\"form\":\"void\",\"water\":\"dry\"}") ?? std.json.Value.Null)])] }
     let got = commands_at_lines(mut ctx, records, move ops, move commands, lines, [scene_edits.json_text(files.scene)], r)?
     let made = scene_edits.living(parsed_json((got.get(files.scene) ?? std.json.Value.Null).as_str() ?? "", files.scene)?)

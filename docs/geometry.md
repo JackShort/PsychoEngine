@@ -150,12 +150,12 @@ place("gate", model("gate"), [-10.0, 1.0, 0.0], with: [solid(fitted("gate", piec
 | `sphere` | The smaller of centered and expanded enclosing spheres |
 | `capsule` | Volume-selected Cartesian or principal axis, or explicit `axis` |
 | `convex` | A [solid polyhedron](convex.md) from the point cloud. Up to 64 hull vertices and 124 outward-wound triangles. |
-| `compound` | One [rigid assembly](compound.md) of up to 16 filled convex pieces from a bounded decomposition |
+| `compound` | One [rigid assembly](compound.md) of filled convex pieces that touch and never overlap |
 | `hull` | A closed convex triangle shell built from the point cloud |
 | `decompose` | Approximate convex decomposition with welded islands and volume-reducing plane cuts |
 | `mesh` | Exact indexed surface after degenerate triangle removal |
 
-`thickness` defaults to 0.01 m for flat sheets. `maxShapes` ranges from 1 to 32 for `decompose` and 1 to 16 for `compound`. `tolerance` is the minimum fraction of parent volume removed by a split. Planar hulls are padded. Decomposition clips intersected triangles into both halves before fitting. A bounded work budget rejects overly dense fits with a request for a lower model level.
+`thickness` defaults to 0.01 m for flat sheets. `maxShapes` is 8 by default and 256 at most. `tolerance` is the minimum fraction of parent volume removed by a split. Planar hulls are padded. Decomposition clips intersected triangles into both halves before fitting. A bounded work budget rejects overly dense fits with a request for a lower model level.
 
 Each report has bounds, shape count, placement transforms, collision vertex and triangle counts, volume when available and source provenance. Read `residuals` for sampled vertex gaps in metres. Hull gaps use signed face-plane distances. Sampling does not certify all interior clearances. `queryCost` counts candidate Body and narrow-phase tests through the simulation BVH for three 9×9 grids of axis-aligned rays. These are deterministic counts. For elapsed render or simulation time, profile the actual scene.
 
