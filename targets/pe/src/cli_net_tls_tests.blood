@@ -135,49 +135,69 @@ test "a proxy with a certificate speaks TLS" {
     }
 }
 
+/// A large reply arrives whole, with OpenSSL on the sockets or `apart` from them.
+priv fn tls_test_large(apart: bool) needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, pe.ffi.net_tls.NetTlsRaw } {
+    let (cert, key) = tls_test_files(test_folder.fresh("net-tls-large"), "localhost")
+    let .Ok(serve) = NetTls.open(cert, key, .None, pe.ffi.net_tls.tls_server_config(false, pe.ffi.net_tls.TLS_VER_1_2)) else { assert false; return }
+    let .Ok(trust) = NetTls.open(cert, key, .Some(cert.clone()), pe.ffi.net_tls.tls_client_config(true, pe.ffi.net_tls.TLS_VER_1_2)) else { assert false; return }
+    serve.apart = apart
+    trust.apart = apart
+    let .Ok((listener, port)) = net_bind_listener("127.0.0.1:0") else { assert false; return }
+    let .Ok(poller) = net_open_poller(listener, .None) else { assert false; return }
+    let near = tls_test_dial(port, trust)
+    let hello = std.bytes.Bytes.from_vec(std.bytes.of_str("?"))
+    let asked = false
+    let far = NetSocket { raw: -1i32, tls: 0u64 }
+    for _ in 0u32..200u32 {
+        if far.raw < 0i32 && net_accept(mut poller, listener, 100u64, serve, true) is .Some(.Some(got)) { far = move got }
+        if !asked && near.send(hello, 0u64) is .Moved(_) { asked = true }
+        let seen = std.bytes.Bytes.with_capacity(16u64)
+        if far.raw >= 0i32 { let _ = far.read_all(mut seen) }
+        if seen.len() > 0u64 { break }
+    }
+    assert asked && far.raw >= 0i32
+
+    // 6 MiB is far more than the sockets hold, and the queue grows, and so moves, while it waits.
+    let tx = std.bytes.Bytes.with_capacity(16u64)
+    let tx_off: u64 = 0u64
+    let closed = false
+    let got = std.bytes.Bytes.with_capacity(16u64)
+    let block = std.bytes.Bytes.with_capacity(65536u64)
+    for i in 0u64..65536u64 { block.push_byte((i * 31u64 % 251u64).to_u8()) }
+    for _ in 0u32..64u32 { tx.push_bytes(block.view_of()) }
+
+    // What arrives while the reply waits for room stays on the socket, or the poller would never tell of it.
+    let heard = std.bytes.Bytes.with_capacity(16u64)
+    assert far.send_some(tx, mut tx_off) && tx_off < tx.len()
+    assert !far.read_all(mut heard) && heard.is_empty()
+    assert near.send(hello, 0u64) is .Moved(_)
+    assert far.send_some(tx, mut tx_off) && tx_off < tx.len()
+    let events = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    assert (try std.sys.Poll.wait(mut poller, mut events, .Some(2_000_000_000u64))) is .Ok(1u64)
+    assert !far.read_all(mut heard) && heard.view_of() == hello.view_of()
+
+    for round in 0u64..4000u64 {
+        if round < 32u64 { tx.push_bytes(block.view_of()) }
+        net_flush_tx(mut poller, mut far, 100u64, mut tx, mut tx_off, false, mut closed)
+        assert !closed
+        if round % 7u64 == 0u64 { assert !near.read_all(mut got) }
+        if round >= 32u64 && got.len() >= 96u64 * 65536u64 { break }
+    }
+    assert got.len() == 96u64 * 65536u64
+    for i in 0u64..96u64 { assert got.view_of()[i * 65536u64..(i + 1u64) * 65536u64] == block.view_of() }
+    near.close()
+    net_drop(mut poller, mut far, mut closed)
+    raw_fd_close_quiet(listener)
+    let _ = try std.sys.Poll.close(mut poller)
+    serve.close()
+    trust.close()
+}
+
 test "a large reply over TLS arrives whole while more is queued behind it" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, pe.ffi.net_tls.NetTlsRaw } {
         if built_without_tls() { return }
-        let (cert, key) = tls_test_files(test_folder.fresh("net-tls-large"), "localhost")
-        let .Ok(serve) = NetTls.open(cert, key, .None, pe.ffi.net_tls.tls_server_config(false, pe.ffi.net_tls.TLS_VER_1_2)) else { assert false; return }
-        let .Ok(trust) = NetTls.open(cert, key, .Some(cert.clone()), pe.ffi.net_tls.tls_client_config(true, pe.ffi.net_tls.TLS_VER_1_2)) else { assert false; return }
-        let .Ok((listener, port)) = net_bind_listener("127.0.0.1:0") else { assert false; return }
-        let .Ok(poller) = net_open_poller(listener, .None) else { assert false; return }
-        let near = tls_test_dial(port, trust)
-        let hello = std.bytes.Bytes.from_vec(std.bytes.of_str("?"))
-        let asked = false
-        let far = NetSocket { raw: -1i32, tls: 0u64 }
-        for _ in 0u32..200u32 {
-            if far.raw < 0i32 && net_accept(mut poller, listener, 100u64, serve, true) is .Some(.Some(got)) { far = move got }
-            if !asked && near.send(hello, 0u64) is .Moved(_) { asked = true }
-            let seen = std.bytes.Bytes.with_capacity(16u64)
-            if far.raw >= 0i32 { let _ = far.read_all(mut seen) }
-            if seen.len() > 0u64 { break }
-        }
-        assert asked && far.raw >= 0i32
-
-        // 6 MiB is far more than the sockets hold, and the queue grows, and so moves, while it waits.
-        let tx = std.bytes.Bytes.with_capacity(16u64)
-        let tx_off: u64 = 0u64
-        let closed = false
-        let got = std.bytes.Bytes.with_capacity(16u64)
-        let block = std.bytes.Bytes.with_capacity(65536u64)
-        for i in 0u64..65536u64 { block.push_byte((i * 31u64 % 251u64).to_u8()) }
-        for round in 0u64..4000u64 {
-            if round < 96u64 { tx.push_bytes(block.view_of()) }
-            net_flush_tx(mut poller, mut far, 100u64, mut tx, mut tx_off, false, mut closed)
-            assert !closed
-            if round % 7u64 == 0u64 { assert !near.read_all(mut got) }
-            if round >= 96u64 && got.len() >= 96u64 * 65536u64 { break }
-        }
-        assert got.len() == 96u64 * 65536u64
-        for i in 0u64..96u64 { assert got.view_of()[i * 65536u64..(i + 1u64) * 65536u64] == block.view_of() }
-        near.close()
-        net_drop(mut poller, mut far, mut closed)
-        raw_fd_close_quiet(listener)
-        let _ = try std.sys.Poll.close(mut poller)
-        serve.close()
-        trust.close()
+        tls_test_large(true)
+        if !(std.os.target() is .Windows) { tls_test_large(false) }
     }
 }
 

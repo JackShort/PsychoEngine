@@ -4,7 +4,12 @@ namespace pe
 
 /// What the ports of a server speak: TLS with a certificate, or nothing.
 @derive(Copy)
-struct NetTls { ctx: u64 = 0u64 }
+struct NetTls {
+    ctx: u64 = 0u64
+    /// OpenSSL gets no socket, and `NetSocket` carries the bytes. So it has to be on Windows, where a descriptor is
+    /// only the number of a row in a table of the standard library.
+    apart: bool = false
+}
 
 /// What a socket did when it was asked to move bytes.
 enum NetIo { Moved(u64), Wait, Gone }
@@ -60,7 +65,7 @@ needs { pe.ffi.net_tls.NetTlsRaw } {
     if ctx == 0u64 {
         return .Err(engine.EngineFault.new("tls_error", "OpenSSL rejected TLS cert/key/CA PEM configuration"))
     }
-    .Ok(NetTls { ctx })
+    .Ok(NetTls { ctx, apart: std.os.target() is .Windows })
 }
 
 /// The certificate of `--tls-cert` and `--tls-key` for the port that players connect to.
@@ -97,7 +102,9 @@ fn NetTls.close(mut t: NetTls) needs { pe.ffi.net_tls.NetTlsRaw } {
 /// the other side has to be good for `name`, unless that is empty.
 fn NetSocket.wrap(raw: i32, tls: NetTls, accepted: bool, name: str) -> Option<NetSocket> needs { std.os.Libc, std.sys.Net, pe.ffi.net_tls.NetTlsRaw } {
     if !tls.on() { return .Some(NetSocket { raw, tls: 0u64 }) }
-    let handle = pe.ffi.net_tls.NetTlsRaw.tls_wrap_fd(tls.ctx, raw.to_i64(), if accepted { 1u32 } else { 0u32 }, name)
+    let server = if accepted { 1u32 } else { 0u32 }
+    let handle = if tls.apart { pe.ffi.net_tls.NetTlsRaw.tls_wrap_apart(tls.ctx, server, name) }
+        else { pe.ffi.net_tls.NetTlsRaw.tls_wrap_fd(tls.ctx, raw.to_i64(), server, name) }
     if handle == 0u64 {
         raw_fd_close_quiet(raw)
         return .None
@@ -111,12 +118,56 @@ fn net_io_of(io: pe.ffi.net_tls.PeNetIoResult) -> NetIo {
     else { .Gone }
 }
 
+/// Carries encrypted bytes between OpenSSL and the socket, if that is up to us. `.Wait` if none could move.
+priv fn NetSocket.carry(s: NetSocket) -> NetIo needs { std.os.Libc, std.sys.Net, pe.ffi.net_tls.NetTlsRaw } {
+    let moved: u64 = 0u64
+    let chunk = std.bytes.Bytes.with_capacity(0u64)
+    loop {
+        let buf: [u8; 16384] = [0u8; 16384]
+        let n = pe.ffi.net_tls.NetTlsRaw.tls_out(s.tls, mut buf[0u64..16384u64])
+        if n == 0u64 { break }
+        chunk.clear()
+        chunk.push_bytes(buf[0u64..n])
+        match raw_fd_send_from(s.raw, chunk, 0u64) {
+            .Ok(went) => {
+                if went == 0u64 { break }
+                pe.ffi.net_tls.NetTlsRaw.tls_went(s.tls, went)
+                moved += went
+            }
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => break
+            .Err(_) => return .Gone
+        }
+    }
+    let room = pe.ffi.net_tls.NetTlsRaw.tls_room(s.tls)
+    if room > 0u64 {
+        chunk.clear()
+        match raw_fd_recv(s.raw, mut chunk, room) {
+            .Ok(n) => {
+                if n == 0u64 { return .Gone }
+                pe.ffi.net_tls.NetTlsRaw.tls_came(s.tls, chunk.view_of())
+                moved += n
+            }
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => {}
+            .Err(_) => return .Gone
+        }
+    }
+    if moved == 0u64 { .Wait } else { .Moved(moved) }
+}
+
 /// Sends what fits of `tx` from `from` on. The first call also does the TLS handshake.
 fn NetSocket.send(s: NetSocket, tx: std.bytes.Bytes, from: u64) -> NetIo needs { std.os.Libc, std.sys.Net, pe.ffi.net_tls.NetTlsRaw } {
     if s.tls != 0u64 {
-        let io = pe.ffi.net_tls.zero_io_result()
-        pe.ffi.net_tls.NetTlsRaw.tls_send(s.tls, tx.view_of()[from..tx.len()], mut io)
-        return net_io_of(io)
+        loop {
+            let io = pe.ffi.net_tls.zero_io_result()
+            pe.ffi.net_tls.NetTlsRaw.tls_send(s.tls, tx.view_of()[from..tx.len()], mut io)
+            match net_io_of(io) {
+                .Wait => match s.carry() {
+                    .Moved(_) => {}
+                    other => return other
+                }
+                done => return done
+            }
+        }
     }
     match raw_fd_send_from(s.raw, tx, from) {
         .Ok(n) => if n == 0u64 { .Wait } else { .Moved(n) }
@@ -135,7 +186,11 @@ fn NetSocket.read_all(s: NetSocket, mut into: std.bytes.Bytes) -> bool needs { s
             pe.ffi.net_tls.NetTlsRaw.tls_recv(s.tls, mut buf[0u64..16384u64], mut io)
             match net_io_of(io) {
                 .Moved(n) => into.push_bytes(buf[0u64..n])
-                .Wait => return false
+                .Wait => match s.carry() {
+                    .Moved(_) => {}
+                    .Wait => return false
+                    .Gone => return true
+                }
                 .Gone => return true
             }
         }
@@ -167,7 +222,11 @@ fn NetSocket.send_some(s: NetSocket, tx: std.bytes.Bytes, mut sent: u64) -> bool
 }
 
 fn NetSocket.close(mut s: NetSocket) needs { std.os.Libc, std.sys.Net, pe.ffi.net_tls.NetTlsRaw } {
-    if s.tls != 0u64 { pe.ffi.net_tls.NetTlsRaw.tls_close(s.tls) }
+    if s.tls != 0u64 {
+        pe.ffi.net_tls.NetTlsRaw.tls_goodbye(s.tls)
+        let _ = s.carry()
+        pe.ffi.net_tls.NetTlsRaw.tls_close(s.tls)
+    }
     if s.raw >= 0i32 { raw_fd_close_quiet(s.raw) }
     s = NetSocket { raw: -1i32, tls: 0u64 }
 }
