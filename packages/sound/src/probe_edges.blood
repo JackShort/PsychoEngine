@@ -8,58 +8,11 @@ priv struct ProbeBounds {
     half: pe_math.Vec3
 }
 
-priv fn ProbeBounds.between(low: pe_math.Vec3, high: pe_math.Vec3) -> ProbeBounds {
-    ProbeBounds { center: low.add(high).scale(0.5f32), half: high.sub(low).scale(0.5f32).max(pe_math.Vec3.splat(0.01f32)) }
-}
-
-priv fn ProbeBounds.vertices(points: [[f32; 3]]) -> Option<ProbeBounds> {
-    if points.is_empty() { return .None }
-    let low = pe_math.Vec3.from_array(points[0u64])
-    let high = low
-    for i in 1u64..points.len() {
-        let pt = pe_math.Vec3.from_array(points[i])
-        low = low.min(pt)
-        high = high.max(pt)
-    }
-    .Some(ProbeBounds.between(low, high))
-}
-
-priv fn ProbeBounds.axial(center: [f32; 3], axis: [f32; 3], radius: f32, height: f32) -> ProbeBounds {
-    let u = (bv3_arr(axis).try_norm() ?? bv3(0.0f32,1.0f32,0.0f32)).to_arr()
-    let half = [0.0f32; 3]
-    for a in 0u64..3u64 {
-        let v = std.f32.abs(u[a])
-        half[a] = v * height + std.f32.sqrt(std.f32.max(0.0f32, 1.0f32 - v * v)) * radius
-    }
-    ProbeBounds { center: pe_math.Vec3.from_array(center), half: pe_math.Vec3.from_array(half) }
-}
-
-priv fn ProbeBounds.of(shape: world.Shape) -> Option<ProbeBounds> {
-    let center = pe_math.Vec3.zero()
-    match shape {
-        .Box { half_extents } => .Some(ProbeBounds { center, half: pe_math.Vec3.from_array(half_extents) })
-        .Sphere { radius } => .Some(ProbeBounds { center, half: pe_math.Vec3.splat(radius) })
-        .Capsule { radius, half_height } => .Some(ProbeBounds { center, half: pe_math.Vec3.new(radius, half_height + radius, radius) })
-        .Cylinder { radius, half_height, center: at, axis } => .Some(ProbeBounds.axial(at, axis, radius, half_height))
-        .Cone { radius, half_height, center: at, axis } => .Some(ProbeBounds.axial(at, axis, radius, half_height))
-        .Mesh { vertices, .. } => ProbeBounds.vertices(vertices.view_of())
-        .Convex { vertices, .. } => ProbeBounds.vertices(vertices.view_of())
-        .Compound { parts } => {
-            let found = false
-            let low = center
-            let high = center
-            for i in 0u64..parts.len() {
-                if ProbeBounds.of(parts[i]) is .Some(box) {
-                    let a = box.center.sub(box.half)
-                    let b = box.center.add(box.half)
-                    low = if found { low.min(a) } else { a }
-                    high = if found { high.max(b) } else { b }
-                    found = true
-                }
-            }
-            if found { .Some(ProbeBounds.between(low, high)) } else { .None }
-        }
-    }
+/// The box around a body in its own frame
+priv fn ProbeBounds.of(w: world.Physics, id: str) -> Option<ProbeBounds> {
+    let .Some(box) = w.own_bounds(id) else { return .None }
+    let half = box.max.sub(box.min).scale(0.5).as_vec3().max(pe_math.Vec3.splat(0.01f32))
+    .Some(ProbeBounds { center: box.min.add(box.max).scale(0.5).as_vec3(), half })
 }
 
 priv fn grazing_apex(a: [f32; 2], ca: [f32; 2], b: [f32; 2], cb: [f32; 2]) -> Option<[f32; 2]> {
@@ -89,10 +42,53 @@ priv fn edge_point(s: [f32; 3], l: [f32; 3], pad: [f32; 3], i: u64, j: u64, k: u
     pe_math.Vec3.from_array(pt)
 }
 
+/// What a sound remembers of its way around what blocks it, so that it need not be sought in every measurement.
+struct ProbeCorner {
+    blocker: u64 = 0u64
+    /// The edge in the order in which `probe_edges` goes through them, or `.None` if none of them was free
+    edge: Option<u32> = .None
+    /// The measurements that may still rely on it before all edges are tried again
+    trust: u32 = 0u32
+    /// How many of the edges a search has tried that had too few rays for all
+    tried: u32 = 0u32
+    /// Where the sound comes around, what the way lets through, and how loud it was as `way_over` rates it
+    at: Option<Bv3> = .None
+    through: ProbeMaterial = ProbeMaterial {}
+    loud: f32 = 0.0f32
+    /// How much of that is heard by now. It glides to 1, or to 0 once something stands in the way and no other is found.
+    rise: f32 = 1.0f32
+    lost: bool = false
+    /// How far the way is moved when it is pulled tight
+    pull: f32 = 0.5f32
+    /// The looks since the ear or the sound stood somewhere else, and all of them
+    effort: u32 = 0u32
+    looks: u32 = 0u32
+    ear: Bv3 = Bv3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+    source: Bv3 = Bv3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+    /// How often it was blocked
+    turn: u32 = 0u32
+    /// The sample of its first turn
+    first: Option<u64> = .None
+    /// The turn of the probe in which it last had its own, or 0
+    asked: u64 = 0u64
+}
+
+/// How often a voice relies on a way that is still free before it looks for a better one.
+priv const CORNER_TRUST: u32 = 7u32
+/// How often it takes for granted that there is no way.
+priv const CLOSED_TRUST: u32 = 3u32
+
+/// Tells the collider of a corner from others, without a copy of its name.
+fn blocker_key(id: str) -> u64 {
+    let key = 0xcbf29ce484222325u64
+    for i in 0u64..id.len { key = (key ^ id.byte(i).to_u64()).wrapping_mul(0x100000001b3u64) }
+    key
+}
+
 @derive(Copy)
 priv struct ProbeEdge {
+    name: u32
     at: Bv3
-    length: f32
     detour: f32
 }
 
@@ -104,9 +100,8 @@ priv fn ProbeEdge.before(a: ProbeEdge, b: ProbeEdge) -> bool {
 }
 
 priv fn probe_edges(w: world.Physics, cfg: ProbeSettings, listener: Bv3, source: Bv3, id: str) -> Vec<ProbeEdge> {
-    let .Some(body) = w.body(id) else { return [] }
     let .Some(pose) = w.pose(id) else { return [] }
-    let .Some(bounds) = ProbeBounds.of(body.shape) else { return [] }
+    let .Some(bounds) = ProbeBounds.of(w, id) else { return [] }
     let direct = source.sub(listener).length()
     if direct < 0.001f32 { return [] }
     let pos = pe_math.Vec3.from_array(pose.translation)
@@ -158,15 +153,14 @@ priv fn probe_edges(w: world.Physics, cfg: ProbeSettings, listener: Bv3, source:
         let p = pos.add(rot.mul_vec3(raw[i].add(bounds.center)))
         if !p.is_finite() { continue }
         let at = bv3_arr(p.to_array())
-        let length = source.sub(at).length() + at.sub(listener).length()
-        let detour = length - direct
+        let detour = source.sub(at).length() + at.sub(listener).length() - direct
         if !(detour >= 1e-4f32 && detour <= cfg.max_detour) { continue }
         let repeat = false
         for j in 0u64..ranked.len() {
             if ranked[j].at.sub(at).len_sq() < 0.02f32 { repeat = true; break }
         }
         if repeat { continue }
-        let row = ProbeEdge { at, length, detour }
+        let row = ProbeEdge { name: i.to_u32(), at, detour }
         let j = ranked.len()
         ranked.push(row)
         while j > 0u64 && row.before(ranked[j - 1u64]) {
@@ -178,34 +172,84 @@ priv fn probe_edges(w: world.Physics, cfg: ProbeSettings, listener: Bv3, source:
     move ranked
 }
 
-fn ProbeTrace.diffract(mut x: ProbeTrace, q: world.QueryIndex, w: world.Physics, t: world.Terrain,
-    cfg: ProbeSettings, ear: Bv3, source: Bv3, blocker: str) -> Result<Option<BankDiffractionPath>, str> {
-    let available = if x.rays < cfg.budget { cfg.budget - x.rays } else { 0u32 }
-    let count = if available < 2u32 && x.rays == cfg.rays { 1u32 } else { std.num.min(cfg.max_edges, available / 2u32) }
-    if count == 0u32 { return .Ok(.None) }
-    let edges = probe_edges(w, cfg, ear.add(x.shift), source.add(x.shift), blocker)
-    let clear = cfg.clearance
-    let direct = source.sub(ear).length()
-    let best: Option<BankDiffractionPath> = .None
-    let score = 0.0f32
-    for i in 0u64..std.num.min(edges.len(), count.to_u64()) {
-        let edge = edges[i].at.sub(x.shift)
-        let length = edges[i].length
-        let ray = ProbeRay {}
-        let a = edge.sub(source)
-        let b = ear.sub(edge)
-        x.cast(q, w, t, cfg, source, edge, std.f32.min(clear, 0.5f32 * a.length()), 0.0f32, mut ray)?
-        x.cast(q, w, t, cfg, edge, ear, 0.0f32, std.f32.min(clear, 0.5f32 * b.length()), mut ray)?
-        if ray.result.pass <= 0.01f32 { continue }
-        let .Some(incoming) = a.try_norm() else { continue }
-        let .Some(outgoing) = b.try_norm() else { continue }
-        let extra = std.f32.max(length - direct, 0.0f32)
-        let bend = std.f32.clamp(1.0f32 - incoming.dot(outgoing), 0.0f32, 2.0f32)
-        let gain = (1.0f32 / (1.0f32 + 0.85f32 * std.f32.sqrt(extra) + 0.35f32 * bend)) * ray.result.pass
-        if gain <= 0.005f32 || gain / std.f32.max(length, 1.0f32) <= score { continue }
-        score = gain / std.f32.max(length, 1.0f32)
-        let hz = std.f32.clamp(BANK_OPEN_HZ / (1.0f32 + 10.0f32 * extra + 18.0f32 * bend * bend), 180.0f32, BANK_OPEN_HZ)
-        best = .Some(BankDiffractionPath { edge: edge.to_arr(), length, gain, lowpass: bank_air_series(hz, ray.result.hz) })
+/// Looks for a free way around one of the edges of `blocker`, and says whether there is one. A way that it knows is
+/// only checked until the trust in it ends.
+fn ProbeTrace.diffract(mut x: ProbeTrace, q: world.QueryIndex, w: world.Physics, t: world.Terrain, cfg: ProbeSettings,
+    ear: Bv3, source: Bv3, blocker: str, mut c: ProbeCorner, rays: u32) -> Result<bool, str> {
+    let key = blocker_key(blocker)
+    if c.blocker != key {
+        c.blocker = key
+        c.edge = .None
+        c.trust = 0u32
+        c.tried = 0u32
     }
-    .Ok(best)
+    if c.trust > 0u32 && c.edge is .None {
+        c.trust -= 1u32
+        return .Ok(false)
+    }
+    let edges = probe_edges(w, cfg, ear.add(x.shift), source.add(x.shift), blocker)
+    let left = std.num.min(cfg.max_edges, rays / 2u32)
+    let best: Option<(u32, Bv3, ProbeMaterial)> = .None
+    let loudest = 0.0f32
+    let known = c.edge
+    if known is .Some(name) {
+        for i in 0u64..edges.len() {
+            if edges[i].name != name || left == 0u32 { continue }
+            left -= 1u32
+            let at = edges[i].at.sub(x.shift)
+            let through = x.legs(q, w, t, cfg, ear, source, at)?
+            if way_over(cfg, ear, source, at, through) is .Some((loud, _)) {
+                if c.trust > 0u32 && loud > c.loud * 0.5f32 {
+                    c.at = .Some(at)
+                    c.through = through
+                    c.loud = loud
+                    c.trust -= 1u32
+                    return .Ok(true)
+                }
+                // The trust has ended, or something stands in it now. Another way may be better.
+                best = .Some((name, at, through))
+                loudest = loud
+            }
+            break
+        }
+    }
+    let most = std.num.min(edges.len(), cfg.max_edges.to_u64()).to_u32()
+    let i = if c.tried < most { c.tried } else { 0u32 }
+    while i < most && left > 0u32 {
+        let edge = edges[i.to_u64()]
+        i += 1u32
+        if known == .Some(edge.name) { continue }
+        left -= 1u32
+        let at = edge.at.sub(x.shift)
+        let through = x.legs(q, w, t, cfg, ear, source, at)?
+        if way_over(cfg, ear, source, at, through) is .Some((loud, _)) && loud > loudest {
+            best = .Some((edge.name, at, through))
+            loudest = loud
+        }
+    }
+    // The next turn goes on where this one had no more rays
+    c.tried = if i < most { i } else { 0u32 }
+    if best is .Some((name, at, through)) {
+        c.take(at, through, loudest)
+        c.edge = .Some(name)
+        c.trust = CORNER_TRUST
+        return .Ok(true)
+    }
+    c.edge = .None
+    c.trust = if c.tried == 0u32 { CLOSED_TRUST } else { 0u32 }
+    .Ok(false)
+}
+
+/// The way around a corner as `,"diffraction":{...}` of a measured row, where there is one
+fn write_diffraction(mut out: world.JsonBuf, path: Option<BankDiffractionPath>) {
+    let .Some(d) = path else { return }
+    out.push_raw(",\"diffraction\":{\"edge\":")
+    probe_numbers(mut out, d.edge)
+    out.push_raw(",\"length\":")
+    out.push_f64(d.length.to_f64())
+    out.push_raw(",\"gain\":")
+    out.push_f64(d.gain.to_f64())
+    out.push_raw(",\"lowpass\":")
+    out.push_f64(d.lowpass.to_f64())
+    out.push_byte(125u8)
 }

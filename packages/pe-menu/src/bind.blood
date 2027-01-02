@@ -70,6 +70,14 @@ pub fn UiScriptRuntime.render_events(
     mut rt: UiScriptRuntime, mut surf: interface.Surface, model: std.json.Value,
     vp: interface.Viewport, time_ms: f32, events: [std.json.Value], validating: bool,
 ) -> Result<(),str> {
+    rt.render_events_with<NoDynamicMenu>(mut surf,model,vp,time_ms,events,validating,.None)
+}
+
+/// Same as `render_events`, forwarding an optional dynamic `venom:<pkg>` menu host.
+fn UiScriptRuntime.render_events_with<H: DynamicMenuHost>(
+    mut rt: UiScriptRuntime, mut surf: interface.Surface, model: std.json.Value,
+    vp: interface.Viewport, time_ms: f32, events: [std.json.Value], validating: bool, host: Option<view H>,
+) -> Result<(),str> {
     if !rt.active { return .Err("The UI package has no program") }
     let view = surf.resolve_viewport(vp.clone_vp()) catch { e => return .Err(e.message()) }
     // A sequence overrides the sound caption before translation. Bind one
@@ -77,26 +85,27 @@ pub fn UiScriptRuntime.render_events(
     if model.get_view("caption") is .Some(caption) && caption.is_object() {
         let line = pe_codec.caption_in(caption, view.locale)
         let translated = interface.j_set(model,"caption",interface.j_str(line))
-        return rt.render_localized(mut surf,translated,vp,view,time_ms,events,validating)
+        return rt.render_localized(mut surf,translated,vp,view,time_ms,events,validating,host)
     }
-    rt.render_localized(mut surf,model,vp,view,time_ms,events,validating)
+    rt.render_localized(mut surf,model,vp,view,time_ms,events,validating,host)
 }
 
-priv fn UiScriptRuntime.render_localized(
+priv fn UiScriptRuntime.render_localized<H: DynamicMenuHost>(
     mut rt: UiScriptRuntime, mut surf: interface.Surface, model: std.json.Value,
     vp: interface.Viewport, view: interface.Viewport, time_ms: f32, events: [std.json.Value], validating: bool,
+    host: Option<view H>,
 ) -> Result<(),str> {
     rt.frame = surf.script_context(surf.package,view,time_ms)
     rt.state = surf.state.clone()
     rt.local = surf.local.clone()
     let commands = Vec.new<std.json.Value>()
     for event in events {
-        let sent = rt.eval_handle(event,model)
+        let sent = rt.eval_handle_with(event,model,host)
         if !rt.error.is_empty() { return .Err(rt.told_error()) }
         for cmd in sent { commands.push(cmd.clone()) }
     }
     surf.local = rt.local.clone()
-    let sent = rt.draw_frame(mut surf,model,vp,view,time_ms)?
+    let sent = rt.draw_frame_with(mut surf,model,vp,view,time_ms,host)?
     for cmd in sent { commands.push(cmd.clone()) }
     if validating && !commands.is_empty() { return .Err("UI replacements cannot emit commands during mounting") }
     for cmd in commands { surf.push_command(cmd,events) catch { e => return .Err(e.message()) } }

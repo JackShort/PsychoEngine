@@ -97,6 +97,16 @@ It plays what `--report` or a `record` step wrote, in a hidden window, in real t
 
 With several pairs the players take turns, so a warm or busy computer slows all of them alike. Nothing else should use the graphics card meanwhile. `--after '{"phase":"menu","node":"start"}'` names what to wait for before the run starts, `--tick` stops earlier, `--out DIR` keeps the files, and `--json` prints one value.
 
+## Change a shader in a finished game
+
+```sh
+./pe verify --play dist/game --seconds 5 --shader main=try/main.wgsl --report try.json --pictures try
+```
+
+It opens the export in a browser with your copy of `packages/render/shaders/main.wgsl` in place of the one it was built with, and nothing is built again. Give as many `--shader NAME=FILE` as you like. NAME is a core shader or a plugin's, such as `atmosphere/clouds`. A finished game holds only what its scene needs, so each change goes where the words around it are found. `shaderOverrides` in the report says in which shaders that worked, and the command fails if it was none.
+
+`gpuPassTimings` in the report has the time of every pass. To see what a step costs, take it out and compare `minMs`, the smallest time. On a computer that does other work it is the only one that stays the same from run to run, and even so take both in turns a few times.
+
 ## See what the threads do on a Mac
 
 ```sh
