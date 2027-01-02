@@ -1,0 +1,138 @@
+/// Plants that the wind moves leave nothing behind them.
+namespace pe_player_desktop
+
+priv const WT_WIDTH: u32 = 960u32
+priv const WT_HEIGHT: u32 = 540u32
+
+/// Bright thin stems with a blossom, which bend in the wind before a dark wall and above a dark floor.
+priv fn wt_meadow() -> GlassRoom {
+    let r = GlassRoom { model: art.Model.none(), base: art.Geometry.new(), far_first: false }
+    glass_box_faces(mut r, glass_paint([0.03f32, 0.03f32, 0.035f32], [0.0f32, 0.0f32, 0.0f32]), [
+        [0.0f32, 0.95f32, 0.0f32, 6.0f32, 0.05f32, 6.0f32], [0.0f32, 3.0f32, -1.2f32, 6.0f32, 3.0f32, 0.05f32]
+    ])
+    let plant = glass_paint([0.9f32, 0.9f32, 0.85f32], [0.6f32, 0.6f32, 0.55f32])
+    plant.wind = .Some(art.VisualWind { amplitude: 0.3f32, flutter: 0.1f32, frequency: 2.0f32 })
+    let boxes = Vec.new<[f32; 6]>()
+    for i in 0u64..9u64 {
+        let x = -1.2f32 + i.to_f32() * 0.3f32
+        let z = -0.5f32 + (i % 3u64).to_f32() * 0.25f32
+        for part in 0u64..8u64 { boxes.push([x, 1.05f32 + part.to_f32() * 0.1f32, z, 0.004f32, 0.05f32, 0.004f32]) }
+        boxes.push([x, 1.82f32, z, 0.03f32, 0.012f32, 0.03f32])
+    }
+    let first = r.base.visuals.vertices.len()
+    glass_box_faces(mut r, move plant, boxes)
+    // The roots hold, and the higher a point lies the further the wind takes it.
+    for i in first..r.base.visuals.vertices.len() {
+        let high = pe_math.f32_clamp((r.base.visuals.vertices[i].pos[1u64] - 1.0f32) / 0.84f32, 0.0f32, 1.0f32)
+        r.base.visuals.vertices[i].normal[3u64] = art.wind_encode_weight(high)
+    }
+    move r
+}
+
+/// The light of the picture at a fixed moment. The pictures before it were `step` seconds apart. `menu` tells the
+/// renderer that the level stands still, as both players do on the start screen.
+priv fn wt_shot(move room: GlassRoom, step: f32, menu: bool) -> Result<Vec<f32>,str> needs {
+    pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc,
+} {
+    let size = [WT_WIDTH, WT_HEIGHT]
+    let gpu = NativeGpuBackend.open_headless(size[0u64],size[1u64],.None)
+    defer { gpu.close() }
+    if !gpu.has_wgpu_native || gpu.wgpu_ctx == 0u64 { return .Err("missing GPU device") }
+    let game = world.Game.default("glass", "Glass")
+    game.terrain = .Some(world.Terrain.default())
+    game.environment.wind = 1.5f32
+    let p = world.Project.new(move game, world.SceneData.new("main"))
+    let camera = world.Entity.new("camera","Camera")
+    camera.transform.translation = [0.0f32,1.7f32,2.2f32]
+    camera.camera = .Some(world.CameraSpec { target:[0.0f32,1.45f32,0.0f32],fov:50.0f32,near_meters:.None,far_meters:.None })
+    p.scene.entities.push(move camera)
+    let e = world.Entity.new("room","Room")
+    let visual = world.VisualSpec.default()
+    visual.kind = "model"
+    visual.asset = .Some("room")
+    e.visual = .Some(move visual)
+    p.scene.entities.push(move e)
+    let _ = p.assets.insert("room",world.Asset {
+        format:"model", source:"room.glb", digest:"abc", bytes:0u64
+        license:"fixture", author:"", distribute:true, settings:"", surface:.None
+    })
+    let game_state = world.Arcade.at_rest(p)?
+    let (_, limits) = gpu.level(p)
+    let GlassRoom {model,base,..} = move room
+    model.source = "room"
+    let catalogue = art.Catalogue.new()
+    catalogue.models.push(move model)
+    catalogue.slots.push(0u32)
+    catalogue.labels.push((2000u32,"camera"))
+    catalogue.labels.push((2001u32,"room"))
+    let pack = pe_stage.ScenePack {
+        project:move p, issues:[], library:world.MaterialLibrary {}, catalogue:move catalogue,
+        base:move base,textures:pe_render.Textures.none(),sky:art.SkyPackage {},prefix:"",native:true
+    }
+    let k = pe_render.Keeper.within(size[0u64],size[1u64],limits)
+    let scene = pe_stage.RunningScene.open(mut k,move pack,game_state,pe_stage.SceneOptions {
+        drawn:size, shown:size, binding:gpu.largest_binding()
+    })?
+    for i in 0u64..120u64 {
+        scene.picture.lens.still = menu
+        let at = 3.0f32 - (119u64 - i).to_f32() * step
+        let _ = scene.draw_single_with_stages(mut k, game_state, 1.0f32, false, { _stage: pe_plugin.RenderStage, _ctx: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder, mut _gpu: pe_gpu_abi.GpuDevice => }, true, .Some(at))?
+        let _ = send_and_wait(gpu.wgpu_ctx,mut k)?
+    }
+    let bytes = scene.painter.encode_hdr_region_readback(mut k,true,0u32,0u32,size[0u64],size[1u64])?
+    let _ = send_and_wait(gpu.wgpu_ctx,mut k)?
+    let raw = gd_take_readback(gpu.wgpu_ctx,pe_render.HDR_REGION_READBACK_ID,bytes.to_u64())?
+    scene.painter.release_hdr_region_readback(mut k)
+    let pixels = Vec.with_capacity<f32>(bytes.to_u64()/4u64)
+    let i = 0u64
+    while i < raw.len() {
+        let bits = raw[i].to_u32() | (raw[i+1u64].to_u32() << 8u32) | (raw[i+2u64].to_u32() << 16u32) | (raw[i+3u64].to_u32() << 24u32)
+        let c = std.f32.from_bits(bits)
+        if !std.f32.is_finite(c) { return .Err("invalid resolved light") }
+        pixels.push(c)
+        i += 4u64
+    }
+    .Ok(move pixels)
+}
+
+/// What `shown` has more or less than `still`, where `still` shows nothing of a plant within three pixels.
+priv fn wt_trail(still: [f32], shown: [f32]) -> (u64, f32) {
+    let wide = WT_WIDTH.to_u64()
+    let (count, most) = (0u64, 0.0f32)
+    for y in 4u64..WT_HEIGHT.to_u64() - 4u64 {
+        for x in 4u64..wide - 4u64 {
+            let near = 0.0f32
+            for dy in 0u64..7u64 {
+                for dx in 0u64..7u64 { near = std.num.max(near, still[((y + dy - 3u64) * wide + x + dx - 3u64) * 3u64 + 1u64]) }
+            }
+            if near > 0.1f32 { continue }
+            let at = (y * wide + x) * 3u64 + 1u64
+            let off = std.f32.abs(shown[at] - still[at])
+            most = std.num.max(most, off)
+            if off > 0.02f32 { count += 1u64 }
+        }
+    }
+    (count, most)
+}
+
+test "plants in the wind leave no outlines where they have been" {
+    provide { std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw, card_turn.Shared, pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        // In play, and behind a menu, where what stands still is averaged over many pictures.
+        for menu in [false, true] {
+            let still = match move wt_shot(wt_meadow(), 0.0f32, menu) {
+                .Ok(light) => move light
+                .Err(why) => { std.sys.Stdio.eprintln(why); assert false; return }
+            }
+            for rate in [60.0f32, 30.0f32, 12.0f32] {
+                match move wt_shot(wt_meadow(), 1.0f32 / rate, menu) {
+                    .Ok(light) => {
+                        let (count, most) = wt_trail(still.view_of(), light.view_of())
+                        std.test.assert_eq("menu ${menu}, ${rate} pictures a second: pixels up to ${most} off beside the plants", count, 0u64)
+                    }
+                    .Err(why) => { std.sys.Stdio.eprintln(why); assert false }
+                }
+            }
+        }
+    }
+}

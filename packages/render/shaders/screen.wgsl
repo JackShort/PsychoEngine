@@ -1323,6 +1323,14 @@ fn slip(at:vec2f,d:f32,old:vec2f)->f32{
 }
 // How much of a difference in tone-mapped colour the display shows at this luma.
 fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
+// For how many pictures behind a menu the history of a place is checked after something moved there.
+// The last two bits of the distance that lies beside the history count them down. They change it by a
+// third of a percent at most, less than any reader of that distance asks for.
+const MOVED_WAIT:u32=3u;
+fn waits_after_move(d:f32)->u32{return pack2x16float(vec2f(d,0.))&MOVED_WAIT;}
+fn with_wait(d:f32,left:u32)->f32{
+    return unpack2x16float((pack2x16float(vec2f(clamp(d,-65000.,65000.),0.))&0xfffcu)|left).x;
+}
 // Whether `temporal` makes a finer picture or one as fine as its input, and whether
 // something is held before the eye. Compile-time specialization strips upscaling &
 // viewmodel code in native mode to keep VGPR occupancy high on Apple Silicon/WebGPU.
@@ -1503,15 +1511,23 @@ override holding:bool=true;
         corr_rgb=cur_rgb;
     }
     let old=uv-velocity-f.aux.zw*vec2f(.5,-.5);
+    // Behind a menu the level stands still: a plain average over all places the picture moves to,
+    // which no single one of them may cut down. Where something moves all the same, such as a plant in
+    // the wind, and for a few pictures after it has left, the history is checked as in play. The average
+    // would go on showing it there.
+    if f.motion_ctrl.w<0.{
+        let was=textureLoad(history,vec2i(v.pos.xy),0);
+        let waits=waits_after_move(was.w);
+        let by=max(length((old-v.uv)*f.screen.xy),length((old+velocity-movement_center.xy-v.uv)*f.screen.xy));
+        let rests=reactive<.01&&by<.02;
+        out_w=with_wait(out_w,select(MOVED_WAIT,max(waits,1u)-1u,rests));
+        if rests&&waits==0u&&f.motion_ctrl.w>-1.{
+            let sum=mix(taa_tonemap_g(was.rgb,gain),taa_tonemap_g(corr_rgb,gain),-f.motion_ctrl.w);
+            return vec4f(clamp(taa_untonemap_g(sum,inv_gain),vec3f(0.),vec3f(65504.)),out_w);
+        }
+    }
     if any(abs(old-.5)>vec2f(.5))||cut_history{
         return vec4f(cur_rgb,out_w);
-    }
-    // Behind a menu the level stands still: a plain average over all places the picture moves to,
-    // which no single one of them may cut down.
-    if f.motion_ctrl.w<0.&&reactive<.01&&length((old-v.uv)*f.screen.xy)<.02{
-        let was=textureLoad(history,vec2i(v.pos.xy),0).rgb;
-        let sum=mix(taa_tonemap_g(was,gain),taa_tonemap_g(corr_rgb,gain),-f.motion_ctrl.w);
-        return vec4f(clamp(taa_untonemap_g(sum,inv_gain),vec3f(0.),vec3f(65504.)),out_w);
     }
     let dim=f.screen.zw;
     let inv=1./dim;
