@@ -24,6 +24,18 @@ pub fn bc7_encoded_bytes(width: u32, height: u32) -> u64 {
 @overflow(wrap)
 @deterministic
 pub fn bc7_encode_rgba_into(rgba: [u8], width: u32, height: u32, mut dst: [u8]) {
+    bc7_encode_into(rgba, width, height, mut dst, false)
+}
+
+/// The same for a map of slopes, roughness and metal (`bc7_relief.blood`).
+@deterministic
+pub fn bc7_encode_relief_into(rgba: [u8], width: u32, height: u32, mut dst: [u8]) {
+    bc7_encode_into(rgba, width, height, mut dst, true)
+}
+
+@overflow(wrap)
+@deterministic
+priv fn bc7_encode_into(rgba: [u8], width: u32, height: u32, mut dst: [u8], relief: bool) {
     let w = width.to_u64()
     let h = height.to_u64()
     let bx = div_ceil_u64(w, 4u64)
@@ -35,7 +47,7 @@ pub fn bc7_encode_rgba_into(rgba: [u8], width: u32, height: u32, mut dst: [u8]) 
             let off: u64 = 0u64
             for tx in 0u64..bx {
                 let block = extract_block_4x4(rgba, w, h, tx, ty)
-                let packed = bc7_encode_block(block)
+                let packed = if relief { bc7_encode_relief_block(block) } else { bc7_encode_block(block) }
                 write_block_16(mut row_dst, off, packed)
                 off += 16u64
             }
@@ -46,7 +58,7 @@ pub fn bc7_encode_rgba_into(rgba: [u8], width: u32, height: u32, mut dst: [u8]) 
     for ty in 0u64..by {
         for tx in 0u64..bx {
             let block = extract_block_4x4(rgba, w, h, tx, ty)
-            let packed = bc7_encode_block(block)
+            let packed = if relief { bc7_encode_relief_block(block) } else { bc7_encode_block(block) }
             write_block_16(mut dst, off, packed)
             off += 16u64
         }
@@ -172,7 +184,7 @@ priv fn pack_mode5(
 }
 
 /// 8-wide SoA split of a 4x4 RGBA8 block (`[0..8]` and `[8..16]` in `simd<f32, 8>`).
-priv struct BlockSoa8 {
+struct BlockSoa8 {
     r0: simd<f32, 8>, r1: simd<f32, 8>
     g0: simd<f32, 8>, g1: simd<f32, 8>
     b0: simd<f32, 8>, b1: simd<f32, 8>
@@ -181,7 +193,7 @@ priv struct BlockSoa8 {
 
 @inline(always)
 @deterministic
-priv fn BlockSoa8.from_pixels(p: [[u8; 4]; 16]) -> BlockSoa8 {
+fn BlockSoa8.from_pixels(p: [[u8; 4]; 16]) -> BlockSoa8 {
     BlockSoa8 {
         r0: std.simd.f32x8.from_array([p[0u64][0u64].to_f32(), p[1u64][0u64].to_f32(), p[2u64][0u64].to_f32(), p[3u64][0u64].to_f32(), p[4u64][0u64].to_f32(), p[5u64][0u64].to_f32(), p[6u64][0u64].to_f32(), p[7u64][0u64].to_f32()]),
         r1: std.simd.f32x8.from_array([p[8u64][0u64].to_f32(), p[9u64][0u64].to_f32(), p[10u64][0u64].to_f32(), p[11u64][0u64].to_f32(), p[12u64][0u64].to_f32(), p[13u64][0u64].to_f32(), p[14u64][0u64].to_f32(), p[15u64][0u64].to_f32()]),
@@ -638,7 +650,7 @@ priv fn encode_mode5(
     (pack_mode5(c0, c1, a0, a1, c_idx, a_idx), total_err)
 }
 
-/// Independent Khronos BC7 Mode 5 + Mode 6 reference decoder for verification.
+/// Reads the blocks that the encoders here and in `bc7_relief.blood` write: modes 4, 5 and 6.
 @deterministic
 pub fn bc7_decode_block(bytes: [u8]) -> [[u8; 4]; 16] {
     let bits = Bits128.from_le_bytes(bytes)
@@ -676,40 +688,8 @@ pub fn bc7_decode_block(bytes: [u8]) -> [[u8; 4]; 16] {
                 out[k][c] = ((iw * e0[c] + w * e1[c] + 32u32) >> 6u32).to_u8()
             }
         }
-    } else if mode == 5u32 {
-        let pos: u32 = 8u32
-        let c0: [u32; 3] = [0u32; 3]
-        let c1: [u32; 3] = [0u32; 3]
-        for c in 0u64..3u64 {
-            let v0 = bits.extract_u32(pos, 7u32)
-            pos += 7u32
-            let v1 = bits.extract_u32(pos, 7u32)
-            pos += 7u32
-            c0[c] = (v0 << 1u32) | (v0 >> 6u32)
-            c1[c] = (v1 << 1u32) | (v1 >> 6u32)
-        }
-        let a0 = bits.extract_u32(50u32, 8u32)
-        let a1 = bits.extract_u32(58u32, 8u32)
-        let c0_idx = bits.extract_u32(66u32, 1u32).to_u64()
-        let a0_idx = bits.extract_u32(97u32, 1u32).to_u64()
-        for k in 0u64..16u64 {
-            let ci = if k == 0u64 {
-                c0_idx
-            } else {
-                bits.extract_u32(67u32 + 2u32 * (k.to_u32() - 1u32), 2u32).to_u64()
-            }
-            let ai = if k == 0u64 {
-                a0_idx
-            } else {
-                bits.extract_u32(98u32 + 2u32 * (k.to_u32() - 1u32), 2u32).to_u64()
-            }
-            let cw = BC7_WEIGHTS2[ci]
-            let aw = BC7_WEIGHTS2[ai]
-            for c in 0u64..3u64 {
-                out[k][c] = (((64u32 - cw) * c0[c] + cw * c1[c] + 32u32) >> 6u32).to_u8()
-            }
-            out[k][3u64] = (((64u32 - aw) * a0 + aw * a1 + 32u32) >> 6u32).to_u8()
-        }
+    } else if mode == 4u32 || mode == 5u32 {
+        return bc7_decode_split(bits, mode)
     }
     out
 }
