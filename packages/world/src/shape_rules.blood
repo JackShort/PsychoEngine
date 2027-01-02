@@ -1,0 +1,276 @@
+/// Shapes and bones that follow other shapes: where a smile and a closed eye meet, a third shape puts the cheek right.
+/// A figure brings such rules along in its model file, and a game can add some of its own to an actor.
+namespace world
+
+pub const MAX_SHAPE_RULES: u64 = 4096u64
+priv const MAX_RULE_INPUTS: u64 = 32u64
+priv const MAX_RULE_DRIVES: u64 = 256u64
+
+/// What a rule goes by: a shape, a control of the game or an earlier rule. `from` counts as 0 and `to` as 1.
+@derive(Eq, Show)
+pub struct RuleInput {
+    pub source: str
+    pub from: f32 = 0.0f32
+    pub to: f32 = 1.0f32
+    /// linear, smooth, square or cube
+    pub curve: str = "linear"
+}
+
+/// A shape that a rule moves, on one node or on every one that has it.
+@derive(Eq, Show)
+pub struct RuleShape {
+    pub node: str = "*"
+    pub target: str
+    pub weight: f32 = 1.0f32
+    /// On top of what the shape has instead of in its place
+    pub additive: bool = true
+}
+
+/// A bone that a rule moves, on top of its pose.
+@derive(Eq, Show)
+pub struct RuleBone {
+    pub node: str
+    pub translation: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub rotation: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    pub scale: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+}
+
+/// A rule goes as far as its inputs together do.
+@derive(Eq, Show)
+pub struct ShapeRule {
+    pub name: str
+    pub inputs: Vec<RuleInput> = []
+    /// multiply, min, max or sum
+    pub combine: str = "multiply"
+    pub gain: f32 = 1.0f32
+    pub clamp: [f32; 2] = [0.0f32, 1.0f32]
+    pub morphs: Vec<RuleShape> = []
+    pub joints: Vec<RuleBone> = []
+}
+
+priv const RULE_COMBINES: [str; 4] = ["multiply", "min", "max", "sum"]
+priv const RULE_CURVES: [str; 4] = ["linear", "smooth", "square", "cube"]
+
+/// The rules with their names looked up, so that a pose compares no text.
+struct RuleBook {
+    /// What the rules go by, sorted
+    names: Vec<str> = []
+    /// Which weights fill a name: the name, the row of the node and the shape in it
+    seeds: Vec<(u32, u32, u32)> = []
+    rules: Vec<BoundRule> = []
+}
+priv struct BoundRule {
+    /// Its own name among them, if another rule goes by it
+    named: Option<u64>
+    inputs: Vec<(u64, f32, f32, u64)>
+    combine: u64
+    gain: f32
+    clamp: [f32; 2]
+    shapes: Vec<(u64, u64, f32, bool)>
+    bones: Vec<(u64, RuleBone)>
+    /// How many names belong to nothing
+    lost: u64
+}
+
+priv fn RuleBook.at(b: RuleBook, name: str) -> Option<u64> {
+    let (low, high) = (0u64, b.names.len())
+    while low < high {
+        let mid = (low + high) / 2u64
+        match pe_codec.cmp_str_bytes(b.names[mid], name) { .Less => { low = mid + 1u64 }, .Equal => return .Some(mid), .Greater => { high = mid } }
+    }
+    .None
+}
+
+fn RuleBook.of(r: Rig, rules: [ShapeRule]) -> RuleBook {
+    let b = RuleBook {}
+    for rule in rules { for i in rule.inputs { b.names.push(i.source.clone()) } }
+    pe_codec.sort_by_indexed(mut b.names, |x: str, y: str| -> Ordering { pe_codec.cmp_str_bytes(x, y) })
+    b.names.dedup()
+    for i in 0u64..r.morphs.len() {
+        for j in 0u64..r.morphs[i].targets.len() { if b.at(r.morphs[i].targets[j].name) is .Some(k) { b.seeds.push((k.to_u32(), i.to_u32(), j.to_u32())) } }
+    }
+    for rule in rules {
+        let one = BoundRule { named: b.at(rule.name), inputs: [], combine: 0u64, gain: rule.gain, clamp: rule.clamp, shapes: [], bones: [], lost: 0u64 }
+        for k in 0u64..4u64 { if RULE_COMBINES[k] == rule.combine { one.combine = k } }
+        for i in rule.inputs {
+            let curve = for k in 0u64..4u64 { if RULE_CURVES[k] == i.curve { break k } } else { 0u64 }
+            if b.at(i.source) is .Some(k) { one.inputs.push((k, i.from, i.to, curve)) }
+        }
+        for m in rule.morphs {
+            let hit = false
+            let only: Option<u64> = if m.node == "*" { .None } else { r.node(m.node) }
+            if m.node == "*" || !(only is .None) {
+                for i in 0u64..r.morphs.len() {
+                    if only is .Some(n) && r.morphs[i].node != n { continue }
+                    for j in 0u64..r.morphs[i].targets.len() { if r.morphs[i].targets[j].name == m.target { one.shapes.push((i, j, m.weight, m.additive)); hit = true } }
+                }
+            }
+            if !hit { one.lost += 1u64 }
+        }
+        for j in rule.joints {
+            match r.node(j.node) { .Some(n) if r.nodes[n].matrix is .None => one.bones.push((n, j.clone())), _ => { one.lost += 1u64 } }
+        }
+        b.rules.push(move one)
+    }
+    b
+}
+
+@deterministic
+priv fn BoundRule.level(rule: BoundRule, values: [f32]) -> f32 {
+    let sum = match rule.combine { 0u64 => 1.0f32, 1u64 => std.f32.INFINITY, 2u64 => -std.f32.INFINITY, _ => 0.0f32 }
+    for (k, from, to, curve) in rule.inputs {
+        let (x, span) = (values[k], to - from)
+        let u = if std.f32.abs(span) > 1.0e-8f32 { pe_math.f32_clamp((x - from) / span, 0.0f32, 1.0f32) } else if x >= from { 1.0f32 } else { 0.0f32 }
+        let v = match curve { 0u64 => u, 1u64 => u * u * (3.0f32 - 2.0f32 * u), 2u64 => u * u, _ => u * u * u }
+        sum = match rule.combine { 0u64 => sum * v, 1u64 => pe_math.f32_min(sum, v), 2u64 => pe_math.f32_max(sum, v), _ => sum + v }
+    }
+    pe_math.f32_clamp(sum * rule.gain, rule.clamp[0u64], rule.clamp[1u64])
+}
+
+/// Moves what the rules move, each after those before it. `controls` are what a game set by name.
+@deterministic
+fn RigPose.follow_rules(mut p: RigPose, b: RuleBook, controls: [NamedWeight], mut stats: RigMotion) {
+    let values = Vec.filled<f32>(b.names.len(), 0.0f32)
+    let farther = |mut to: f32, x: f32| { if std.f32.abs(x) > std.f32.abs(to) { to = x } }
+    for (k, i, j) in b.seeds { farther(mut values[k.to_u64()], p.weights[i.to_u64()][j.to_u64()]) }
+    for c in controls { if b.at(c.name) is .Some(k) { values[k] = c.value } }
+    for rule in b.rules {
+        stats.unresolved += rule.lost
+        let level = rule.level(values.view_of())
+        if std.f32.abs(level) <= 1.0e-7f32 { continue }
+        if rule.named is .Some(k) { farther(mut values[k], level) }
+        for (i, j, weight, additive) in rule.shapes {
+            p.weights[i][j] = pe_math.f32_clamp(level * weight + if additive { p.weights[i][j] } else { 0.0f32 }, -VISUAL_MORPH_LIMIT, VISUAL_MORPH_LIMIT)
+        }
+        for (n, bone) in rule.bones {
+            let to: BoneTrs = p.locals[n]
+            for k in 0u64..3u64 {
+                to.translation[k] += bone.translation[k] * level
+                to.scale[k] += bone.scale[k] * level
+            }
+            // Half of a turn is half of its angle, on the same arc
+            to.rotation = BoneTrs.turn(to).mul_quat(turning(turned_by(pe_math.Quat.from_array(bone.rotation)).scale(level))).normalize().to_array()
+            p.locals[n] = to
+        }
+        stats.expressions += rule.shapes.len() + rule.bones.len()
+    }
+}
+
+/// Looks the names of its rules up again. Needed after `rules`, `nodes` or `morphs` have changed.
+pub fn Rig.bind_rules(mut r: Rig) { r.book = if r.rules.is_empty() { .None } else { .Some(RuleBook.of(r, r.rules.view_of())) } }
+
+/// What is wrong with the rules that a figure brings along, if anything is.
+pub fn Rig.rules_fault(r: Rig) -> Option<str> {
+    for i in 0u64..r.rules.len() {
+        let rule = r.rules[i]
+        for m in rule.morphs {
+            if m.node != "*" && r.node(m.node) is .None { return .Some("the rule ${rule.name} moves a shape of ${m.node}, which is no node") }
+            let known = for row in r.morphs { if row.targets.any({ t => t.name == m.target }) { break true } } else { false }
+            if !known { return .Some("the rule ${rule.name} moves the shape ${m.target}, which no node has") }
+        }
+        for j in rule.joints { if r.node(j.node) is .None { return .Some("the rule ${rule.name} moves the bone ${j.node}, which is no node") } }
+    }
+    .None
+}
+
+priv fn rule_number(v: std.json.Value, what: str, field: str, else_is: f32) -> Result<f32, str> { number_in(v, what, field, else_is, -VISUAL_MORPH_LIMIT, VISUAL_MORPH_LIMIT) }
+priv fn rule_word(v: std.json.Value, what: str, field: str, words: [str]) -> Result<str, str> {
+    let word = match v.get_view(field) { .Some(.Str { value }) => value.clone(), .None | .Some(.Null) => words[0u64].clone(), _ => "" }
+    if (for w in words { if w == word { break true } } else { false }) { .Ok(word) } else { .Err("$what.$field is one of ${std.text.join([w.clone() for w in words], ", ")}") }
+}
+priv fn rule_list(v: std.json.Value, what: str, field: str, most: u64) -> Result<Vec<std.json.Value>, str> {
+    match v.get_view(field) {
+        .Some(.List { items }) if items.len() <= most => .Ok([items[i].clone() for i in 0u64..items.len()])
+        .None | .Some(.Null) => .Ok([])
+        _ => .Err("$what.$field must be a list of up to $most")
+    }
+}
+
+/// The rules of a list, in the words of a game and of a model file.
+pub fn read_shape_rules(list: std.json.Value, what: str) -> Result<Vec<ShapeRule>, str> {
+    let .List { items } = list else { return .Err("$what must be a list") }
+    if items.len() > MAX_SHAPE_RULES { return .Err("$what has ${items.len()} rules, and $MAX_SHAPE_RULES fit") }
+    let out = Vec.with_capacity<ShapeRule>(items.len())
+    for i in 0u64..items.len() {
+        let v = items[i]
+        let at = "$what[$i]"
+        only_fields(v, at, "name, inputs, combine, gain, clamp, morphs, joints", "")?
+        let rule = ShapeRule { name: name_in(v, at, "name")?, combine: rule_word(v, at, "combine", RULE_COMBINES)?, gain: rule_number(v, at, "gain", 1.0f32)? }
+        if v.get_view("clamp") is .Some(c) && !(c is .Null) {
+            let pair: [f32; 2] = [std.f32.NAN, std.f32.NAN]
+            if c is .List { items: two } && two.len() == 2u64 { for k in 0u64..2u64 { pair[k] = f32_of(two[k]) ?? std.f32.NAN } }
+            if !(pair[0u64] <= pair[1u64] && pair[0u64] >= -VISUAL_MORPH_LIMIT && pair[1u64] <= VISUAL_MORPH_LIMIT) { return .Err("$at.clamp must be two numbers, the smaller one first") }
+            rule.clamp = pair
+        }
+        for g in rule_list(v, at, "inputs", MAX_RULE_INPUTS)? {
+            only_fields(g, "$at.inputs", "source, from, to, curve", "")?
+            rule.inputs.push(RuleInput { source: name_in(g, "$at.inputs", "source")?, from: rule_number(g, "$at.inputs", "from", 0.0f32)?, to: rule_number(g, "$at.inputs", "to", 1.0f32)?, curve: rule_word(g, "$at.inputs", "curve", RULE_CURVES)? })
+        }
+        if rule.inputs.is_empty() { return .Err("$at.inputs names nothing that the rule goes by") }
+        for g in rule_list(v, at, "morphs", MAX_RULE_DRIVES)? {
+            only_fields(g, "$at.morphs", "node, target, weight, additive", "")?
+            let node = if g.get_view("node") is .Some(.Str { value }) { value.clone() } else { "*" }
+            rule.morphs.push(RuleShape { node: move node, target: name_in(g, "$at.morphs", "target")?, weight: rule_number(g, "$at.morphs", "weight", 1.0f32)?, additive: told_switch(g, "additive", true) })
+        }
+        for g in rule_list(v, at, "joints", MAX_RULE_DRIVES)? {
+            only_fields(g, "$at.joints", "node, translation, rotation, scale", "")?
+            rule.joints.push(RuleBone {
+                node: name_in(g, "$at.joints", "node")?, translation: goal_place(g, "$at.joints", "translation")? ?? [0.0f32, 0.0f32, 0.0f32]
+                rotation: goal_turn(g, "$at.joints", "rotation")? ?? [0.0f32, 0.0f32, 0.0f32, 1.0f32], scale: goal_place(g, "$at.joints", "scale")? ?? [0.0f32, 0.0f32, 0.0f32]
+            })
+        }
+        if rule.morphs.is_empty() && rule.joints.is_empty() && !is_gone_by(list, rule.name, i) { return .Err("$at moves nothing, and no later rule goes by ${rule.name}") }
+        out.push(move rule)
+    }
+    .Ok(out)
+}
+priv fn is_gone_by(list: std.json.Value, name: str, after: u64) -> bool {
+    let .List { items: rules } = list else { return false }
+    for i in after + 1u64..rules.len() {
+        if rules[i].get_view("inputs") is .Some(.List { items }) {
+            for j in 0u64..items.len() { if items[j].get_view("source") is .Some(.Str { value }) && value == name { return true } }
+        }
+    }
+    false
+}
+
+/// The same list again. What a rule leaves at its usual value is left out.
+fn shape_rules_text(rules: [ShapeRule]) -> Vec<str> {
+    let out = Vec.with_capacity<str>(rules.len())
+    for rule in rules {
+        let (w, inputs, morphs, joints): (Written, Vec<str>, Vec<str>, Vec<str>) = (Written.new(), [], [], [])
+        for i in rule.inputs {
+            let p = Written.new()
+            p.text("source", i.source)
+            if i.from != 0.0f32 { p.number("from", i.from) }
+            if i.to != 1.0f32 { p.number("to", i.to) }
+            if i.curve != "linear" { p.text("curve", i.curve) }
+            inputs.push(p.done())
+        }
+        for m in rule.morphs {
+            let p = Written.new()
+            if m.node != "*" { p.text("node", m.node) }
+            p.text("target", m.target)
+            if m.weight != 1.0f32 { p.number("weight", m.weight) }
+            if !m.additive { p.raw("additive", "false") }
+            morphs.push(p.done())
+        }
+        for j in rule.joints {
+            let p = Written.new()
+            p.text("node", j.node)
+            p.numbers("translation", j.translation)
+            p.numbers("rotation", j.rotation)
+            p.numbers("scale", j.scale)
+            joints.push(p.done())
+        }
+        w.text("name", rule.name)
+        w.list("inputs", inputs.view_of())
+        if rule.combine != "multiply" { w.text("combine", rule.combine) }
+        if rule.gain != 1.0f32 { w.number("gain", rule.gain) }
+        if rule.clamp != [0.0f32, 1.0f32] { w.numbers("clamp", rule.clamp) }
+        if !morphs.is_empty() { w.list("morphs", morphs.view_of()) }
+        if !joints.is_empty() { w.list("joints", joints.view_of()) }
+        out.push(w.done())
+    }
+    out
+}

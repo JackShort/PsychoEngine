@@ -102,6 +102,10 @@ pub struct Rig {
     pub bends: Vec<MorphBend> = []
     /// How far its joints turn. A joint without a row turns freely
     pub limits: Vec<JointLimit> = []
+    /// Shapes and bones that follow other shapes
+    pub rules: Vec<ShapeRule> = []
+    /// The same with their names looked up. `bind_rules` makes it
+    book: Option<RuleBook> = .None
 }
 
 pub fn Rig.none() -> Rig { Rig { nodes: [], skins: [], clips: [], packed: [], morphs: [] } }
@@ -523,6 +527,9 @@ pub fn Rig.read(move f: Fields, mut issues: Vec<Issue>) -> Rig {
     r.packed = f.spans("packed")
     r.bends = read_bends(mut f)
     r.limits = read_limits(mut f)
+    if f.maybe("expressions") is .Some(list) {
+        match read_shape_rules(list, "${f.path}.expressions") { .Ok(rules) => { r.rules = move rules }, .Err(why) => f.issue("expressions", why) }
+    }
     // Their nodes are the names of the members, in the order of their digits.
     let rows = f.members("morphs")
     for i in 0u64..rows.len() {
@@ -546,7 +553,8 @@ pub fn Rig.read(move f: Fields, mut issues: Vec<Issue>) -> Rig {
         let at = r.morphs.len() - 1u64
         while at > 0u64 && r.morphs[at - 1u64].node > r.morphs[at].node { r.morphs.swap(at, at - 1u64); at -= 1u64 }
     }
-    f.end(["expressions"], mut issues)
+    f.end([], mut issues)
+    r.bind_rules()
     r
 }
 
@@ -622,5 +630,6 @@ pub fn Rig.to_json(r: Rig) -> str {
     }
     write_bends(mut o, r.bends)
     write_limits(mut o, r.limits)
+    if !r.rules.is_empty() { o.list("expressions", shape_rules_text(r.rules.view_of()).view_of()) }
     o.done()
 }

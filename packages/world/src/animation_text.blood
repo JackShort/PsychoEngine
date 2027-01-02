@@ -215,13 +215,20 @@ fn push_animation_json(mut jb: JsonBuf, a: Animation, whole: bool = false, held:
         jb.push_raw(",\"locomotion\":")
         push_locomotion_json(mut jb, loc)
     }
-    if !a.expressions.is_empty() {
+    let ruled = !(a.shape_rules is .None) || !a.figure_rules
+    if !a.expressions.is_empty() || ruled {
         jb.push_raw(",\"expressions\":{")
+        if ruled {
+            if !a.figure_rules { jb.push_raw("\"useRig\":false,") }
+            if a.shape_rules is .Some(rules) && whole { jb.push_raw("\"rules\":["); jb.push_raw(std.text.join(shape_rules_text(rules.view().view_of()), ",")); jb.push_raw("],") }
+            jb.push_raw("\"controls\":{")
+        }
         for i in 0u64..a.expressions.len() {
             if i > 0u64 { jb.push_byte(44u8) }
             jb.push_key(a.expressions[i].name)
             jb.push_f32(a.expressions[i].value)
         }
+        if ruled { jb.push_byte(125u8) }
         jb.push_byte(125u8)
     }
     push_bone_controls(mut jb, a, whole)
@@ -247,7 +254,7 @@ priv fn read_expression_weights(v: std.json.Value) -> Result<Vec<NamedWeight>, s
 
 /// Accept the documented controls envelope as well as the direct named
 /// weights used by Venom games. A numeric target called "controls" stays a
-/// target. Rules require a corrective evaluator and cannot be read as weights.
+/// target.
 priv fn edit_expressions(mut a: Animation, v: std.json.Value) -> Result<(), str> {
     let .Object { keys, values } = v else { return .Err("animation.expressions must be an object") }
     if !(v.get_view("controls") is .Some(.Object { .. })) &&
@@ -266,16 +273,20 @@ priv fn edit_expressions(mut a: Animation, v: std.json.Value) -> Result<(), str>
                 enabled = value
             }
             "useRig" => {
-                if !(values[i] is .Bool { .. }) { return .Err("animation.expressions.useRig must be a boolean") }
+                let .Bool { value } = values[i] else { return .Err("animation.expressions.useRig must be a boolean") }
+                a.figure_rules = value
             }
             "rules" => {
-                if values[i] is .List { items } && items.len() == 0u64 { continue }
-                return .Err("animation.expressions.rules requires corrective expression evaluation")
+                let rules = read_shape_rules(values[i], "animation.expressions.rules")?
+                a.shape_rules = if rules.is_empty() { .None } else { .Some(std.Cow.new(move rules)) }
             }
             _ => return .Err("unknown animation.expressions field ${keys[i]}")
         }
     }
-    if !enabled { a.expressions.clear() }
+    if !enabled {
+        a.expressions.clear()
+        a.shape_rules = .None
+    }
     .Ok(())
 }
 
