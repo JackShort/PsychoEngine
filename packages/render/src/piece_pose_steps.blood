@@ -24,6 +24,7 @@ pub fn PiecePoses.make_resident(
     for k in 0u64..p.samples.len() { if p.samples[k].turn < p.turn - 1u64 { p.spare[p.samples[k].model.to_u64()].push(k.to_u32()) } }
     p.greet(states)
     p.plan(seconds, cut || p.every_picture)
+    p.ride(states, now)
     for row in states.stirred { p.woken[row.to_u64()] = true }
     p.due.gather(states.stirred, draw)
     let parts = std.mem.take(mut p.parts)
@@ -57,7 +58,9 @@ pub fn PiecePoses.make_resident(
                 beat = some[i].beat
                 parent = .None
             }
-            some[i].look(own.beats[beat.to_u64()], models[some[i].model.to_u64()].model.rig, states, now, seconds, mut parent, pivot)
+            let turns: view PoseBeat = own.beats[beat.to_u64()]
+            let ride: Option<BodyRide> = if turns.rider is .Some(k) { own.riders[k.to_u64()].ride } else { .None }
+            some[i].look(turns, ride, models[some[i].model.to_u64()].model.rig, states, now, seconds, mut parent, pivot)
         }
     })
     p.parts = move parts
@@ -84,7 +87,7 @@ pub fn PiecePoses.make_resident(
 }
 
 /// Finds out where a part stands and which pose it needs.
-priv fn PosedPart.look(mut part: PosedPart, beat: view PoseBeat, r: world.Rig, states: ActorStates, now: world.Poses, seconds: f32, mut shared: Option<pe_math.Mat4>, pivot: Option<pe_math.Mat4>) {
+priv fn PosedPart.look(mut part: PosedPart, beat: view PoseBeat, ride: Option<BodyRide>, r: world.Rig, states: ActorStates, now: world.Poses, seconds: f32, mut shared: Option<pe_math.Mat4>, pivot: Option<pe_math.Mat4>) {
     let (driven, shows, broken, parent) = (false, part.visible, false, part.fallback)
     if part.state is .Some(k) {
         let s: view ActorState = states.rows[k.to_u64()]
@@ -122,6 +125,7 @@ priv fn PosedPart.look(mut part: PosedPart, beat: view PoseBeat, r: world.Rig, s
     part.parent = parent
     let place = preview_placement(part.viewmodel, pivot, parent, part.local)
     part.pivoted = part.viewmodel && pivot is .Some(_)
+    part.rides = false
     if part.rubble is .Some(_) {
         part.need = .Pieces
         part.moved = place != part.stood || !part.apart
@@ -137,7 +141,13 @@ priv fn PosedPart.look(mut part: PosedPart, beat: view PoseBeat, r: world.Rig, s
     if beat.holds && !(part.held is .None) {
         part.need = .Kept
         if part.held is .Some(from) {
-            if from == place { boxes = true } else {
+            if ride is .Some(way) && part.bodies is .Some(_) && part.control is .Some(_) {
+                // Its joints are where the bodies had them, whatever its own place does.
+                place = way.moved.mul_mat4(from)
+                drift = .Some(way.drift)
+                boxes = true
+                part.rides = true
+            } else if from == place { boxes = true } else {
                 drift = PoseDrift.between(from, place)
                 boxes = !(drift is .None)
             }
@@ -167,7 +177,9 @@ priv fn PosedPart.look(mut part: PosedPart, beat: view PoseBeat, r: world.Rig, s
         }
         part.time = clip_time(r, part.clip_now, time, part.speed, looping)
     }
-    if !boxes { part.held = if beat.every > 1u32 && part.lasts { .Some(place) } else { .None } }
+    // One that is posed while the rest of its figure is not cannot ride with them yet.
+    let alone = beat.holds && beat.rider is .Some(_)
+    if !boxes { part.held = if beat.every > 1u32 && part.lasts && !alone { .Some(place) } else { .None } }
     part.moved = place != part.stood || drift != part.drift
     part.stood = place
     part.drift = drift
@@ -311,6 +323,31 @@ priv fn PiecePoses.sample_controllers(mut p: PiecePoses, now: world.Poses, alpha
             rows[i].actor.push(move actor)
         }
     })
+}
+
+/// Lets the poses that are kept ride with the bodies that carry them. Whose limbs move too much for that is posed
+/// after all, with every skin that he has.
+priv fn PiecePoses.ride(mut p: PiecePoses, states: ActorStates, now: world.Poses) {
+    if p.riders.is_empty() { return }
+    let lasting = 0u64
+    for i in 0u64..p.beats.len() {
+        let b = p.beats[i]
+        let (.None, .Some(k)) = (b.leader, b.rider) else { continue }
+        let on = b.every > 1u32 && b.all != 0u32
+        if on { lasting += 1u64 }
+        p.riders[k.to_u64()].lasting = on
+        p.riders[k.to_u64()].holds = b.holds
+        p.riders[k.to_u64()].slack = p.lag / pe_math.f32_max(b.widest, 1.0f32)
+    }
+    let count = p.riders.len()
+    let width = if lasting > 2u64 * RIGS_PER_TASK && prepare_parallel() { RIGS_PER_TASK * std.num.max(count / lasting, 1u64) } else { count }
+    pe_codec.PreparePool.par_chunks_mut<Rider>(mut p.riders.slice_mut(0u64, count), width, |_: u64, mut some: [Rider]| {
+        for i in 0u64..some.len() { some[i].advance(states, now) }
+    })
+    for i in 0u64..p.beats.len() {
+        let .Some(k) = p.beats[i].rider else { continue }
+        if p.beats[i].holds && !p.riders[k.to_u64()].holds { p.beats[i].holds = false; p.beats[i].since = 0u32 }
+    }
 }
 
 /// Where the bodies stand that carry joints of the new poses

@@ -130,6 +130,8 @@ struct PosedPart {
     parent: pe_math.Mat4 = pe_math.Mat4.identity()
     held: Option<pe_math.Mat4> = .None
     drift: Option<PoseDrift> = .None
+    /// Whether the bodies of its kept pose have taken it along, and `stood` is not its own place
+    rides: bool = false
     /// Whether it stays as it is until the state of its actor changes
     rests: bool = false
     /// Found out for this picture, `moved` being whether its boxes are elsewhere than in the last
@@ -178,6 +180,8 @@ priv struct PoseBeat {
     state: Option<u32> = .None
     shows: bool = false
     joined: bool = false
+    /// Which of `riders` it is, if bodies carry it
+    rider: Option<u32> = .None
     /// It is posed once in so many pictures, and what that was a picture ago
     every: u32 = 1u32
     was: u32 = 1u32
@@ -266,6 +270,9 @@ pub struct PiecePoses {
     controller_count: u64 = 0u64
     /// How many parts of this picture have joints that bodies carry
     rigs_due: u64 = 0u64
+    /// The figures that bodies carry, and the lag in pixels that this picture allows
+    riders: Vec<Rider> = []
+    lag: f32 = 0.0f32
     known: std.Map<(u64, u32), u32>
     older: std.Map<(u64, u32), u32>
     /// The parts for the pieces of broken models, which of them hang on each row of the states, and for each
@@ -330,8 +337,10 @@ pub fn PiecePoses.new(c: SceneCast, models: [ShownModel], poses: [PoseModel]) ->
             // The wind goes on while a pose is kept.
             let lasts = !own.rig.is_empty() && !part.held
             for n in 0u64..own.pieces.len() { if !(own.pieces[n].material.wind is .None) { lasts = false } }
-            if !own.rig.is_empty() && !lasts { p.beats[p.leading(p.beats.len() - 1u64)].lasts = false }
+            // The pieces of a broken model are where the world has them, whatever the turns are.
+            if !own.rig.is_empty() && !lasts && part.broken != .Some(true) { p.beats[p.leading(p.beats.len() - 1u64)].lasts = false }
             let bodies = rig_bodies(mut p.rigs, c, by_name, i, own.rig)
+            if bodies is .Some(id) && lasts { p.mount(p.leading(p.beats.len() - 1u64), p.rigs[id.to_u64()]) }
             p.parts.push(PosedPart {
                 bodies
                 viewmodel: part.held
@@ -352,6 +361,7 @@ pub fn PiecePoses.new(c: SceneCast, models: [ShownModel], poses: [PoseModel]) ->
         p.slab_room += worn
         most = std.num.max(most, worn)
     }
+    for i in 0u64..p.beats.len() { p.beats[i].rider = p.beats[p.leading(i)].rider }
     p.by_row = Followers.of(c.controllers.len(), rows)
     p.due = DueParts.of(p.parts, c.controllers.len(), models.len())
     p.slab_room += most
@@ -369,6 +379,16 @@ priv fn joint_links(r: world.Rig) -> Followers {
 /// The beat that decides for this one.
 @inline
 fn PiecePoses.leading(p: PiecePoses, beat: u64) -> u64 { match p.beats[beat].leader { .Some(k) => k.to_u64(), .None => beat } }
+
+/// A skin of a figure has these bodies. The one that knows the most of them stands for all.
+priv fn PiecePoses.mount(mut p: PiecePoses, beat: u64, rig: view BodyRig) {
+    if p.beats[beat].rider is .Some(k) {
+        if p.riders[k.to_u64()].rig.drivers.len() < rig.drivers.len() { p.riders[k.to_u64()].rig = rig.same() }
+        return
+    }
+    p.beats[beat].rider = .Some(p.riders.len().to_u32())
+    p.riders.push(Rider { rig: rig.same() })
+}
 
 /// Finds the figures of which one more skin shows than in the last picture.
 fn PiecePoses.greet(mut p: PiecePoses, states: ActorStates) {
@@ -421,6 +441,7 @@ fn PiecePoses.plan(mut p: PiecePoses, seconds: f32, all: bool) {
         }
         if work <= p.budget { lag = limit; break }
     }
+    p.lag = lag
     for i in 0u64..p.beats.len() {
         p.beats[i].was = p.beats[i].every
         if p.beats[i].leader is .Some(k) {
