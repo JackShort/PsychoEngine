@@ -29,6 +29,12 @@ pub service Errands {
     fn recording(id: str, name: str, raw: [u8], settings: std.json.Value, fab: bool) -> Result<AssetFile, EngineFault>
     /// Optionally cache a verified exchange model for the desktop authoring player.
     fn cache_exchange(root: str, asset: AssetRecord, bytes: [u8])
+    /// What an earlier step has left with the project under this name, as long as it is whole.
+    fn part(_root: str, _name: str) -> Option<Vec<u8>> { .None }
+    /// Leave something with the project that can be made again. What was used longest ago goes first.
+    fn keep_part(_root: str, _name: str, _bytes: [u8]) {}
+    /// Which engine this is, down to the build. Empty when the host cannot say.
+    fn build() -> str { "" }
     /// Paint a material whose look is written in WGSL. See [[MaterialPaint]].
     fn paint(_root: str, _job: MaterialPaint) -> Result<PaintedPlanes, EngineFault> { .Err(no_painter()) }
     /// Pack the interface of a project as its build would, with the fonts and pictures of its folder.
@@ -186,26 +192,43 @@ priv fn unreadable(path: str) -> pe_plugin.Answer { refusal(EngineFault.new("io_
 /// Where files are stored that no checkout of the project has yet.
 priv fn blob_path(root: str, digest: str) -> Result<str, EngineFault> { resolve_project_path(root, ".engine/blobs/${check_id(digest)?}") }
 
-/// A stored file, from the engine's own store or from the project's folder. Its content must fit its digest.
+/// A stored file, from the engine's own store or from the project's folder. Its content must fit its digest. A damaged
+/// one is an error only when the other place does not have it whole.
 pub fn read_stored(root: str, digest: str, format: str) -> Result<Option<Vec<u8>>, EngineFault> needs { std.sys.Fs } {
+    let damaged: Option<str> = .None
     for path in [blob_path(root, digest)?, resolve_project_path(root, canonical_asset_source(digest, format))?] {
         if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) { continue }
         let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .Err(EngineFault.new("io_error", "'$path' cannot be read")) }
-        if pe_codec.digest(bytes.view_of()) != digest { return .Err(EngineFault.new("damaged_file", "'$path' does not hold what its name says")) }
+        if pe_codec.digest(bytes.view_of()) != digest { damaged = .Some(path.clone()); continue }
         return .Ok(.Some(move bytes))
     }
+    if damaged is .Some(path) { return .Err(EngineFault.new("damaged_file", "'$path' does not hold what its name says")) }
     .Ok(.None)
 }
 
-/// Store a file under its digest. It is written beside its place first, so that no half of it is ever found.
+/// Whether the file at `path` has these bytes, or nothing when there is none.
+priv fn stored_alike(path: str, bytes: [u8]) -> Option<bool> needs { std.sys.Fs } {
+    let .Ok(stat) = try std.sys.Fs.stat(path) else { return .None }
+    if stat.len != bytes.len() { return .Some(false) }
+    let .Ok(there) = try std.sys.Fs.read(path) else { return .Some(false) }
+    .Some(std.bytes.eq(there.view_of(), bytes))
+}
+
+/// Puts a whole file at `path`. No half of it is ever found, and several can do this at once, because `write` has a
+/// file of its own beside the place first. Where the other one was quicker, its file is as good.
+priv fn put_whole(path: str, bytes: Vec<u8>) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    if (try std.sys.Fs.write(path, bytes)).is_ok() || stored_alike(path, bytes.view_of()) == .Some(true) { return .Ok(()) }
+    .Err(EngineFault.new("io_error", "'$path' cannot be written"))
+}
+
+/// Store a file under its digest. A damaged copy is replaced, also where the project has it.
 pub fn keep_stored(root: str, file: pe_plugin.KeptFile) -> Result<(), EngineFault> needs { std.sys.Fs } {
     let path = blob_path(root, file.digest)?
-    if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } { return .Ok(()) }
-    let failed = || EngineFault.new("io_error", "'$path' cannot be written")
-    if (try std.sys.Fs.make_dir_all(resolve_project_path(root, ".engine/blobs")?)).is_err() { return .Err(failed()) }
-    if (try std.sys.Fs.write("$path.part", file.bytes)).is_err() { return .Err(failed()) }
-    if (try std.sys.Fs.rename("$path.part", path)).is_err() { return .Err(failed()) }
-    .Ok(())
+    let placed = resolve_project_path(root, canonical_asset_source(file.digest, file.format))?
+    if stored_alike(placed, file.bytes.view_of()) == .Some(false) { put_whole(placed, file.bytes)? }
+    if stored_alike(path, file.bytes.view_of()) == .Some(true) { return .Ok(()) }
+    if (try std.sys.Fs.make_dir_all(resolve_project_path(root, ".engine/blobs")?)).is_err() { return .Err(EngineFault.new("io_error", "'$path' cannot be written")) }
+    put_whole(path, file.bytes)
 }
 
 /// Puts a stored file where the project has it. Says whether it is there now.
@@ -213,10 +236,8 @@ pub fn place_stored(root: str, digest: str, format: str) -> Result<bool, EngineF
     let path = resolve_project_path(root, canonical_asset_source(digest, format))?
     if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } { return .Ok(true) }
     let .Some(bytes) = read_stored(root, digest, format)? else { return .Ok(false) }
-    let failed = || EngineFault.new("io_error", "'$path' cannot be written")
-    if (try std.sys.Fs.make_dir_all(resolve_project_path(root, "assets/data")?)).is_err() { return .Err(failed()) }
-    if (try std.sys.Fs.write("$path.part", bytes)).is_err() { return .Err(failed()) }
-    if (try std.sys.Fs.rename("$path.part", path)).is_err() { return .Err(failed()) }
+    if (try std.sys.Fs.make_dir_all(resolve_project_path(root, "assets/data")?)).is_err() { return .Err(EngineFault.new("io_error", "'$path' cannot be written")) }
+    put_whole(path, bytes)?
     .Ok(true)
 }
 
@@ -340,6 +361,20 @@ pub layer Errands.Folder(libraries: Vec<pe_script.ScriptLibrary>): Errands needs
         if !root.is_empty() {
             let _ = pe_project.cache_model(root, asset.digest, asset.format, asset.settings_json, bytes)
         }
+    }
+    fn part(root: str, name: str) -> Option<Vec<u8>> {
+        let shelf = CookPartsShelf.of(root)
+        shelf.find(name)
+    }
+    fn keep_part(root: str, name: str, bytes: [u8]) {
+        let shelf = CookPartsShelf.of(root)
+        shelf.keep(name, bytes)
+        shelf.finish()
+    }
+    fn build() -> str {
+        let program = std.sys.Process.self_path() catch { std.sys.IoError { .. } => return "" }
+        let stat = std.sys.Fs.stat(program) catch { std.sys.IoError { .. } => return "" }
+        "${stat.len} ${stat.modified.ns}"
     }
     fn save(mut st: ProjectStore, mut to: ProjectFolder, revision: str) -> Result<FilesSaved, EngineFault> {
         // The files must never be ahead of the history

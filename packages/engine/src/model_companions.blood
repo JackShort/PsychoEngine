@@ -25,13 +25,22 @@ fn companion_path(folder: str, name: str) -> Option<str> {
 }
 
 /// Cooks the model at `path`. When it wants files, they are brought and it is cooked with them. One that is not
-/// there is left out, and the importer decides whether that is an error.
+/// there is left out, and the importer decides whether that is an error. When all of it is as it was, the model comes
+/// from the last time. See `kept_imports.blood`.
 pub fn cook_model_with_files(
-    root: str, project: Project, path: str, raw: [u8], settings_json: str,
+    root: str, project: Project, path: str, raw: [u8], raw_digest: str, settings_json: str,
     cook: |str, [u8], str, Option<view pe_codec.SortedMap<Vec<u8>>>| -> Result<CookedModelAsset, EngineFault>,
 ) -> Result<CookedModelAsset, EngineFault> needs { Errands } {
     let (folder, name) = match rsplit_once_byte(path, 47u8) { .Some((before, last)) => (before, last), .None => ("", path.clone()) }
-    let first = cook(name, raw, settings_json, .None)?
+    let alone = kept_import_name(raw_digest, name, settings_json, "")
+    let first = match kept_import(root, alone) {
+        .Some(before) => move before
+        .None => {
+            let made = cook(name, raw, settings_json, .None)?
+            keep_import(root, alone, made)
+            move made
+        }
+    }
     if first.wants.is_empty() { return .Ok(move first) }
     if first.wants.len() > MOST_WANTED { return .Err(EngineFault.new("limit_exceeded", "$name names ${first.wants.len()} files. The limit is $MOST_WANTED")) }
     let most = source_allowance(project).max_file_bytes
@@ -60,10 +69,13 @@ pub fn cook_model_with_files(
             .Err(why) => if why.code != "missing_file" { return .Err(move why) }
         }
     }
+    let along = kept_import_name(raw_digest, name, settings_json, std.json.encode<std.json.Value>(used))
+    if kept_import(root, along) is .Some(before) { return .Ok(move before) }
     let made = cook(name, raw, settings_json, .Some(brought))?
     if !made.wants.is_empty() { return .Err(EngineFault.new("import_failed", "$name asks for more files than it named at first")) }
     let report = object_value(made.report_json)
     set_member(mut report, "files", move used)
     made.report_json = std.json.encode<std.json.Value>(report)
+    keep_import(root, along, made)
     .Ok(move made)
 }
