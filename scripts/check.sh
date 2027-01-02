@@ -78,7 +78,7 @@ load_workspace() {
 }
 
 # Fails on every lint error, and on a warning in targets/, pe-verify, pe-examples and pe-kits, from the JSON report $1
-# of `venom lint`. With a second argument it names the warnings elsewhere, which older code still has.
+# of `venom lint`. It names the warnings elsewhere, which older code still has, in the files that the list $2 holds.
 # It leaves swallowed errors to check-perf-guards.py, which holds each package to a cap.
 strict_lint() {
   python3 -B - "$@" <<'PY'
@@ -86,6 +86,7 @@ import json, sys
 from pathlib import Path
 
 data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+shown = set(Path(sys.argv[2]).read_text(encoding="utf-8").split("\n")) if len(sys.argv) > 2 else set()
 strict_prefixes = ("targets/", "packages/pe-verify/", "packages/pe-examples/", "packages/pe-kits/")
 capped_rules = ("silent_catch", "empty_catch_swallow")
 if "findings" not in data:
@@ -99,8 +100,8 @@ for f in data.get("findings", []):
     fp = str(span.get("file", "")).replace("\\", "/")
     row = (fp, span.get("line", 0), sev, f.get("rule", ""), f.get("message", ""))
     (bad if sev == "error" or fp.startswith(strict_prefixes) else known).append(row)
-if len(sys.argv) > 2:
-    for fp, line, sev, rule, msg in known:
+for fp, line, sev, rule, msg in known:
+    if fp in shown:
         print(f"{fp}:{line}: {sev} [{rule}]: {msg}")
 if bad:
     for fp, line, sev, rule, msg in bad:
@@ -226,7 +227,7 @@ run_changed() {
       -h|--help)
         echo "Usage: ./scripts/check.sh --changed [base-ref] [--dev] [--vm] [--release] [--all-tags] [--dry-run]"
         echo "  Resolves changed files relative to base-ref (default: origin/main -> main -> HEAD) plus working tree,"
-        echo "  runs venom check, venom lint on modified .blood files, static perf guards, and venom test --all-reaching."
+        echo "  runs venom check, venom lint and static guards on the packages of modified .blood files, and venom test --all-reaching."
         return 0
         ;;
       -*)
@@ -317,13 +318,14 @@ run_changed() {
     load_workspace
     run_venom_slot test check --all-errors packages/ plugins/ ffi/ targets/
 
+    set --
     if [ "$lint_count" -gt 0 ]; then
-      echo "==> [changed] venom lint ($lint_count modified .blood file(s))"
-      set --
+      # Whole packages, because the guards count what each of them has
+      sed -n 's#^\([^/]*/[^/]*\)/.*#\1#p' "$lint_tmp" | sort -u > "$changed_dir/packages.txt"
       while IFS= read -r item; do
-        [ -n "$item" ] || continue
         set -- "$@" "$item"
-      done < "$lint_tmp"
+      done < "$changed_dir/packages.txt"
+      echo "==> [changed] venom lint ($# package(s) with $lint_count modified .blood file(s))"
       # As in --fast: it exits 1 for a warning, and 2 or more when it could not look.
       lint_rc=0
       run_venom_lint_ro test --format=json "$@" > "$changed_dir/lint.json" || lint_rc=$?
@@ -332,12 +334,16 @@ run_changed() {
         head -c 2000 "$changed_dir/lint.json" >&2
         exit "$lint_rc"
       fi
-      strict_lint "$changed_dir/lint.json" show
+      strict_lint "$changed_dir/lint.json" "$lint_tmp"
       python3 -B "$ROOT/scripts/check-perf-guards.py" --root "$ROOT" --show-swallowed-errors "$changed_dir/lint.json"
     fi
 
     echo "==> [changed] static perf & structural guards"
-    python3 -B "$ROOT/scripts/check-perf-guards.py" --root "$ROOT" --skip-lint
+    if [ "$lint_count" -gt 0 ]; then
+      python3 -B "$ROOT/scripts/check-perf-guards.py" --root "$ROOT" --lint-json "$changed_dir/lint.json" --packages "$@"
+    else
+      python3 -B "$ROOT/scripts/check-perf-guards.py" --root "$ROOT" --skip-lint
+    fi
 
     if [ "$target_count" -gt 0 ]; then
       if [ "$test_mode" = "dev" ]; then
