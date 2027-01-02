@@ -1,0 +1,228 @@
+/// `settings.joints`: how far the joints of a figure turn. `"human"` finds the parts of a person by the names of the bones
+/// and takes the directions from how the figure stands, so it does not matter how its maker turned the axes.
+namespace pe_importers
+
+priv const JOINT_FIELDS: [str; 6] = ["axis", "hinge", "swing", "twist", "middle", "stiffness"]
+/// A joint of a person which bends less than this at rest says nothing about the way it bends
+priv const STRAIGHT: f32 = 0.1f32
+
+/// A figure at rest: where its bones are, how they are turned, and where its own up, left and front are.
+priv struct Standing {
+    at: Vec<pe_math.Vec3>
+    turn: Vec<pe_math.Quat>
+    up: pe_math.Vec3
+    left: pe_math.Vec3
+    front: pe_math.Vec3
+}
+
+/// The limits of a figure with the parts that it has no bone for.
+priv struct HumanJoints {
+    limits: pe_codec.SortedMap<world.JointLimit>
+    missing: Vec<str>
+}
+
+priv fn joint_key(node: u64) -> str {
+    let digits = "$node"
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    for _ in digits.len()..8u64 { out.push_byte(48u8) }
+    out.push_str(digits)
+    out.into_str_lossy()
+}
+
+priv fn Standing.of(rig: world.Rig, roles: pe_codec.SortedMap<u64>) -> Option<Standing> {
+    let pose = rig.pose(world.RigTracks { exact: [], packed: [] }, .None, 0.0f32, false)
+    let (at, turn): (Vec<pe_math.Vec3>, Vec<pe_math.Quat>) = ([], [])
+    for m in pose.nodes {
+        let (_, q, t) = m.to_scale_rotation_translation()
+        at.push(t)
+        turn.push(q.normalize())
+    }
+    let place = |role: str| -> Option<pe_math.Vec3> { match roles.get_view(role) { .Some(i) => .Some(at[i]), .None => .None } }
+    let .Some(low) = place("pelvis") else { return .None }
+    let top = place("head")
+    if top is .None { top = place("neck") }
+    let .Some(high) = top else { return .None }
+    let across = pe_math.Vec3.zero()
+    for (l, r) in [("upperArm.L", "upperArm.R"), ("thigh.L", "thigh.R")] { if place(l) is .Some(a) && place(r) is .Some(b) { across = a.sub(b) } }
+    let up = high.sub(low).normalize_or_zero()
+    let left = across.sub(up.scale(across.dot(up))).normalize_or_zero()
+    if up == pe_math.Vec3.zero() || left == pe_math.Vec3.zero() { return .None }
+    .Some(Standing { at: move at, turn: move turn, up, left, front: left.cross(up) })
+}
+
+/// A direction of the model as a bone at rest sees it.
+priv fn Standing.seen(s: Standing, node: u64, v: pe_math.Vec3) -> [f32; 3] { s.turn[node].conjugate().mul_vec3(v.normalize_or_zero()).to_array() }
+
+priv fn HumanJoints.hinge(mut h: HumanJoints, s: Standing, node: u64, axis: pe_math.Vec3, from: f32, to: f32) {
+    let _ = h.limits.insert(joint_key(node), world.JointLimit { node, axis: s.seen(node, axis), from, to })
+}
+priv fn HumanJoints.cone(mut h: HumanJoints, s: Standing, node: u64, axis: pe_math.Vec3, middle: pe_math.Vec3, swing: f32, twist: f32) {
+    let _ = h.limits.insert(joint_key(node), world.JointLimit {
+        node, axis: s.seen(node, axis), middle: .Some(s.seen(node, middle)), swing, from: -twist, to: twist
+    })
+}
+
+/// A knee or an elbow: it turns from straight by `most`, toward `way`.
+priv fn HumanJoints.bend(mut h: HumanJoints, s: Standing, chain: [u64; 3], way: pe_math.Vec3, most: f32) {
+    let upper = s.at[chain[1u64]].sub(s.at[chain[0u64]]).normalize_or_zero()
+    let lower = s.at[chain[2u64]].sub(s.at[chain[1u64]]).normalize_or_zero()
+    let axis = upper.cross(way).normalize_or_zero()
+    let own = upper.cross(lower)
+    // A figure that stands with bent arms shows the way itself
+    if own.length() > STRAIGHT { axis = if own.dot(axis) < 0.0f32 { own.neg().normalize() } else { own.normalize() } }
+    if axis == pe_math.Vec3.zero() { return }
+    let bent = std.f32.atan2(axis.dot(own), upper.dot(lower))
+    h.hinge(s, chain[1u64], axis, -bent, most - bent)
+}
+
+/// A row of bones that share a turn, from `first` to just before `last`.
+priv fn HumanJoints.row(mut h: HumanJoints, s: Standing, rig: world.Rig, first: u64, last: u64, swing: f32, twist: f32) {
+    let row: Vec<u64> = []
+    let at = last
+    while at != first {
+        let .Some(up) = rig.nodes[at].parent else { return }
+        row.push(up)
+        at = up
+    }
+    let share = 1.0f32 / row.len().to_f32()
+    for i in 0u64..row.len() {
+        let next = if i == 0u64 { last } else { row[i - 1u64] }
+        let line = s.at[next].sub(s.at[row[i]])
+        if line.length() > 1.0e-6f32 { h.cone(s, row[i], line, line, swing * share, twist * share) }
+    }
+}
+
+/// The joints of a person. The numbers are those of a limber adult.
+fn human_joints(rig: world.Rig) -> HumanJoints {
+    let (roles, _) = ch_discover(rig)
+    let h = HumanJoints { limits: pe_codec.SortedMap.new<world.JointLimit>(), missing: [] }
+    let .Some(s) = Standing.of(rig, roles) else { h.missing.push("pelvis, head and two legs or arms"); return h }
+    let role = |name: str| -> Option<u64> { match roles.get_view(name) { .Some(i) if rig.nodes[i].matrix is .None => .Some(i + 0u64), _ => .None } }
+    for (side, out) in [("L", s.left), ("R", s.left.neg())] {
+        let (shoulder, arm, fore, hand) = (role("clavicle.$side"), role("upperArm.$side"), role("lowerArm.$side"), role("hand.$side"))
+        let (thigh, calf, foot, toe) = (role("thigh.$side"), role("calf.$side"), role("foot.$side"), role("toe.$side"))
+        for (name, found) in [("upperArm.$side", arm), ("lowerArm.$side", fore), ("hand.$side", hand), ("thigh.$side", thigh), ("calf.$side", calf), ("foot.$side", foot)] {
+            if found is .None { h.missing.push(name.clone()) }
+        }
+        let line = |a: u64, b: u64| -> pe_math.Vec3 { s.at[b].sub(s.at[a]) }
+        if shoulder is .Some(a) && arm is .Some(b) { h.cone(s, a, line(a, b), line(a, b), 0.5f32, 0.3f32) }
+        if arm is .Some(a) && fore is .Some(b) {
+            // An arm reaches farthest to the side and to the front, and hardly to the back
+            h.cone(s, a, line(a, b), out.scale(0.75f32).add(s.front.scale(0.6f32)).add(s.up.scale(0.1f32)), 1.9f32, 1.5f32)
+        }
+        if arm is .Some(a) && fore is .Some(b) && hand is .Some(c) {
+            h.bend(s, [a, b, c], s.front, 2.55f32)
+            h.cone(s, c, line(b, c), line(b, c), 1.2f32, 1.5f32)
+        }
+        if thigh is .Some(a) && calf is .Some(b) { h.cone(s, a, line(a, b), s.up.scale(-0.7f32).add(s.front.scale(0.7f32)).add(out.scale(0.15f32)), 1.4f32, 0.8f32) }
+        if thigh is .Some(a) && calf is .Some(b) && foot is .Some(c) {
+            h.bend(s, [a, b, c], s.front.neg(), 2.55f32)
+            let sole = match toe { .Some(t) => line(c, t), .None => s.front }
+            let flat = sole.sub(s.left.scale(sole.dot(s.left))).normalize_or_zero()
+            h.cone(s, c, flat, pe_math.Quat.from_axis_angle(s.left, 0.26f32).mul_vec3(flat), 0.65f32, 0.5f32)
+        }
+        if toe is .Some(t) { h.hinge(s, t, s.left, -1.1f32, 0.5f32) }
+    }
+    let (pelvis, neck, head) = (role("pelvis"), role("neck"), role("head"))
+    let top = if neck is .None { head } else { neck }
+    if pelvis is .Some(low) && top is .Some(high) {
+        h.row(s, rig, low, high, 1.3f32, 0.75f32)
+        // The pelvis itself turns freely. It carries everything
+        let _ = h.limits.remove(joint_key(low))
+    }
+    if neck is .Some(a) && head is .Some(b) { h.row(s, rig, a, b, 0.7f32, 0.6f32) }
+    if head is .Some(a) { h.cone(s, a, s.up, s.up, 0.5f32, 0.7f32) }
+    h
+}
+
+priv fn joint_span(v: std.json.Value, what: str) -> [f32; 2] fails { pe_plugin.PluginError } {
+    let out: [f32; 2] = [std.f32.NAN, std.f32.NAN]
+    if v is .List { items } && items.len() == 2u64 { for i in 0u64..2u64 { out[i] = (items[i].as_f64() ?? std.f64.NAN).to_f32() } }
+    if !(out[0u64] <= out[1u64] && out[0u64] >= -3.1416f32 && out[1u64] <= 3.1416f32) { fail ch_error("$what must be two angles in radians from the rest pose, the smaller one first") }
+    [pe_math.f32_max(out[0u64], -3.1415927f32), pe_math.f32_min(out[1u64], 3.1415927f32)]
+}
+
+priv fn joint_line(v: std.json.Value, what: str) -> [f32; 3] fails { pe_plugin.PluginError } {
+    let out: [f32; 3] = [std.f32.NAN, std.f32.NAN, std.f32.NAN]
+    if v is .List { items } && items.len() == 3u64 { for i in 0u64..3u64 { out[i] = (items[i].as_f64() ?? std.f64.NAN).to_f32() } }
+    let line = pe_math.Vec3.from_array(out)
+    if !line.is_finite() || line.length() < 1.0e-6f32 { fail ch_error("$what must be a direction [x,y,z] in the frame of the bone") }
+    line.normalize().to_array()
+}
+
+/// One bone as the settings have it, on top of what the figure has for it already.
+priv fn joint_of(rig: world.Rig, node: u64, v: std.json.Value, what: str, had: Option<world.JointLimit>) -> world.JointLimit fails { pe_plugin.PluginError } {
+    ch_fields(v, JOINT_FIELDS, what)?
+    let has = |name: str| -> bool { match v.get_view(name) { .Some(x) => !x.is_null(), .None => false } }
+    if has("hinge") && (has("swing") || has("twist") || has("middle")) { fail ch_error("$what has either hinge, or swing with twist and middle") }
+    let fresh = had is .None
+    if fresh && !has("hinge") && !has("swing") { fail ch_error("$what needs hinge, as two angles, or swing, as one") }
+    if fresh && has("hinge") && !has("axis") { fail ch_error("$what needs axis, the line that it turns round") }
+    let l = had ?? world.JointLimit { node }
+    if has("axis") { l.axis = joint_line(v.get_view("axis") ?? .Null, "$what.axis")? }
+    else if fresh {
+        // The bone itself: toward the first bone that hangs on it
+        for n in rig.nodes { if n.parent == .Some(node) && pe_math.Vec3.from_array(n.rest.translation).length() > 1.0e-6f32 { l.axis = pe_math.Vec3.from_array(n.rest.translation).normalize().to_array(); break } }
+        else { fail ch_error("$what needs axis, since no other bone hangs on it") }
+    }
+    if has("hinge") {
+        let span = joint_span(v.get_view("hinge") ?? .Null, "$what.hinge")?
+        l.from = span[0u64]
+        l.to = span[1u64]
+        l.swing = 0.0f32
+        l.middle = .None
+    }
+    if has("twist") {
+        let span = joint_span(v.get_view("twist") ?? .Null, "$what.twist")?
+        l.from = span[0u64]
+        l.to = span[1u64]
+    }
+    for (name, low, high) in [("swing", 0.001f32, 3.1416f32), ("stiffness", 0.01f32, 1000.0f32)] {
+        if !has(name) { continue }
+        let x = mo_json_f32(v, name, std.f32.NAN)
+        if !(x >= low && x <= high) { fail ch_error("$what.$name must be a number from $low to $high") }
+        if name == "swing" { l.swing = pe_math.f32_min(x, 3.1415927f32) } else { l.stiffness = x }
+    }
+    if has("middle") { l.middle = .Some(joint_line(v.get_view("middle") ?? .Null, "$what.middle")?) }
+    l
+}
+
+/// Gives the figure its limits. What comes back is for the report.
+fn joint_settings(mut rig: world.Rig, settings: std.json.Value, mut warnings: Vec<str>) -> Option<std.json.Value> fails { pe_plugin.PluginError } {
+    let .Some(v) = settings.get_view("joints") else { return .None }
+    if v.is_null() { return .None }
+    let like = if v is .Str { value } { value.clone() } else {
+        ch_fields(v, ["like", "bones"], "settings.joints")?
+        match v.get_view("like") { .Some(.Str { value }) => value.clone(), .Some(x) if !x.is_null() => fail ch_error("settings.joints.like must be \"human\""), _ => "" }
+    }
+    let limits = pe_codec.SortedMap.new<world.JointLimit>()
+    let missing: Vec<str> = []
+    if like == "human" {
+        let h = human_joints(rig)
+        limits = move h.limits
+        missing = move h.missing
+        if limits.len() == 0u64 { fail ch_error("settings.joints finds no person in this skeleton. Name the bones in settings.joints.bones") }
+    } else if !like.is_empty() { fail ch_error("settings.joints knows no \"$like\". There is \"human\"") }
+    else {
+        // What the figure has already stays, unless a bone is named
+        for l in rig.limits { let _ = limits.insert(joint_key(l.node), l.clone()) }
+    }
+    if !(v is .Str { .. }) {
+        let bones = ch_map(v, "bones")?
+        for i in 0u64..bones.len() {
+            let name = bones.keys_view()[i].clone()
+            let node = loco_unique_node(rig, name)?
+            let what = "settings.joints.bones.$name"
+            if rig.nodes[node].matrix is .Some(_) { fail ch_error("$what is no bone that turns, but a fixed matrix") }
+            let had = limits.remove(joint_key(node))
+            if bones.val(i) is .Bool { value } && !value { continue }
+            let _ = limits.insert(joint_key(node), joint_of(rig, node, bones.val(i), what, had)?)
+        }
+    }
+    rig.limits = [limits.val(i).to_owned() for i in 0u64..limits.len()]
+    if !missing.is_empty() { warnings.push("settings.joints finds no bone for ${std.text.join(missing, ", ")}, so nothing holds these back. Name them in settings.joints.bones") }
+    let out = std.json.object()
+    out.push("count", j_u64(rig.limits.len()))
+    out.push("bones", j_list([j_str(loco_node_label(rig, l.node)) for l in rig.limits]))
+    .Some(out.finish())
+}

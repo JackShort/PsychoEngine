@@ -2,8 +2,8 @@
 /// and twists a little. Whoever reaches with the whole body stays within them.
 namespace world
 
-/// A hinge turns round `axis` from `from` to `to`. Any other joint leans its axis by up to `swing` from where it is at rest
-/// and twists round it from `from` to `to`.
+/// A hinge turns round `axis` from `from` to `to`. Any other joint leans its axis by up to `swing` from `middle` and twists
+/// round it from `from` to `to`.
 @derive(Eq, Show)
 pub struct JointLimit {
     pub node: u64
@@ -14,6 +14,8 @@ pub struct JointLimit {
     pub to: f32 = 3.1415927f32
     /// A hinge has 0
     pub swing: f32 = 0.0f32
+    /// The middle of the cone, for a joint that is not at rest there, such as a shoulder. Without it that is `axis`
+    pub middle: Option<[f32; 3]> = .None
     /// A joint with 2 turns half as far as its neighbours
     pub stiffness: f32 = 1.0f32
 }
@@ -24,8 +26,9 @@ fn Rig.limits_fault(r: Rig) -> Option<str> {
         let l = r.limits[i]
         if l.node >= r.nodes.len() { return .Some("the limit of a joint belongs to no node") }
         let name = r.nodes[l.node].name
-        let long = l.axis[0u64] * l.axis[0u64] + l.axis[1u64] * l.axis[1u64] + l.axis[2u64] * l.axis[2u64]
-        if !(std.f32.abs(long - 1.0f32) <= 0.001f32) { return .Some("the limit of $name has no axis of length 1") }
+        for v in [l.axis, l.middle ?? l.axis] {
+            if !(std.f32.abs(v[0u64] * v[0u64] + v[1u64] * v[1u64] + v[2u64] * v[2u64] - 1.0f32) <= 0.001f32) { return .Some("the limit of $name has no axis of length 1") }
+        }
         if !(l.from <= l.to && l.from >= -3.1416f32 && l.to <= 3.1416f32) { return .Some("the limit of $name turns from ${l.from} to ${l.to}") }
         if !(l.swing >= 0.0f32 && l.swing <= 3.1416f32 && l.stiffness >= 0.01f32 && l.stiffness <= 1000.0f32) { return .Some("the limit of $name leans by ${l.swing} with a stiffness of ${l.stiffness}") }
         if i > 0u64 && r.limits[i - 1u64].node >= l.node { return .Some("the limits of joints do not follow the order of their nodes") }
@@ -38,7 +41,7 @@ fn read_limits(mut f: Fields) -> Vec<JointLimit> {
     for g in move f.objects("limits") {
         out.push(JointLimit {
             node: g.count("node", 0u32).to_u64(), axis: g.triple("axis", [0.0f32, 1.0f32, 0.0f32])
-            from: g.number("from", -3.1415927f32), to: g.number("to", 3.1415927f32), swing: g.number("swing", 0.0f32), stiffness: g.number("stiffness", 1.0f32)
+            from: g.number("from", -3.1415927f32), to: g.number("to", 3.1415927f32), swing: g.number("swing", 0.0f32), middle: if g.has("middle") { .Some(g.triple("middle", [0.0f32, 1.0f32, 0.0f32])) } else { .None }, stiffness: g.number("stiffness", 1.0f32)
         })
         g.end([], mut f.found)
     }
@@ -54,8 +57,32 @@ fn write_limits(mut o: Written, limits: [JointLimit]) {
         p.number("from", l.from)
         p.number("to", l.to)
         if l.swing > 0.0f32 { p.number("swing", l.swing) }
+        if l.middle is .Some(v) { p.numbers("middle", v) }
         if l.stiffness != 1.0f32 { p.number("stiffness", l.stiffness) }
         rows.push(p.done())
     }
     o.list("limits", rows.view_of())
+}
+
+/// Brings a turn since rest back to where its joint lets it lean and twist. None if it is there already.
+@deterministic
+fn hold_turn(since: pe_math.Quat, axis: pe_math.Vec3, middle: pe_math.Vec3, swing: f32, low: f32, high: f32) -> Option<HeldTurn> {
+    let (twist, line) = (twist_of(since, axis), since.mul_vec3(axis))
+    let (held, angle) = (pe_math.f32_clamp(twist, low, high), lean(middle, line))
+    if held == twist && angle <= swing { return .None }
+    let (stop, leaning) = (pe_math.Vec3.zero(), anim_quat_from_rotation_arc(axis, line))
+    if angle > swing {
+        stop = anim_try_normalize(middle.cross(line)) ?? pe_math.Vec3.zero()
+        leaning = anim_quat_from_rotation_arc(axis, turning(stop.scale(swing)).mul_vec3(middle))
+    }
+    .Some(HeldTurn { turn: leaning.mul_quat(turning(axis.scale(held))).normalize(), leaning, stop, beyond: twist - held })
+}
+
+/// A turn that was held back: the line that it would have to turn round to lean further, and how much too far it twisted.
+@derive(Copy)
+struct HeldTurn {
+    turn: pe_math.Quat
+    leaning: pe_math.Quat
+    stop: pe_math.Vec3
+    beyond: f32
 }

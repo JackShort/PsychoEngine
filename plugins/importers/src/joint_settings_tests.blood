@@ -1,0 +1,101 @@
+/// `settings.joints`: limits that a figure brings along, whichever way its maker turned the bones.
+namespace pe_importers
+
+/// A person in rest pose, 1.8 m tall. `turn` turns the axes of every bone, `stand` the whole figure.
+priv fn js_person(turn: pe_math.Quat, stand: pe_math.Quat) -> world.Rig {
+    let rows: [(str, u64, [f32; 3]); 18] = [
+        ("pelvis", 99u64, [0.0f32, 1.0f32, 0.0f32]), ("spine_01", 0u64, [0.0f32, 1.1f32, 0.0f32]), ("spine_02", 1u64, [0.0f32, 1.25f32, 0.0f32])
+        ("neck_01", 2u64, [0.0f32, 1.5f32, 0.0f32]), ("head", 3u64, [0.0f32, 1.6f32, 0.0f32])
+        ("upperarm_l", 2u64, [0.2f32, 1.45f32, 0.0f32]), ("lowerarm_l", 5u64, [0.4f32, 1.25f32, 0.0f32]), ("hand_l", 6u64, [0.58f32, 1.07f32, 0.0f32])
+        ("upperarm_r", 2u64, [-0.2f32, 1.45f32, 0.0f32]), ("lowerarm_r", 8u64, [-0.4f32, 1.25f32, 0.0f32]), ("hand_r", 9u64, [-0.56f32, 1.09f32, 0.12f32])
+        ("thigh_l", 0u64, [0.1f32, 0.95f32, 0.0f32]), ("calf_l", 11u64, [0.1f32, 0.5f32, 0.02f32]), ("foot_l", 12u64, [0.1f32, 0.08f32, -0.02f32])
+        ("ball_l", 13u64, [0.1f32, 0.02f32, 0.12f32]), ("thigh_r", 0u64, [-0.1f32, 0.95f32, 0.0f32]), ("calf_r", 15u64, [-0.1f32, 0.5f32, 0.02f32])
+        ("foot_r", 16u64, [-0.1f32, 0.08f32, -0.02f32]),
+    ]
+    let rig = world.Rig.none()
+    for (name, parent, at) in rows {
+        let place = stand.mul_vec3(pe_math.Vec3.from_array(at))
+        let rest = if parent == 99u64 { world.BoneTrs { translation: place.to_array(), rotation: stand.mul_quat(turn).to_array(), scale: [1.0f32, 1.0f32, 1.0f32] } } else {
+            let up = stand.mul_vec3(pe_math.Vec3.from_array(rows[parent].2))
+            world.BoneTrs { translation: stand.mul_quat(turn).conjugate().mul_vec3(place.sub(up)).to_array(), rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], scale: [1.0f32, 1.0f32, 1.0f32] }
+        }
+        rig.nodes.push(world.RigNode { name: name.clone(), parent: if parent == 99u64 { .None } else { .Some(parent) }, rest, matrix: .None })
+    }
+    rig
+}
+
+priv fn js_json(text: str) -> std.json.Value { match (try std.json.decode<std.json.Value>(text)) { .Ok(v) => v, .Err(_) => .Null } }
+priv fn js_limit(rig: world.Rig, name: str) -> Option<world.JointLimit> {
+    for l in rig.limits { if rig.nodes[l.node].name == name { return .Some(l.clone()) } }
+    .None
+}
+priv fn js_why(rig: world.Rig, text: str) -> str {
+    let copy = rig.clone()
+    let warnings: Vec<str> = []
+    joint_settings(mut copy, js_json(text), mut warnings) catch { pe_plugin.PluginError.Refused { message, .. } => { return message.clone() }, _ => { return "other" } }
+    "taken"
+}
+
+test "a person gets the joints of one, whichever way the bones are turned" {
+    for (turn, stand) in [
+        (pe_math.Quat.identity(), pe_math.Quat.identity()), (pe_math.Quat.from_rotation_x(1.1f32).mul_quat(pe_math.Quat.from_rotation_z(-2.3f32)), pe_math.Quat.identity())
+        (pe_math.Quat.from_rotation_z(0.7f32), pe_math.Quat.from_rotation_x(-1.5707964f32).mul_quat(pe_math.Quat.from_rotation_y(2.0f32))),
+    ] {
+        let rig = js_person(turn, stand)
+        let warnings: Vec<str> = []
+        let .Some(report) = joint_settings(mut rig, js_json("{\"joints\":\"human\"}"), mut warnings)? else { assert false; return }
+        std.test.assert_eq(std.text.join(warnings, "|"), warnings.len(), 0u64)
+        std.test.assert_eq(std.json.encode(report), rig.limits.len(), 17u64)
+        // In the model: where a bone points when its parent is at rest and it turns by `q`
+        let seen = |line: [f32; 3]| -> pe_math.Vec3 { stand.conjugate().mul_vec3(stand.mul_quat(turn).mul_vec3(pe_math.Vec3.from_array(line))) }
+        for side in ["l", "r"] {
+            let .Some(knee) = js_limit(rig, "calf_$side") else { assert false; return }
+            // A knee turns the shin back: round the line to the left of the figure
+            assert seen(knee.axis).x > 0.99f32 && knee.swing == 0.0f32 && knee.from < 0.0f32 && knee.from > -0.3f32 && knee.to > 2.2f32
+            let .Some(elbow) = js_limit(rig, "lowerarm_$side") else { assert false; return }
+            let (upper, axis) = (if side == "l" { pe_math.Vec3.new(0.2f32, -0.2f32, 0.0f32) } else { pe_math.Vec3.new(-0.2f32, -0.2f32, 0.0f32) }, seen(elbow.axis))
+            let bent = pe_math.Quat.from_axis_angle(axis, 1.0f32).mul_vec3(upper.normalize())
+            std.test.assert_eq("elbow $side turns the arm to ${bent.x} ${bent.y} ${bent.z}", bent.z > 0.8f32, true)
+        }
+        // The right arm stands bent already, so it turns back by as much until it is straight
+        let (.Some(left), .Some(right)) = (js_limit(rig, "lowerarm_l"), js_limit(rig, "lowerarm_r")) else { assert false; return }
+        assert std.f32.abs(left.from) < 0.02f32 && right.from < -0.4f32 && std.f32.abs((right.to - right.from) - (left.to - left.from)) < 1.0e-3f32
+        let .Some(shoulder) = js_limit(rig, "upperarm_r") else { assert false; return }
+        let middle = seen(shoulder.middle ?? [0.0f32, 0.0f32, 0.0f32])
+        assert middle.x < -0.6f32 && middle.z > 0.5f32
+    }
+}
+
+test "single joints come from the settings, and what is wrong is named" {
+    let rig = js_person(pe_math.Quat.identity(), pe_math.Quat.identity())
+    let warnings: Vec<str> = []
+    let text = "{\"joints\":{\"like\":\"human\",\"bones\":{\"head\":false,\"calf_l\":{\"hinge\":[-0.1,1.5]},\"spine_02\":{\"swing\":0.2,\"stiffness\":4},\"hand_l\":{\"swing\":1,\"twist\":[-0.5,0.5],\"axis\":[2,0,0]}}}}"
+    let _ = joint_settings(mut rig, js_json(text), mut warnings)?
+    assert js_limit(rig, "head") is .None
+    let (.Some(knee), .Some(back), .Some(hand)) = (js_limit(rig, "calf_l"), js_limit(rig, "spine_02"), js_limit(rig, "hand_l")) else { assert false; return }
+    assert knee.from == -0.1f32 && knee.to == 1.5f32 && knee.axis[0u64] > 0.99f32
+    assert back.swing == 0.2f32 && back.stiffness == 4.0f32
+    assert hand.axis == [1.0f32, 0.0f32, 0.0f32] && hand.to == 0.5f32
+    // They follow the order of the bones, as the model file wants them
+    for i in 1u64..rig.limits.len() { assert rig.limits[i - 1u64].node < rig.limits[i].node }
+    // Nothing is said, nothing changes
+    let plain = js_person(pe_math.Quat.identity(), pe_math.Quat.identity())
+    assert joint_settings(mut plain, js_json("{}"), mut warnings)? is .None && plain.limits.is_empty()
+    for (wrong, says) in [
+        ("{\"joints\":\"horse\"}", "knows no \"horse\""), ("{\"joints\":{\"bones\":{\"nobody\":{\"swing\":1}}}}", "nobody"), ("{\"joints\":{\"bones\":{\"head\":{}}}}", "needs hinge")
+        ("{\"joints\":{\"bones\":{\"head\":{\"hinge\":[0,1]}}}}", "needs axis"), ("{\"joints\":{\"bones\":{\"calf_l\":{\"hinge\":[1,0],\"axis\":[1,0,0]}}}}", "the smaller one first")
+        ("{\"joints\":{\"bones\":{\"calf_l\":{\"swing\":1,\"hinge\":[0,1]}}}}", "either hinge"), ("{\"joints\":{\"bones\":{\"calf_l\":{\"bend\":1}}}}", "bend"),
+    ] { let why = js_why(plain, wrong); std.test.assert_eq("$wrong: $why", why.contains(says), true) }
+    // A table has no knees
+    let table = world.Rig.none()
+    table.nodes.push(world.RigNode { name: "top", parent: .None, rest: world.BoneTrs { translation: [0.0f32, 0.0f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], scale: [1.0f32, 1.0f32, 1.0f32] }, matrix: .None })
+    assert js_why(table, "{\"joints\":\"human\"}").contains("finds no person")
+}
+
+test "a person without hands is told so" {
+    let rig = js_person(pe_math.Quat.identity(), pe_math.Quat.identity())
+    rig.nodes[7u64].name = "hook"
+    let warnings: Vec<str> = []
+    let _ = joint_settings(mut rig, js_json("{\"joints\":\"human\"}"), mut warnings)?
+    assert warnings.len() == 1u64 && warnings[0u64].contains("hand.L") && !warnings[0u64].contains("hand.R")
+}

@@ -70,6 +70,7 @@ struct ReachJoint {
     /// Of any other joint with limits: back from its rest pose
     rest: pe_math.Quat = pe_math.Quat.identity()
     swing: f32 = 0.0f32
+    middle: pe_math.Vec3 = pe_math.Vec3.zero()
     /// The directions that a limit stops, and how many there are
     stops: [pe_math.Vec3; 2] = [pe_math.Vec3.zero(), pe_math.Vec3.zero()]
     stopped: u32 = 0u32
@@ -238,7 +239,8 @@ priv fn ReachRoom.stand(mut m: ReachRoom, rig: Rig, limits: [JointLimit], locals
         } else {
             m.joints[i].axis = axis
             m.joints[i].rest = back(frame.mul_quat(back(own)).mul_quat(rest))
-            m.joints[i].swing = pe_math.f32_max(limits[l].swing, lean(axis, since.mul_vec3(axis)))
+            m.joints[i].middle = pe_math.Vec3.from_array(limits[l].middle ?? limits[l].axis).normalize_or_zero()
+            m.joints[i].swing = pe_math.f32_max(limits[l].swing, lean(m.joints[i].middle, since.mul_vec3(axis)))
         }
     }
 }
@@ -496,28 +498,20 @@ priv fn ReachRoom.turn_hinge(mut m: ReachRoom, i: u64, by: f32, axis: pe_math.Ve
     m.joints[i].bend = turning(m.joints[i].axis.scale(held))
 }
 
-/// Brings a joint back to where its limits let it lean and twist.
+/// Brings a joint back to where its limits let it lean and twist, and notes what stopped it.
 @deterministic
 priv fn ReachRoom.hold(mut m: ReachRoom, i: u64, above: pe_math.Quat) {
-    let axis = m.joints[i].axis
-    let frame = m.joints[i].frame
-    let now = m.joints[i].rest.mul_quat(m.joints[i].bend).mul_quat(frame)
-    let twist = twist_of(now, axis)
-    let held = pe_math.f32_clamp(twist, m.joints[i].low, m.joints[i].high)
-    let line = now.mul_vec3(axis)
-    let angle = lean(axis, line)
-    let wide = angle > m.joints[i].swing
-    if held == twist && !wide { return }
+    let (axis, frame) = (m.joints[i].axis, m.joints[i].frame)
+    let since = m.joints[i].rest.mul_quat(m.joints[i].bend).mul_quat(frame)
+    let .Some(held) = hold_turn(since, axis, m.joints[i].middle, m.joints[i].swing, m.joints[i].low, m.joints[i].high) else { return }
     let rest = back(m.joints[i].rest)
     let world = above.mul_quat(rest)
-    let round = anim_try_normalize(axis.cross(line)) ?? anim_any_orthonormal(axis)
-    let leaning = turning(round.scale(pe_math.f32_min(angle, m.joints[i].swing)))
-    m.joints[i].bend = rest.mul_quat(leaning).mul_quat(turning(axis.scale(held))).mul_quat(back(frame)).normalize()
+    m.joints[i].bend = rest.mul_quat(held.turn).mul_quat(back(frame)).normalize()
     let stopped = 0u32
-    if wide { m.joints[i].stops[0u64] = world.mul_vec3(round); stopped = 1u32 }
-    if held != twist {
-        let line_now = world.mul_vec3(leaning.mul_vec3(axis))
-        m.joints[i].stops[stopped.to_u64()] = if twist > held { line_now } else { line_now.neg() }
+    if held.stop != pe_math.Vec3.zero() { m.joints[i].stops[0u64] = world.mul_vec3(held.stop); stopped = 1u32 }
+    if held.beyond != 0.0f32 {
+        let line = world.mul_vec3(held.leaning.mul_vec3(axis))
+        m.joints[i].stops[stopped.to_u64()] = if held.beyond > 0.0f32 { line } else { line.neg() }
         stopped += 1u32
     }
     m.joints[i].stopped = stopped
