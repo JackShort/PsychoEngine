@@ -83,3 +83,59 @@ test "a function that gives nothing back can end with any call" {
     let value = "pub fn model() -> str needs { Recipe } { \"\" }"
     assert with_dropped_value(value, entry) == value
 }
+
+priv fn lamp_words() -> ScriptLibrary {
+    ScriptLibrary {
+        name: "words"
+        files: [("words.blood", r##"namespace words
+
+/// What a lamp can have besides.
+pub struct LampMore {
+    /// Its colour (a hex text), such as "#ffffff".
+    color: str = ""
+    size: [f64; 2] = [0.0, 0.0]
+    pub shadow: bool = false
+}
+pub struct Spare { bolts: i64 = 0, nuts: i64 = 0 }
+pub struct Part { weight: f64 }
+pub struct WeatherMore { fog: f64 = 0.0, rain: f64 = 0.0 }
+pub fn lamp(lumens: f64, o: LampMore = LampMore {}) -> str { "${lumens} ${o.color} ${o.size[0u64]} ${o.shadow}" }
+pub fn part(weight: f64) -> Part { Part { weight } }
+pub fn Part.wrapped(p: Part, o: LampMore = LampMore {}) -> Part { Part { weight: p.weight + o.size[1u64] } }
+pub fn spare(s: Spare) -> i64 { s.bolts + s.nuts }
+pub fn place(what: str, p: Part) -> str { "$what ${p.weight}" }
+pub fn weather(o: WeatherMore) -> Part { Part { weight: o.fog + o.rain } }
+pub fn weather_of(p: Part) -> f64 { p.weight }
+"##)]
+        entry: "pub fn say("
+        call: ".Ok(say(input_str))"
+    }
+}
+
+test "an option that a word does not have is told with the word, its line and the nearest one" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, ScriptDlRaw, LibraryScripts.Live } {
+        // One in each function, because the compiler tells the first wrong `let` of a function
+        let source = r##"fn z() -> Part { weather(fogg: 0.1) } pub fn say(_i: str) -> str { let _ = (z(), c(), d(), g()); "${a()} ${b()} ${e()}" }
+// lamp(fog: 1.0) in a comment counts for nothing
+fn a() -> str { lamp(300.0, colour: "#fff (x: 1)") }
+fn b() -> str { place("x", part(1.0).wrapped(
+    siz: [1.0, 2.0])) }
+fn c() -> i64 { spare(bolt: 3) }
+fn d() -> f64 { weather_of(fog: 0.3) }
+fn e() -> str { lamp(1.0, rain: 2.0) }
+fn g() -> WeatherMore { WeatherMore { foog: 1.0 } }"##
+        let all: Vec<str> = []
+        match LibraryScripts.call(lamp_words(), source, "") {
+            .Err(.Refused { all: wrong }) => for r in wrong { all.push("${r.line ?? 0u32} ${r.at}: ${r.message} ${r.hint ?? ""}") }
+            _ => all.push("not refused")
+        }
+        let told = std.text.join(all, "\n")
+        std.test.assert_eq("told $told", told, "1 weather: `weather` has no option `fogg`. Did you mean `fog`? The options of `weather` are fog, rain.
+3 lamp: `lamp` has no option `colour`. Did you mean `color`? The options of `lamp` are color, size, shadow.
+5 wrapped: `wrapped` has no option `siz`. Did you mean `size`? The options of `wrapped` are color, size, shadow.
+6 spare: `spare` has no option `bolt`. Did you mean `bolts`? The options of `spare` are bolts, nuts.
+7 weather_of: `weather_of` has no options, so no `fog` either. `fog` is an option of `weather`.
+8 lamp: `lamp` has no option `rain`. `rain` is an option of `weather`. The options of `lamp` are color, size, shadow.
+9 WeatherMore: `WeatherMore` has no option `foog`. Did you mean `fog`? The options of `WeatherMore` are fog, rain.")
+    }
+}

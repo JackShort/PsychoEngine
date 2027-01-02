@@ -140,7 +140,7 @@ priv fn call_library_script(
         }
         .Err(.Io { msg }) => return .Err(.Host { message: msg.clone() })
         .Err(.CompilerFailed { exit_code, stdout, stderr }) => {
-            let all = script_refusals(stdout, library.name, source)
+            let all = script_refusals(stdout, library, source)
             if !all.is_empty() { return .Err(.Refused { all: move all }) }
             let said = if stderr.trim().len() == 0u64 { stdout } else { stderr }
             return .Err(.Host { message: "The compiler ended with $exit_code and said: ${said[..std.text.floor_char_boundary(said, 600u64)]}" })
@@ -171,12 +171,24 @@ pub struct ScriptRefusal {
 }
 
 /// The refusals in the compiler's answer for a script with a library. A refusal in the library itself has no line.
-pub fn script_refusals(answer: str, library: str, source: str) -> Vec<ScriptRefusal> {
+pub fn script_refusals(answer: str, library: ScriptLibrary, source: str) -> Vec<ScriptRefusal> {
     let out: Vec<ScriptRefusal> = []
+    let options: Option<LibraryOptions> = .None
     let all = std.json.Value.parse(answer) catch { _ => return out }
     let .Some(.List { items }) = all.get_view("diagnostics") else { return out }
     for i in 0u64..items.len() {
-        if items[i] is .Str { value: text } { out.push(refusal_of(text.clone(), library, source)) }
+        let text = (items[i].as_str() ?? continue).clone()
+        let told = refusal_of(text, library.name, source)
+        // The compiler gives the bare name of an option that a word does not have
+        if told.code == "extra_struct_field" && spot_of(after(text, "script/src/entry.blood:") ?? "") is .Some((line, column)) {
+            if options is .None { options = .Some(LibraryOptions.of(library, source)) }
+            if options is .Some(all) && all.about(source, told.message, line, column) is .Some((message, fix, word)) {
+                told.message = message
+                told.at = word
+                if !fix.is_empty() { told.hint = .Some(fix) }
+            }
+        }
+        out.push(move told)
     }
     out
 }
@@ -261,6 +273,11 @@ priv fn after(text: str, mark: str) -> Option<str> {
 priv fn before(text: str, mark: str) -> Option<str> {
     let .Some(i) = (try text.find(mark)).ok() else { return .None }
     .Some(text[..i].clone())
+}
+
+/// What follows the last mark, or all of it without one.
+priv fn after_last(text: str, mark: str) -> str {
+    match (try text.rfind(mark)).ok() { .Some(i) => text[i + mark.len()..].clone(), .None => text.clone() }
 }
 
 priv fn before_last(text: str, mark: str) -> Option<str> {

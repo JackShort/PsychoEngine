@@ -1,0 +1,191 @@
+/// What to say about an option that a word of a library does not have: which word it was, the nearest option that it has, and
+/// which other words have this one.
+namespace pe_script
+
+/// The words of a library with the struct that holds the options of each, and the fields of every struct.
+struct LibraryOptions {
+    priv words: Vec<(str, str)>
+    priv fields: Map<str, Vec<str>>
+    /// Structs in which no field has to be given
+    priv optional: std.Set<str>
+}
+
+/// More than this many names help nobody.
+priv const MOST_PLACES: u64 = 6u64
+
+fn LibraryOptions.of(library: ScriptLibrary, source: str) -> LibraryOptions {
+    let out = LibraryOptions { words: [], fields: Map.new<str, Vec<str>>(), optional: std.Set.new<str>() }
+    // The script's own functions and structs take options in the same way
+    out.read(source)
+    for (_, text) in library.files { out.read(text) }
+    out
+}
+
+priv fn LibraryOptions.read(mut o: LibraryOptions, text: str) {
+    let code = without_comments_and_strings(text)
+    let b: [u8] = code
+    let i = 0u64
+    while i < b.len() {
+        if !is_word_byte(b[i]) { i += 1u64; continue }
+        let from = i
+        while i < b.len() && is_word_byte(b[i]) { i += 1u64 }
+        let word: str = code[from..i]
+        if word != "struct" && word != "fn" { continue }
+        while i < b.len() && b[i] == ' ' { i += 1u64 }
+        let named = i
+        while i < b.len() && (is_word_byte(b[i]) || b[i] == '.') { i += 1u64 }
+        let name = code[named..i].clone()
+        let open = if word == "fn" { '(' } else { '{' }
+        while i < b.len() && b[i] != open && b[i] != '\n' { i += 1u64 }
+        if name.is_empty() || i >= b.len() || b[i] != open { continue }
+        let items = items_between(code, i)
+        if word == "struct" {
+            let fields: Vec<str> = []
+            let free = true
+            for item in items { if item_name(item) is .Some(f) { fields.push(f); free = free && item.contains(" = ") } }
+            if free { o.optional.insert(name.clone()) }
+            o.fields.insert(name, fields)
+            continue
+        }
+        let last = ""
+        for item in items { if !item.starts_with("@") { last = item.clone() } }
+        if after(last, ":") is .Some(kind) { o.words.push((name, first_word(kind.trim().clone()))) }
+    }
+}
+
+/// The items between the bracket at `open` and the one that closes it. A line end or a comma ends one.
+priv fn items_between(code: str, open: u64) -> Vec<str> {
+    let b: [u8] = code
+    let out: Vec<str> = []
+    let (deep, from) = (0u64, open + 1u64)
+    for i in open..b.len() {
+        let c = b[i]
+        let arrow = c == '>' && (b[i - 1u64] == '-' || b[i - 1u64] == '=')
+        if c == '(' || c == '[' || c == '{' || c == '<' { deep += 1u64 }
+        let closes = (c == ')' || c == ']' || c == '}' || c == '>') && !arrow
+        if closes { deep -= 1u64 }
+        if deep > 1u64 || (deep == 1u64 && c != ',' && c != '\n') { continue }
+        let item = code[from..i].trim()
+        if !item.is_empty() { out.push(item.clone()) }
+        from = i + 1u64
+        if deep == 0u64 { break }
+    }
+    out
+}
+
+/// `fov` of `pub fov: f64 = UNSET`.
+priv fn item_name(item: str) -> Option<str> {
+    let name = (before(item, ":") ?? return .None).trim().replace("pub ", "").replace("priv ", "")
+    let b: [u8] = name
+    for c in b { if !is_word_byte(c) { return .None } }
+    if name.is_empty() { .None } else { .Some(name) }
+}
+
+priv fn first_word(text: str) -> str {
+    let b: [u8] = text
+    let to = 0u64
+    while to < b.len() && is_word_byte(b[to]) { to += 1u64 }
+    text[..to].clone()
+}
+
+/// The options of a word. A parameter that is a value of its own, such as a form, has fields too, but those are no options.
+priv fn LibraryOptions.options_of(o: LibraryOptions, kind: str) -> Vec<str> {
+    if !kind.ends_with("More") && !o.optional.contains(kind) { return [] }
+    match o.fields.lookup(kind) { .Some(f) => f.clone(), .None => [] }
+}
+
+/// The word around a place in the script, and whether it is a struct that is written out.
+priv fn word_around(code: str, at: u64) -> Option<(str, bool)> {
+    let b: [u8] = code
+    let (deep, i) = (0u64, at)
+    while i > 0u64 {
+        i -= 1u64
+        let c = b[i]
+        if c == ')' || c == ']' || c == '}' { deep += 1u64; continue }
+        if c != '(' && c != '[' && c != '{' { continue }
+        if deep > 0u64 { deep -= 1u64; continue }
+        if c == '[' { return .None }
+        let to = i
+        while to > 0u64 && b[to - 1u64] == ' ' { to -= 1u64 }
+        let from = to
+        while from > 0u64 && (is_word_byte(b[from - 1u64]) || b[from - 1u64] == '.') { from -= 1u64 }
+        return if from == to { .None } else { .Some((code[from..to].clone(), c == '{')) }
+    }
+    .None
+}
+
+/// Where the option stands. The compiler counts the first line with what comes before the script there, so the nearest place counts.
+priv fn place_of_option(code: str, option: str, line: u32, column: u32) -> Option<u64> {
+    let (start, lines) = (0u64, code.split("\n"))
+    for k in 0u64..line.to_u64() - 1u64 { if k < lines.len() { start += lines[k].len() + 1u64 } }
+    if line.to_u64() > lines.len() { return .None }
+    let text: str = lines[line.to_u64() - 1u64]
+    let b: [u8] = text
+    let wanted = column.to_u64() - 1u64
+    let best: Option<u64> = .None
+    let i = 0u64
+    while i + option.len() <= text.len() {
+        let end = i + option.len()
+        let whole = text[i..].starts_with(option) && (i == 0u64 || !is_word_byte(b[i - 1u64])) && text[end..].trim().starts_with(":")
+        if whole {
+            let far = |p: u64| -> u64 { if p > wanted { p - wanted } else { wanted - p } }
+            if best is .None || best is .Some(was) && far(i) < far(was) { best = .Some(i) }
+        }
+        i += 1u64
+        while i < text.len() && !text.is_char_boundary(i) { i += 1u64 }
+    }
+    match best { .Some(i) => .Some(start + i), .None => .None }
+}
+
+/// The message and the advice for an option that a word does not have. None if the place is no call and no struct.
+fn LibraryOptions.about(o: LibraryOptions, source: str, option: str, line: u32, column: u32) -> Option<(str, str, str)> {
+    let code = without_comments_and_strings(source)
+    let (name, written_out) = word_around(code, place_of_option(code, option, line, column)?)?
+    // `.envelope` is a word of whatever stands before it
+    let short = after_last(name, ".")
+    let has: Vec<str> = []
+    let known = written_out
+    if written_out { has = match o.fields.lookup(name) { .Some(f) => f.clone(), .None => [] } }
+    else { for (word, kind) in o.words { if word == name || (name.contains(".") && word.ends_with(".$short")) { known = true; has = o.options_of(kind); if !has.is_empty() { break } } } }
+    let places: Vec<str> = []
+    for (word, kind) in o.words {
+        let called = if word.contains(".") { ".${after_last(word, ".")}" } else { word.clone() }
+        if places.len() < MOST_PLACES && !called.starts_with("._") && o.options_of(kind).contains(option) && !places.contains("`$called`") { places.push("`$called`") }
+    }
+    let told = if !known { "There is no option `$option` here." } else if has.is_empty() { "`$short` has no options, so no `$option` either." } else { "`$short` has no option `$option`." }
+    let near = nearest_option(option, has)
+    if near is .Some(n) { told = "$told Did you mean `$n`?" }
+    let fix = ""
+    if near is .None && !places.is_empty() { fix = "`$option` is an option of ${std.text.join(places, ", ")}." }
+    if !has.is_empty() { fix = "$fix The options of `$short` are ${std.text.join(has, ", ")}.".trim().clone() }
+    .Some((told, fix, short))
+}
+
+/// The one that is written most alike, if it is alike at all: one letter in three may differ, and one more.
+priv fn nearest_option(word: str, all: [str]) -> Option<str> {
+    let best: Option<(u64, str)> = .None
+    for it in all {
+        let d = letters_apart(word, it)
+        let longer = if it.len() > word.len() { it.len() } else { word.len() }
+        if d > longer / 3u64 + (if longer > 4u64 { 1u64 } else { 0u64 }) { continue }
+        if best is .Some((was, _)) && was <= d { continue }
+        best = .Some((d, it.clone()))
+    }
+    match best { .Some((_, it)) => .Some(it.clone()), .None => .None }
+}
+
+/// How many letters one has to put in, take out or change.
+priv fn letters_apart(a: [u8], b: [u8]) -> u64 {
+    let row: Vec<u64> = [j for j in 0u64..b.len() + 1u64]
+    for i in 0u64..a.len() {
+        let before = row[0u64]
+        row[0u64] = i + 1u64
+        for j in 0u64..b.len() {
+            let changed = before + (if a[i] == b[j] { 0u64 } else { 1u64 })
+            before = row[j + 1u64]
+            let other = (if before < row[j] { before } else { row[j] }) + 1u64
+            row[j + 1u64] = if changed < other { changed } else { other }
+        }
+    }
+    row[b.len()]
+}
