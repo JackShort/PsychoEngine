@@ -1,0 +1,181 @@
+/// Unpacks `DWAA` and `DWAB`: OpenEXR's packing with losses, which keeps squares of eight by eight
+/// points as waves. Only red, green and blue are made, the other channels stay 0.
+namespace art_cook
+
+/// Where the steps along the diagonals of a square lie in it.
+priv const DIAGONAL: [u64; 64] = [
+    0u64, 1u64, 8u64, 16u64, 9u64, 2u64, 3u64, 10u64, 17u64, 24u64, 32u64, 25u64, 18u64, 11u64, 4u64, 5u64,
+    12u64, 19u64, 26u64, 33u64, 40u64, 48u64, 41u64, 34u64, 27u64, 20u64, 13u64, 6u64, 7u64, 14u64, 21u64, 28u64,
+    35u64, 42u64, 49u64, 56u64, 57u64, 50u64, 43u64, 36u64, 29u64, 22u64, 15u64, 23u64, 30u64, 37u64, 44u64, 51u64,
+    58u64, 59u64, 52u64, 45u64, 38u64, 31u64, 39u64, 46u64, 53u64, 60u64, 61u64, 54u64, 47u64, 55u64, 62u64, 63u64,
+]
+
+/// What belongs to a channel whose name ends so.
+priv struct WaveRule {
+    ending: str
+    /// 0 red, 1 green and 2 blue of a colour that is packed as one
+    place: Option<u64>
+    /// 1 for waves
+    way: u32
+    any_case: bool
+    number: u32
+}
+
+priv fn last_name(name: str) -> str {
+    let at = name.len()
+    while at > 0u64 && name.byte(at - 1u64) != 46u8 { at -= 1u64 }
+    name[at..name.len()].clone()
+}
+
+priv fn WaveRule.fits(r: WaveRule, name: str, number: ExrNumber) -> bool {
+    let n = match number { .Whole => 0u32, .Half => 1u32, .Float => 2u32 }
+    if n != r.number { return false }
+    let own = last_name(name)
+    if r.any_case { std.text.ascii_lower_str(own) == std.text.ascii_lower_str(r.ending) } else { own == r.ending }
+}
+
+/// The rules of a file, and where they end.
+priv fn wave_rules(data: [u8], from: u64) -> (Vec<WaveRule>, u64) fails { art.ArtError } {
+    if from + 2u64 > data.len() { fail exr_damaged() }
+    let size = art.read_u16_le(data, from).to_u64()
+    if size < 2u64 || from + size > data.len() { fail exr_damaged() }
+    let end = from + size
+    let at = from + 2u64
+    let rules = Vec.new<WaveRule>()
+    while at < end {
+        let stop = at
+        while stop < end && data[stop] != 0u8 { stop += 1u64 }
+        if stop + 3u64 > end { fail exr_damaged() }
+        let how = data[stop + 1u64].to_u32()
+        rules.push(WaveRule {
+            ending: std.text.from_utf8_lossy(data[at..stop])
+            place: if how >> 4u32 == 0u32 { .None } else { .Some((how >> 4u32).to_u64() - 1u64) }
+            way: (how >> 2u32) & 3u32
+            any_case: (how & 1u32) != 0u32
+            number: data[stop + 2u64].to_u32()
+        })
+        at = stop + 3u64
+    }
+    (move rules, end)
+}
+
+/// The waves of a square as numbers of its points.
+priv fn wave_square(mut v: [f32; 64]) {
+    let at = |k: f32| 0.5f32 * std.f32.cos(k * 3.14159265f32 / 16.0f32)
+    let (a, b, c, d, e, f, g) = (at(4.0f32), at(1.0f32), at(2.0f32), at(3.0f32), at(5.0f32), at(6.0f32), at(7.0f32))
+    for pass in 0u64..2u64 {
+        let (near, far) = if pass == 0u64 { (1u64, 8u64) } else { (8u64, 1u64) }
+        for line in 0u64..8u64 {
+            let o = line * far
+            let x = |i: u64| v[o + i * near]
+            let (x0, x1, x2, x3, x4, x5, x6, x7) = (x(0u64), x(1u64), x(2u64), x(3u64), x(4u64), x(5u64), x(6u64), x(7u64))
+            let odd = [
+                b * x1 + d * x3 + e * x5 + g * x7
+                d * x1 - g * x3 - b * x5 - e * x7
+                e * x1 - b * x3 + g * x5 + d * x7
+                g * x1 - e * x3 + d * x5 - b * x7
+            ]
+            let (up, down) = (a * (x0 + x4), a * (x0 - x4))
+            let (wide, slim) = (c * x2 + f * x6, f * x2 - c * x6)
+            let even = [up + wide, down + slim, down - slim, up - wide]
+            for i in 0u64..4u64 {
+                v[o + i * near] = even[i] + odd[i]
+                v[o + (7u64 - i) * near] = even[i] - odd[i]
+            }
+        }
+    }
+}
+
+/// The light of a number that was made even for the eye.
+priv fn wave_light(h: u16) -> u16 {
+    if (h & 0x7c00u16) == 0x7c00u16 { return 0u16 }
+    let v = pe_math.f16_to_f32(h & 0x7fffu16).to_f64()
+    let light = if v <= 1.0 { std.f64.pow(v, 2.2) } else { std.f64.exp(2.2 * (v - 1.0)) }
+    pe_math.f16_from_f32(light.to_f32()) | (h & 0x8000u16)
+}
+
+fn exr_waves(data: [u8], channels: [ExrChannel], picked: [u64; 3], across: u64, down: u64) -> Vec<u8> fails { art.ArtError } {
+    if data.len() < 88u64 { fail exr_damaged() }
+    let sizes: [u64; 11] = [0u64; 11]
+    for i in 0u64..11u64 {
+        if art.read_u32_le(data, 8u64 * i + 4u64) != 0u32 { fail exr_damaged() }
+        sizes[i] = art.read_u32_le(data, 8u64 * i).to_u64()
+    }
+    if sizes[0u64] < 2u64 { fail .Unsupported("The OpenEXR picture uses an early form of DWA. Save it again with the packing ZIP or PIZ.") }
+    let (rules, at) = wave_rules(data, 88u64)?
+    let other = "The OpenEXR picture packs its colours in an unusual way with DWA. Save it again with the packing ZIP or PIZ."
+    for i in 0u64..3u64 {
+        let c = channels[picked[i]]
+        let rule: Option<u64> = .None
+        for r in 0u64..rules.len() { if rules[r].fits(c.name, c.number) { rule = .Some(r); break } }
+        let .Some(r) = rule else { fail .Unsupported(other) }
+        if rules[r].way != 1u32 || rules[r].place != .Some(i) { fail .Unsupported(other) }
+    }
+    // The colour whose waves come first in the block is the only one here.
+    for i in 0u64..channels.len() {
+        if i == picked[0u64] || i == picked[1u64] || i == picked[2u64] { continue }
+        for r in 0u64..rules.len() {
+            if rules[r].fits(channels[i].name, channels[i].number) {
+                if rules[r].way == 1u32 && !(rules[r].place is .None) { fail .Unsupported("The OpenEXR picture has several colours per point and is packed with DWA. Save it again with one picture in it, or with the packing ZIP or PIZ.") }
+                break
+            }
+        }
+    }
+    let fine_at = at + sizes[2u64]
+    let coarse_at = fine_at + sizes[3u64]
+    if coarse_at + sizes[4u64] > data.len() { fail exr_damaged() }
+    let (squares_across, squares_down) = ((across + 7u64) / 8u64, (down + 7u64) / 8u64)
+    let squares = squares_across * squares_down
+    if sizes[9u64] < 3u64 * squares || sizes[9u64] > 64u64 * (squares + 1u64) * channels.len() || sizes[8u64] > 64u64 * (squares + 1u64) * channels.len() { fail exr_damaged() }
+    let fine = if sizes[8u64] == 0u64 { Vec.new<u16>() } else if sizes[10u64] == 0u64 {
+        exr_code_words(data[fine_at..coarse_at], sizes[8u64])?
+    } else {
+        let bytes = exr_inflate(data[fine_at..coarse_at], 2u64 * sizes[8u64])?
+        [art.read_u16_le(bytes.view_of(), 2u64 * i) for i in 0u64..sizes[8u64]]
+    }
+    let coarse = exr_zip_bytes(data[coarse_at..coarse_at + sizes[4u64]], 2u64 * sizes[9u64])?
+
+    let point = exr_point_bytes(channels)
+    let out = Vec.filled<u8>(across * down * point, 0u8)
+    let before: [u64; 3] = [0u64; 3]
+    for i in 0u64..3u64 { before[i] = across * exr_point_bytes(channels[0u64..picked[i]]) }
+    let next = 0u64
+    for row in 0u64..squares_down {
+        for column in 0u64..squares_across {
+            let colors: [[f32; 64]; 3] = [[0.0f32; 64]; 3]
+            for c in 0u64..3u64 {
+                let v: [f32; 64] = [0.0f32; 64]
+                v[0u64] = pe_math.f16_to_f32(art.read_u16_le(coarse.view_of(), 2u64 * (c * squares + row * squares_across + column)))
+                let k = 1u64
+                while k < 64u64 {
+                    if next >= fine.len() { fail exr_damaged() }
+                    let word = fine[next]
+                    next += 1u64
+                    if (word & 0xff00u16) == 0xff00u16 {
+                        let skip = (word & 255u16).to_u64()
+                        k = if skip == 0u64 { 64u64 } else { k + skip }
+                    } else {
+                        v[DIAGONAL[k]] = pe_math.f16_to_f32(word)
+                        k += 1u64
+                    }
+                }
+                wave_square(mut v)
+                colors[c] = v
+            }
+            for y in 0u64..std.num.min(8u64, down - 8u64 * row) {
+                for x in 0u64..std.num.min(8u64, across - 8u64 * column) {
+                    let i = 8u64 * y + x
+                    let (light, blue, red) = (colors[0u64][i], colors[1u64][i], colors[2u64][i])
+                    let rgb = [light + 1.5747f32 * red, light - 0.1873f32 * blue - 0.4682f32 * red, light + 1.8556f32 * blue]
+                    for c in 0u64..3u64 {
+                        let h = wave_light(pe_math.f16_from_f32(rgb[c]))
+                        let number = channels[picked[c]].number
+                        let to = (8u64 * row + y) * across * point + before[c] + (8u64 * column + x) * number.bytes()
+                        if number is .Half { out[to] = (h & 255u16).to_u8(); out[to + 1u64] = (h >> 8u16).to_u8() } else { art.write_u32_le(mut out.items.slice_mut(0u64, out.len()), to, std.f32.to_bits(pe_math.f16_to_f32(h))) }
+                    }
+                }
+            }
+        }
+    }
+    move out
+}

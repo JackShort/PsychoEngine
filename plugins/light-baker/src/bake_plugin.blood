@@ -12,7 +12,7 @@ priv struct LoadedProject {
     pub raw_scene: std.json.Value
     pub models: pe_codec.SortedMap<art.ModelFile>
     pub clustered: pe_codec.SortedMap<bool>
-    pub sky_sh: Option<[pe_math.Vec4; 9]>
+    pub sky_rays: Option<art_cook.SkyRays>
     pub material_texts: pe_codec.SortedMap<str>
     pub instance_texts: pe_codec.SortedMap<str>
     pub function_texts: pe_codec.SortedMap<str>
@@ -75,7 +75,7 @@ priv fn load_project_via_ctx(mut ctx: pe_plugin.AuthorCtx, load_blobs: bool) -> 
     let asset_texts = ctx.asset_records.clone_map()
     let models = pe_codec.SortedMap.new<art.ModelFile>()
     let clustered = pe_codec.SortedMap.new<bool>()
-    let sky_sh: Option<[pe_math.Vec4; 9]> = .None
+    let sky_rays: Option<art_cook.SkyRays> = .None
 
     for i in 0u64..model_ids.len() {
         let aid = model_ids[i]
@@ -111,9 +111,11 @@ priv fn load_project_via_ctx(mut ctx: pe_plugin.AuthorCtx, load_blobs: bool) -> 
                     let dig = match sv.get_view("digest") { .Some(.Str { value }) => value.clone(), _ => "" }
                     if fmt == "sky" && !dig.is_empty() {
                         if ctx.stored(dig, fmt)? is .Some(bytes) {
-                            if (try art.read_sky(bytes.view_of())) is .Ok(sp) {
-                                sky_sh = .Some(sp.bands)
-                            }
+                            // A light that the scene does not have would be worse than none.
+                            let sky = match pre_read.project.game.environment.sky { .Some(s) => s.clone_sky(), .None => world.Sky.default() }
+                            sky_rays = .Some(art_cook.SkyRays.of(bytes.view_of(), sky) catch {
+                                e => fail pe_plugin.PluginError.ValidationFailed { reason: "the sky ${sid} cannot be read: ${e.message()}" }
+                            })
                         }
                     }
                 }
@@ -162,7 +164,7 @@ priv fn load_project_via_ctx(mut ctx: pe_plugin.AuthorCtx, load_blobs: bool) -> 
         raw_scene: move raw_scene
         models: move models
         clustered: move clustered
-        sky_sh
+        sky_rays: move sky_rays
         material_texts: move material_texts
         instance_texts: move instance_texts
         function_texts: move function_texts
@@ -466,7 +468,7 @@ pub fn prepare_scene_bake_via_ctx(mut ctx: pe_plugin.AuthorCtx, args: std.json.V
     }
 
     // 7. Extract real scene geometry, UV2 charts, atlas layout, BVH, lamps, and sky
-    let scene = match extract_bake_scene(scoped_proj, loaded.library, loaded.models, loaded.clustered, loaded.sky_sh, ask) {
+    let scene = match extract_bake_scene(scoped_proj, loaded.library, loaded.models, loaded.clustered, move loaded.sky_rays, ask) {
         .Ok(sc) => move sc
         .Err(why) => fail pe_plugin.PluginError.ValidationFailed { reason: move why }
     }

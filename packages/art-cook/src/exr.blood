@@ -1,0 +1,277 @@
+/// Reads OpenEXR pictures of light: with and without tiles, one part or several, and every packing
+/// that the format has. Numbers of 16 and 32 bits come as they are, in linear light of sRGB.
+namespace art_cook
+
+priv struct ExrHeader {
+    channels: Vec<ExrChannel>
+    /// An x, y to the left above and one to the right below, both inside
+    stored: [i64; 4]
+    shown: [i64; 4]
+    packing: ExrPacking
+    /// Width and height of a tile
+    tile: Option<(u64, u64)>
+    /// 0 without smaller pictures, 1 with halves of both sides and 2 with each side on its own
+    levels: u32
+    /// Blocks of the part, if it says so
+    blocks: Option<u64>
+    /// Colours and white as x and y, if they are not those of sRGB
+    primaries: Option<[f32; 8]>
+    /// Whether the part is a flat picture
+    flat: bool
+}
+
+/// An OpenEXR picture whose header is read.
+pub struct ExrFile {
+    pub width: u64
+    pub height: u64
+    /// What is stored may be less than what is shown. The rest is black.
+    left: u64
+    top: u64
+    across: u64
+    down: u64
+    channels: Vec<ExrChannel>
+    /// Red, green and blue
+    picked: [u64; 3]
+    packing: ExrPacking
+    tile: Option<(u64, u64)>
+    /// Where the places of the blocks are listed
+    table: u64
+    /// Whether the blocks say which part they belong to, and the part that is read
+    parted: bool
+    part: u64
+    to_srgb: Option<[f32; 9]>
+}
+
+priv fn exr_cut() -> art.ArtError { .Truncated("The OpenEXR picture ends in the middle. The file is not whole.") }
+
+/// A text that ends with 0, and where the next byte lies.
+priv fn exr_text(data: [u8], from: u64) -> (str, u64) fails { art.ArtError } {
+    let end = from
+    while end < data.len() && data[end] != 0u8 { end += 1u64 }
+    if end >= data.len() { fail exr_cut() }
+    if end - from > 255u64 { fail .InvalidData("The OpenEXR picture has a name of more than 255 letters in its header.") }
+    (std.text.from_utf8_lossy(data[from..end]), end + 1u64)
+}
+
+priv fn exr_signed(data: [u8], at: u64) -> i64 {
+    let v = art.read_u32_le(data, at).to_i64()
+    if v >= 2147483648i64 { v - 4294967296i64 } else { v }
+}
+
+priv fn exr_channels(data: [u8]) -> Vec<ExrChannel> fails { art.ArtError } {
+    let out = Vec.new<ExrChannel>()
+    let at = 0u64
+    while at < data.len() && data[at] != 0u8 {
+        let (name, next) = exr_text(data, at)?
+        if next + 16u64 > data.len() { fail exr_cut() }
+        let number: ExrNumber = match art.read_u32_le(data, next) { 0u32 => .Whole, 1u32 => .Half, 2u32 => .Float, _ => fail .InvalidData("The channel ${name} of the OpenEXR picture has numbers of an unknown kind.") }
+        if art.read_u32_le(data, next + 8u64) != 1u32 || art.read_u32_le(data, next + 12u64) != 1u32 {
+            fail .Unsupported("The channel ${name} of the OpenEXR picture has fewer points than the picture. Save it with full channels R, G and B.")
+        }
+        out.push(ExrChannel { name: move name, number, logarithm: data[next + 4u64] != 0u8 })
+        at = next + 16u64
+    }
+    if out.len() == 0u64 || out.len() > 256u64 { fail .InvalidData("The OpenEXR picture needs 1 to 256 channels.") }
+    move out
+}
+
+/// One header, and where the next byte lies. None for the empty one that ends a list of parts.
+priv fn exr_header(data: [u8], from: u64) -> (Option<ExrHeader>, u64) fails { art.ArtError } {
+    if from >= data.len() { fail exr_cut() }
+    if data[from] == 0u8 { return (.None, from + 1u64) }
+    let (channels, stored, shown): (Option<Vec<ExrChannel>>, Option<[i64; 4]>, Option<[i64; 4]>) = (.None, .None, .None)
+    let packing: Option<ExrPacking> = .None
+    let tile: Option<(u64, u64)> = .None
+    let levels = 0u32
+    let blocks: Option<u64> = .None
+    let primaries: Option<[f32; 8]> = .None
+    let flat = true
+    let at = from
+    while true {
+        if at >= data.len() { fail exr_cut() }
+        if data[at] == 0u8 { at += 1u64; break }
+        let (name, kind_at) = exr_text(data, at)?
+        let (_, size_at) = exr_text(data, kind_at)?
+        if size_at + 4u64 > data.len() { fail exr_cut() }
+        let size = art.read_u32_le(data, size_at).to_u64()
+        at = size_at + 4u64
+        if size > data.len() - at { fail exr_cut() }
+        let value = data[at..at + size]
+        at += size
+        let window = || -> Option<[i64; 4]> { if size < 16u64 { .None } else { .Some([exr_signed(value, 0u64), exr_signed(value, 4u64), exr_signed(value, 8u64), exr_signed(value, 12u64)]) } }
+        match name {
+            "channels" => { channels = .Some(exr_channels(value)?) }
+            "dataWindow" => { stored = window() }
+            "displayWindow" => { shown = window() }
+            "compression" if size > 0u64 => {
+                let all: [ExrPacking; 10] = [.None, .Rle, .Zips, .Zip, .Piz, .Pxr24, .B44, .B44a, .Dwaa, .Dwab]
+                if value[0u64].to_u64() >= all.len() { fail .Unsupported("The OpenEXR picture uses packing ${value[0u64]}, which this version does not know. Save it again with the packing ZIP or PIZ.") }
+                packing = .Some(all[value[0u64].to_u64()])
+            }
+            "tiles" if size >= 9u64 => {
+                tile = .Some((art.read_u32_le(value, 0u64).to_u64(), art.read_u32_le(value, 4u64).to_u64()))
+                levels = (value[8u64] & 15u8).to_u32()
+            }
+            "chunkCount" if size >= 4u64 => { blocks = .Some(art.read_u32_le(value, 0u64).to_u64()) }
+            "chromaticities" if size >= 32u64 => {
+                let p: [f32; 8] = [0.0f32; 8]
+                for i in 0u64..8u64 { p[i] = art.read_f32_le(value, 4u64 * i) }
+                primaries = .Some(p)
+            }
+            "type" => {
+                let kind_of_part = std.text.from_utf8_lossy(value)
+                flat = kind_of_part == "scanlineimage" || kind_of_part == "tiledimage"
+            }
+            _ => {}
+        }
+    }
+    let (.Some(list), .Some(inside), .Some(pack)) = (channels.take(), stored, packing) else { fail .InvalidData("The OpenEXR picture has no channels, no size or no packing in its header.") }
+    (.Some(ExrHeader { channels: move list, stored: inside, shown: shown ?? inside, packing: pack, tile, levels, blocks, primaries, flat }), at)
+}
+
+/// Red, green and blue: plain ones, one grey channel, or the first layer that has all three.
+priv fn exr_colors(channels: [ExrChannel]) -> Option<[u64; 3]> {
+    let find = |name: str| -> Option<u64> {
+        for i in 0u64..channels.len() { if channels[i].name == name { return .Some(i) } }
+        .None
+    }
+    let of_layer = |layer: str| -> Option<[u64; 3]> {
+        let .Some(r) = find("${layer}R") else { return .None }
+        let .Some(g) = find("${layer}G") else { return .None }
+        let .Some(b) = find("${layer}B") else { return .None }
+        .Some([r, g, b])
+    }
+    if of_layer("") is .Some(c) { return .Some(c) }
+    if find("Y") is .Some(y) && find("RY") is .None { return .Some([y, y, y]) }
+    for i in 0u64..channels.len() {
+        let name = channels[i].name
+        if !name.ends_with(".R") { continue }
+        if of_layer(name[0u64..name.len() - 1u64].clone()) is .Some(c) { return .Some(c) }
+    }
+    .None
+}
+
+priv fn exr_block_count(h: ExrHeader, across: u64, down: u64) -> u64 {
+    let .Some((tw, th)) = h.tile else { return (down + h.packing.rows() - 1u64) / h.packing.rows() }
+    let fields = |w: u64, t: u64| (w + t - 1u64) / t
+    if h.levels == 0u32 { return fields(across, tw) * fields(down, th) }
+    // Smaller pictures are not read, but a part behind them lies further on. Only its list tells.
+    h.blocks ?? fields(across, tw) * fields(down, th)
+}
+
+/// Reads the header of a picture. What is in `data` may come from anywhere.
+pub fn ExrFile.open(data: [u8]) -> ExrFile fails { art.ArtError } {
+    if data.len() < 9u64 || art.read_u32_le(data, 0u64) != 20000630u32 { fail .InvalidData("This is no OpenEXR picture.") }
+    let flags = art.read_u32_le(data, 4u64)
+    if (flags & 255u32) != 2u32 { fail .Unsupported("The OpenEXR picture has version ${flags & 255u32}. This version reads 2.") }
+    if (flags & 0x800u32) != 0u32 && (flags & 0x1000u32) == 0u32 { fail .Unsupported("The OpenEXR picture keeps several depths per point. Save it as a flat picture.") }
+    let parted = (flags & 0x1000u32) != 0u32
+    let headers = Vec.new<ExrHeader>()
+    let at = 8u64
+    while true {
+        let (found, next) = exr_header(data, at)?
+        at = next
+        let .Some(h) = move found else { break }
+        headers.push(move h)
+        if !parted { break }
+        if headers.len() > 1024u64 { fail .InvalidData("The OpenEXR picture has more than 1024 parts.") }
+    }
+    let skipped = 0u64
+    for p in 0u64..headers.len() {
+        let h = headers[p]
+        let (wide, tall) = (h.stored[2u64] - h.stored[0u64] + 1i64, h.stored[3u64] - h.stored[1u64] + 1i64)
+        if wide < 1i64 || tall < 1i64 || wide > 65536i64 || tall > 65536i64 { fail .InvalidDimensions("The OpenEXR picture says that it is ${wide} x ${tall} points large.") }
+        let (across, down) = (wide.to_u64(), tall.to_u64())
+        if h.tile is .Some((tw, th)) && (tw == 0u64 || th == 0u64 || tw > 65536u64 || th > 65536u64) { fail exr_damaged() }
+        let count = exr_block_count(h, across, down)
+        let colors: Option<[u64; 3]> = if h.flat { exr_colors(h.channels.view_of()) } else { .None }
+        let .Some(picked) = colors else {
+            if p + 1u64 == headers.len() {
+                let names = ""
+                for i in 0u64..std.num.min(h.channels.len(), 12u64) { names = if i == 0u64 { h.channels[i].name.clone() } else { "${names}, ${h.channels[i].name}" } }
+                fail .Unsupported("The OpenEXR picture has no channels R, G and B. It has ${names}.")
+            }
+            skipped += count
+            continue
+        }
+        let table = at + 8u64 * skipped
+        if table > data.len() || count > (data.len() - table) / 8u64 { fail exr_cut() }
+        // What is shown may be larger than what is stored, and never the other way round here.
+        let (s, v) = (h.stored, h.shown)
+        let framed = v[0u64] <= s[0u64] && v[1u64] <= s[1u64] && v[2u64] >= s[2u64] && v[3u64] >= s[3u64] && v[2u64] - v[0u64] < 65536i64 && v[3u64] - v[1u64] < 65536i64
+        return ExrFile {
+            width: if framed { (v[2u64] - v[0u64] + 1i64).to_u64() } else { across }
+            height: if framed { (v[3u64] - v[1u64] + 1i64).to_u64() } else { down }
+            left: if framed { (s[0u64] - v[0u64]).to_u64() } else { 0u64 }
+            top: if framed { (s[1u64] - v[1u64]).to_u64() } else { 0u64 }
+            across, down
+            channels: [ExrChannel { name: h.channels[i].name.clone(), number: h.channels[i].number, logarithm: h.channels[i].logarithm } for i in 0u64..h.channels.len()]
+            picked, packing: h.packing, tile: h.tile, table, parted, part: p
+            to_srgb: if h.primaries is .Some(c) { srgb_from(c) } else { .None }
+        }
+    }
+    fail .InvalidData("The OpenEXR picture has no part.")
+}
+
+/// Rows of a band: what has to be unpacked together.
+priv fn ExrFile.step(f: ExrFile) -> u64 { if f.tile is .Some((_, th)) { th } else { f.packing.rows() } }
+
+pub fn ExrFile.bands(f: ExrFile) -> u64 { (f.down + f.step() - 1u64) / f.step() }
+
+/// The first row of a band in the picture that is shown, and how many it has.
+pub fn ExrFile.band(f: ExrFile, i: u64) -> (u64, u64) { (f.top + i * f.step(), std.num.min(f.step(), f.down - i * f.step())) }
+
+/// Where block `i` of the list begins behind its own header, and how long it is.
+priv fn ExrFile.block(f: ExrFile, data: [u8], i: u64, wanted: [i64; 4]) -> (u64, u64) fails { art.ArtError } {
+    let entry = f.table + 8u64 * i
+    if art.read_u32_le(data, entry + 4u64) > 0xffffu32 { fail exr_damaged() }
+    let at = art.read_u32_le(data, entry).to_u64() | (art.read_u32_le(data, entry + 4u64).to_u64() << 32u64)
+    let words = (if f.parted { 1u64 } else { 0u64 }) + (if f.tile is .Some(_) { 4u64 } else { 1u64 }) + 1u64
+    if at == 0u64 || at >= data.len() || 4u64 * words > data.len() - at { fail exr_cut() }
+    let k = at
+    if f.parted {
+        if art.read_u32_le(data, k).to_u64() != f.part { fail exr_damaged() }
+        k += 4u64
+    }
+    for j in 0u64..(if f.tile is .Some(_) { 4u64 } else { 0u64 }) { if exr_signed(data, k + 4u64 * j) != wanted[j] { fail exr_damaged() } }
+    let size = art.read_u32_le(data, at + 4u64 * (words - 1u64)).to_u64()
+    let start = at + 4u64 * words
+    if size > data.len() - start { fail exr_cut() }
+    (start, size)
+}
+
+/// One number as light: never below 0, never endless.
+@inline
+priv fn exr_light(raw: [u8], at: u64, number: ExrNumber) -> f32 {
+    match number {
+        .Half => pe_math.f16_to_f32(art.read_u16_le(raw, at))
+        .Float => art.read_f32_le(raw, at)
+        .Whole => art.read_u32_le(raw, at).to_f32() / 4294967295.0f32
+    }
+}
+
+/// Red, green and blue of every point of a band that is shown, row by row.
+pub fn ExrFile.read(f: ExrFile, data: [u8], i: u64) -> Vec<f32> fails { art.ArtError } {
+    let (_, rows) = f.band(i)
+    let out = Vec.filled<f32>(rows * f.width * 3u64, 0.0f32)
+    let point = exr_point_bytes(f.channels.view_of())
+    let before: [u64; 3] = [0u64; 3]
+    for c in 0u64..3u64 { before[c] = exr_point_bytes(f.channels.view_of()[0u64..f.picked[c]]) }
+    let (wide, fields) = if f.tile is .Some((tw, _)) { (tw, (f.across + tw - 1u64) / tw) } else { (f.across, 1u64) }
+    for x in 0u64..fields {
+        let (start, size) = f.block(data, i * fields + x, [x.to_i64(), i.to_i64(), 0i64, 0i64])?
+        let across = std.num.min(wide, f.across - x * wide)
+        let raw = exr_unpack(f.packing, data[start..start + size], f.channels.view_of(), f.picked, across, rows)?
+        let bytes = raw.view_of()
+        for c in 0u64..3u64 {
+            let number = f.channels[f.picked[c]].number
+            for y in 0u64..rows {
+                let from = y * across * point + across * before[c]
+                let to = (y * f.width + f.left + x * wide) * 3u64 + c
+                for k in 0u64..across { out[to + 3u64 * k] = exr_light(bytes, from + k * number.bytes(), number) }
+            }
+        }
+    }
+    clean_light(mut out.items.slice_mut(0u64, out.len()), f.to_srgb)
+    move out
+}

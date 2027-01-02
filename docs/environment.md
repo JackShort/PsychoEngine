@@ -15,6 +15,40 @@ pe --session "$SID" scene.patch --base "$REV" --key skyline-1 --ops '[
 
 Outdoor landscapes, cliffs, caves, and roads are authored as [Partitioned 3D Mesh Terrain](terrain.md) (`pe-terrain`).
 
+## Import a measured sky
+
+A measured sky is a picture of everything that surrounds a place, twice as wide as high, with the real brightness of each point. Import the file itself:
+
+```sh
+pe --session "$SID" asset.import --base "$REV" --id dusk --path assets/in/dusk_8k.exr \
+  --author "Name" --license CC0-1.0 --distribute true --key dusk-1
+```
+
+| File | What it brings |
+| --- | --- |
+| `.exr` (OpenEXR) | The full brightness. Every usual compression works, in rows or in tiles. Of a file with several pictures the first one with red, green and blue counts. Deep files and colors stored at half resolution are refused with a reason. |
+| `.hdr` (Radiance) | The full brightness. |
+| `.jpg`, `.png` | An ordinary picture, which ends at white. Its sun lights nothing, and the answer warns of it. Say `"kind":"sky"`, because such a file could be a texture as well. |
+| `.zip` | The one picture in it, or the one that `settings.file` names. Say `"kind":"sky"`. |
+| `.sky` | A sky that this engine made before. |
+
+[`fab.import`](fab.md) makes the same of a file from Fab with `--kind sky`.
+
+| Setting | Meaning |
+| --- | --- |
+| `strength` | Multiplies the light, 1 without it. One stop of exposure is a factor of 2. Use it to bring a file to the brightness of the scene once. `brightness`, `tint`, `ambient` and `yaw` belong to the scene and can differ in every level. |
+| `backgroundWidth` | 2048 leaves out the [finer picture](atmosphere.md#photographed-backgrounds) that a file wider than 2048 brings. |
+
+A picture is 128 to 32,768 points wide. A few missing rows do no harm, another shape is refused. Each point of the stored sky is the mean of all points of the file that lie under it, so a small sun keeps its light. The answer has a `report`:
+
+| Entry | Meaning |
+| --- | --- |
+| `brightest`, `mean` | The brightest value, and the mean over the whole sphere for red, green and blue. |
+| `above` | The part of the light from points brighter than 64. Above that the stored picture ends. Matt surfaces still get all of this light, from the nine coefficients. Mirrors, the visible sky and the path tracer show 64 there. |
+| `warnings` | What the file could not give. |
+
+The sky lights from all around and throws no sharp shadow. Turn `environment.sun` to the place of the sun in the picture, and use `sky.inspect` to find it.
+
 ## Cooking and inspection
 
 The default `ggx` cook preserves both sharp backdrop levels. It integrates the lower five reflection levels in linear light with 32, 96, 256, 512 and 1,024 directional samples per texel. A split-sum BRDF lookup handles view angle and material roughness. It occupies the otherwise unused alpha channel of a 128 × 64 level. The Compact profile omits the largest sky image. The nine real spherical-harmonic coefficients describe three bands of diffuse illumination. The diffuse calculation weights rows by solid angle and folds in the cosine kernel. This provides directional ambient light beyond the live irradiance grid.

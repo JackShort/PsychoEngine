@@ -1,0 +1,99 @@
+/// A file with a sky as an asset: what `asset.import` and `fab.import` store and answer.
+namespace art_cook
+
+pub struct SkyAsset {
+    /// What the project keeps
+    pub file: Vec<u8>
+    /// The settings of the asset, its report among them
+    pub settings: std.json.Value
+    pub report: std.json.Value
+}
+
+/// The endings of pictures that can be a sky. Those before the last three hold measured light.
+pub const SKY_ENDINGS: [str; 5] = [".exr", ".hdr", ".jpg", ".jpeg", ".png"]
+
+/// Whether a file with this ending, in small letters and without its dot, is a sky and nothing else.
+pub fn only_a_sky(ending: str) -> bool { ending == "exr" || ending == "hdr" || ending == "sky" }
+
+priv fn sky_wrong(why: str) -> art.ArtError { art.ArtError.InvalidData(why.clone()) }
+
+priv fn rounded(x: f32) -> std.json.Value {
+    let v = x.to_f64()
+    let scale = if v >= 100.0 { 10.0 } else { 10000.0 }
+    std.json.Value.from_f64(std.f64.round(v * scale) / scale)
+}
+
+priv fn percent(part: f32) -> str { "${std.f32.round(part * 1000.0f32) / 10.0f32} %" }
+
+/// Makes the asset of a sky from the file `name`. An archive has one picture, or `settings.file` names it.
+/// `settings.strength` multiplies the light, and `settings.backgroundWidth` of 2048 leaves the finer picture out.
+pub fn import_sky_asset(name: str, raw: [u8], settings: std.json.Value) -> SkyAsset fails { art.ArtError } {
+    let chosen: Option<str> = match settings.get_view("file") {
+        .Some(v) if !(v is .Null) => match v.as_str() { .Some(s) => .Some(s.clone()), .None => fail sky_wrong("settings.file is the name of a picture in the archive.") }
+        _ => .None
+    }
+    let strength = match settings.get_view("strength") {
+        .Some(v) if !(v is .Null) => match v.as_f64() { .Some(n) if n > 0.0 && n <= 1024.0 => n.to_f32(), _ => fail sky_wrong("settings.strength is above 0 and at most 1024.") }
+        _ => 1.0f32
+    }
+    let wide: Option<u64> = match settings.get_view("backgroundWidth") {
+        .Some(v) if !(v is .Null) => match v.as_u64() { .Some(n) if n == art.SKY_TOP || n == art.BACKDROP_WIDTH => .Some(n), _ => fail sky_wrong("settings.backgroundWidth is 2048 or 4096.") }
+        _ => .None
+    }
+    let report = std.json.object()
+    report.push("kind", std.json.Value.Str { value: "sky" })
+    let told = Vec.new<std.json.Value>()
+    let (file, from, background) = if art.starts_with4(raw, 68u8, 77u8, 69u8, 49u8) || art.starts_with4(raw, 68u8, 77u8, 69u8, 50u8) || art.starts_with4(raw, 68u8, 77u8, 66u8, 49u8) {
+        // A sky that an engine made before
+        if strength != 1.0f32 || chosen is .Some(_) { fail sky_wrong("A .sky file is finished. environment.sky.brightness has its strength in a scene.") }
+        let made = package_sky(raw, false)?
+        let fine = if made.finer.is_empty() { art.SKY_TOP } else { art.jpeg_probe(made.finer.view_of()[art.BACKDROP_HEADER..made.finer.len()])?.width.to_u64() }
+        report.push("format", std.json.Value.Str { value: "sky of this engine" })
+        let bytes = Vec.with_capacity<u8>(raw.len())
+        art.push_slice(mut bytes, raw)
+        (move bytes, name.clone(), fine)
+    } else {
+        let (from, bytes) = if raw.len() > 4u64 && art.starts_with4(raw, 80u8, 75u8, 3u8, 4u8) {
+            match pe_codec.archive_pick(raw, SKY_ENDINGS, chosen, "a sky") { .Ok(found) => move found, .Err(why) => fail sky_wrong(why) }
+        } else {
+            if chosen is .Some(wanted) && wanted != name { fail sky_wrong("settings.file names a picture in an archive, and ${name} is none.") }
+            (name.clone(), Vec.new<u8>())
+        }
+        let sky = import_sky(if bytes.is_empty() { raw } else { bytes.view_of() }, SkyAsk { background: wide != .Some(art.SKY_TOP), strength })?
+        if wide == .Some(art.BACKDROP_WIDTH) && sky.background == 0u64 { fail sky_wrong("${from} is only ${sky.width} points wide, so settings.backgroundWidth of 4096 would add nothing. Leave it out.") }
+        report.push("format", std.json.Value.Str { value: sky.form.clone() })
+        let size = Vec.new<std.json.Value>()
+        size.push(std.json.Value.from_u64(sky.width))
+        size.push(std.json.Value.from_u64(sky.height))
+        report.push("source", std.json.Value.List { items: move size.items })
+        report.push("brightest", rounded(sky.brightest))
+        let mean = Vec.new<std.json.Value>()
+        for c in sky.mean.to_array() { mean.push(rounded(c)) }
+        report.push("mean", std.json.Value.List { items: move mean.items })
+        report.push("above", rounded(sky.above))
+        if sky.form.contains("8 bits") {
+            told.push(std.json.Value.Str { value: "An ordinary picture ends at white, so its sun lights nothing. An .exr or .hdr file holds the real light." })
+        }
+        if sky.above > 0.02f32 {
+            told.push(std.json.Value.Str { value: "${percent(sky.above)} of the light comes from points brighter than 64, such as a sun. Matt surfaces get all of it. What the sky shows and what mirrors show ends at 64." })
+        }
+        (move sky.file, from, if sky.background == 0u64 { art.SKY_TOP } else { sky.background })
+    }
+    report.push("backgroundWidth", std.json.Value.from_u64(background))
+    report.push("bytes", std.json.Value.from_u64(file.len()))
+    if !told.is_empty() { report.push("warnings", std.json.Value.List { items: move told.items }) }
+    let said = report.finish()
+
+    let kept = std.json.object()
+    if settings is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] != "backgroundWidth" && keys[i] != "report" && keys[i] != "file" && keys[i] != "kind" { kept.push(keys[i], values[i]) }
+        }
+    }
+    kept.push("kind", std.json.Value.Str { value: "sky" })
+    kept.push("file", std.json.Value.Str { value: move from })
+    // The scene reads how wide the finer picture is.
+    if background > art.SKY_TOP { kept.push("backgroundWidth", std.json.Value.from_u64(background)) }
+    kept.push("report", said.clone())
+    SkyAsset { file: move file, settings: kept.finish(), report: move said }
+}

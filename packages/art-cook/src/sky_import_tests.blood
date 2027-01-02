@@ -1,0 +1,106 @@
+/// A measured sky becomes a file with all of its light.
+namespace art_cook
+
+priv const WARM: [f32; 3] = [1.0f32, 0.82f32, 0.6f32]
+
+/// A sky 512 wide that gets darker downwards, with a disc of `degrees` at `at`.
+priv fn drawn_sky(level: f32, at: pe_math.Vec3, degrees: f32, bright: f32) -> Vec<u8> {
+    let edge = std.f32.cos(0.5f32 * degrees * pe_math.PI_F32 / 180.0f32)
+    let rgb = Vec.with_capacity<f32>(3u64 * 512u64 * 256u64)
+    for y in 0u64..256u64 {
+        for x in 0u64..512u64 {
+            let d = sky_pixel(512u64, x, y)
+            let (sky, in_disc) = (level * (1.0f32 + 0.5f32 * d.y), d.dot(at) > edge)
+            for c in 0u64..3u64 { rgb.push(if in_disc { bright * WARM[c] } else { sky * [0.6f32, 0.8f32, 1.0f32][c] }) }
+        }
+    }
+    radiance_file("", "-Y 256 +X 512", rgb.view_of(), 512u64, true)
+}
+
+/// What the disc sends to a surface that faces it: how many points it has, each as large as it is.
+priv fn disc_light(at: pe_math.Vec3, degrees: f32, bright: f32) -> pe_math.Vec3 {
+    let (edge, size) = (std.f32.cos(0.5f32 * degrees * pe_math.PI_F32 / 180.0f32), 0.0f32)
+    for y in 0u64..256u64 { for x in 0u64..512u64 {
+        let d = sky_pixel(512u64, x, y)
+        if d.dot(at) > edge { size += std.f32.sqrt(1.0f32 - d.y * d.y) * pe_math.TAU_F32 * pe_math.PI_F32 / (512.0f32 * 256.0f32) }
+    } }
+    pe_math.Vec3.from_array(WARM).scale(bright * size)
+}
+
+test "a measured sun lights matt surfaces with all of its light, far above what a texel holds" {
+    let at = pe_math.vec3(-0.3f32, 0.7f32, 0.5f32).normalize()
+    // A sun behind haze, and one in a clear sky, which is more than 16 bits can say
+    for bright in [2000.0f32, 300000.0f32] {
+        let sky = import_sky(drawn_sky(0.5f32, at, 3.0f32, bright).view_of(), SkyAsk {})?
+        assert sky.width == 512u64 && sky.height == 256u64 && sky.background == 0u64 && sky.form == "Radiance"
+        assert sky.brightest > 0.975f32 * bright && sky.brightest < 1.01f32 * bright && sky.above > 0.1f32
+        let made = package_sky(sky.file.view_of(), false)?
+        assert made.finer.is_empty() && made.base == sky.file
+
+        // The sky itself sends about 0.35 in red, and nine numbers hold a little more of one point than it has.
+        let light = disc_light(at, 3.0f32, bright)
+        let facing = read_sky_light(sky.file.view_of(), [at], 1.0f32)?.diffuse[0u64].x - 0.35f32
+        assert facing > light.x / pe_math.PI_F32 && facing < 1.15f32 * light.x / pe_math.PI_F32
+        // A mirror shows the picture itself, whose texels end at 64.
+        let seen = read_sky_light(sky.file.view_of(), [at, at.neg()], 0.0f32)?
+        assert seen.radiance[0u64].x > 60.0f32 && seen.radiance[1u64].x < 1.0f32
+    }
+
+    // Twice the strength is twice the light, and no more than that.
+    let calm = drawn_sky(0.5f32, at, 0.0f32, 0.0f32)
+    let (once, twice) = (import_sky(calm.view_of(), SkyAsk {})?, import_sky(calm.view_of(), SkyAsk { strength: 2.0f32 })?)
+    assert once.above == 0.0f32 && once.mean.scale(2.0f32).distance(twice.mean) < 0.0001f32
+    assert once.mean.distance(pe_math.vec3(0.3f32, 0.4f32, 0.5f32)) < 0.01f32
+}
+
+test "a sky in the wrong shape and a file that is none are refused in plain words" {
+    let rgb = Vec.filled<f32>(3u64 * 256u64 * 256u64, 0.5f32)
+    let square = radiance_file("", "-Y 256 +X 256", rgb.view_of(), 256u64, true)
+    match try import_sky(square.view_of(), SkyAsk {}) { .Err(.InvalidDimensions(why)) => { assert why.contains("twice as wide as high") && why.contains("256 x 256") }, _ => { assert false } }
+    match try import_sky(std.bytes.of_str("no picture at all, but text").view_of(), SkyAsk {}) { .Err(.InvalidData(why)) => { assert why.contains(".exr") }, _ => { assert false } }
+    let whole = drawn_sky(0.5f32, pe_math.Vec3.unit_y(), 0.0f32, 0.0f32)
+    assert (try import_sky(whole.view_of()[0u64..whole.len() - 40u64], SkyAsk {})) is .Err(.Truncated(_))
+}
+
+test "a few missing rows or columns do no harm" {
+    for (width, height) in [(513u64, 255u64), (512u64, 258u64)] {
+        let rgb = Vec.with_capacity<f32>(3u64 * width * height)
+        for y in 0u64..height { for _ in 0u64..width { for _ in 0u64..3u64 { rgb.push(if 2u64 * y < height { 0.8f32 } else { 0.1f32 }) } } }
+        let sky = import_sky(radiance_file("", "-Y ${height} +X ${width}", rgb.view_of(), width, true).view_of(), SkyAsk {})?
+        let light = read_sky_light(sky.file.view_of(), [pe_math.Vec3.unit_y(), pe_math.Vec3.unit_y().neg()], 0.0f32)?
+        assert std.f32.abs(light.radiance[0u64].y - 0.8f32) < 0.02f32 && std.f32.abs(light.radiance[1u64].y - 0.1f32) < 0.01f32
+        assert sky.mean.distance(pe_math.Vec3.splat(0.45f32)) < 0.01f32
+    }
+    let short = Vec.filled<f32>(3u64 * 512u64 * 250u64, 0.5f32)
+    assert (try import_sky(radiance_file("", "-Y 250 +X 512", short.view_of(), 512u64, true).view_of(), SkyAsk {})) is .Err(.InvalidDimensions(_))
+}
+
+test "a wide picture brings a finer one for the sky alone" {
+    let rgb = Vec.with_capacity<f32>(3u64 * 2560u64 * 1280u64)
+    for y in 0u64..1280u64 { for x in 0u64..2560u64 { for c in 0u64..3u64 { rgb.push(0.2f32 + 0.6f32 * y.to_f32() / 1280.0f32) } } }
+    let file = radiance_file("", "-Y 1280 +X 2560", rgb.view_of(), 2560u64, true)
+    let sky = import_sky(file.view_of(), SkyAsk {})?
+    assert sky.background == art.BACKDROP_WIDTH
+    let made = package_sky(sky.file.view_of(), false)?
+    let info = art.jpeg_probe(made.finer.view_of()[art.BACKDROP_HEADER..made.finer.len()])?
+    assert info.width == 4096u32 && info.height == 2048u32
+    assert import_sky(file.view_of(), SkyAsk { background: false })?.background == 0u64
+    assert (try package_sky(sky.file.view_of(), true)) is .Err(.Unsupported(_))
+}
+
+test "rays see a sky turned, tinted and as bright as the scene has it" {
+    let rgb = Vec.with_capacity<f32>(3u64 * 256u64 * 128u64)
+    // Bright where x is above 0
+    for _ in 0u64..128u64 { for x in 0u64..256u64 { for _ in 0u64..3u64 { rgb.push(if sky_pixel(256u64, x, 64u64).x > 0.0f32 { 1.0f32 } else { 0.1f32 }) } } }
+    let file = import_sky(radiance_file("", "-Y 128 +X 256", rgb.view_of(), 256u64, true).view_of(), SkyAsk {})?.file
+    let hung = world.Sky.default()
+    let straight = SkyRays.of(file.view_of(), hung)?
+    assert std.f32.abs(straight.along(pe_math.Vec3.unit_x()).y - 1.0f32) < 0.03f32 && std.f32.abs(straight.along(pe_math.Vec3.unit_x().neg()).y - 0.1f32) < 0.01f32
+    hung.yaw = pe_math.PI_F32
+    hung.tint = "#FF0000"
+    hung.brightness = 2.0f32
+    hung.ambient = 0.5f32
+    let turned = SkyRays.of(file.view_of(), hung)?
+    let (near, far) = (turned.along(pe_math.Vec3.unit_x()), turned.along(pe_math.Vec3.unit_x().neg()))
+    assert std.f32.abs(near.x - 0.1f32) < 0.01f32 && std.f32.abs(far.x - 1.0f32) < 0.03f32 && far.y == 0.0f32
+}
