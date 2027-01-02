@@ -50,10 +50,11 @@ priv fn SceneBuild.put_game(w: SceneBuild, mut into: engine.Project, tree: scene
     .Ok(())
 }
 
-priv fn SceneBuild.put_scene(w: SceneBuild, mut into: engine.Project, move rows: SceneRows, rest: Option<std.json.Value>) -> Result<(), engine.EngineFault> {
-    let text = rows.whole(w.scene, rest)
+priv fn SceneBuild.put_scene(w: SceneBuild, mut into: engine.Project, move rows: SceneRows, rest: Option<std.json.Value>) -> Result<scene_edits.SceneText, engine.EngineFault> {
+    let now = rows.whole(w.scene, rest)
     let SceneRows { rows: list, .. } = move rows
-    into.put_scene(text, if w.old.scene.entities.len() == w.scene.spots.len() { .Some(list) } else { .None })
+    into.put_scene(now.text.clone(), if w.old.scene.entities.len() == w.scene.spots.len() { .Some(list) } else { .None })?
+    .Ok(now)
 }
 
 /// What the scene has beside its things, as the code alone makes it.
@@ -73,7 +74,7 @@ priv fn SceneBuild.alone(w: SceneBuild) -> Result<engine.Project, engine.EngineF
     for i in 0u64..w.made.scripts.keys.len() { out.put_record(w.made.scripts.keys[i], w.made.scripts.values[i].as_str())? }
     let order = [id.clone() for id in w.ids]
     for id in w.made.parts { if !order.contains(id) { order.push(id.clone()) } }
-    w.put_scene(mut out, w.rows_of(order, Map.new<str, Piece>()), .Some(w.rest_made()))?
+    let _ = w.put_scene(mut out, w.rows_of(order, Map.new<str, Piece>()), .Some(w.rest_made()))?
     .Ok(out)
 }
 
@@ -83,7 +84,7 @@ priv fn SceneBuild.rows_of(w: SceneBuild, ids: [str], edited: Map<str, Piece>) -
     for id in ids {
         let at = w.scene.places.lookup(id)
         match either(edited.lookup(id), w.pieces.lookup(id)) {
-            .Some(p) => if at is .Some(k) && w.scene.spots[k].print == p.print { out.stays(w.scene, k) } else { out.add(p.json) }
+            .Some(p) => if at is .Some(k) && w.scene.spots[k].print == p.print { out.stays(w.scene, k) } else { out.add(id, p) }
             .None => if at is .Some(k) { out.stays(w.scene, k) }
         }
     }
@@ -98,6 +99,8 @@ fn SceneBuild.spread_over(mut w: SceneBuild, svc: engine.EngineService, bundle: 
         let op = pe_modeler.spread_command(s)
         let given = match op.get_view("args") { .Some(v) => std.json.encode<std.json.Value>(v.to_owned()), .None => "{}" }
         if run_on_copy(svc, bundle, root, mut trial, s.op, given) is .Err(f) {
+            // The command reads all of the scene, so what it refuses may be another thing
+            if now.no_new_faults(w.stage()?) is .Err(other) { return .Err(told_at_line(other, [], w.r, w.ids)) }
             let about = scene_edits.Row.of((try std.json.Value.parse(f.detail_json)).ok() ?? std.json.Value.Null)
             about.put("index", std.json.Value.from_u64(0u64))
             return .Err(told_at_line(engine.EngineFault.with_detail(f.code, f.message, std.json.encode(about.value())), [s.line], w.r, []))
@@ -112,8 +115,7 @@ fn SceneBuild.spread_over(mut w: SceneBuild, svc: engine.EngineService, bundle: 
         let .Some(it) = scene_edits.json_object(after.text_of(at)) else { continue }
         for s in w.made.spreads { if at.id == s.id || at.id.starts_with("${s.id}--") { steps.add(s.line, pe_modeler.create_step(pe_modeler.spread_thing(it, s))); break } }
     }
-    let blank = w.old.clone_project()
-    set_text(mut blank, w.files.scene, scene_edits.blank_scene(w.old.game.scene))?
+    let blank = w.stage()?
     let got = match engine.make_steps(blank.files, steps.ops, false) { .Ok(g) => g, .Err(f) => return .Err(told_at_line(f, steps.lines, w.r, [])) }
     for it in got.things {
         let id = engine.j_opt_str(it, "id") ?? ""
@@ -123,6 +125,13 @@ fn SceneBuild.spread_over(mut w: SceneBuild, svc: engine.EngineService, bundle: 
         w.copies += 1u64
     }
     .Ok(())
+}
+
+/// The project with a scene in which only the camera stands.
+priv fn SceneBuild.stage(w: SceneBuild) -> Result<engine.Project, engine.EngineFault> {
+    let out = w.old.clone_project()
+    set_text(mut out, w.files.scene, scene_edits.blank_scene(w.old.game.scene))?
+    .Ok(out)
 }
 
 /// The reply of a build that finds nothing new.
@@ -287,7 +296,7 @@ priv fn SceneBuild.check_parents(w: SceneBuild, e: Edited, c: Changes) -> Result
 }
 
 /// What the next build needs to know of this one.
-priv fn SceneBuild.noted(w: SceneBuild, e: Edited, source: str, next: engine.Project) -> Result<scene_edits.Built, engine.EngineFault> {
+priv fn SceneBuild.noted(w: SceneBuild, e: Edited, source: str, next: engine.Project, game: std.json.Value) -> scene_edits.Built {
     let out = scene_edits.Built.none()
     out.source = pe_codec.digest_str(source)
     for id in w.ids {
@@ -304,9 +313,22 @@ priv fn SceneBuild.noted(w: SceneBuild, e: Edited, source: str, next: engine.Pro
     if !w.made.by_ground.is_empty() { out.told.put("spreads", scene_edits.json_list([scene_edits.json_text(id) for id in w.made.by_ground])) }
     if !w.r.head.logs.is_empty() { out.told.put("logs", scene_edits.json_list([scene_edits.json_text(l) for l in w.r.head.logs])) }
     let inputs = [part.clone() for part in w.fresh.inputs.split(" ")]
-    inputs[1u64] = print_of_others(next, w.files, out, json_of(next, "game.json")?)
+    inputs[1u64] = print_of_others(next, w.files, out, game)
     out.inputs = std.text.join(inputs, " ")
-    .Ok(out)
+    out
+}
+
+/// Writes down what the next build needs. The file of a new project lacks the prints of what its build has read, and a
+/// build that finds nothing else to write leaves it so.
+priv fn SceneBuild.put_built(w: SceneBuild, mut next: engine.Project, move noted: scene_edits.Built) -> Result<(), engine.EngineFault> {
+    let text = pe_project.laid_out(noted.text())
+    if w.built_before && w.was.inputs.is_empty() {
+        let bare = move noted
+        bare.inputs = ""; bare.told = scene_edits.Row.new()
+        for id in bare.ids { if bare.prints.lookup(id) is .Some(p) { bare.prints.insert(id.clone(), scene_edits.Prints { said: "", made: p.made.clone() }) } }
+        if source_text(w.old, w.files.built) == .Some(pe_project.laid_out(bare.text())) { return .Ok(()) }
+    }
+    set_text(mut next, w.files.built, text)
 }
 
 fn SceneBuild.finish(w: SceneBuild, svc: engine.EngineService, args: std.json.Value, code: SceneProgram, move hand: scene_edits.HandEdits, source: str, open_settings: bool) -> Result<SceneDone, engine.EngineFault> needs { engine.Errands } {
@@ -343,17 +365,19 @@ fn SceneBuild.finish(w: SceneBuild, svc: engine.EngineService, args: std.json.Va
     let rows = w.rows_of(e.order, e.pieces)
     for i in 0u64..w.scene.spots.len() { if !w.scene.spots[i].plan.is_empty() && keeps(w.scene.spots[i].plan) { rows.stays(w.scene, i) } }
     let other_rest = !scene_edits.alike(rest, w.scene.rest())
-    if other_rest || !rows.same || rows.rows.len() != w.scene.spots.len() { w.put_scene(mut next, move rows, if other_rest { .Some(rest) } else { .None })? }
+    let scene = if other_rest || !rows.same || rows.rows.len() != w.scene.spots.len() { w.put_scene(mut next, move rows, if other_rest { .Some(rest) } else { .None })? } else { w.scene.clone() }
 
     next.put_record(w.files.source, .Some(code.main.clone()))?
     for (path, text) in code.changed { if text is .Some(_) || next.files.files.contains(path) { next.put_record(path, text)? } }
-    set_text(mut next, w.files.built, pe_project.laid_out(w.noted(e, source, next)?.text()))?
-    if next.with_hand_edits(|| -> Option<engine.Project> { .None })? is .Some(with) { next = with.clone_project() }
+    let game = if w.made.tree is .None && !open_settings { w.game } else { json_of(next, "game.json")? }
+    let noted = w.noted(e, source, next, game)
+    let (list, _) = scene_edits.list_of(mut noted, scene, scene_edits.lines_now(game, texts_made(next, noted), noted), source_text(next, w.files.edits), || -> Option<str> { .None })
+    next.put_list(w.files, list)?
+    w.put_built(mut next, noted)?
 
     // An edit may not hide a fault of the code
     if had_edits && (e.on_new || w.made.tree is .Some(_)) {
-        let blank = w.old.clone_project()
-        set_text(mut blank, w.files.scene, scene_edits.blank_scene(w.old.game.scene))?
+        let blank = w.stage()?
         if w.alone()?.no_new_faults(blank) is .Err(f) { return .Err(told_at_line(f, [], w.r, w.ids)) }
     }
     if svc.check_edit(w.old, next) is .Err(f) { return .Err(told_at_line(f, [], w.r, e.order)) }

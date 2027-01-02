@@ -40,6 +40,32 @@ test "byte-stable project JSON uses signed exponents and the f64 decimal thresho
     assert fmt_f64_json(-0.0f64) == "-0.0"
 }
 
+/// The text of one value in a JSON text: `["play", "audio"]` is `audio` in the object under `play`. Everything before it is
+/// passed over, so this takes little in a large file. None if it is not there.
+pub fn json_part(text: str, way: [str]) -> Option<str> {
+    let (from, to) = (0u64, text.len())
+    for name in way {
+        let b: [u8] = text[from..to]
+        let p = std.json.Pull.new(b)
+        if (try p.enter_object()) is .Err(_) { return .None }
+        let found = false
+        while !found {
+            let .Ok(.Some(key)) = (try p.next_field_key()) else { return .None }
+            found = std.json.key_eq(key, name)
+            let .Ok(raw) = (try p.read_raw()) else { return .None }
+            if found { to = from + p.offset(); from = to - raw.len() }
+        }
+    }
+    .Some(text[from..to].clone())
+}
+
+test "one value of a JSON text is found without reading the others" {
+    let text = "{ \"a\" : [1, {\"play\": 2}], \"play\": {\"x\": \"}\", \"audio\" : { \"cues\": [ 1 ] } , \"z\": null}}"
+    assert json_part(text, ["play", "audio"]) == .Some("{ \"cues\": [ 1 ] }")
+    assert json_part(text, ["play", "z"]) == .Some("null") && json_part(text, ["a"]) == .Some("[1, {\"play\": 2}]")
+    assert json_part(text, ["play", "y"]) is .None && json_part(text, ["a", "play"]) is .None && json_part("[1]", ["a"]) is .None
+}
+
 /// Verifies shortest-exact round-trip parity for `f32`: parsing the formatted text back into
 /// `f32` reproduces the exact IEEE-754 bit pattern (handling `-0.0` sign bit as well).
 pub fn verify_f32_roundtrip(x: f32) -> bool {

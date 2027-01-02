@@ -149,19 +149,30 @@ pub fn at_line(code: str, message: str, details: str, lines: [Option<u32>], r: s
     pe_plugin.refused(code, "Line $l: $why", std.json.encode(told.value()))
 }
 
-/// The thing that a path such as `scene.entities.lamp.components` speaks of: its line, its ID and the rest of the path.
+/// The thing that a path such as `scene.entities.lamp.components` speaks of: its line, its ID and the rest of the path. An ID
+/// can have dots, so the longest one counts: a built model `lamp` has parts such as `lamp.arm`.
 priv fn line_of_thing(path: str, r: scene_recipe.Report, entities: [str]) -> Option<(u32, str, str)> {
-    for t in r.things {
-        let place = 0u64
-        for i in 0u64..entities.len() { if entities[i] == t.id { place = i } }
-        for mark in ["entities.${t.id}.", "entity/${t.id}/", "entities[$place]."] {
-            if place == 0u64 && mark.starts_with("entities[") { continue }
-            let .Some(i) = (try path.find(mark)).ok() else { continue }
-            if t.line is .Some(l) { return .Some((l, t.id.clone(), path[i + mark.len()..].clone())) }
+    let lines = Map.new<str, u32>()
+    for (mark, end) in [("entities.", "."), ("entity/", "/"), ("entities[", "].")] {
+        let from = 0u64
+        while (try path[from..].find(mark)).ok() is .Some(i) {
+            from = from + i + mark.len()
+            if lines.len() == 0u64 { for t in r.things { if t.line is .Some(l) { lines.insert(t.id.clone(), l) } } }
+            let rest = path[from..]
+            let n = if rest.len() < LONGEST_ID { rest.len() } else { LONGEST_ID }
+            while n != 0u64 {
+                n -= 1u64
+                if !rest[n..].starts_with(end) { continue }
+                let id = if mark != "entities[" { rest[..n].clone() } else { match (try std.num.parse_u64(rest[..n])).ok() { .Some(at) if at < entities.len() => entities[at].clone(), _ => continue } }
+                if lines.lookup(id) is .Some(l) { return .Some((l, id, rest[n + end.len()..].clone())) }
+            }
         }
     }
     .None
 }
+
+/// One more than an ID may have.
+priv const LONGEST_ID: u64 = 97u64
 
 /// The line of the longest path in the text. If the text also names a part below it, the line of that.
 priv fn line_of_part(text: str, places: [scene_recipe.Place]) -> Option<u32> {

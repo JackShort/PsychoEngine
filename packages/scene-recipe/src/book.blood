@@ -82,7 +82,7 @@ priv fn refuse(code: str, message: str, fix: str, line: Option<u32>) needs { Sce
     Scene.open { (mut b: Book) -> () => b.refuse(it) }
 }
 
-fn Book.set(mut b: Book, field: str, value: std.json.Value, line: Option<u32>) {
+fn Book.set(mut b: Book, field: str, move value: std.json.Value, line: Option<u32>) {
     for old in b.settings {
         if old.field == field {
             let first = match old.line { .Some(l) => " on line $l", .None => "" }
@@ -91,13 +91,13 @@ fn Book.set(mut b: Book, field: str, value: std.json.Value, line: Option<u32>) {
         }
     }
     b.note_place(field, line)
-    b.settings.push(Setting { field: field.clone(), value: value.clone(), line })
+    b.settings.push(Setting { field: field.clone(), value, line })
 }
 
 /// Notes the line of a part, so that a mistake in it can be told with its line.
 fn Book.note_place(mut b: Book, path: str, line: Option<u32>) { if line is .Some(l) { b.places.push(Place { path: path.clone(), line: l }) } }
 
-fn Book.put_file(mut b: Book, path: str, value: std.json.Value, line: Option<u32>) {
+fn Book.put_file(mut b: Book, path: str, move value: std.json.Value, line: Option<u32>) {
     for old in b.files {
         if old.path != path { continue }
         let first = match old.line { .Some(l) => " on line $l", .None => "" }
@@ -105,7 +105,7 @@ fn Book.put_file(mut b: Book, path: str, value: std.json.Value, line: Option<u32
         return
     }
     b.note_place(path, line)
-    b.files.push(Record { path: path.clone(), value: value.clone(), line })
+    b.files.push(Record { path: path.clone(), value, line })
 }
 
 /// Up to 20 lines for the answer, to see what a recipe works out.
@@ -158,23 +158,21 @@ priv fn Book.gathered_at(mut b: Book, field: str, line: Option<u32>) -> u64 {
 /// Puts one value into a setting: `gather("pluginConfigs.crowds", ["groups", "fans"], …)`. Once for each place.
 fn Book.gather(mut b: Book, field: str, way: [str], value: std.json.Value, line: Option<u32>) {
     let i = b.gathered_at(field, line)
-    let here = b.gathered[i].row.value()
-    for name in way { here = Row.of(here).value_of(name) }
     let path = field.clone()
     for name in way { path = "$path.$name" }
-    if !(here is .Null) {
+    if has_part(b.gathered[i].row, way) {
         b.refuse(Mistake { code: "set_twice", message: "`$path` was already set.", fix: "Keep one of the two.", line })
         return
     }
     b.note_place(path, line)
-    b.gathered[i].row = Row.of(with_part(b.gathered[i].row.value(), way, value))
+    let inner = b.gathered[i].row.take(way[0u64])
+    b.gathered[i].row.put(way[0u64], with_part(move inner, way[1u64..], value.clone()))
 }
 
 /// Adds one more value to a list in a setting.
 fn Book.gather_item(mut b: Book, field: str, name: str, value: std.json.Value, line: Option<u32>) {
     let i = b.gathered_at(field, line)
-    let all: Vec<std.json.Value> = []
-    if b.gathered[i].row.value_of(name) is .List { items } { for k in 0u64..items.len() { all.push(items[k].clone()) } }
+    let all = items_in(b.gathered[i].row.take(name))
     b.note_place("$field.$name[${all.len()}]", line)
     all.push(value.clone())
     b.gathered[i].row.put(name, list_of(all))
@@ -195,24 +193,27 @@ fn Book.join_settings(mut b: Book) {
             if !s.field.starts_with("${whole[i].field}.") { continue }
             let rest = s.field[whole[i].field.len() + 1u64..].clone()
             let way = [part.clone() for part in rest.split(".")]
-            whole[i].value = with_part(whole[i].value, way, s.value)
+            whole[i].value = with_part(std.mem.replace(mut whole[i].value, std.json.Value.Null), way, s.value.clone())
         }
     }
     b.settings = whole
 }
 
-priv fn with_part(all: std.json.Value, way: [str], value: std.json.Value) -> std.json.Value {
-    if way.len() == 0u64 { return value.clone() }
-    let row = Row.new()
-    let inner: std.json.Value = .Null
-    if all is .Object { keys, values } {
-        for i in 0u64..keys.len() {
-            row.put(keys[i], values[i])
-            if keys[i] == way[0u64] { inner = values[i].clone() }
-        }
+/// Puts a value into an object, or into one of the objects in it.
+priv fn with_part(move all: std.json.Value, way: [str], move value: std.json.Value) -> std.json.Value {
+    if way.len() == 0u64 { return move value }
+    let row = Row.taken(move all)
+    let inner = row.take(way[0u64])
+    row.put(way[0u64], with_part(move inner, way[1u64..], move value))
+    row.done()
+}
+
+/// Whether there is a value at this place in an object.
+priv fn has_part(row: Row, way: [str]) -> bool {
+    for i in 0u64..row.keys.len() {
+        if row.keys[i] == way[0u64] { return if way.len() == 1u64 { !(row.values[i] is .Null) } else { has_part(Row.of(row.values[i]), way[1u64..]) } }
     }
-    row.put(way[0u64], with_part(inner, way[1u64..], value))
-    row.value()
+    false
 }
 
 // Values.
@@ -225,15 +226,48 @@ pub struct Row {
 
 fn Row.new() -> Row { Row { keys: [], values: [] } }
 
-fn Row.put(mut r: Row, name: str, value: std.json.Value) {
-    for i in 0u64..r.keys.len() { if r.keys[i] == name { r.values[i] = value.clone(); return } }
+fn Row.put(mut r: Row, name: str, move value: std.json.Value) {
+    for i in 0u64..r.keys.len() { if r.keys[i] == name { r.values[i] = move value; return } }
     r.keys.push(name.clone())
-    r.values.push(value.clone())
+    r.values.push(move value)
+}
+
+/// Takes the members out of an object that nobody else needs. A large setting, such as all sounds of a game, gets one
+/// more in this way without a copy of the others.
+fn Row.taken(move v: std.json.Value) -> Row {
+    let out = Row.new()
+    match move v {
+        .Object { keys, values } => for i in 0u64..keys.len() {
+            out.keys.push(std.mem.replace(mut keys[i], ""))
+            out.values.push(std.mem.replace(mut values[i], std.json.Value.Null))
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The object of a row that is done.
+fn Row.done(move r: Row) -> std.json.Value {
+    let o = std.json.object()
+    let Row { keys, values } = move r
+    for i in 0u64..keys.len() { o.push(std.mem.replace(mut keys[i], ""), std.mem.replace(mut values[i], std.json.Value.Null)) }
+    o.finish()
+}
+
+/// The values of a list that nobody else needs.
+fn items_in(move v: std.json.Value) -> Vec<std.json.Value> {
+    match move v { .List { items } => [std.mem.replace(mut items[i], std.json.Value.Null) for i in 0u64..items.len()], _ => [] }
+}
+
+/// Takes one value out, with nothing in its place.
+fn Row.take(mut r: Row, name: str) -> std.json.Value {
+    for i in 0u64..r.keys.len() { if r.keys[i] == name { return std.mem.replace(mut r.values[i], std.json.Value.Null) } }
+    .Null
 }
 
 fn Row.of(v: std.json.Value) -> Row {
     let out = Row.new()
-    if v is .Object { keys, values } { for i in 0u64..keys.len() { out.put(keys[i], values[i]) } }
+    if v is .Object { keys, values } { for i in 0u64..keys.len() { out.put(keys[i], values[i].clone()) } }
     out
 }
 

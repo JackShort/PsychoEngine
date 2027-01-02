@@ -33,7 +33,7 @@ priv fn own_made_of(kind: str, row: Row, nodes: Vec<Row>) -> Wave needs { Scene 
     Scene.open { (mut b: Book) -> () => out.out = b.node_name() }
     let whole = Row.new()
     whole.text("id", out.out); whole.text("type", kind)
-    for i in 0u64..row.keys.len() { whole.put(row.keys[i], row.values[i]) }
+    for i in 0u64..row.keys.len() { whole.put(row.keys[i], row.values[i].clone()) }
     for n in nodes { out.nodes.push(n.clone()) }
     out.nodes.push(whole)
     out
@@ -56,7 +56,7 @@ priv fn own_nodes_of(all: [Wave]) -> Vec<Row> {
 priv fn Wave.through(w: Wave, kind: str, row: Row) -> Wave needs { Scene } {
     let whole = Row.new()
     whole.text("input", w.out)
-    for i in 0u64..row.keys.len() { whole.put(row.keys[i], row.values[i]) }
+    for i in 0u64..row.keys.len() { whole.put(row.keys[i], row.values[i].clone()) }
     own_made_of(kind, whole, w.nodes)
 }
 
@@ -218,7 +218,7 @@ pub fn Wave.drive(w: Wave, amount: f64, o: DriveMore = DriveMore {}) -> Wave nee
 priv fn Wave.set(w: Wave, field: str, value: std.json.Value) -> Wave {
     let out = w.clone()
     let last = out.nodes.len() - 1u64
-    out.nodes[last].put(field, value)
+    out.nodes[last].put(field, value.clone())
     out
 }
 
@@ -400,8 +400,7 @@ priv fn own_bed(what: str, source: str, gain: f64, line: Option<u32>) needs { Sc
 
 /// The sounds of the place wait in a list.
 fn Book.put_place_sound(mut b: Book, row: Row, line: Option<u32>) {
-    let all: Vec<std.json.Value> = []
-    if b.sounds.value_of("ambient") is .List { items } { for i in 0u64..items.len() { all.push(items[i].clone()) } }
+    let all = own_items_in(b.sounds.take("ambient"))
     b.note_place("play.audio.ambient[${all.len()}]", line)
     all.push(row.value())
     b.sounds.put("ambient", own_list_of(all))
@@ -519,14 +518,13 @@ pub fn mixer(o: MixerMore, @caller site: std.Site) needs { Scene } {
 
 /// Puts a sound into a part of `play.audio`, or into it. Two with the same name are a mistake.
 fn Book.put_sound(mut b: Book, part: str, name: str, row: Row, line: Option<u32>) {
-    let whole = if part.is_empty() { b.sounds.clone() } else { Row.of(b.sounds.value_of(part)) }
-    if whole.has(name) {
-        b.refuse(Mistake { code: "set_twice", message: "There are two sounds `$name`.", fix: "Give one of the two another name.", line })
-        return
+    let all = if part.is_empty() { std.mem.replace(mut b.sounds, Row.new()) } else { Row.taken(b.sounds.take(part)) }
+    if all.has(name) { b.refuse(Mistake { code: "set_twice", message: "There are two sounds `$name`.", fix: "Give one of the two another name.", line }) }
+    else {
+        b.note_place(if part.is_empty() { "play.audio.$name" } else { "play.audio.$part.$name" }, line)
+        all.put(name, row.value())
     }
-    b.note_place(if part.is_empty() { "play.audio.$name" } else { "play.audio.$part.$name" }, line)
-    whole.put(name, row.value())
-    if part.is_empty() { b.sounds = whole } else { b.sounds.put(part, whole.value()) }
+    if part.is_empty() { b.sounds = move all } else { b.sounds.put(part, all.done()) }
 }
 
 /// `file` names a recording. Where the code has made a sound of that name, it is this one.

@@ -29,26 +29,31 @@ priv fn world_body_to_crowd(b: world.Body) -> CrowdBodyDesc {
     }
 }
 
+/// Whether the settings say that the plugin stays off.
+priv fn is_switched_off(settings: Option<str>) -> bool {
+    let .Some(raw) = settings else { return false }
+    let text = raw.trim()
+    if text == "false" { return true }
+    match try parse_json_str(text) {
+        .Ok(.Bool { value }) => !value
+        .Ok(it) => match jget(it, "active") { .Some(.Bool { value }) => !value, _ => false }
+        .Err(_) => false
+    }
+}
+
+/// Whether a game has crowds: by its settings, or by a thing that is part of one.
+pub fn has_crowds(project: world.Project) -> bool {
+    if project.game.plugin_configs.contains(PLUGIN_ID) { return !is_switched_off(project.game.plugin_configs.get_cloned(PLUGIN_ID)) }
+    for e in project.scene.entities {
+        for name in [MEMBER_COMPONENT_NAME, OBSTACLE_COMPONENT_NAME] { if e.plugin_data.contains(name) || e.custom_json.contains(name) { return true } }
+    }
+    false
+}
+
 /// Converts a `world.Project` + real `world.Terrain` into a `CrowdProjectView` (ground heights baked via `position_on_ground`).
 pub fn world_project_to_crowd_view(project: world.Project, terrain: world.Terrain) -> CrowdProjectView {
     let config_present = project.game.plugin_configs.contains(PLUGIN_ID)
     let config_json = project.game.plugin_configs.get_cloned(PLUGIN_ID)
-    let config_disabled = match config_json {
-        .Some(raw) => {
-            let trimmed = raw.trim()
-            if trimmed == "false" { true } else {
-                match try parse_json_str(trimmed) {
-                    .Ok(.Bool { value }) => !value
-                    .Ok(.Object { .. }) => match jget(parse_json_str(trimmed) catch { _ => jnull() }, "active") {
-                        .Some(.Bool { value }) => !value
-                        _ => false
-                    }
-                    _ => false
-                }
-            }
-        }
-        .None => false
-    }
     let entities = Vec.with_capacity<CrowdEntityView>(project.scene.entities.len())
     for i in 0u64..project.scene.entities.len() {
         let e = project.scene.entities[i]
@@ -73,7 +78,6 @@ pub fn world_project_to_crowd_view(project: world.Project, terrain: world.Terrai
     }
     CrowdProjectView {
         config_present
-        config_disabled
         config_json: move config_json
         // Elevation is already applied via `project.position_on_ground(e, terrain)` so view ground offset is 0.
         terrain: CrowdTerrainView {

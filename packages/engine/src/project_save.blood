@@ -46,8 +46,8 @@ pub fn save_into_folder(
     mut to: ProjectFolder,
     revision: str,
 ) -> Result<FilesSaved, EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
-    let texts = revision_texts(st, to, revision)?
-    let plan = match texts.plan_save(to.root) { .Ok(plan) => move plan, .Err(faults) => return .Err(plan_fault(to.root, faults)) }
+    let (texts, on_disk) = revision_texts(st, to, revision)?
+    let plan = match texts.plan_save(to.root, .Some(on_disk)) { .Ok(plan) => move plan, .Err(faults) => return .Err(plan_fault(to.root, faults)) }
     let saved = st.read_revision(revision)?
 
     // The digests of the last save are what the next start compares with
@@ -99,8 +99,8 @@ pub fn finish_in_folder(
         .Some(save) => save.revision.clone()
         .None => return .Ok(FilesSaved { written: Vec.new<str>(), removed: Vec.new<str>() })
     }
-    let texts = revision_texts(st, to, revision)?
-    let plan = match texts.plan_save(to.root) { .Ok(plan) => move plan, .Err(faults) => return .Err(plan_fault(to.root, faults)) }
+    let (texts, on_disk) = revision_texts(st, to, revision)?
+    let plan = match texts.plan_save(to.root, .Some(on_disk)) { .Ok(plan) => move plan, .Err(faults) => return .Err(plan_fault(to.root, faults)) }
     if to.unfinished is .Some(save) {
         let progress = save_progress(st.checkout_files, save.files, plan.before)
         if !progress.foreign.is_empty() { return .Err(conflict(progress.foreign, plan.before)) }
@@ -194,12 +194,12 @@ pub fn EngineService.sync_on_service_close(
 }
 
 /// The texts of a revision, which may replace the files that the last save left, or one that did not
-/// end.
+/// end. Also the digests of what is in the folder.
 fn revision_texts(
     st: ProjectStore,
     to: ProjectFolder,
     revision: str,
-) -> Result<pe_project.ProjectFiles, EngineFault> needs { std.sys.Fs } {
+) -> Result<(pe_project.ProjectFiles, pe_codec.SortedMap<str>), EngineFault> needs { std.sys.Fs } {
     let on_disk = match pe_project.digests_on_disk(to.root) { .Ok(found) => move found, .Err(faults) => return .Err(files_fault(faults)) }
     let ours = pe_codec.SortedMap.new<str>()
     for i in 0u64..on_disk.len() {
@@ -222,7 +222,7 @@ fn revision_texts(
         if texts.set_text("game.lock", move lock) is .Err(f) { return .Err(file_fault(f)) }
     }
     if texts.renew_lock(ENGINE_VERSION, pe_script.VENOM_TOOLCHAIN) is .Err(f) { return .Err(file_fault(f)) }
-    .Ok(move texts)
+    .Ok((move texts, move on_disk))
 }
 
 priv fn write_and_finish(

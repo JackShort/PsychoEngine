@@ -524,3 +524,77 @@ test "a streamed world puts a prefab of the code into its cells" {
         same("without its code", value_told(left, ["prefabs", "camp"]), "none")
     }
 }
+
+/// A build makes only what is new. Making everything must then change nothing.
+priv fn SceneLab.same_as_whole(mut l: SceneLab, what: str) needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts } {
+    for args in ["{\"all\":true}", "{}"] {
+        let told = l.run("scene.build", args)
+        std.test.assert_eq("$what, $args: $told", told.contains("\"unchanged\":true"), true)
+    }
+}
+
+test "a build makes only what is new, and the scene is the same as if everything were" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()) } {
+        let l = SceneLab.on(test_folder.fresh("scene-recipe-parts"), engine.Project.blank("woods", "Woods"), "modeler,pcg")
+        has(l.model("gate", DOOR), ["\"revision\""])
+        let parts: Vec<str> = [
+            "    environment(weather(fog: 0.01))"
+            "    prefab(\"camp\", { => place(\"tent\", shape(ball(1.0), color: \"#806040\"), [0.0, 0.5, 0.0]) })"
+            "    place(\"lamp\", light(\"#ffd493\", 300.0, 6.0), [1.0, 2.0, 0.0])"
+            "    place(\"north\", built(\"gate\"), [0.0, 0.0, 2.0], turn: 90.0)"
+            "    place(\"lantern\", light(\"#ffd493\", 340.0, 6.0), [0.2, 1.0, 0.0], on: \"north.leaf\")"
+            "    place(\"rope\", shape(swept(spline([[0.0, 1.0, 0.0], [4.0, 1.0, 0.0]]), [[-0.1, 0.0], [0.1, 0.0]]), color: \"#876544\"), [0.0, 0.0, 0.0])"
+            "    place(\"crate\", solid(box([1.0, 1.0, 1.0])), [4.0, 0.5, 0.0])"
+            "    in_a_row(\"post\", shape(box([0.1, 1.0, 0.1])), spline([[-9.0, 0.5, 4.0], [9.0, 0.5, 4.0]], kind: \"linear\"), 3u64)"
+        ]
+        has(l.build(std.text.join(parts, "\n")), ["\"lamp\"", "\"north.leaf\"", "\"post--2\"", "\"settings\":["])
+        l.same_as_whole("the first build")
+
+        let told = l.build(std.text.join(parts, "\n").replace("[1.0, 2.0, 0.0]", "[1.0, 2.5, 0.0]"))
+        has(told, ["\"changed\":[\"lamp\"]"])
+        assert !told.contains("\"added\"") && !told.contains("\"settings\"") && !told.contains("\"models\"")
+        same("where it is", l.thing("lamp", SPOT), "[1.0,2.5,0.0]")
+        l.same_as_whole("one lamp moved")
+
+        parts[2u64] = "    place(\"lamp\", light(\"#ffd493\", 300.0, 6.0), [1.0, 2.5, 0.0])\n    place(\"stone\", solid(box([0.3, 0.3, 0.3])), [2.0, 0.5, 0.0], on: \"lamp\")"
+        has(l.build(std.text.join(parts, "\n")), ["\"added\":[\"stone\"]"])
+        l.same_as_whole("a thing in the middle")
+        parts[6u64] = "    place(\"crate\", solid(box([1.0, 1.0, 1.5])), [4.0, 0.5, 0.0])"
+        parts[0u64] = "    environment(weather(fog: 0.02))"
+        has(l.build(std.text.join(parts, "\n")), ["\"changed\":[\"crate\"]", "\"settings\":[\"environment\"]"])
+        l.same_as_whole("a thing and the fog")
+        let crate = parts[6u64].clone()
+        parts[6u64] = parts[2u64].clone()
+        parts[2u64] = crate
+        l.build(std.text.join(parts, "\n"))
+        l.same_as_whole("another order")
+        parts[5u64] = parts[5u64].replace("[4.0, 1.0, 0.0]", "[5.0, 1.0, 0.0]")
+        has(l.build(std.text.join(parts, "\n")), ["\"changed\":[\"rope\"]"])
+        l.same_as_whole("another form")
+        parts[3u64] = parts[3u64].replace("turn: 90.0", "turn: 80.0")
+        has(l.build(std.text.join(parts, "\n")), ["\"north\"", "\"north.leaf\"", "\"models\""])
+        l.same_as_whole("a built model turned")
+
+        // What somebody changes by hand lies on top, and what the code made of it stays known
+        l.run("scene.patch", "{\"ops\":[{\"op\":\"set\",\"entity\":\"lamp\",\"component\":\"Light\",\"field\":\"lumens\",\"value\":500},{\"op\":\"set\",\"entity\":\"north.leaf\",\"component\":\"Body\",\"field\":\"mass\",\"value\":17},{\"op\":\"remove\",\"entity\":\"crate\"},{\"op\":\"create\",\"id\":\"mine\",\"at\":[9,0,0]},{\"op\":\"game.set\",\"field\":\"environment.fog\",\"value\":0.05}]}")
+        l.same_as_whole("after a change by hand")
+        parts[6u64] = parts[6u64].replace("#ffd493", "#ff0000")
+        has(l.build(std.text.join(parts, "\n")), ["\"changed\":[\"lamp\"]", "\"edits\":4", "\"own\":1"])
+        same("the light of the code", l.thing("lamp", ["components", "Light", "color"]), "\"#ff0000\"")
+        same("and the one by hand", l.thing("lamp", ["components", "Light", "lumens"]), "500")
+        l.same_as_whole("code under a change by hand")
+        parts[0u64] = "    environment(weather(fog: 0.03))"
+        l.build(std.text.join(parts, "\n"))
+        same("the fog by hand", l.game(["environment", "fog"]), "0.05")
+        l.same_as_whole("a setting under a change by hand")
+        has(l.run("scene.build", "{\"reset\":[\"lamp\",\"north.leaf\",\"crate\",\"environment\"]}"), ["\"lamp\"", "\"added\":[\"crate\"]", "\"edits\":0"])
+        same("as the code says", l.thing("lamp", ["components", "Light", "lumens"]), "300.0")
+        l.same_as_whole("after a reset")
+
+        // What is wrong is told although only a little was made anew, and nothing of it is saved
+        let before = saved(l, "scenes/main.scene.json")
+        has(l.build(std.text.join(parts, "\n").replace("340.0, 6.0", "340.0, -6.0")), ["Line 6: "])
+        has(l.build(std.text.join(parts, "\n").replace("\"lamp\", light", "\"lamp2\", light")), ["lamp"])
+        same("the scene", saved(l, "scenes/main.scene.json"), before)
+    }
+}

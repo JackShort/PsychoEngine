@@ -7,6 +7,8 @@ priv const BETWEEN: str = ",\n    "
 struct SceneRows {
     rows: Vec<engine.SceneRow>
     text: std.bytes.Bytes
+    /// Where each stands in `text`
+    spots: Vec<scene_edits.Spot>
     /// The thing of the old scene that came last, if one did
     last: Option<u64>
     /// The line ends of the file
@@ -16,7 +18,7 @@ struct SceneRows {
 }
 
 fn SceneRows.new(scene: scene_edits.SceneText) -> SceneRows {
-    SceneRows { rows: [], text: std.bytes.Bytes.with_capacity(scene.text.len() + 4096u64), last: .None, windows: scene.text.contains("\r\n"), same: true }
+    SceneRows { rows: [], spots: [], text: std.bytes.Bytes.with_capacity(scene.text.len() + 4096u64), last: .None, windows: scene.text.contains("\r\n"), same: true }
 }
 
 /// The thing with this number in the old scene.
@@ -31,18 +33,27 @@ fn SceneRows.stays(mut r: SceneRows, scene: scene_edits.SceneText, at: u64) {
     }
     r.last = .Some(at)
     r.rows.push(.Stays(at))
+    r.note(it.id, it.to - it.from, it.print, it.plan)
 }
 
-fn SceneRows.add(mut r: SceneRows, json: str) {
+fn SceneRows.add(mut r: SceneRows, id: str, p: Piece) {
     r.same = false
     r.last = .None
     r.next_line()
+    let (json, from) = (p.json.clone(), r.text.len())
     if r.windows {
         let own = std.bytes.Bytes.new()
         pe_project.lay_at(mut own, json, 2u64)
         r.text.push_str(own.into_str_lossy().replace("\n", "\r\n"))
     } else { pe_project.lay_at(mut r.text, json, 2u64) }
     r.rows.push(.New(json.clone()))
+    r.note(id, r.text.len() - from, p.print, "")
+}
+
+/// The thing that was put at the end of the text.
+priv fn SceneRows.note(mut r: SceneRows, id: str, size: u64, print: str, plan: str) {
+    let to = r.text.len()
+    r.spots.push(scene_edits.Spot { id: id.clone(), from: to - size, to, print: print.clone(), plan: plan.clone() })
 }
 
 priv fn SceneRows.next_line(mut r: SceneRows) {
@@ -50,8 +61,8 @@ priv fn SceneRows.next_line(mut r: SceneRows) {
     r.text.push_str(if r.windows { gap.replace("\n", "\r\n") } else { gap })
 }
 
-/// The text of the scene. `rest` is what it has beside its things, or None if that stays.
-fn SceneRows.whole(r: SceneRows, scene: scene_edits.SceneText, rest: Option<std.json.Value>) -> str {
+/// The new scene. `rest` is what it has beside its things, or None if that stays.
+fn SceneRows.whole(r: SceneRows, scene: scene_edits.SceneText, rest: Option<std.json.Value>) -> scene_edits.SceneText {
     let (frame, from, to) = (scene.text.clone(), scene.from, scene.to)
     if rest is .Some(v) {
         let laid = pe_project.json_text(scene_edits.json_with(v, ["entities"], .Some(scene_edits.json_list([]))))
@@ -61,7 +72,13 @@ fn SceneRows.whole(r: SceneRows, scene: scene_edits.SceneText, rest: Option<std.
     let end = if r.rows.is_empty() { "" } else if r.windows { "\r\n  " } else { "\n  " }
     let all = "${frame[..from]}${std.text.from_utf8_lossy(r.text.view_of())}$end${frame[to..]}"
     // A scene that somebody wrote on one line gets the lines that it has everywhere else
-    if scene.text.starts_with("{\n") || scene.text.starts_with("{\r\n") { all } else { pe_project.laid_out(all) }
+    if !scene.text.starts_with("{\n") && !scene.text.starts_with("{\r\n") { let laid = pe_project.laid_out(all); if scene_edits.SceneText.of(laid) is .Some(s) { return s } }
+    let out = scene_edits.SceneText { from, to: from + r.text.len() + end.len(), spots: [], places: Map.with_capacity<str, u64>(r.spots.len()), text: all }
+    for it in r.spots {
+        if it.plan.is_empty() { out.places.insert(it.id.clone(), out.spots.len()) }
+        out.spots.push(scene_edits.Spot { id: it.id.clone(), from: from + it.from, to: from + it.to, print: it.print.clone(), plan: it.plan.clone() })
+    }
+    out
 }
 
 /// A scene with only these things, for what compares two scenes.

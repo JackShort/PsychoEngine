@@ -133,8 +133,8 @@ pub fn Built.of_text(text: str) -> Option<Built> {
 pub fn Built.text(b: Built) -> str {
     let (out, things, kept) = (std.json.object(), std.json.object(), std.json.object())
     for id in b.ids {
-        if b.prints.lookup(id) is .Some(p) { things.push(id.clone(), json_text("${p.said} ${p.made}")) }
-        if b.kept.lookup(id) is .Some(it) { kept.push(id.clone(), json_text(std.json.encode(it))) }
+        if b.prints.lookup(id) is .Some(p) { things.push(id, json_text("${p.said} ${p.made}")) }
+        if b.kept.lookup(id) is .Some(it) { kept.push(id, json_text(std.json.encode(it))) }
     }
     out.push("version", std.json.Value.from_u64(BUILT_VERSION)); out.push("source", json_text(b.source))
     if !b.inputs.is_empty() { out.push("inputs", json_text(b.inputs)) }
@@ -273,11 +273,22 @@ pub enum ListNow { Stays, Goes, Becomes(str) }
 /// scene waits to be built from the list. `was` is the scene before the change, see [[hand_edits]].
 pub fn list_now(t: RecipeTexts, was: || -> Option<str>) -> (ListNow, Option<str>) {
     let .Some((hand, built, more)) = hand_edits_in(t, was) else { return (.Stays, .None) }
+    (list_from(hand, t.edits), if more { .Some(built.text()) } else { .None })
+}
+
+/// The same from parts that somebody has read already: what was built, the scene, the game in lines ([[lines_now]]) and the
+/// text of the list. Also whether `built` keeps other things than before.
+pub fn list_of(mut built: Built, scene: SceneText, now: Row, edits: Option<str>, was: || -> Option<str>) -> (ListNow, bool) {
+    let before = [id.clone() for id in built.ids if built.kept.contains(id)]
+    let hand = hand_edits(mut built, scene, now, was)
+    (list_from(hand, edits), before != [id.clone() for id in built.ids if built.kept.contains(id)])
+}
+
+priv fn list_from(hand: HandEdits, edits: Option<str>) -> ListNow {
+    if hand.count() == 0u64 { return if edits is .Some(_) { .Goes } else { .Stays } }
     let now = hand.value()
-    let old: Option<std.json.Value> = match t.edits { .Some(text) => json_object(text), .None => .None }
-    let text: Option<str> = if more { .Some(built.text()) } else { .None }
-    if hand.count() == 0u64 { return (if t.edits is .Some(_) { .Goes } else { .Stays }, text) }
-    (if old is .Some(o) && alike(o, now) { .Stays } else { .Becomes(std.json.encode(now)) }, text)
+    let old: Option<std.json.Value> = match edits { .Some(text) => json_object(text), .None => .None }
+    if old is .Some(o) && alike(o, now) { .Stays } else { .Becomes(std.json.encode(now)) }
 }
 
 /// Also whether the built file keeps other things than before.

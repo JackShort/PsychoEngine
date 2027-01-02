@@ -174,7 +174,7 @@ SWALLOWED_ERRORS_BY_PKG: dict[str, int] = {
     "plugins/cinema": 124,
     "plugins/cloth": 5,
     "plugins/cloth-render": 9,
-    "plugins/crowds": 5,
+    "plugins/crowds": 4,
     "plugins/destruction": 12,
     "plugins/fluid-studio": 11,
     "plugins/fluids": 3,
