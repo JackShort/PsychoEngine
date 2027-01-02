@@ -98,6 +98,52 @@ test "still keeps the requested warmup, waits for quiet detail and bounds a busy
     assert busy.count == 123u32
 }
 
+/// Most draws that load mesh pages for a view (`crates/desktop/src/preview_worker/session.rs`).
+const PAGE_SETTLE_LIMIT: u32 = 2048u32
+/// Draws without a new page or another error scale after which a view has settled.
+/// Covers `PAGE_HOLD = 8`, the 3-frame readback ring, and `CUT_LASTING = 2 * PAGE_HOLD * CUT_CALM`.
+const PAGE_SETTLE_CALM: u32 = 18u32
+
+/// Counts the pictures that nobody sees, which load the pages that a view asks for.
+/// A still and a diagnosis both wait like this, so that what is measured is what is shown.
+@derive(Copy, Eq, Show)
+struct PageWait {
+    frames: u32 = 0u32
+    served: u64 = 0u64
+    quiet: u32 = 0u32
+    scale: f32
+}
+
+fn PageWait.more(w: PageWait) -> bool { w.frames < PAGE_SETTLE_LIMIT && w.quiet < PAGE_SETTLE_CALM }
+
+/// Notes a picture, the pages that came after it, and how coarse the view is drawn since then.
+fn PageWait.drawn(mut w: PageWait, served: u64, scale: f32) {
+    w.frames += 1u32
+    w.served += served
+    w.quiet = if served > 0u64 || scale != w.scale { 0u32 } else { w.quiet + 1u32 }
+    w.scale = scale
+}
+
+test "a view waits until no page has come for a while, however long the gaps between them" {
+    let w = PageWait { scale: 1.0f32 }
+    for _ in 0u32..PAGE_SETTLE_CALM - 1u32 { w.drawn(0u64, 1.0f32) }
+    assert w.more()
+    w.drawn(3u64, 1.0f32)
+    for _ in 0u32..PAGE_SETTLE_CALM - 1u32 { w.drawn(0u64, 1.0f32) }
+    assert w.more()
+    w.drawn(0u64, 1.0f32)
+    assert !w.more()
+    assert w.served == 3u64
+}
+
+test "a view that is drawn coarser or finer than before has not come to rest" {
+    let w = PageWait { scale: 1.0f32 }
+    for _ in 0u32..PAGE_SETTLE_CALM { w.drawn(0u64, 1.0f32) }
+    assert !w.more()
+    w.drawn(0u64, 2.0f32)
+    assert w.more()
+}
+
 /// With fewer pictures than that before it, a still does not wait for its light.
 const LIGHT_WARMUP: u32 = 8u32
 /// Most pictures that this waits. Nobody sees them.
