@@ -167,7 +167,7 @@ test "a form passes its steps, and a mesh counts its joints itself" {
     for c in clip.channels { if c.path is .Weights { .. } { for k in 0u64..c.key_count.to_u64() { let key = clip.keys[c.first_key.to_u64() + k]; told.push("${key.time}: ${us_numbers(key.value)}") } } }
     std.test.assert_eq("passes the half form: ${std.text.join(told, ", ")}", std.text.join(told, ", "), "0.0: 0.0,0.0,0.0,0.0, 0.5: 1.0,0.0,0.0,0.0, 1.0: 0.0,1.0,0.0,0.0")
     // A joint that the clip holds still stands where the clip has it, not where the skeleton rests
-    for n in s.nodes { if n.name == "Knee" { std.test.assert_eq("knee", (n.matrix ?? [0.0f32; 16])[13u64], 3.0f32) } }
+    for n in s.nodes { if n.name == "Knee" { std.test.assert_eq("knee", n.local_mat4().to_cols_array()[13u64], 3.0f32) } }
 }
 
 test "layers beside the model are brought, and a missing one is named" {
@@ -281,4 +281,19 @@ test "what no import reads is named" {
     for what in ["moves by xformOp:translate", "/A/Grass of the USD stage is a PointInstancer", "/A/Hair of the USD stage is a BasisCurves, which is left out of a mesh. Hair of curves comes in with settings.hairGroom", "/A/Sky of the USD stage is a DomeLight, which does not come with a model", "/A/P of the USD stage gives its materials to a collection", "material Gold says with a specular color", "material Gold moves its surface (displacement)", "material Oak is made with ND_standard_surface_surfaceshader", "relocates", "/Clipped of the USD stage takes its movement from other files", "/Clipped.size of the USD stage moves by a curve"] {
         std.test.assert_eq("names $what: ${std.text.join(s.warnings, " / ")}", us_says(s, what), true)
     }
+}
+
+test "the clip of a USD moves the bones of the cooked model" {
+    let rest = "((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1)), ((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 1, 0, 1))"
+    let body = "def SkelRoot \"R\" {\n rel skel:skeleton = </R/Bones>\n rel skel:animationSource = </R/Move>\n def Skeleton \"Bones\" { uniform token[] joints = [\"Hip\", \"Hip/Knee\"]\n uniform matrix4d[] bindTransforms = [$rest]\n uniform matrix4d[] restTransforms = [$rest]\n }\n def SkelAnimation \"Move\" { uniform token[] joints = [\"Hip\", \"Hip/Knee\"]\n float3[] translations = [(0, 0, 0), (0, 1, 0)]\n quatf[] rotations.timeSamples = { 0: [(1, 0, 0, 0), (1, 0, 0, 0)], 24: [(0.70710677, 0, 0, 0.70710677), (1, 0, 0, 0)], }\n half3[] scales = [(1, 1, 1), (1, 1, 1)]\n }\n def Mesh \"M\" { $TRIANGLE int[] primvars:skel:jointIndices = [1] ( elementSize = 1\n interpolation = \"constant\" )\n float[] primvars:skel:jointWeights = [1] ( elementSize = 1\n interpolation = \"constant\" )\n } }\n"
+    let made = import_selected_model("leg.usda", us_text(body).view_of(), "{}", ImportLimits.default())?
+    let rig: view world.Rig = made.model_file.model.rig
+    let tracks = world.RigTracks { exact: made.model_file.stream.keys.clone(), packed: made.model_file.stream.packed.clone() }
+    let (.Some(clip), .Some(hip), .Some(knee)) = (rig.clip("Move"), rig.node("Hip"), rig.node("Knee")) else { assert false; return }
+    // The hip turns by a quarter within a second, so that the knee above it lies to the side
+    let pose = rig.pose(tracks, .Some(clip), 1.0f32, false)
+    let (a, b) = (pose.nodes[hip].w_axis.truncate(), pose.nodes[knee].w_axis.truncate())
+    let way = b.sub(a)
+    let long = way.length()
+    std.test.assert_eq("to the side: $way", std.f32.abs(way.x) > 0.999f32 * long && long > 0.0f32, true)
 }
