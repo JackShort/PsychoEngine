@@ -484,6 +484,24 @@ priv fn PackedSceneryBuf.set_node(mut p: PackedSceneryBuf, vertices: [art.Vertex
     node.geometry = [page, base + span[0u64], span[1u64]]
 }
 
+/// Leaves out each level that is not lighter than the one before it. A level loses the faces that nobody can see, and
+/// of a wall made of single stones a finer level may lose more of them than the next. That one costs more and shows
+/// less, and a reader refuses it. Call it once the corners of the faces are turned, `turns` counts the levels as built.
+fn ClusterDraft.drop_heavy_levels(mut d: ClusterDraft) {
+    let kept: u64 = 0u64
+    for k in 0u64..d.apex.len() {
+        if kept > 0u64 && d.apex[k].0.len() >= d.apex[kept - 1u64].0.len() { continue }
+        if kept != k {
+            d.apex[kept].0 = std.mem.take(mut d.apex[k].0)
+            d.apex[kept].1 = d.apex[k].1
+            d.closed[kept] = d.closed[k]
+        }
+        kept += 1u64
+    }
+    d.apex.truncate(kept)
+    d.closed.truncate(kept)
+}
+
 priv fn streamed_apex_split(draft: ClusterDraft, piece: art.Piece, settings: ClusterSettings) -> Option<u64> {
     if draft.apex.is_empty() || settings.near_support_kib > 0u64 || settings.contour_support {
         return .None
@@ -597,6 +615,7 @@ pub fn cook_model_clusters<O: art.MeshoptSeam>(
             turned_from = displaced_limit(how)
         }
         cluster_turn_faces(mut worn, mut draft, turned_from)
+        draft.drop_heavy_levels()
         let worn_verts = worn.view_of()
         draft.group.slot = slot
         if !next_budget.reserve(draft.group, placements) { return .Ok("placed buffer budget") }
