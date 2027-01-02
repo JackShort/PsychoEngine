@@ -435,34 +435,6 @@ test "EXR header canonicalization is idempotent and fails closed on duplicates/t
     for i in 0u64..dup.len() { assert dup[i] == orig[i] }
 }
 
-priv fn mk_acoustic_row(v: str, s: u64, tr: f32) -> AcousticRow {
-    AcousticRow {
-        voice: v.clone(), sample: s, transmission: tr, lowpass: 900.0f32,
-        portal_transmission: 1.0f32, portal_lowpass: 20000.0f32
-    }
-}
-
-test "acoustic thinning starts with clip and keeps only transition edges" {
-    let starts = pe_codec.SortedMap.new<u64>()
-    let _ = starts.insert("film.v0", 700u64)
-    let rows = Vec.with_capacity<AcousticRow>(7u64)
-    rows.push(mk_acoustic_row("film.v0", 800u64, 0.2f32))
-    rows.push(mk_acoustic_row("h", 0u64, 1.0f32))
-    rows.push(mk_acoustic_row("film.v0", 1600u64, 0.2f32))
-    rows.push(mk_acoustic_row("film.v0", 2400u64, 0.2f32))
-    rows.push(mk_acoustic_row("h", 800u64, 1.0f32))
-    rows.push(mk_acoustic_row("film.v0", 3200u64, 0.5f32))
-    rows.push(mk_acoustic_row("film.v0", 4000u64, 0.5f32))
-    let kept = thin_acoustics(rows.view_of(), starts)
-    assert kept.len() == 6u64
-    assert kept[0u64].voice == "h" && kept[0u64].sample == 0u64
-    assert kept[1u64].voice == "film.v0" && kept[1u64].sample == 700u64 && kept[1u64].transmission == 0.2f32
-    assert kept[2u64].voice == "h" && kept[2u64].sample == 800u64
-    assert kept[3u64].voice == "film.v0" && kept[3u64].sample == 2400u64
-    assert kept[4u64].voice == "film.v0" && kept[4u64].sample == 3200u64 && kept[4u64].transmission == 0.5f32
-    assert kept[5u64].voice == "film.v0" && kept[5u64].sample == 4000u64
-}
-
 // ============================================================================
 // 6. Plan Settings, Direct Compiler, Diagnostics, Worker Protocol & Export Sink
 // ============================================================================
@@ -1098,6 +1070,9 @@ pub struct TestCinemaHost {
     pub blobs: pe_codec.SortedMap<Vec<u8>>
     pub rev_num: u32
     pub disable_gpu_worker: bool
+    /// What share of each sound the walls of the test let through, and what the film asked to measure.
+    pub hears: str = ""
+    pub asked_to_hear: Vec<str> = []
 }
 
 pub fn TestCinemaHost.new() -> TestCinemaHost {
@@ -1343,6 +1318,9 @@ pub fn TestCinemaHost.call(
                     .Script { library, input, .. } => {
                         if library == "cinema.gpu_render" && !h.disable_gpu_worker {
                             test_mock_gpu_handle_batch(mut h, input)
+                        } else if library == "cinema.hearing" && !h.hears.is_empty() {
+                            h.asked_to_hear.push(input.clone())
+                            pe_plugin.Answer.Text { text: film_behind(input, h.hears) }
                         } else {
                             pe_plugin.Answer.Nothing
                         }

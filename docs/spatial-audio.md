@@ -270,7 +270,9 @@ The stream returns ten stereo lanes under `spatial`: the five buses, then the fi
 
 `film.render` mixes with the player of the game, offline. Under `spatial` it therefore renders positional clips and footfalls in the stream too, with the camera keys as the listener, the head model, distance, air and the reverb of the zones. Two renders are identical. The stream glides the listener between camera keys and reads a clip through its Doppler resampler while anything moves, so on a tracking shot a film is not sample-identical to `audio.render`.
 
-A film does not hear walls. It measures no occlusion, so a sound behind a wall is as clear as one in view, and a zone that is [tied to an entity](audio.md#rooms-that-follow-an-entity) stays silent. `audio.render` with the `run` has both.
+A film hears walls, portals and corners as the game does, and a zone that is [tied to an entity](audio.md#rooms-that-follow-an-entity) moves along. For that the render plays the take once more, from its start to the last tick that the film shows, with the scripts and plugins of the filmed build. It measures with the probe of [live play](#live-occlusion) and the same budgets. Each shot listens from its own camera in the ticks that it shows, so slow motion, a retimed shot and one that runs backwards hear the walls of their own moments. A film without a recording is measured in the scene as it starts. When the game comes to another state than the one in the plan, the render stops with `stale_plan`.
+
+The film's `mix.json` and the `audio.report` of its manifest have `occlusion` with `voices`, `rows`, `measured`, `rays`, `peakRaysPerTick`, `deferred`, `budget` and `cornerBudget`, and `rooms` counts the reports of moving zones. A game without walls or moving zones to hear is not played again, and its film sounds as before. A sound that follows a [sound cursor](audio.md) is not measured.
 
 ## Where it applies
 
@@ -279,7 +281,7 @@ A film does not hear walls. It measures no occlusion, so a sound behind a wall i
 | `audio.render` and `SoundBank.mix` | Complete, for finite and continuous sounds. Occlusion is measured during the replay of a run. |
 | Graph sounds in the browser, live | Finite clips with `at` and continuous graphs are rendered by the same code in the audio worklet: head model, distance, air, Doppler, portals and zone reverb. Occlusion is measured each simulation step. |
 | Graph sounds in a network session | The same as live play, in both deterministic lockstep and server-projected (`mode: "projected"`) rooms. Each peer compiles the player WebAssembly module once for the `AudioWorklet` and measures live raycast occlusion against its own game, as described under [Live occlusion](#live-occlusion). A page that is not a secure origin, such as a LAN address over plain HTTP, has no audio worklet, so the last row applies. |
-| Graph sounds in film | The same renderer, offline. Without occlusion and without the zones that follow an entity. |
+| Graph sounds in film | The same renderer, offline. Occlusion and the zones that follow an entity are measured while the take plays again, see [Film](#film). |
 | WAV-file and preset cues, and sounds that follow a sound cursor | Unchanged. They use the browser's stereo panner and the legacy `range` curve. |
 | Any sound when the audio worklet is unavailable | Positional clips fall back to the stereo panner. Continuous graphs are silent, as before. |
 

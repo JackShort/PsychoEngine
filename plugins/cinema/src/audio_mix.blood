@@ -51,10 +51,13 @@ pub fn FilmSounds.needs(s: FilmSounds) -> Vec<str> fails { CinemaError } {
 
 /// Plays the schedule from its first sample and keeps the part that the film shows. `stem` names one
 /// bus, or `"mix"` for all of them. The second value is what the player says of it.
-priv fn FilmSounds.play(s: FilmSounds, schedule: std.json.Value, stem: str) -> (Vec<[f32; 2]>, std.json.Value) fails { CinemaError } {
+priv fn FilmSounds.play(s: FilmSounds, schedule: std.json.Value, paths: std.json.Value, stem: str) -> (Vec<[f32; 2]>, std.json.Value) fails { CinemaError } {
     let film = JObj.new()
     for key in ["samples", "offset", "listeners", "events"] {
         if jget(schedule, key) is .Some(v) { film.put(key, move v) }
+    }
+    for key in ["acoustics", "rooms"] {
+        if jget(paths, key) is .Some(v) && !v.is_null() { film.put(key, move v) }
     }
     film.put("stem", jstr(stem))
     let player = s.player(jencode_canonical(film.build()))?
@@ -83,23 +86,25 @@ priv fn FilmSounds.play(s: FilmSounds, schedule: std.json.Value, stem: str) -> (
     let said = parse_json_str(player.inspect())?
     let film_said = jget(said, "film") ?? jobj_empty()
     let report = JObj.new()
-    for key in ["samples", "channels", "rate", "clipped", "maxDriftSamples", "voices", "peak", "rms"] {
+    for key in ["samples", "channels", "rate", "clipped", "maxDriftSamples", "voices", "acoustics", "peak", "rms"] {
         if jget(film_said, key) is .Some(v) { report.put(key, move v) }
     }
     (move out, report.build())
 }
 
-/// Mixes `schedule`, which `Director.audio_full` made, and one more time for each of `stems`.
+/// Mixes `schedule`, which `Director.audio_full` made, and one more time for each of `stems`. `paths` is what the
+/// host measured of its `hearing`.
 pub fn mix_film_audio(
     plan_id: str,
     sounds: FilmSounds,
     schedule: std.json.Value,
     stems: [str],
+    move paths: std.json.Value = jnull(),
 ) -> FilmAudio fails { CinemaError } {
     let origin = jread_u64(schedule, "offset", 0u64, "mix")?
     let total = jread_u64(schedule, "samples", 0u64, "mix")?
     let lhash = jread_str(schedule, "listenerHash", "", "mix")?
-    let (master, master_report) = sounds.play(schedule, "mix")?
+    let (master, master_report) = sounds.play(schedule, paths, "mix")?
     let master_wav = wav_encode_pcm16(master.view_of())?
     let stem_wavs = pe_codec.SortedMap.new<Vec<u8>>()
     let report = JObj.new()
@@ -108,12 +113,14 @@ pub fn mix_film_audio(
     files.put("mix.wav", audio_file_entry(master_wav.view_of()))
     for si in 0u64..stems.len() {
         let sname = stems[si]
-        let (samples, said) = sounds.play(schedule, bus_name(sname))?
+        let (samples, said) = sounds.play(schedule, paths, bus_name(sname))?
         let swav = wav_encode_pcm16(samples.view_of())?
         report.put(sname, move said)
         files.put("stems/${sname}.wav", audio_file_entry(swav.view_of()))
         let _ = stem_wavs.insert(sname.clone(), move swav)
     }
+    if jget(paths, "occlusion") is .Some(v) { report.put("occlusion", move v) }
+    if jget(paths, "rooms") is .Some(.List { items }) { report.put("rooms", ju64(items.len())) }
     let report_val = report.build()
     let mix_o = JObj.new()
     mix_o.put("origin", ju64(origin))
