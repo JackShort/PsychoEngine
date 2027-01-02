@@ -155,8 +155,8 @@ test "a line on a part gives what the whole shape gives" {
         s.fade = 0.3
         s.closed = closed
         s.label = label.clone()
-        let .Some(near) = trace_near(lump, s) else { assert false; return }
-        let whole = solid_from(try trace_whole(lump, s))
+        let .Some((near, _)) = trace_near(lump, s) else { assert false; return }
+        let .Ok((whole, _)) = try trace_whole(lump, s) else { assert false; return }
         assert near.closure().is_closed()
         assert near.points.len() == whole.points.len() && near.triangles.len() == whole.triangles.len() && near.triangles.len() > lump.triangles.len()
         for i in 0..whole.points.len() { assert kernel.distance(near.points[i], whole.points[i]) < 1.0e-3 * s.width }
@@ -173,4 +173,24 @@ test "a line does not show on another part that faces the same way" {
     let (before, after) = ([p for p in lump.points if p.x > 0.15], [p for p in cut.points if p.x > 0.15])
     assert before.len() > 1000 && before.len() == after.len()
     for i in 0..before.len() { assert before[i] == after[i] }
+}
+
+test "a line over a thin place is shallower there and keeps its depth elsewhere" {
+    // A block that runs out into a sheet 1.5 mm thick, in one plane on top.
+    let whole = shape_of("{'op':'extrude','profile':{'kind':'polygon','points':[[-0.1,-0.03],[0.05,-0.03],[0.05,-0.0015],[0.1,-0.0015],[0.1,0],[-0.1,0]]},'height':0.1,'axis':'z'}")
+    let along = |from: f64, to: f64| -> Stroke { stroke_of([[from, 0.0, 0.0], [to, 0.0, 0.0]], 0.006, -0.0025, .Round) }
+    let .Ok((cut, eased)) = try trace_told(whole, along(-0.08, 0.09)) else { assert false; return }
+    assert is_right(cut)
+    assert eased > 0.15 && eased < 0.35
+    let lowest = |from: f64, to: f64| -> f64 {
+        let low = 0.0
+        for p in cut.points { if p.y > -0.003 && p.y != -0.0015 && p.x > from && p.x < to && std.f64.abs(p.z) < 0.01 { low = kernel.min(low, p.y) } }
+        low
+    }
+    assert std.f64.abs(lowest(-0.05, 0.03) + 0.0025) < 0.00002
+    let thin = lowest(0.06, 0.085)
+    assert thin < -0.0009 && thin > -0.00125
+    // One that is too deep for most of its length is a mistake.
+    assert refused(whole, along(0.02, 0.095)) == "trace_too_deep"
+    assert refused(whole, along(0.06, 0.09)) == "trace_too_deep"
 }

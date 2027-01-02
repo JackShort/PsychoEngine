@@ -47,6 +47,8 @@ priv struct Track {
     leaves: u64
     half: f64
     fade: f64
+    /// How much of its depth the line may have at each step, where the shape is thin.
+    ease: Vec<f64>
 }
 /// Where a point lies beside a line.
 @derive(Copy)
@@ -63,7 +65,10 @@ priv struct Beside {
 priv const NOWHERE: Beside = Beside { away: kernel.INFINITY, side: .None, out: kernel.INFINITY, full: 0.0 }
 
 @deterministic
-pub fn trace(solid: kernel.Solid, s: Stroke) -> kernel.Solid fails { kernel.Fault } {
+pub fn trace(solid: kernel.Solid, s: Stroke) -> kernel.Solid fails { kernel.Fault } { trace_told(solid, s)?.0 }
+/// The same, and the share of the line that had to be shallower than asked because the shape is thin there.
+@deterministic
+pub fn trace_told(solid: kernel.Solid, s: Stroke) -> (kernel.Solid, f64) fails { kernel.Fault } {
     if !(s.width > 0.0 && std.f64.is_finite(s.width) && s.by != 0.0 && std.f64.is_finite(s.by)) {
         fail kernel.Fault.new("trace_size", "A line needs a width above 0 and a depth or height that is not 0, not ${kernel.short(s.width)} and ${kernel.short(s.by)}.").with_fix("carve(points, 0.002, 0.001)")
     }
@@ -71,14 +76,14 @@ pub fn trace(solid: kernel.Solid, s: Stroke) -> kernel.Solid fails { kernel.Faul
         fail kernel.Fault.new("trace_steep", "A line ${length_text(s.width)} wide and ${length_text(std.f64.abs(s.by))} deep or high would be a wall, not a line.")
             .with_fix("Use at most ${length_text(2.0 * s.width)}, or cut and join solids instead.")
     }
-    if solid.triangles.len() >= WORTH_A_PATCH { if trace_near(solid, s) is .Some(out) { return out.clone() } }
+    if solid.triangles.len() >= WORTH_A_PATCH { if trace_near(solid, s) is .Some((out, eased)) { return (out.clone(), eased) } }
     trace_whole(solid, s)?
 }
 @deterministic
-priv fn trace_whole(solid: kernel.Solid, s: Stroke) -> kernel.Solid fails { kernel.Fault } {
+priv fn trace_whole(solid: kernel.Solid, s: Stroke) -> (kernel.Solid, f64) fails { kernel.Fault } {
     let source = Source.new(solid)
     let track = laid(source, s)?.0
-    if s.by < 0.0 { reach_in(source, track, -s.by)? }
+    let eased = if s.by < 0.0 { track.reach_in(source, -s.by)? } else { 0.0f64 }
     let web = open_web(solid, "draw a line on")?
     let ways = web_normals(web)
     line_up(mut web, mut ways, track, source, s, MOST_TRACED, [0, 0])?
@@ -87,7 +92,7 @@ priv fn trace_whole(solid: kernel.Solid, s: Stroke) -> kernel.Solid fails { kern
     web.points = lifted(web, track, s)
     let (points, _) = web.finish()
     out.points = move points
-    out
+    (move out, eased)
 }
 /// Cut the line into the mesh as edges. Nothing moves out of the surface yet. Triangles from the first of
 /// `caps` up to the second are no surface and stay as they are.
@@ -258,18 +263,57 @@ priv fn through(a: DVec3, b: DVec3, c: DVec3, d: DVec3, t: f64) -> DVec3 {
     let (ab, bc, cd) = (mix(a, b, 0.0, t1), mix(b, c, t1, t2), mix(c, d, t2, t3))
     mix(mix(ab, bc, 0.0, t2), mix(bc, cd, t1, t3), t1, t2)
 }
-/// Whether there is enough material below the line.
+/// How thick a shape is below a place that faces `way`: where a ray into it comes out again, if that is before `most`.
 @deterministic
-priv fn reach_in(source: Source, track: Track, depth: f64) fails { kernel.Fault } {
-    for i in 0..track.points.len() {
-        if i % 4 != 0 { continue }
-        let (p, n) = (track.points[i], track.normals[i])
-        let .Some(under) = source.sample(p - n * (1.25 * depth), NONE) else { continue }
-        if under.distance >= 0.0 {
-            fail kernel.Fault.new("trace_too_deep", "A line ${length_text(depth)} deep breaks through the wall at ${kernel.short(p.x)}, ${kernel.short(p.y)}, ${kernel.short(p.z)}.")
-                .with_fix("Make it less deep, or lead it past the thin place.")
-        }
+priv fn thickness(source: Source, p: DVec3, way: DVec3, most: f64) -> f64 {
+    let (into, from) = (way * -1.0, 1.0e-7f64)
+    for _ in 0u64..8u64 {
+        let .Some(hit) = source.body.ray(p, into, from, most) else { return most }
+        // A place on the curve can lie outside of its facet, which the ray then goes into first.
+        if source.body.normals[hit.triangle.to_u64()].dot(into) > 0.0 { return hit.distance }
+        from = hit.distance + 1.0e-7
     }
+    most
+}
+/// Make the line shallower where the shape below it is too thin for all of its depth, as where it runs over the rim of
+/// a lip or an older line. Gives the share of it where that was needed. A line that is too deep for most of its length
+/// is a mistake.
+@deterministic
+pub fn Track.reach_in(mut t: Track, source: Source, depth: f64) -> f64 fails { kernel.Fault } {
+    let (n, need) = (t.points.len(), 1.25 * depth)
+    let around = |i: u64| -> (u64, u64) { (i.saturating_sub(2), std.num.min(i + 3, n)) }
+    let room = Vec.filled<f64>(n, 1.0)
+    each(mut room, 16, |i: u64, mut _c: Scratch| -> f64 {
+        // In a crease the normal of a single place can look anywhere.
+        let (a, b) = around(i)
+        let way = DVec3.ZERO
+        for k in a..b { way = way + t.normals[k] }
+        thickness(source, t.points[i], kernel.normalize_or(way, t.normals[i]), need) / need
+    })
+    let (thin, least) = (0u64, 0u64)
+    for i in 0..n {
+        if room[i] < 1.0 { thin += 1 }
+        if room[i] < room[least] { least = i }
+    }
+    if thin == 0 { return 0.0 }
+    if thin * 2 > n {
+        let p = t.points[least]
+        fail kernel.Fault.new("trace_too_deep", "A line ${length_text(depth)} deep breaks through the wall at ${kernel.short(p.x)}, ${kernel.short(p.y)}, ${kernel.short(p.z)}.")
+            .with_fix("Make it less deep, or lead it past the thin place.")
+    }
+    // The least of those around a step, and then their mean, which is never more than that step may have.
+    let low = Vec.filled<f64>(n, 1.0)
+    for i in 0..n {
+        let (a, b) = around(i)
+        for k in a..b { low[i] = kernel.min(low[i], room[k]) }
+    }
+    for i in 0..n {
+        let (a, b) = around(i)
+        let sum = 0.0
+        for k in a..b { sum += low[k] }
+        t.ease[i] = sum / (b - a).to_f64()
+    }
+    thin.to_f64() / n.to_f64()
 }
 
 @deterministic
@@ -289,7 +333,8 @@ priv fn Track.new(move points: Vec<DVec3>, move normals: Vec<DVec3>, half: f64, 
         low[i] = kernel.min3(low[2 * i + 1], low[2 * i + 2])
         high[i] = kernel.max3(high[2 * i + 1], high[2 * i + 2])
     }
-    Track { points: move points, normals: move normals, low: move low, high: move high, leaves, half, fade }
+    let ease = Vec.filled<f64>(points.len(), 1.0)
+    Track { points: move points, normals: move normals, low: move low, high: move high, leaves, half, fade, ease: move ease }
 }
 @inline @deterministic
 priv fn Track.box_away(t: Track, i: u64, p: DVec3) -> f64 {
@@ -365,7 +410,7 @@ priv fn Track.beside(t: Track, p: DVec3, way: DVec3) -> Beside {
         std.f64.sqrt(kernel.max(x * (2.0 - x), 0.0))
     } else { 1.0f64 }
     let side: Option<f64> = if past { .None } else { .Some(if flat.dot(n.cross(b - a)) < 0.0 { -away } else { away }) }
-    Beside { away, side, out: away / (t.half * kernel.max(full, 1.0e-3)), full }
+    Beside { away, side, out: away / (t.half * kernel.max(full, 1.0e-3)), full: full * (t.ease[place] + (t.ease[place + 1] - t.ease[place]) * share) }
 }
 
 /// Split long edges near the line. The new points go onto the curve that the facets stand for, or a coarse

@@ -28,7 +28,7 @@ priv struct Patch {
 
 /// The line drawn on the part around it, or nothing where the whole has to be looked at.
 @deterministic
-priv fn trace_near(solid: kernel.Solid, s: Stroke) -> Option<kernel.Solid> {
+priv fn trace_near(solid: kernel.Solid, s: Stroke) -> Option<(kernel.Solid, f64)> {
     if s.points.len() < 2 { return .None }
     let apart = 0.0f64
     for i in 1..s.points.len() { apart = kernel.max(apart, kernel.distance(DVec3.from_array(s.points[i - 1]), DVec3.from_array(s.points[i]))) }
@@ -45,14 +45,15 @@ priv fn trace_near(solid: kernel.Solid, s: Stroke) -> Option<kernel.Solid> {
         let .Some(patch) = Patch.around(solid, [g < reach for g in gaps]) else { return .None }
         let source = Source.new(patch.solid)
         let .Ok((track, far)) = try laid(source, s) else { return .None }
-        if far <= bulge && patch.is_clear(track, s.width) { return drawn_on(solid, patch, source, track, s) }
+        if far <= bulge && patch.is_clear(track, s.width) { return drawn_on(solid, patch, source, mut track, s) }
         bulge = 2.0 * far + 2.0 * s.width
     }
     .None
 }
 @deterministic
-priv fn drawn_on(solid: kernel.Solid, patch: Patch, source: Source, track: Track, s: Stroke) -> Option<kernel.Solid> {
-    if s.by < 0.0 { if (try reach_in(source, track, -s.by)) is .Err(_) { return .None } }
+priv fn drawn_on(solid: kernel.Solid, patch: Patch, source: Source, mut track: Track, s: Stroke) -> Option<(kernel.Solid, f64)> {
+    let eased = 0.0f64
+    if s.by < 0.0 { match try track.reach_in(source, -s.by) { .Ok(share) => { eased = share }, .Err(_) => return .None } }
     let (n, held) = (patch.solid.points.len(), patch.solid.triangles.len())
     let (points, triangles) = (patch.solid.points.clone(), patch.solid.triangles.clone())
     // The tips are so far off that no measure takes them for a part of the shape.
@@ -108,7 +109,7 @@ priv fn drawn_on(solid: kernel.Solid, patch: Patch, source: Source, track: Track
         }
     }
     out.retain(|t: u64, _c: [u32; 3]| -> bool { !gone[t] })
-    .Some(move out)
+    .Some((move out, eased))
 }
 
 @inline @deterministic
