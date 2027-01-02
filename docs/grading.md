@@ -34,7 +34,10 @@ Read `rgb8` for expected sRGB code values and `linearDisplay` to inspect highlig
 
 ### Contrast of an older project
 
-Contrast used to take the same amount of light away from every shadow. A value of 1.06 already turned all that was darker than 26 of 255 into black, and 1.137 all below 40. Now the same number does less in the shadows. To keep the strength that a picture had, take 1.4 times the distance from 1:
+Contrast used to take the same amount of light away from every shadow. A value of 1.06 already turned all that was darker than 26 of 255 into black, and 1.137 all below 40. Now the same number does less in the shadows. There are two ways to adjust a grade with a contrast of `k`:
+
+- **The same picture as before, exactly.** Set `contrast` to 1, multiply each `gain` by `k`, and take `0.18 * (k - 1)` times the old `gain` away from each `lift`. This is the right way for a grade that lifts its blacks again, because the old contrast and the lift cancelled each other out.
+- **The new contrast at the same strength.** Take 1.4 times the distance from 1. Shadows then keep their detail, and below 80 of 255 the picture is brighter than before.
 
 | Before | Now | Largest difference between 80 and 220 of 255 |
 |---:|---:|---:|
@@ -45,7 +48,7 @@ Contrast used to take the same amount of light away from every shadow. A value o
 | 1.15 | 1.21 | 4 |
 | 1.2 | 1.28 | 5 |
 
-Below 80 the old picture was darker, down to black. Where that darkness was wanted, go up to twice the distance from 1. The numbers are for the grade of a scene, a camera or a shot.
+The numbers are for the grade of a scene, a camera or a shot.
 
 For calibration use `curve:"linear", bloom:0, sharpen:0, vignette:0, grain:0` with an exposure of 1. The `film` curve retains its own slight color adjustment at the default values. Use `neutral` or `linear` for an achromatic ramp.
 
