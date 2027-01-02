@@ -83,24 +83,14 @@ priv fn words_of(name: str) -> Vec<str> {
     move words
 }
 
-/// Whether the words of `set` stand in `own` one after the other.
-priv fn holds(own: [str], set: [str]) -> bool {
-    if set.is_empty() || set.len() > own.len() { return false }
-    for at in 0u64..(own.len() - set.len() + 1u64) {
-        if (for i in 0u64..set.len() { if own[at + i] != set[i] { break false } } else { true }) { return true }
-    }
-    false
-}
-
-/// The picture near the model that is called like the material: `Coat_Albedo` for `Coat`, or the only color in a folder
-/// `Coat`, or `Coat_Albedo` for `Soldier_Coat`. Nothing when two are equally good.
+/// The picture near the model whose name begins with the whole name of the material and goes on with what it shows:
+/// `Coat_Albedo` for `Coat`, and not for `Co` or `Coat_Old`. Without one it is that of a folder `Coat` that holds only one
+/// set. Of several it is the one that says best what it shows, then the largest, then the nearest.
 fn ProjectPictures.called(all: ProjectPictures, material: str, slot: str) -> Option<str> {
-    let own = words_of(material)
-    let whole = std.text.join(own, "")
+    let whole = std.text.join(words_of(material), "")
     if whole.len() < 3u64 { return .None }
-    let best: Option<(u64, u64, u64, u64, str)> = .None
-    let (chosen, twice) = ("", false)
-    let inside = Vec.new<(str, str)>()
+    let best: Option<(bool, u64, u64)> = .None
+    let chosen = ""
     for path in all.paths {
         if !is_read(path) { continue }
         let .Some((place, set)) = set_of(path, slot) else { continue }
@@ -108,26 +98,31 @@ fn ProjectPictures.called(all: ProjectPictures, material: str, slot: str) -> Opt
         if slot == "alpha" && picture_stem(path).ends_with("_mask") { continue }
         let parts = folders_of(path)
         if !all.near(parts.view_of()) { continue }
-        let words = words_of(set)
-        let joined = std.text.join(words, "")
-        if parts.len() > 1u64 && std.text.join(words_of(parts[parts.len() - 2u64]), "") == whole { inside.push((joined.clone(), path.clone())) }
-        let fits = if joined == whole { 2u64 } else if joined.len() >= 4u64 && holds(own.view_of(), words.view_of()) { 1u64 } else { continue }
-        let now = (fits, joined.len(), 1_000u64 - place, size_told(path) * 64u64 + shared(parts.view_of(), all.folder.view_of()), joined.clone())
-        if best is .Some((f, l, p, s, before)) {
-            let order = if f != fits { f < fits } else if l != now.1 { l < now.1 } else if before != joined { twice = true; continue } else if p != now.2 { p < now.2 } else { s < now.3 }
-            if !order { continue }
-            if f != fits || l != now.1 { twice = false }
-        }
-        best = .Some(move now)
+        let named = std.text.join(words_of(set), "") == whole
+        if !named && !(parts.len() > 1u64 && std.text.join(words_of(parts[parts.len() - 2u64]), "") == whole && all.one_set(parts.view_of())) { continue }
+        let now = (named, 1_000u64 - place, size_told(path) * 64u64 + shared(parts.view_of(), all.folder.view_of()))
+        if best is .Some((n, p, s)) && (if n != named { n } else if p != now.1 { p > now.1 } else { s >= now.2 }) { continue }
+        best = .Some(now)
         chosen = path.clone()
     }
-    if best is .Some((2u64, _, _, _, _)) { return .Some(chosen) }
-    if !inside.is_empty() && !(for (set, _) in inside { if set != inside[0u64].0 { break true } } else { false }) {
-        let largest = 0u64
-        for i in 1u64..inside.len() { if size_told(inside[i].1) > size_told(inside[largest].1) { largest = i } }
-        return .Some(inside[largest].1.clone())
+    if chosen.is_empty() { .None } else { .Some(chosen) }
+}
+
+/// Whether the folder of a picture holds the pictures of one set only, as `LeatherBoots_Albedo` and `LeatherBoots_Normal`.
+priv fn ProjectPictures.one_set(all: ProjectPictures, picture: [str]) -> bool {
+    let only: Option<str> = .None
+    for path in all.paths {
+        let parts = folders_of(path)
+        if !is_read(path) || parts.len() != picture.len() || shared(parts.view_of(), picture) + 1u64 < parts.len() { continue }
+        for (slot, _) in NAMED_FOR {
+            let .Some((_, set)) = set_of(path, slot) else { continue }
+            let own = std.text.join(words_of(set), "")
+            if only is .Some(before) && before != own { return false }
+            only = .Some(own)
+            break
+        }
     }
-    if chosen.is_empty() || twice { .None } else { .Some(chosen) }
+    true
 }
 
 /// The size that the name of a picture tells, as in `Coat_Albedo_4k`.
