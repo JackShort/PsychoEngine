@@ -260,7 +260,10 @@ pub fn ProjectStore.revision_text(st: ProjectStore, rev_id: str) -> Result<str, 
     let .Some(rev) = st.revisions.get_view(rev_id) else {
         return .Err(EngineFault.new("unknown_revision", "unknown revision '${rev_id}'"))
     }
-    st.pieces.get(rev.tree)
+    match st.pieces.get(rev.tree) {
+        .Err(f) if f.code == "store_corrupt" => .Err(damaged_revision(rev_id))
+        read => read
+    }
 }
 
 pub fn ProjectStore.get_session(st: ProjectStore, actor: str, sid: str) -> Result<Session, EngineFault> {
@@ -456,6 +459,7 @@ pub fn ProjectStore.fork_branch(
         }
         .None => st.branch_head(sess.branch)?
     }
+    st.need_whole(rev)?
     let owner: Option<str> = if shared { .None } else { .Some(sess.actor.clone()) }
     let _ = st.branches.insert(name.clone(), Branch {
         name: name.clone()
@@ -712,6 +716,7 @@ pub fn ProjectStore.undo(mut st: ProjectStore, sess: Session) -> Result<str, Eng
         return .Err(EngineFault.new("nothing_to_undo", "branch '${sess.branch}' has no revision to undo"))
     }
     let prev = b.undo_stack.pop() catch { _ => return .Err(EngineFault.new("nothing_to_undo", "empty undo stack")) }
+    st.need_whole(prev)?
     let old_head = b.head.clone()
     b.redo_stack.push(old_head.clone())
     b.head = prev.clone()
@@ -732,6 +737,7 @@ pub fn ProjectStore.redo(mut st: ProjectStore, sess: Session) -> Result<str, Eng
         return .Err(EngineFault.new("nothing_to_redo", "branch '${sess.branch}' has no revision to redo"))
     }
     let next_rev = b.redo_stack.pop() catch { _ => return .Err(EngineFault.new("nothing_to_redo", "empty redo stack")) }
+    st.need_whole(next_rev)?
     let old_head = b.head.clone()
     b.undo_stack.push(old_head.clone())
     b.head = next_rev.clone()

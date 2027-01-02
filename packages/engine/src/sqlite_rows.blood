@@ -525,7 +525,8 @@ priv fn append_tree(mut sql: std.bytes.Bytes, st: ProjectStore, digest: str, mut
 }
 
 /// Journal pieces are immutable. Only fetch IDs not seen in this snapshot,
-/// and decompress each at most once, even across thousands of revisions.
+/// and decompress each at most once, even across thousands of revisions. Each is compared with its own digest
+/// then. The digest of the whole tree is checked by whoever reads it, see `history_check.blood`.
 priv fn read_tree_pieces(
     handle: u64, mut store: PieceStore, mut known: pe_codec.SortedMap<str>, digest: str, record: [u8],
 ) -> Result<(), EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
@@ -574,17 +575,15 @@ priv fn read_tree_pieces(
         }
     }
     let actual = 0u64
-    let hash = pe_codec.Blake3Hasher.new()
     let keys = Vec.with_capacity<str>(count)
     for id in ids {
         let .Some(key) = known.get_cloned(id) else { return .Err(EngineFault.new("store_corrupt", "the journal lacks tree piece ${id}")) }
         let .Some(raw) = store.chunks.get_view(key) else { return .Err(EngineFault.new("store_corrupt", "tree piece ${id} is missing")) }
         actual += raw.len()
-        hash.update(raw.view_of())
         keys.push(key)
     }
-    if actual != size || hash.finish_hex() != digest {
-        return .Err(EngineFault.new("store_corrupt", "SQLite tree BLAKE3 mismatch for '${digest}'"))
+    if actual != size {
+        return .Err(EngineFault.new("store_corrupt", "the pieces of tree '${digest}' have another length than it"))
     }
     let _ = store.manifests.insert(digest.clone(), move keys)
     let _ = store.sizes.insert(digest.clone(), size)
