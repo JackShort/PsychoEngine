@@ -1307,7 +1307,7 @@ function step(time,eyes,after=false){
  const xrHands=buildXrHandsPreview(eyes?.meta?.inputs,xrHandActors)
  const args={width:shape.width,height:shape.height,resolveWidth:shape.resolveWidth,resolveHeight:shape.resolveHeight,scale:view.scale,elapsed:state.elapsed,
     ...(state.game&&{liveIntervalMs:ms}),
-    speed:state.speed,cut,time:time*.001,sequence,menu,
+    speed:state.speed,cut,time:time*.001,sequence,menu,...(menu&&presentation.openingMotion===false&&{resting:true}),
     // Behind the curtain all goes into the first view. Only the maps that a
     // project marks go before it.
     ...(!playable&&firstView&&!(loading&&startupGate.waiting)?{curtain:true}:{deferDetail:!playable&&!loading,earlyOnly:loading}),

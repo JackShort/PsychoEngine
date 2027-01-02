@@ -7,7 +7,7 @@ import {InputRules} from '../runtime/display-player.mjs'
 // Exercise the real page commands, worker replies and submitted frame packets
 // with the compiled input rules. Worker messages are processed in send order.
 const host=readFileSync(new URL('../../web/platform.mjs',import.meta.url),'utf8')
-function page(t,phase='menu'){
+function page(t,phase='menu',presentation={}){
   const sent=[],noop=()=>{},lens=z=>({id:'menu',eye:[0,3,z],target:[0,0,z-8]})
   let time=0
   const ctx={
@@ -16,7 +16,7 @@ function page(t,phase='menu'){
     game:{seed:3},hud:{tick:0,seat:0},progress:{start:noop,begun:noop,failed:noop,model:noop},
     loads:{now:null,model:noop},savePlan:()=>({report:true}),leaveSave:noop,
     startupGate:null,firstView:null,cameras:{},menuCamera:null,camera:null,baseCamera:null,
-    presentation:{openingCamera:'menu'},tick:0,sequence:0,previous:0,lastDisplay:0,
+    presentation:{openingCamera:'menu',...presentation},tick:0,sequence:0,previous:0,lastDisplay:0,
     view:{scale:1,width:1280,height:720,viewport:{size:[1280,720]}},speed:1,nextId:1,
     xrDiegeticConfig:{},xrPendingGesture:false,xr:{},pads:null,stereo:null,xrHandActors:[],
     bindingState:{},controls:{},cadence:{selected:60,due:()=>true,callback:noop},
@@ -122,4 +122,13 @@ test('an ordinary menu frame is immediately available without a pending request'
   assert.equal(p.step(),1)
   assert.equal(p.step(),0)
   assert.equal(p.frames().length,1)
+})
+
+test('a project can have the level behind its start screen stand still',t=>{
+  const frame=(phase,presentation)=>{const p=page(t,phase,presentation);p.step();return p.frames()[0]}
+  assert.equal(frame('menu',{}).resting,undefined)
+  assert.equal(frame('menu',{openingMotion:true}).resting,undefined)
+  assert.equal(frame('menu',{openingMotion:false}).resting,true)
+  // The game itself moves all the same.
+  assert.equal(frame('playing',{openingMotion:false}).resting,undefined)
 })
