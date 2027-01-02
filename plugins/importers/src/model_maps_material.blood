@@ -14,6 +14,9 @@ pub struct CookedMaterialEntry {
     pub layer_report: Option<(str, std.json.Value)> = .None
     /// What the blend shapes of the model fold on this skin
     pub wrinkles: Vec<WrinkleFold> = []
+    /// How the wind moves it, and whether it may without a word in the settings
+    pub wind: Option<PlantWind> = .None
+    pub may_sway: bool = false
     pub warnings: Vec<str> = []
 }
 
@@ -170,6 +173,16 @@ fn cook_scene_pbr_material<E: ImpExec + Copy>(
         if v is .Null { fin.wetness = 1.0f32 }
         else if mo_json_f64_opt(v) is .Some(x) && x >= 0.0 && x <= 1.0 { fin.wetness = x.to_f32() }
         else { fail .ValidationFailed { reason: "$name: wetness must be from 0 to 1 or null" } }
+    }
+    let wind: Option<PlantWind> = .None
+    let leafy = match fin.shading { .Some(s) => s.family == .Standard || s.family == .Foliage, .None => true }
+    let asked = own.get(settings, name, "wind")
+    if asked is .Some(v) {
+        wind = PlantWind.read(v, "the wind of $name")?
+        if wind is .Some(_) && !leafy {
+            if own.own(settings, name, "wind") { fail .ValidationFailed { reason: "wind moves a material of the standard or foliage family, and $name has another" } }
+            wind = .None
+        }
     }
     if own.get(settings, name, "loadEarly") is .Some(v) {
         let .Some(on) = v.as_bool() else { fail .ValidationFailed { reason: "$name: loadEarly must be true or false" } }
@@ -453,6 +466,8 @@ fn cook_scene_pbr_material<E: ImpExec + Copy>(
         relief_report
         layer_report
         wrinkles: move folds
+        wind
+        may_sway: leafy && asked is .None
         warnings: move warnings
     }
 }

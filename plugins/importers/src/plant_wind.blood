@@ -1,0 +1,216 @@
+/// Wind in the trees and plants of an import. The renderer bends each vertex by a weight, from 0 at the root to 1 at a
+/// free tip, which comes from the file, from a vertex color or from where the vertex is on the plant.
+namespace pe_importers
+
+@derive(Copy, Eq, Show)
+pub enum WindSource {
+    /// `_WIND_WEIGHT` where a mesh has it, and its place on the plant elsewhere
+    Auto
+    Attribute
+    Height
+    /// A channel of the vertex colors, which then say nothing of its color
+    Color { channel: u64 }
+}
+
+/// How one material moves. What nobody says follows the height of the plant.
+@derive(Copy, Eq, Show)
+pub struct PlantWind {
+    /// How far a free tip moves, and how far leaves tremble, in metres at wind 1
+    pub amplitude: Option<f32> = .None
+    pub flutter: Option<f32> = .None
+    pub frequency: Option<f32> = .None
+    pub source: WindSource = .Auto
+    /// Where the plant leaves the ground and where its tip is, in metres of the finished model
+    pub root: Option<f32> = .None
+    pub tip: Option<f32> = .None
+    pub exponent: f32 = 1.5f32
+    /// How much stiffer the stem is than what stands out at the same height, 0 to 1
+    pub stem: Option<f32> = .None
+}
+
+/// Reads `wind`: true for a plant that moves by its size, false or null for one that stands still, or the numbers.
+fn PlantWind.read(v: std.json.Value, what: str) -> Option<PlantWind> fails { ImportError } {
+    let wrong = |why: str| -> ImportError { ImportError.ValidationFailed { reason: "$what $why" } }
+    if v is .Null { return .None }
+    if v.as_bool() is .Some(on) { return if on { .Some(PlantWind {}) } else { .None } }
+    let .Object { keys, values } = v else { fail wrong("must be true, false or an object") }
+    let w = PlantWind {}
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        if key == "source" {
+            let said = values[i].as_str() ?? ""
+            w.source = match said {
+                "auto" => .Auto
+                "attribute" => .Attribute
+                "height" => .Height
+                "colorRed" => .Color { channel: 0u64 }
+                "colorGreen" => .Color { channel: 1u64 }
+                "colorBlue" => .Color { channel: 2u64 }
+                "colorAlpha" => .Color { channel: 3u64 }
+                _ => fail wrong("takes the source auto, attribute, height, colorRed, colorGreen, colorBlue or colorAlpha")
+            }
+            continue
+        }
+        let (low, high): (f64, f64) = match key {
+            "amplitude" => (0.001, 2.0)
+            "flutter" => (0.0, 0.5)
+            "frequency" => (0.5, 4.0)
+            "rootHeight" | "tipHeight" => (-10000.0, 10000.0)
+            "exponent" => (0.25, 6.0)
+            "stem" => (0.0, 1.0)
+            _ => fail wrong("has no $key. There is amplitude, flutter, frequency, source, rootHeight, tipHeight, exponent and stem")
+        }
+        let .Some(x) = mo_json_f64_opt(values[i]) else { fail wrong("needs a number for $key") }
+        if x < low || x > high { fail wrong("takes $key from $low to $high") }
+        let n: Option<f32> = .Some(x.to_f32())
+        match key {
+            "amplitude" => { w.amplitude = n }
+            "flutter" => { w.flutter = n }
+            "frequency" => { w.frequency = n }
+            "rootHeight" => { w.root = n }
+            "tipHeight" => { w.tip = n }
+            "stem" => { w.stem = n }
+            _ => { w.exponent = x.to_f32() }
+        }
+    }
+    if w.root is .Some(a) && w.tip is .Some(b) && b <= a { fail wrong("needs a tipHeight above its rootHeight") }
+    .Some(w)
+}
+
+/// A short plant nods far and fast for its size, and a tall tree slowly.
+fn PlantWind.motion(w: PlantWind, height: f32) -> art.VisualWind {
+    let h = pe_math.f32_clamp(height, 0.02f32, 60.0f32).to_f64()
+    let amplitude = w.amplitude ?? pe_math.f32_clamp((0.08 * pe_math.libm_pow(h, 0.75)).to_f32(), 0.002f32, 1.2f32)
+    art.VisualWind {
+        amplitude
+        flutter: w.flutter ?? pe_math.f32_min(0.035f32, amplitude * 0.25f32)
+        frequency: w.frequency ?? pe_math.f32_clamp((1.8 / pe_math.libm_pow(h, 0.35)).to_f32(), 0.5f32, 2.5f32)
+    }
+}
+
+/// The plant that all parts with wind form, in metres of the finished model.
+@derive(Copy)
+struct PlantShape {
+    lo: pe_math.Vec3
+    hi: pe_math.Vec3
+    /// Where its stem leaves the ground
+    foot: pe_math.Vec3
+    /// How far its crown reaches to the side, and how much of a stem it has: 0 for a hedge or a lawn, 1 for a tree
+    reach: f32
+    stem: f32
+}
+
+/// How much of a plant counts as its foot
+priv const FOOT: f32 = 0.1
+
+fn PlantShape.of(places: [Vec<pe_math.Vec3>]) -> Option<PlantShape> {
+    let (lo, hi) = (pe_math.Vec3.splat(std.f32.MAX), pe_math.Vec3.splat(-std.f32.MAX))
+    for part in places { for p in part { lo = lo.min(p); hi = hi.max(p) } }
+    if !(lo.y < hi.y) { return .None }
+    let (near, far) = (pe_math.Vec3.splat(std.f32.MAX), pe_math.Vec3.splat(-std.f32.MAX))
+    let top = lo.y + (hi.y - lo.y) * FOOT
+    for part in places { for p in part { if p.y <= top { near = near.min(p); far = far.max(p) } } }
+    let wide = pe_math.f32_max(hi.x - lo.x, hi.z - lo.z)
+    let base = pe_math.f32_max(far.x - near.x, far.z - near.z)
+    .Some(PlantShape {
+        lo, hi
+        foot: near.add(far).scale(0.5f32)
+        reach: pe_math.f32_max(wide * 0.5f32, 1.0e-4f32)
+        stem: pe_math.f32_clamp(1.0f32 - 1.5f32 * base / pe_math.f32_max(wide, 1.0e-4f32), 0.0f32, 1.0f32)
+    })
+}
+
+/// How far a place follows the wind. It grows with its height, and near the stem it is less, until the stem thins out
+/// at the top.
+fn PlantShape.weight(s: PlantShape, p: pe_math.Vec3, w: PlantWind) -> f32 {
+    let root = w.root ?? s.lo.y
+    let tip = w.tip ?? s.hi.y
+    let t = pe_math.f32_clamp((p.y - root) / pe_math.f32_max(tip - root, 1.0e-4f32), 0.0f32, 1.0f32)
+    if t <= 0.0f32 { return 0.0f32 }
+    let (x, z) = (p.x - s.foot.x, p.z - s.foot.z)
+    let inward = 1.0f32 - pe_math.f32_min(std.f32.sqrt(x * x + z * z) / s.reach, 1.0f32)
+    let stiff = 0.7f32 * (w.stem ?? s.stem) * inward * inward * (1.0f32 - t)
+    pe_math.libm_pow(t.to_f64(), w.exponent.to_f64()).to_f32() * (1.0f32 - stiff)
+}
+
+/// Whether anything of this import can move in the wind.
+fn may_blow(scene: ImportedScene, settings: std.json.Value) -> bool {
+    let set = |v: Option<std.json.Value>| -> bool { v is .Some(x) && !(x is .Null) && x.as_bool() != .Some(false) }
+    for m in scene.materials { if set(MaterialSettings.of(m).get(settings, m.name, "wind")) { return true } }
+    for m in scene.meshes { if !m.wind_weights.is_empty() { return true } }
+    false
+}
+
+/// Gives every mesh of the scene its weights, and the materials in `cooked` their motion. A mesh that stands still has
+/// none. `stage` turns the meshes into the finished model. Returns what the report says.
+fn sway_plants(mut scene: ImportedScene, mut cooked: Vec<Option<CookedMaterialEntry>>, stage: Option<view LayerStage>) -> Option<std.json.Value> {
+    let winds = Vec.filled<Option<PlantWind>>(scene.meshes.len(), .None)
+    let places = Vec.with_capacity<Vec<pe_math.Vec3>>(scene.meshes.len())
+    for i in 0u64..scene.meshes.len() {
+        let at: Vec<pe_math.Vec3> = []
+        if scene.meshes[i].material_index is .Some(k) && k.to_u64() < cooked.len() && cooked[k.to_u64()] is .Some(entry) {
+            if entry.wind is .Some(w) { winds[i] = .Some(w) }
+            else if entry.may_sway && !scene.meshes[i].wind_weights.is_empty() { winds[i] = .Some(PlantWind { source: .Attribute }) }
+        }
+        if winds[i] is .Some(_) && stage is .Some(s) {
+            let turn = s.turns[i]
+            at = [turn.transform_point3(pe_math.Vec3.from_array(p)) for p in scene.meshes[i].positions]
+        }
+        places.push(move at)
+    }
+    let whole = PlantShape.of(places.view_of())
+    let (pieces, vertices, authored, moving) = (0u64, 0u64, 0u64, 0u64)
+    let told = std.json.object()
+    let named: Vec<str> = []
+    for i in 0u64..scene.meshes.len() {
+        scene.meshes[i].spare_byte = []
+        let .Some(w) = winds[i] else { continue }
+        let many = scene.meshes[i].positions.len()
+        let from_file = scene.meshes[i].wind_weights.len() == many && (w.source == .Auto || w.source == .Attribute)
+        let bytes = Vec.with_capacity<i8>(many)
+        if from_file { for x in scene.meshes[i].wind_weights { bytes.push(art.wind_encode_weight(x)) } }
+        else if w.source is .Color { channel } && scene.meshes[i].colors.len() == many {
+            for v in 0u64..many {
+                let c = scene.meshes[i].colors[v]
+                let x = c[channel].to_f32() / 255.0f32
+                // The colors are stored as their roots.
+                bytes.push(art.wind_encode_weight(if channel == 3u64 { x } else { x * x }))
+                if channel == 3u64 { c[3u64] = 255u8 } else { c = [255u8, 255u8, 255u8, c[3u64]] }
+                scene.meshes[i].colors[v] = c
+            }
+        } else if w.source is .Color { .. } || w.source == .Attribute {
+            let lacks = if w.source == .Attribute { "_WIND_WEIGHT" } else { "vertex colors" }
+            scene.add_warning("${scene.meshes[i].name} has no $lacks, so it stands still in the wind")
+            continue
+        } else if whole is .Some(s) { for p in places[i] { bytes.push(art.wind_encode_weight(s.weight(p, w))) } }
+        let free = 0u64
+        for b in bytes { if b > 0i8 { free += 1u64 } }
+        if free == 0u64 { continue }
+        scene.meshes[i].spare_byte = move bytes
+        pieces += 1u64
+        vertices += many
+        moving += free
+        if from_file { authored += many }
+        let .Some(k) = scene.meshes[i].material_index else { continue }
+        let .Some(shape) = whole else { continue }
+        let motion = w.motion((w.tip ?? shape.hi.y) - (w.root ?? shape.lo.y))
+        let name = scene.materials[k.to_u64()].name.clone()
+        if std.mem.take(mut cooked[k.to_u64()]) is .Some(entry) {
+            let dressed = move entry
+            dressed.finish.wind = .Some(motion)
+            cooked[k.to_u64()] = .Some(move dressed)
+        }
+        if for one in named { if one == name { break true } } else { false } { continue }
+        named.push(name.clone())
+        let row = std.json.object()
+        row.push("amplitude", mo_f32_json(motion.amplitude))
+        row.push("flutter", mo_f32_json(motion.flutter))
+        row.push("frequency", mo_f32_json(motion.frequency))
+        told.push(name, row.finish())
+    }
+    if pieces == 0u64 { return .None }
+    let out = std.json.object()
+    for (key, n) in [("pieces", pieces), ("vertices", vertices), ("authored", authored), ("anchored", vertices - moving), ("moving", moving)] { out.push(key, j_u64(n)) }
+    out.push("materials", told.finish())
+    .Some(out.finish())
+}
