@@ -148,9 +148,9 @@ def host_target_and_triple():
 
 def workspace_version(root=ROOT):
     path = Path(root) / VERSION_FILE
-    require(path.is_file(), f"Missing {VERSION_FILE}")
+    require(path.is_file(), f"Missing {VERSION_FILE.as_posix()}")
     m = ENGINE_VERSION_RE.search(path.read_text(encoding="utf-8"))
-    require(m is not None, f"Missing ENGINE_VERSION in {VERSION_FILE}")
+    require(m is not None, f"Missing ENGINE_VERSION in {VERSION_FILE.as_posix()}")
     return m.group(2)
 
 
