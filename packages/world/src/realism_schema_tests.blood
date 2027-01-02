@@ -196,3 +196,66 @@ test "W9-R1: KHR_materials_iridescence parses in scene.json Visual, shading, Mas
     let .Some(rps) = resolved_parent.shading else { assert false; return }
     assert rps.iridescence is .Some(rpir) && std.f32.abs(rpir.factor - 0.6f32) < 1e-5f32
 }
+
+test "contrast darkens shadows in stops and leaves none of them black" {
+    let shown = |contrast: f32, light: f32| -> f32 {
+        let g = Grade.default()
+        g.curve = .Linear
+        g.vignette = 0.0f32
+        g.contrast = contrast
+        g.compile().apply(pe_math.Vec3.splat(light), 1.0f32, 0.0f32).x
+    }
+    // Mid grey stays where it is, and equal steps of light stay equal steps.
+    for contrast in [0.6f32, 1.06f32, 1.5f32] {
+        assert std.f32.abs(shown(contrast, 0.18f32) - 0.18f32) < 1e-5f32
+        let (a, b, c) = (shown(contrast, 0.002f32), shown(contrast, 0.008f32), shown(contrast, 0.032f32))
+        assert a > 0.0f32 && std.f32.abs(b / a - c / b) < 1e-3f32 * (c / b)
+        assert std.f32.abs(b / a - std.f32.pow(4.0f32, contrast)) < 1e-2f32
+    }
+    assert shown(1.3f32, 0.01f32) < 0.01f32 && shown(1.3f32, 0.5f32) > 0.5f32
+    assert shown(1.3f32, 0.0f32) < 1e-6f32
+}
+
+test "a contrast from before is a gain and a lift, as the guide says" {
+    let g = Grade.default()
+    g.curve = .Linear
+    g.vignette = 0.0f32
+    let (k, gain, lift) = (1.137f32, [0.89f32, 0.962f32, 1.048f32], [0.0268f32, 0.0302f32, 0.0352f32])
+    for c in 0u64..3u64 {
+        g.gain[c] = gain[c] * k
+        g.lift[c] = lift[c] - gain[c] * 0.18f32 * (k - 1.0f32)
+    }
+    for light in [0.0f32, 0.01f32, 0.18f32, 0.6f32] {
+        let now = g.compile().apply(pe_math.Vec3.splat(light), 1.0f32, 0.0f32).to_array()
+        for c in 0u64..3u64 {
+            let before = ((light - 0.18f32) * k + 0.18f32) * gain[c] + lift[c]
+            assert std.f32.abs(now[c] - before) < 1e-5f32
+        }
+    }
+}
+
+test "contrast brightens highlights and burns none of them out, up to the brightest the display goes" {
+    for white in [1.0f32, 4.0f32] {
+        for contrast in [1.022f32, 1.1f32, 1.4f32, 2.0f32] {
+            // Equal shares of what is left to white stay equal shares.
+            let left = |c: f32| -> f32 { white - even_contrast(c, contrast, white) }
+            let room = white - 0.18f32
+            assert std.f32.abs(left(white - room * 0.5f32) / room - std.f32.pow(0.5f32, contrast)) < 1e-4f32
+            // No two neighbours of the 256 shades swap places, and each goes its own way from mid grey.
+            let before = -1.0f32
+            for i in 0u32..256u32 {
+                let code = i.to_f32() / 255.0f32
+                let c = white * (if code <= 0.04045f32 { code / 12.92f32 } else { std.f32.pow((code + 0.055f32) / 1.055f32, 2.4f32) })
+                let now = even_contrast(c, contrast, white)
+                assert now > before && now <= white
+                if i > 0u32 && i < 255u32 { assert now > 0.0f32 && now < white && (now > c) == (c > 0.18f32) }
+                before = now
+            }
+            // It leaves mid grey at the same pace on both sides, so a smooth sky shows no edge there.
+            let (under, over) = (even_contrast(0.179f32, contrast, white), even_contrast(0.181f32, contrast, white))
+            assert std.f32.abs((0.18f32 - under) / (over - 0.18f32) - 1.0f32) < 0.02f32
+        }
+        // What is brighter than the display stays so, and ends at its white.
+        assert even_contrast(white, 1.35f32, white) == white && even_contrast(2.0f32 * white, 1.35f32, white) == 2.0f32 * white
+    }
+}

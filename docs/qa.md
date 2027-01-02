@@ -33,19 +33,20 @@ Both operations are exposed through the `pe` CLI, authoring scripts, and the MCP
    - Resolves the controls as the players do: `ui.presentation.controls`, or else `play.controls`. If both are there, `unread_controls` warns that nobody reads the second.
    - Catches conflicting or invalid bindings (`control_binding_error`), fields that no player knows (`unread_control_field`), declared actions/axes with zero bound keys/buttons/mouse/axes (`unmapped_control_action`), and gameplay scripts reading inputs that are not mapped in declared controls.
 4. **Portable UI Interactive Nodes (`checks.ui`)**:
-   - Opens the [portable interface](portable-ui.md) with its own fonts and pictures in the phases `menu`, `loading`, `playing`, `paused` and `result`, with the state that the project opens with, and presses up to 64 controls in each, at most four one after another. `screens` has the number of screens that it saw.
+   - Opens the [portable interface](portable-ui.md) with its own fonts and pictures in the phases `menu`, `loading`, `playing`, `paused` and `result`, and presses up to 64 controls in each, at most four one after another. `menu` and `loading` get the state that the project opens with, the others what the rules show after the second that the check has played. `screens` has the number of screens that it saw, `checked` the number of controls on them. `unopened` names what it did not get to with the reason: a phase after the start whose view fails, which can be right as long as nobody has played, one with too many controls to press, and a control in the code that is on none of the screens.
+   - A [menu in a package](portable-ui.md#compiled-venom-menus-venompkg) is built, loaded and opened in the same way. The check finds it where the player does: beside the project or in `link.json`. One that cannot be built is the error `ui_compile_error` at `ui/config.json`.
    - `dead_ui_control`: a control has no handler, or a press gives no command and changes nothing in any phase. `ui_runtime_error`: the code fails on a first screen or after a press.
    - `occluded_ui_node`, `zero_area_ui_node`, `unfocusable_ui_node`: something covers a control, it takes no room, or the keyboard does not get to it. A control that is right on one of the screens is not told.
    - `ui_missing_label`: a control has no text and no `aria-label`.
    - Draws each screen at pixel ratios 1, 2 and 3 and warns about those that lose text (`ui_dropped_draws`, at `ui/PHASE/SCREEN`). See [text lost to full pages](portable-ui.md#text-lost-to-full-pages).
-   - Controls on screens that it does not get to are only read in the code.
+   - Controls on screens that it does not get to are only read in the code. A compiled menu has no such code, so of its later screens only the phases can be named.
 
 ### What a warning stands for
 
 Some parts are not checked yet, and sometimes a mistake keeps the check from looking at the rest. Each of them is a warning, so a project with one never gets `"pass"`:
 
 - `not_played`: the first second was not played, or not with the rules, or it stopped early. It says why. What shows only in a run has not been looked at then.
-- `interface_unchecked`: the code of the interface was read and not run, because its fonts or pictures cannot be read or its menu is compiled into the player. Buttons without a handler, out of reach of the keyboard or without a label are found where the code writes them down. Buttons that a loop or a value makes are not.
+- `interface_unchecked`: the code of the interface was read and not run, because its fonts or pictures cannot be read. Or its menu is a package that is not there, or the check runs in a host without the compiler, and then nobody has looked at it at all. Buttons without a handler, out of reach of the keyboard or without a label are found where the code writes them down. Buttons that a loop or a value makes are not.
 - `navigation_unchecked`: the levels are streamed, and each gets its floor while somebody plays. Check one at a time with `level`.
 - `script_unchecked`: nobody has compiled the script, because this host has no compiler, or it is no `.venom` script.
 - `sound_unchecked`: a sound graph or sound event. The recordings that a graph names are checked.

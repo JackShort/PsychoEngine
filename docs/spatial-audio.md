@@ -139,12 +139,24 @@ A sound behind geometry is quieter and duller. Each obstacle between the listene
 | `rays` | 5 | Rays per measurement, 1–9. The first goes to the source. The others fan out on a disc of `radius` around it so an edge closes gradually. |
 | `radius` | 0.35 | Metres. |
 | `clearance` | 0.5 | Hits this close to the source or the listener are ignored, so a source's own collider does not muffle it. |
-| `budget` | 96 | Rays per simulation tick shared by every voice. |
+| `budget` | 96 | Rays per simulation tick for the straight lines and the portals, shared by every voice. `diffraction.budget` comes on top. |
 | `smoothMs` | 90 | Time constant of the glide toward a new measurement. |
 | `layer`, `mask` | all | Collision filter of the rays. |
-| `diffraction` | off | `{enabled, margin, maxDetour, maxEdges}`. When `enabled: true`, estimates bent paths around blocking colliders' silhouette edges when direct sight is occluded and no portal connects source and listener (`margin` 0.02–2 m default 0.2, `maxDetour` 0.5–100 m default 16, `maxEdges` 1–8 default 4). |
+| `diffraction` | on | `{enabled, budget, margin, maxDetour, maxEdges}`. A blocked sound also comes [around the corner](#around-corners). `budget` 0–65536 rays per tick on top, default a quarter of `occlusion.budget`. `margin` 0.02–2 m default 0.2, `maxDetour` 0.5–100 m default 16, `maxEdges` 1–8 default 4. `{"enabled": false}` switches it off. |
 
 A body is one obstacle however thick it is. Sensors never block.
+
+Walls and corners are both on in every game that places its sounds in space. A sound that simply stops at a wall seems like a fault to a player, above all in a doorway, and measuring the way around costs little.
+
+#### Around corners
+
+A sound that something blocks is also heard around it: past a pillar, through a door, over a hill. That second path comes from the corner. It is the quieter and duller the longer the detour and the sharper the bend. It applies when no portal connects source and listener, since a portal has a path of its own.
+
+- **The edges of the blocking body come first.** They give the exact way around a crate or a wall that stands alone. A way costs 2 rays for each edge that is tried, and a known edge is checked alone for the next 7 turns.
+- **Otherwise the sound looks into the open.** This is for a hall that is one body, and for the ground. Each look is one ray from the listener or the source, in a fixed order without chance. Where two looks meet there is a way. It is pulled tight, checked each turn and moved along as somebody walks. It takes up to 48 rays to find one. A sound that has found its best way rests at 2 to 4 rays a turn, and one that finds none at 4 rays every eighth turn.
+- **Changes glide.** A sound goes over to another way in a quarter of a second, and a way that something stands in fades out while it looks for the next. A sound that starts is at once as loud as it stays. It takes over the way of a sound that came from within 3 m of it before.
+
+**What it costs.** One tick casts at most `occlusion.budget` rays for the straight lines and `diffraction.budget` for the corners, by default 96 and 24. What the straight lines leave over goes to the corners. They never take a ray from the straight lines, so those are measured as often as without them. When many sounds are blocked their turns go around, longest waiting first, and a sound keeps its last way until its next turn. With `"budget": 0` corners only get what is left over. In a hall of 32,000 triangles that is one body, 100 sounds of which about 30 are blocked took 0.26 ms a tick in a release build on a busy Apple M-series laptop, and 0.20 ms with corners switched off.
 
 ### How it is measured
 
@@ -156,7 +168,7 @@ The mixer does not touch the physics world. Obstruction reaches it as `mix.acous
 
 `voice` is the trigger's `id`, or the `instance` of a continuous sound. An instance that starts more than once can have two starts sounding at a time, the release of one and the next. `start` picks one, counted from 0 in time order. Without it a row belongs to the latest start at that time. Two rows for one start at the same sample are refused. A time is a `sample` or a `tick`. The value of the first row holds from the start of the voice, the last row holds to its end and values between rows are interpolated, then smoothed by `smoothMs`. Optional `diffraction` carries the diffracting silhouette edge position (`edge`), total bent path length (`length`), diffraction attenuation (`gain`) and low-pass cutoff (`lowpass`), steering the apparent virtual source toward the corner as direct sight closes. A voice with no rows is unobstructed. Up to 65536 rows fit in one request.
 
-`audio.render` with a `run` writes these rows for you. During the private replay it follows every positional voice, also one that a sound cursor plays, and casts rays from the camera through the [scene query](scene-queries.md) index of that tick, the same queries NPC hearing uses. It is the probe of [live play](#live-occlusion) with the same budget, so walls, portals and corners are heard as in the game. The reply's `source.acoustics` reports `voices`, `rows`, `probes`, `rays`, `peakRaysPerTick`, `deferred` and `budget`. When a zone is [tied to an entity](audio.md#rooms-that-follow-an-entity), the replay also writes `mix.rooms`, and `source.rooms` counts its reports.
+`audio.render` with a `run` writes these rows for you. During the private replay it follows every positional voice, also one that a sound cursor plays, and casts rays from the camera through the [scene query](scene-queries.md) index of that tick, the same queries NPC hearing uses. It is the probe of [live play](#live-occlusion) with the same budget, so walls, portals and corners are heard as in the game. The reply's `source.acoustics` reports `voices`, `rows`, `probes`, `rays`, `peakRaysPerTick`, `deferred`, `budget` and `cornerBudget`. `peakRaysPerTick` is at most the sum of the two budgets. When a zone is [tied to an entity](audio.md#rooms-that-follow-an-entity), the replay also writes `mix.rooms`, and `source.rooms` counts its reports.
 
 Each tick the rays are shared out under `budget`. A voice that has just started is measured first, then the voices measured longest ago. With five rays and one opening a measurement costs seven rays, so the default budget measures 13 voices a tick and 32 voices about every third tick. A voice waits at most a few ticks for its first measurement and, since the rows are known before the mix starts, it begins already muffled. Results change on a 256-sample control lattice with linear ramps on every gain, corner and delay, so a wall edge never clicks.
 
@@ -215,7 +227,7 @@ A positional clip starts a one-shot voice in the stream. It reads the clip the b
 
 ### Live occlusion
 
-A probe runs beside the simulation, in the player's worker. After each simulation step it reads the sound packets the game emitted, follows every positional voice and casts rays from the camera against the game's colliders under `occlusion.budget`. The rows go to the page with that step's state and from there to the stream as `{voice, obstruction: [transmission, lowpass, portalTransmission, portalLowpass]}` commands. `voice` is a name the player gives each positional start, so a sound that restarts under one `instance` keeps the measurements of its release apart. The first row travels with the start and applies from the same sample, so a voice never opens clear and then closes. That also holds for a sustained sound that starts again after a pause or when sound is switched back on: it takes its last row along. Later rows glide over `smoothMs`.
+A probe runs beside the simulation, in the player's worker. After each simulation step it reads the sound packets the game emitted, follows every positional voice and casts rays from the camera against the game's colliders under `occlusion.budget`. The rows go to the page with that step's state and from there to the stream as `{voice, obstruction: [transmission, lowpass, portalTransmission, portalLowpass]}` commands, with the `diffraction` of a row of `mix.acoustics` where a way around an edge was found. `voice` is a name the player gives each positional start, so a sound that restarts under one `instance` keeps the measurements of its release apart. The first row travels with the start and applies from the same sample, so a voice never opens clear and then closes. That also holds for a sustained sound that starts again after a pause or when sound is switched back on: it takes its last row along. Later rows glide over `smoothMs`.
 
 The probe reads the game and never writes to it. It is not part of the authoritative state, so state digests, recordings and replays are the same with it on or off. The live rows themselves are not recorded. `audio.render` measures a recorded run again from its replay, on every tick boundary, which the live probe only approximates when the simulation catches up several ticks in one step. `render.capture` with sound runs the probe on every tick too, with either backend.
 
@@ -260,7 +272,9 @@ The stream returns ten stereo lanes under `spatial`: the five buses, then the fi
 
 `film.render` mixes with the player of the game, offline. Under `spatial` it therefore renders positional clips and footfalls in the stream too, with the camera keys as the listener, the head model, distance, air and the reverb of the zones. Two renders are identical. The stream glides the listener between camera keys and reads a clip through its Doppler resampler while anything moves, so on a tracking shot a film is not sample-identical to `audio.render`.
 
-A film does not hear walls. It measures no occlusion, so a sound behind a wall is as clear as one in view, and a zone that is [tied to an entity](audio.md#rooms-that-follow-an-entity) stays silent. `audio.render` with the `run` has both.
+A film hears walls, portals and corners as the game does, and a zone that is [tied to an entity](audio.md#rooms-that-follow-an-entity) moves along. For that the render plays the take once more, from its start to the last tick that the film shows, with the scripts and plugins of the filmed build. It measures with the probe of [live play](#live-occlusion) and the same budgets. Each shot listens from its own camera in the ticks that it shows, so slow motion, a retimed shot and one that runs backwards hear the walls of their own moments. A film without a recording is measured in the scene as it starts. When the game comes to another state than the one in the plan, the render stops with `stale_plan`.
+
+The film's `mix.json` and the `audio.report` of its manifest have `occlusion` with `voices`, `rows`, `measured`, `rays`, `peakRaysPerTick`, `deferred`, `budget` and `cornerBudget`, and `rooms` counts the reports of moving zones. A game without walls or moving zones to hear is not played again, and its film sounds as before. A sound that follows a [sound cursor](audio.md) is not measured.
 
 ## Where it applies
 
@@ -269,7 +283,7 @@ A film does not hear walls. It measures no occlusion, so a sound behind a wall i
 | `audio.render` and `SoundBank.mix` | Complete, for finite and continuous sounds. Occlusion is measured during the replay of a run. |
 | Graph sounds in the browser, live | Finite clips with `at` and continuous graphs are rendered by the same code in the audio worklet: head model, distance, air, Doppler, portals and zone reverb. Occlusion is measured each simulation step. |
 | Graph sounds in a network session | The same as live play, in both deterministic lockstep and server-projected (`mode: "projected"`) rooms. Each peer compiles the player WebAssembly module once for the `AudioWorklet` and measures live raycast occlusion against its own game, as described under [Live occlusion](#live-occlusion). A page that is not a secure origin, such as a LAN address over plain HTTP, has no audio worklet, so the last row applies. |
-| Graph sounds in film | The same renderer, offline. Without occlusion and without the zones that follow an entity. |
+| Graph sounds in film | The same renderer, offline. Occlusion and the zones that follow an entity are measured while the take plays again, see [Film](#film). |
 | WAV-file and preset cues, and sounds that follow a sound cursor | Unchanged. They use the browser's stereo panner and the legacy `range` curve. |
 | Any sound when the audio worklet is unavailable | Positional clips fall back to the stereo panner. Continuous graphs are silent, as before. |
 
@@ -284,7 +298,7 @@ A web export keeps the audio worklet when the bank has a `spatial` block or a co
 ## Limits
 
 - Occlusion sees colliders, not render meshes. A wall without a body does not block. Use a zone `wall` for that.
-- Obstacle-edge diffraction (`occlusion.diffraction.enabled`) is opt-in and checks single-bounce silhouette bypasses around the primary blocking collider under `occlusion.budget`; live browser `AudioWorklet` forwarding through `web/audio-graphs.mjs` carries `[transmission, lowpass, portalTransmission, portalLowpass]` without separate edge coordinates, while native `audio.render` and Wasm `SoundBank` apply full virtual edge direction.
+- A sound finds its way around one corner, not around two in a row. Live play and `audio.render` place the sound at the edge in the same way.
 - Sound takes no time to arrive. Doppler comes from velocity alone.
 - Live occlusion only approximates the replay's, as described under [Live occlusion](#live-occlusion).
 - In the browser the stream and the page's own clip voices each allow `graphMix.voices`, so a spatial bank can sound up to twice that many at once.

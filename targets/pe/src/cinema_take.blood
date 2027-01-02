@@ -1,0 +1,140 @@
+/// A take that runs again from its start, with the game, the plugins and the inputs of its build.
+namespace pe
+
+struct CinemaTake {
+    run: world.Run<world.StillModule, world.NoPlugins>
+    pinned: Option<world.SavedRecording>
+    plugins: u64 = 0u64
+    game: Vec<engine.EngineCompiledSession> = []
+}
+
+/// What was played, without the project.
+struct CinemaInputs {
+    seed: Option<u32> = .None
+    seat: Option<u32> = .None
+    ticks: u32 = 0u32
+    commands: Vec<world.Command> = []
+    /// The recording whose end the run has to meet.
+    pinned: Option<world.SavedRecording> = .None
+}
+
+/// Reads the recording that `field` of a request holds.
+fn CinemaInputs.recorded(text: str, field: str) -> Result<CinemaInputs, engine.EngineFault> {
+    let saved = match world.read_recording(text) {
+        .Ok(record) => record.as_written()
+        .Err(why) => return .Err(engine.EngineFault.new("invalid_request", "invalid ${field}: ${why}"))
+    }
+    if saved.version != world.ENGINE_API || !saved.epochs.is_empty() {
+        return .Err(engine.EngineFault.new("invalid_request", "incompatible take and build"))
+    }
+    .Ok(CinemaInputs { seed: .Some(saved.seed), seat: .Some(saved.seat), ticks: saved.ticks, pinned: .Some(move saved) })
+}
+
+/// Starts it at tick 0. The film needs it until `end`. Close it when it is done.
+fn CinemaTake.open(
+    svc: engine.EngineService,
+    project: engine.Project,
+    move inputs: CinemaInputs,
+    end: Option<u32>,
+    open_game: |world.Project, u32, Option<engine.WorldPluginHooks>| -> Result<engine.EngineCompiledSession, str>,
+) -> Result<CinemaTake, engine.EngineFault> {
+    let run = match engine.PlayedProject.of_playable(project.clone_project()).start(inputs.seed) {
+        .Ok(r) => move r
+        .Err(issues) => {
+            let why = if !issues.is_empty() { "${issues[0u64].path}: ${issues[0u64].message}" } else { "cannot start the take" }
+            return .Err(engine.EngineFault.new("sim_error", why))
+        }
+    }
+    if inputs.ticks > run.state.limit || (end is .Some(t) && inputs.ticks < t) {
+        return .Err(engine.EngineFault.new("invalid_request", "take does not cover the cut or exceeds the world limit"))
+    }
+    let take = CinemaTake { run: move run, pinned: .None }
+    let ready = take.prepare(svc, inputs, open_game)
+    if ready is .Err(fault) {
+        take.close(svc)
+        return .Err(fault.clone_fault())
+    }
+    take.pinned = move inputs.pinned
+    .Ok(move take)
+}
+
+priv fn CinemaTake.prepare(
+    mut t: CinemaTake, svc: engine.EngineService, inputs: CinemaInputs,
+    open_game: |world.Project, u32, Option<engine.WorldPluginHooks>| -> Result<engine.EngineCompiledSession, str>,
+) -> Result<(), engine.EngineFault> {
+    if inputs.seat is .Some(st) {
+        t.run.state.player = st
+        t.run.initial.player = st
+    }
+    if svc.plugins.world_hooks is .Some(h) {
+        if t.run.template() is .Some(full_proj) && h.has_active(full_proj) {
+            match h.call_open_session(full_proj, t.run.state.seed, t.run.state.play) {
+                .Ok((opened, init_states)) => {
+                    t.plugins = opened
+                    if t.plugins == 0u64 && init_states.is_empty() {
+                        if h.call_start_project(full_proj, t.run.state.seed, t.run.state.play) is .Ok(fb) && !fb.is_empty() {
+                            t.run.state.play.external_native_states_json = fb.clone()
+                            t.run.initial.play.external_native_states_json = move fb
+                        }
+                    } else if !init_states.is_empty() {
+                        t.run.state.play.external_native_states_json = init_states.clone()
+                        t.run.initial.play.external_native_states_json = move init_states
+                    }
+                }
+                .Err(why) => return .Err(engine.EngineFault.new("sim_error", why))
+            }
+        }
+    }
+    // Replays enqueue the commands as written. Bypassing the queue would also
+    // bypass input, deadline and idempotency checks before the replay digest.
+    if inputs.pinned is .Some(expected) {
+        for c in expected.inputs { t.enqueue(c)? }
+    }
+    for c in inputs.commands { if c.tick <= inputs.ticks { t.enqueue(c)? } }
+    if t.run.template() is .Some(full_proj) && engine.project_uses_compiled_pe_frame(full_proj) {
+        let session = match open_game(full_proj, t.run.state.seed, svc.plugins.world_hooks) {
+            .Ok(s) => move s
+            .Err(why) => return .Err(engine.EngineFault.new("sim_error", "Could not open the game for the take: ${why}"))
+        }
+        engine.svc_sync_compiled_initial_state(mut t.run, mut session)
+        t.game.push(move session)
+    }
+    .Ok(())
+}
+
+priv fn CinemaTake.enqueue(mut t: CinemaTake, c: world.Command) -> Result<(), engine.EngineFault> {
+    if t.run.enqueue(c.clone_cmd()) is .Err(why) { return .Err(engine.EngineFault.new("invalid_request", why)) }
+    .Ok(())
+}
+
+/// One tick of the game, with its program and its plugins.
+fn CinemaTake.step(mut t: CinemaTake, svc: engine.EngineService) -> Result<(), engine.EngineFault> {
+    if engine.step_project_run_n_live(mut t.run, 1u32, svc.plugins.world_hooks, mut t.plugins, mut t.game) is .Err(why) {
+        return .Err(engine.EngineFault.new("sim_error", why))
+    }
+    .Ok(())
+}
+
+/// The recording of the take, which has run to its end. Refuses when it came to another state than
+/// the recording that it replays.
+fn CinemaTake.recording(t: CinemaTake) -> Result<world.SavedRecording, engine.EngineFault> {
+    let actual = t.run.saved_recording()
+    let .Some(expected) = t.pinned else { return .Ok(move actual) }
+    if expected.simulation != actual.simulation {
+        if expected.digest != actual.digest && (expected.seen.is_empty() || expected.seen != actual.seen) {
+            return .Err(engine.EngineFault.new("invalid_request", "incompatible take and build: the recording was made with other scripts, another world or another version of the engine, and its inputs do not lead to the same state here. Record it again on the build that you film"))
+        }
+    } else if !t.run.recorded(expected) {
+        return .Err(engine.EngineFault.new("invalid_request", "recording integrity or state mismatch"))
+    }
+    .Ok(move actual)
+}
+
+fn CinemaTake.close(mut t: CinemaTake, svc: engine.EngineService) {
+    if t.plugins != 0u64 {
+        if svc.plugins.world_hooks is .Some(h) { h.call_close_session(t.plugins) }
+        t.plugins = 0u64
+    }
+    if !t.game.is_empty() { t.game[0u64].close() }
+    t.game.clear()
+}

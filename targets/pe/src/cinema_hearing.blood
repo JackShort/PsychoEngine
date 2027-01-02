@@ -1,0 +1,34 @@
+/// What stands between the sounds of a film and its camera, measured in the game that the film shows.
+namespace pe
+
+/// `payload` is the `hearing` of the film's schedule with its `events` and the `audio` of the game.
+/// See [[sound.FilmProbe]].
+priv fn hear_cinema_take(
+    svc: engine.EngineService,
+    at_rev: str,
+    payload: str,
+    open_game: |world.Project, u32, Option<engine.WorldPluginHooks>| -> Result<engine.EngineCompiledSession, str>,
+) -> Result<str, engine.EngineFault> {
+    let probe = match move sound.FilmProbe.open(payload, svc.plugins.dsp_library) {
+        .Ok(.Some(p)) => move p
+        .Ok(.None) => return .Ok("{}")
+        .Err(why) => return .Err(engine.EngineFault.new("invalid_request", why))
+    }
+    let film = engine.parse_json_obj(payload)?
+    let last = probe.last_tick()
+    let inputs = match film.get_view("recording") {
+        .Some(raw) if !raw.is_null() => CinemaInputs.recorded(std.json.encode<std.json.Value>(raw.to_owned()), "recording")?
+        _ => CinemaInputs { seed: cinema_route_number(film, "seed", std.u32.MAX.to_u64())?, seat: .Some(world.PLAYER_NONE), ticks: last }
+    }
+    let made_from = film_made_from(svc, at_rev, film)?
+    let take = CinemaTake.open(svc, svc.store.read_revision(made_from)?, move inputs, .Some(last), open_game)?
+    defer { take.close(svc) }
+    for tick in 0u32..=last {
+        if tick > 0u32 { take.step(svc)? }
+        if probe.visit(take.run.state.play, tick) is .Err(why) { return .Err(engine.EngineFault.new("sim_error", why)) }
+    }
+    if engine.j_opt_str(film, "state") is .Some(state) && state != take.run.digest() {
+        return .Err(engine.EngineFault.new("stale_plan", "The game comes to another state at tick ${last} than in the plan of the film. Plan it again."))
+    }
+    .Ok(probe.finish())
+}

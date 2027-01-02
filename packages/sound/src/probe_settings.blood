@@ -22,10 +22,12 @@ struct ProbeSettings {
     smooth_ms: f32 = 90.0f32
     layer: u32 = 0xffffffffu32
     mask: u32 = 0xffffffffu32
-    diffraction: bool = false
+    diffraction: bool = true
     margin: f32 = 0.2f32
     max_detour: f32 = 16.0f32
     max_edges: u32 = 4u32
+    /// The rays per tick for ways around corners on top of `budget`, or `.None` for a quarter of it
+    corner_budget: Option<u32> = .None
 }
 
 priv const PROBE_FIELDS: str = "graphMix.spatial.occlusion accepts up to 1024 materials {transmission 0–1, lowpass 20–20000 Hz}, up to 65536 surfaces and layers naming them, up to 1024 ignored bodies, rays 1–64, radius and clearance 0–10 m, budget 1–65536 rays per tick and smoothMs 0–2000"
@@ -120,18 +122,22 @@ fn ProbeSettings.read(mut p: ProbeSettings, v: std.json.Value) -> Result<(), str
         }
     }
     if v.get_view("diffraction") is .Some(d) {
-        probe_check_fields(d, ["enabled", "margin", "maxDetour", "maxEdges"])?
-        p.diffraction = probe_flag(d, "enabled", false)?
+        probe_check_fields(d, ["enabled", "margin", "maxDetour", "maxEdges", "budget"])?
+        p.diffraction = probe_flag(d, "enabled", p.diffraction)?
         p.margin = probe_real(d, "margin", p.margin)?
         p.max_detour = probe_real(d, "maxDetour", p.max_detour)?
         p.max_edges = probe_count(d, "maxEdges", p.max_edges)?
+        if d.get_view("budget") is .Some(_) { p.corner_budget = .Some(probe_count(d, "budget", 0u32)?) }
         if !(p.margin >= 0.02f32 && p.margin <= 2.0f32 && p.max_detour >= 0.5f32 && p.max_detour <= 100.0f32
-            && p.max_edges >= 1u32 && p.max_edges <= 8u32) {
-            return .Err("graphMix.spatial.occlusion.diffraction accepts margin 0.02–2 m, maxDetour 0.5–100 m and maxEdges 1–8")
+            && p.max_edges >= 1u32 && p.max_edges <= 8u32 && p.corner_share() <= 65536u32) {
+            return .Err("graphMix.spatial.occlusion.diffraction accepts margin 0.02–2 m, maxDetour 0.5–100 m, maxEdges 1–8 and budget 0–65536 rays per tick")
         }
     }
     .Ok(())
 }
+
+/// The rays per tick that only ways around corners get.
+fn ProbeSettings.corner_share(p: ProbeSettings) -> u32 { p.corner_budget ?? p.budget / 4u32 + (if p.budget % 4u32 > 0u32 { 1u32 } else { 0u32 }) }
 
 fn ProbeSettings.material(p: ProbeSettings, w: world.Physics, id: str) -> ProbeMaterial {
     if id == world.GROUND_ID { return p.terrain }
