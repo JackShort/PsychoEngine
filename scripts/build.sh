@@ -318,5 +318,5 @@ case "${3:-} ${4:-}" in
     ;;
 esac
 
-# Lightweight daily cache size guard (<1 ms when already checked recently).
-python3 -B "$ROOT/scripts/release_env.py" prune-cache --auto >/dev/null 2>&1 || true
+# The compiler trims its cache when that may be over its limit. A build that is done stays done if it can't.
+python3 -B "$ROOT/scripts/release_env.py" prune-cache --auto >/dev/null || true

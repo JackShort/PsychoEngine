@@ -23,8 +23,25 @@ A part is found by a name made from everything that went into it: the model's ve
 
 * the levels of a [clustered model](clustered-geometry.md), by far the slowest step, from `packages/art-cook/src/cluster_drafts.blood`
 * the finished scenery of a level, if it takes no more than 128 MiB
+* what came of an import, from `packages/engine/src/kept_imports.blood`. [See below](#imports)
 
 `packages/engine/src/shelf.blood` keeps them. The names have to cover the code too, as `venom-forest-1` in `cluster_drafts.blood` does.
+
+## Imports
+
+`asset.import` notes which model came out of a file. When the same file comes in again with the same settings, the model is taken from the project instead of being cooked. So a script that sets up a whole scene can name all its imports each time, and only what changed is done again. A lamp, the camera or another model make no difference.
+
+The note's name covers the file, its settings, every picture and surface that they name, and the build of the engine. An engine that was built anew therefore cooks each import once more. The model itself isn't kept twice: it is among the files of the project, and the note only leads to it. A `.glb` or `.gltf` that the project keeps as it came is the exception, its model lies with the other parts. `dryRun` leaves a note but no model, so the import after it cooks.
+
+A model that is missing, lost its end or changed on the disk isn't used. It is cooked again, and the import puts the file right. Several engines can import into one project at the same moment: each writes files of its own first and then gives them their names.
+
+A stone wall with pictures of 2048 x 2048 and two painted layers, on a busy Apple M-series desktop:
+
+| | Time |
+| --- | --- |
+| First import | 7.2 s |
+| The same again | 15 ms |
+| The same after a lamp was changed | 9 to 10 ms |
 
 ## Full builds
 
