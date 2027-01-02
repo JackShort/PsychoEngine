@@ -142,7 +142,7 @@ A sound behind geometry is quieter and duller. Each obstacle between the listene
 | `budget` | 96 | Rays per simulation tick shared by every voice. |
 | `smoothMs` | 90 | Time constant of the glide toward a new measurement. |
 | `layer`, `mask` | all | Collision filter of the rays. |
-| `diffraction` | off | `{enabled, margin, maxDetour, maxEdges}`. When `enabled: true`, estimates bent paths around blocking colliders' silhouette edges when direct sight is occluded and no portal connects source and listener (`margin` 0.02–2 m default 0.2, `maxDetour` 0.5–100 m default 16, `maxEdges` 1–8 default 4). |
+| `diffraction` | on | `{enabled, margin, maxDetour, maxEdges}`. A sound also comes around the edge of the collider that blocks it, when no portal connects source and listener (`margin` 0.02–2 m default 0.2, `maxDetour` 0.5–100 m default 16, `maxEdges` 1–8 default 4). `{"enabled": false}` switches it off. |
 
 A body is one obstacle however thick it is. Sensors never block.
 
@@ -284,7 +284,7 @@ A web export keeps the audio worklet when the bank has a `spatial` block or a co
 ## Limits
 
 - Occlusion sees colliders, not render meshes. A wall without a body does not block. Use a zone `wall` for that.
-- Obstacle-edge diffraction (`occlusion.diffraction.enabled`) is opt-in. It tries single-bounce ways around the silhouette of the collider that blocks first, within `occlusion.budget`. Live play and `audio.render` place the sound at the edge in the same way.
+- A sound finds its way around one corner. `occlusion.diffraction` tries the edges of the collider that blocks first, not the way around two colliders in a row. Live play and `audio.render` place the sound at the edge in the same way.
 - Sound takes no time to arrive. Doppler comes from velocity alone.
 - Live occlusion only approximates the replay's, as described under [Live occlusion](#live-occlusion).
 - In the browser the stream and the page's own clip voices each allow `graphMix.voices`, so a spatial bank can sound up to twice that many at once.
