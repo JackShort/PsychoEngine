@@ -46,7 +46,8 @@ priv fn scene_source(p: engine.Project, root: str, args: std.json.Value, files: 
 }
 
 /// A refusal that speaks of lines of the whole program, with the file and the line there.
-fn SceneProgram.placed(c: SceneProgram, f: engine.EngineFault) -> engine.EngineFault {
+fn SceneProgram.placed(c: SceneProgram, told: engine.EngineFault) -> engine.EngineFault {
+    let f = c.at_value(told)
     if c.others.is_empty() { return scene_refused(f.code, f.message, f.detail_json) }
     let said = f.message.clone()
     let (told, place) = c.at_file(scene_edits.Row.of((try std.json.Value.parse(f.detail_json)).ok() ?? std.json.Value.Null))
@@ -61,6 +62,22 @@ fn SceneProgram.placed(c: SceneProgram, f: engine.EngineFault) -> engine.EngineF
         told.put("mistakes", scene_edits.json_list(all))
     }
     scene_refused(f.code, said, std.json.encode(told.value()))
+}
+
+/// A wrong setting of the game is known by the line of the call that hands it over. Often the value stands elsewhere, as in a
+/// `grade(…)` that is made before. If only one line of the program gives it by its name, that is the line.
+priv fn SceneProgram.at_value(c: SceneProgram, f: engine.EngineFault) -> engine.EngineFault {
+    let about = scene_edits.Row.of((try std.json.Value.parse(f.detail_json)).ok() ?? std.json.Value.Null)
+    let (.Some(.List { items }), .Some(line)) = (about.get("issues"), about.get("line")) else { return f.clone() }
+    let .Some(l) = line.as_u64() else { return f.clone() }
+    if items.len() == 0u64 { return f.clone() }
+    let path = (items[0u64].as_str() ?? "").split(" ")[0u64].clone()
+    if !path.starts_with("game.") { return f.clone() }
+    let names = path.split(".")
+    let name = names[names.len() - 1u64].split("[")[0u64].clone()
+    let .Some(there) = scene_edits.line_of_name(scene_edits.whole_program(c.main, c.others), name) else { return f.clone() }
+    about.put("line", std.json.Value.from_u64(there.to_u64()))
+    scene_refused(f.code, f.message.replace("Line $l: ", "Line $there: "), std.json.encode(about.value()))
 }
 
 /// The members of a mistake with the line in its own file, and the words for it in a message.
