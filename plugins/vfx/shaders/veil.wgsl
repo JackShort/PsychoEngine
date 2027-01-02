@@ -200,7 +200,7 @@ fn vfx_transmission(pixel: vec2i, warp: vec2f, radius: f32) -> vec3f {
     let pixel = clamp(vec2i(frag.clip.xy), vec2i(0), max(dim - vec2i(1), vec2i(0)));
     let reflectedScene = vfx_transmission(pixel, offset, distanceM);
     let ambient = max(0.015, f.direct.w);
-    let sky = mix(vec3f(0.42, 0.62, 0.8), f.zenith.rgb, 0.51) * ambient;
+    let sky = mix(vec3f(0.42, 0.62, 0.8), sky_mean(), 0.51) * ambient;
     let shadow_vis = umbra(frag.pos_w, normal, true, frag.clip.xy) * cloud_shadow(frag.pos_w);
     let sun = select(
         vec3f(f.sun.w * smoothstep(-0.08, 0.2, f.sun.y)),
