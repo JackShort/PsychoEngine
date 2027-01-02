@@ -1,0 +1,335 @@
+/// The pictures that the file of a model names for its materials: those that lie in it, in its ZIP or beside it. One
+/// that nobody finds gives a warning with its name, and the material keeps its plain values.
+namespace pe_importers
+
+priv const PICTURE_ENDINGS: str = " jpg jpeg png webp tga ktx2 "
+/// How a normal map says that its green points down
+priv const GREEN_DOWN: str = "dx normaldx directx"
+/// A rise of the whole range of a height picture, over the width of it
+priv const BUMP_RISE: f32 = 0.01f32
+
+/// How the sets of pictures that tools write end their names, for each slot. The first that fits wins.
+priv const NAMED_FOR: [(str, str); 8] = [
+    ("color", "_basecolor _base_color basecolor _albedo albedo _diffuse diffuse _color _col _bc _b _d"),
+    ("orm", "_occlusionroughnessmetallic _occlusion_roughness_metallic _orm _arm"),
+    ("normal", "_normalgl _normal_gl _nor_gl normalgl _normal _normal_map normal _norm _nor _n _normaldx _normal_dx _nor_dx normaldx"),
+    ("roughness", "_roughness roughness _rough _r"),
+    ("metallic", "_metallic metallic _metalness metalness _metal _m"),
+    ("occlusion", "_ambientocclusion ambientocclusion _occlusion occlusion _ao"),
+    ("alpha", "_opacity opacity _alpha _mask"),
+    ("emissive", "_emissive emissive _emission emission _glow _e"),
+]
+
+/// The name of a picture without its folder and ending, in small letters.
+fn picture_stem(name: str) -> str {
+    let leaf = ascii_lower(file_basename(name))
+    match str_rfind_byte(leaf, 46u8) { .Some(dot) => str_slice(leaf, 0u64, dot), .None => leaf }
+}
+/// Whether the name of a picture says that it is one of `words`, as `wood_rough` and `WoodRoughness` both do.
+fn picture_is(name: str, words: str) -> bool {
+    let stem = picture_stem(name)
+    for word in words.split(" ") {
+        if word.len() >= 5u64 && stem.ends_with(word) { return true }
+        let raw: [u8] = stem
+        let from = 0u64
+        for i in 0u64..(raw.len() + 1u64) {
+            let letter = i < raw.len() && ((raw[i] >= 97u8 && raw[i] <= 122u8) || (raw[i] >= 48u8 && raw[i] <= 57u8))
+            if letter { continue }
+            if i > from && std.text.from_utf8_lossy(raw[from..i]) == word { return true }
+            from = i + 1u64
+        }
+    }
+    false
+}
+priv fn letters_of(name: str) -> str {
+    let out = Vec.new<u8>()
+    let low = ascii_lower(name)
+    let raw: [u8] = low
+    for c in raw { if (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) { out.push(c) } }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Where a host may find a file that is spelled like this, seen from the model. Never a place of another computer.
+fn places_of(names: [str], model: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let add = |p: str| { if !p.is_empty() && p.len() <= 512u64 && !p.contains(":") { want_companion(mut out, p) } }
+    for name in names {
+        let told = name.replace("\\", "/").replace("%20", " ").replace("<UDIM>", "1001").replace("<udim>", "1001")
+        if !told.starts_with("/") { add(told) }
+        let leaf = file_basename(told)
+        add(leaf)
+        for folder in ["textures", "../textures", "${stem_of(model)}.fbm"] { add("$folder/$leaf") }
+    }
+    move out
+}
+priv fn stem_of(file: str) -> str {
+    let leaf = file_basename(file)
+    match str_rfind_byte(leaf, 46u8) { .Some(dot) => str_slice(leaf, 0u64, dot), .None => leaf }
+}
+
+/// The image of a link, if it is anywhere. While the host may still bring files, those to look for are noted.
+priv fn PictureShelf.linked(
+    mut shelf: PictureShelf, l: PictureLink, file: str, archive: Option<view ArchiveMap>, brought: Option<view pe_codec.SortedMap<Vec<u8>>>,
+) -> Option<u32> {
+    let called = if l.names.is_empty() { "picture" } else { l.names[0u64].clone() }
+    let key = "link:$called"
+    if shelf.at.get_cloned(key) is .Some(known) { return .Some(known) }
+    if !l.bytes.is_empty() { return .Some(shelf.put(key, EmbeddedImage.from_raw(called, "", l.bytes.view_of()))) }
+    if archive is .Some(zip) {
+        for name in l.names {
+            if zip.lookup_view(file, name.replace("<UDIM>", "1001")) is .Some(raw) && !raw.is_empty() { return .Some(shelf.put(key, EmbeddedImage.from_raw(called, "", raw.view_of()))) }
+        }
+    }
+    let places = places_of(l.names.view_of(), file)
+    let open = false
+    for place in places {
+        if companion_view(file, place, .None, brought) is .Some(raw) { return .Some(shelf.put(key, EmbeddedImage.from_raw(called, "", raw.view_of()))) }
+        if shelf.unasked(place, brought) { open = true }
+    }
+    if open { for place in places { if shelf.unasked(place, brought) { want_companion(mut shelf.wants, place) } } }
+    .None
+}
+
+/// A picture of the archive whose name says that it is the `slot` of this material. Nothing when two fit as well.
+priv fn named_picture(archive: ArchiveMap, materials: [PbrMaterial], at: u64, slot: str) -> Option<str> {
+    let endings = for (key, all) in NAMED_FOR { if key == slot { break all } } else { return .None }
+    let own = letters_of(materials[at].name)
+    let best: Option<(u64, u64, u64, str)> = .None
+    let (chosen, twice) = ("", false)
+    for name in archive.files.keys_view() {
+        if !name.contains(".") || !PICTURE_ENDINGS.contains(" ${file_ending(ascii_lower(name))} ") { continue }
+        let stem = picture_stem(name)
+        for size in [".1001", "_1001", "_8k", "_4k", "_2k", "_1k", "-8k", "-4k", "-2k", "-1k"] { if stem.ends_with(size) { stem = str_slice(stem, 0u64, stem.len() - size.len()) } }
+        let (place, found) = (0u64, false)
+        let set = ""
+        for ending in endings.split(" ") {
+            if stem.ends_with(ending) { set = letters_of(str_slice(stem, 0u64, stem.len() - ending.len())); found = true; break }
+            place += 1u64
+        }
+        if !found { continue }
+        let rank = fitting(own, set)
+        // It may belong to another material, and a mask would cut holes into everything
+        if rank == 0u64 {
+            if materials.len() > 1u64 && (slot == "alpha" || for m in materials { if fitting(letters_of(m.name), set) > 0u64 { break true } } else { false }) { continue }
+        }
+        let bytes = match archive.files.get_view(name) { .Some(b) => b.len(), .None => 0u64 }
+        let now = (rank, 1_000u64 - place, bytes, set.clone())
+        if best is .Some((r, p, b, s)) {
+            if r > rank { continue }
+            if r == rank && s != set { twice = true; continue }
+            if r == rank && (p > now.1 || (p == now.1 && b >= bytes)) { continue }
+        }
+        if best is .Some((r, _, _, _)) { if rank > r { twice = false } }
+        best = .Some(move now)
+        chosen = name.clone()
+    }
+    if chosen.is_empty() || twice { .None } else { .Some(chosen) }
+}
+/// How well a set of pictures fits a material by their names: 0 for not at all.
+priv fn fitting(own: str, set: str) -> u64 {
+    if own == set { 3u64 } else if !own.is_empty() && set.contains(own) { 2u64 } else if !set.is_empty() && own.contains(set) { 1u64 } else { 0u64 }
+}
+
+/// What a material shows once the picture of a link is there.
+priv fn PbrMaterial.show(mut m: PbrMaterial, l: PictureLink, image: u32) {
+    let t = TextureRef { image_index: image, tex_coord: 0u32, scale: 1.0f32, transform: .None, channel: l.channel, invert: l.invert }
+    if l.slot == "color" { m.base_color_tex = .Some(t); m.base_color = [l.factor[0u64], l.factor[1u64], l.factor[2u64], m.base_color[3u64]] }
+    else if l.slot == "normal" || l.slot == "bump" { m.normal_tex = .Some(t); m.normal_scale = if l.slot == "bump" { 1.0f32 } else { l.level } }
+    else if l.slot == "orm" {
+        m.metallic_roughness_tex = .Some(t); m.occlusion_tex = .Some(t)
+        m.occlusion_strength = 1.0f32; m.roughness = 1.0f32; m.metallic = 1.0f32
+    } else if l.slot == "occlusion" { m.occlusion_tex = .Some(t); m.occlusion_strength = 1.0f32 }
+    else if l.slot == "roughness" { m.roughness_tex = .Some(t); m.roughness = 1.0f32 }
+    else if l.slot == "metallic" { m.metallic_tex = .Some(t); m.metallic = 1.0f32 }
+    else if l.slot == "emissive" { m.emissive_tex = .Some(t); m.emissive = if l.factor != [1.0f32; 3] { l.factor } else if m.emissive == [0.0f32; 3] { [1.0f32; 3] } else { m.emissive } }
+    else if l.slot == "alpha" {
+        // The alpha of the color picture is where the cook looks anyway
+        let same = m.base_color_tex is .Some(c) && c.image_index == image && (l.channel == 3u32 || l.channel == 0u32) && !l.invert
+        m.alpha_tex = if same { .None } else { .Some(t) }
+        m.base_color[3u64] = 1.0f32
+        m.alpha_mode = if l.level > 0.0f32 { .Mask } else { .Blend }
+        m.alpha_cutoff = l.level
+    }
+}
+
+/// What is left to do with a picture once all of them are there.
+priv enum PictureTurn {
+    /// The alpha of a color picture may cut holes, which its file does not say
+    Holes
+    /// A height where a normal map may be, of this strength
+    Bump { strength: f32 }
+    /// A normal map whose green points down
+    Green
+}
+
+/// Gives the materials the pictures that the file of the model names, where the settings say nothing.
+fn PictureShelf.follow_links(
+    mut shelf: PictureShelf, mut materials: Vec<PbrMaterial>, mut scene: ImportedScene, file: str, settings: std.json.Value,
+    archive: Option<view ArchiveMap>, brought: Option<view pe_codec.SortedMap<Vec<u8>>>,
+) fails { ImportError } {
+    let all = std.mem.replace(mut scene.links, Vec.new<PictureLink>())
+    // The color comes first, because an alpha may lie in its picture
+    let (links, others) = (Vec.with_capacity<PictureLink>(all.len()), Vec.new<PictureLink>())
+    for l in move all { if l.slot == "color" { links.push(move l) } else { others.push(move l) } }
+    for l in move others { links.push(move l) }
+    let turns = Vec.new<(u64, u32, PictureTurn)>()
+    let filled = Vec.new<(u64, str)>()
+    let flips = mo_json_bool(settings, "flipGreen", false)
+    let lies = Vec.filled<Option<PictureLie>>(materials.len(), .None)
+    for l in links {
+        let at = l.material.to_u64()
+        if at >= materials.len() { continue }
+        let name = materials[at].name.clone()
+        let slot = if l.slot == "bump" { "normal" } else { l.slot }
+        if slot_is_given(settings, name, slot) { continue }
+        let .Some(image) = shelf.linked(l, file, archive, brought) else {
+            let guess: Option<str> = match archive { .Some(zip) => named_picture(zip, materials.view_of(), at, slot), .None => .None }
+            if guess is .None && shelf.wants.is_empty() {
+                scene.add_warning("${name} names the $slot picture ${if l.names.is_empty() { "without a name" } else { l.names[0u64] }}, which is neither beside the model nor in it. Put it there, or name one in settings.materials.${name}.$slot")
+            }
+            continue
+        }
+        for spelled in l.names { if spelled.contains("<UDIM>") { scene.add_warning("${name} spreads the $slot picture ${spelled} over several tiles, and only the first one is read"); break } }
+        materials[at].show(l, image)
+        filled.push((at, slot.clone()))
+        if lies[at] is .Some(first) {
+            if first != l.lie { scene.add_warning("The pictures of ${name} lie on it in different ways. All of them follow the first") }
+        } else { lies[at] = .Some(l.lie) }
+        if l.slot == "bump" { turns.push((at, image, .Bump { strength: l.level })) }
+        else if slot == "normal" && !flips && points_down(l.names.view_of()) { turns.push((at, image, .Green)) }
+        else if slot == "color" && (scene.format is .FbxBinary || scene.format is .FbxAscii || scene.format is .Obj) { turns.push((at, image, .Holes)) }
+    }
+    if archive is .Some(zip) { for at32 in scene.guess_pictures {
+        let at = at32.to_u64()
+        let name = materials[at].name.clone()
+        for (slot, _) in NAMED_FOR {
+            if slot_is_given(settings, name, slot) || for (who, what) in filled { if who == at && (what == slot || (slot == "orm" && (what == "roughness" || what == "metallic"))) { break true } } else { false } { continue }
+            if (slot == "roughness" || slot == "metallic" || slot == "occlusion") && materials[at].metallic_roughness_tex is .Some(_) { continue }
+            let .Some(found) = named_picture(zip, materials.view_of(), at, slot) else { continue }
+            let .Some(raw) = zip.files.get_view(found) else { continue }
+            let key = "link:$found"
+            let image = match shelf.at.get_cloned(key) { .Some(known) => known, .None => shelf.put(key, EmbeddedImage.from_raw(found, "", raw.view_of())) }
+            materials[at].show(PictureLink { material: at32, slot: slot.clone(), names: [], level: if slot == "alpha" { 0.5f32 } else { 1.0f32 } }, image)
+            if slot == "normal" && !flips && picture_is(found, GREEN_DOWN) { turns.push((at, image, .Green)) }
+            if slot == "color" { turns.push((at, image, .Holes)) }
+        }
+    } }
+    for at in 0u64..lies.len() { if lies[at] is .Some(lie) && lie.moves() { lay_pictures(mut scene, at.to_u32(), lie) } }
+    // The rest needs the texels, which are worth reading only once everything is there
+    if !shelf.wants.is_empty() { return }
+    for (at, image, turn) in turns { shelf.turn_picture(mut materials[at], mut scene, image, turn)? }
+}
+priv fn points_down(names: [str]) -> bool { for name in names { if picture_is(name, GREEN_DOWN) { break true } } else { false } }
+
+priv fn PictureShelf.turn_picture(mut shelf: PictureShelf, mut m: PbrMaterial, mut scene: ImportedScene, image: u32, turn: PictureTurn) fails { ImportError } {
+    let at = image.to_u64()
+    match turn {
+        .Holes => {
+            if !(m.alpha_mode is .Opaque) || m.alpha_tex is .Some(_) || !may_hold_alpha(shelf.images[at].encoded_bytes.view_of()) { return }
+            let p = decode_embedded_image(shelf.images[at])?
+            let (low, high) = (false, false)
+            for i in 0u64..(p.rgba.len() / 4u64) { let a = p.rgba[4u64 * i + 3u64]; if a < 64u8 { low = true }; if a > 192u8 { high = true } }
+            if low && high { m.alpha_mode = .Mask; m.alpha_cutoff = 0.5f32; m.base_color[3u64] = 1.0f32 }
+        }
+        .Green => {
+            let key = "down:$image"
+            let turned = match shelf.at.get_cloned(key) {
+                .Some(known) => known
+                .None => {
+                    let p = decode_embedded_image(shelf.images[at])?
+                    for i in 0u64..(p.rgba.len() / 4u64) { p.rgba[4u64 * i + 1u64] = 255u8 - p.rgba[4u64 * i + 1u64] }
+                    shelf.put(key, EmbeddedImage { name: shelf.images[at].name.clone(), mime: "", width: p.width, height: p.height, encoded_bytes: [], rgba_pixels: move p.rgba })
+                }
+            }
+            if m.normal_tex is .Some(t) { let now = t; now.image_index = turned; m.normal_tex = .Some(now) }
+        }
+        .Bump { strength } => {
+            let p = decode_embedded_image(shelf.images[at])?
+            let grey = for i in 0u64..(p.rgba.len() / 4u64) {
+                let (r, g, b) = (p.rgba[4u64 * i].to_i32(), p.rgba[4u64 * i + 1u64].to_i32(), p.rgba[4u64 * i + 2u64].to_i32())
+                if std.i32.abs(r - g) > 2i32 || std.i32.abs(g - b) > 2i32 { break false }
+            } else { true }
+            if !grey { m.normal_scale = strength; return }
+            let key = "bump:$strength:$image"
+            let turned = match shelf.at.get_cloned(key) {
+                .Some(known) => known
+                .None => shelf.put(key, EmbeddedImage { name: shelf.images[at].name.clone(), mime: "", width: p.width, height: p.height, encoded_bytes: [], rgba_pixels: normals_of_height(p, strength) })
+            }
+            if m.normal_tex is .Some(t) { let now = t; now.image_index = turned; m.normal_tex = .Some(now) }
+            let _ = scene
+        }
+    }
+}
+
+/// Whether a picture can have an alpha at all, from its first bytes. A wrong yes costs time only.
+fn may_hold_alpha(raw: [u8]) -> bool {
+    if raw.len() < 26u64 || (raw[0u64] == 0xFFu8 && raw[1u64] == 0xD8u8) { return false }
+    if raw[0u64] == 0x89u8 && raw[1u64] == 0x50u8 && (raw[25u64] == 0u8 || raw[25u64] == 2u8) { return false }
+    true
+}
+
+/// The normal map of a height picture that repeats, green up. `strength` 1 raises white over black by a hundredth of
+/// the width of the picture.
+fn normals_of_height(p: DecodedModelImage, strength: f32) -> Vec<u8> {
+    let (w, h) = (p.width.to_u64(), p.height.to_u64())
+    let out = Vec.with_capacity<u8>(p.rgba.len())
+    let rise = strength * BUMP_RISE * p.width.to_f32() / (255.0f32 * 8.0f32)
+    let at = |x: u64, y: u64| -> f32 { p.rgba[4u64 * (y * w + x)].to_f32() }
+    for y in 0u64..h {
+        let (up, down) = ((y + h - 1u64) % h, (y + 1u64) % h)
+        for x in 0u64..w {
+            let (left, right) = ((x + w - 1u64) % w, (x + 1u64) % w)
+            let dx = at(right, up) + 2.0f32 * at(right, y) + at(right, down) - at(left, up) - 2.0f32 * at(left, y) - at(left, down)
+            let dy = at(left, down) + 2.0f32 * at(x, down) + at(right, down) - at(left, up) - 2.0f32 * at(x, up) - at(right, up)
+            let n = art.vec3_normalize_or(pe_math.Vec3.new(0.0f32 - dx * rise, dy * rise, 1.0f32), pe_math.Vec3.new(0.0f32, 0.0f32, 1.0f32))
+            for v in [n.x, n.y, n.z] { out.push(std.f32.round((v * 0.5f32 + 0.5f32) * 255.0f32).to_u8()) }
+            out.push(255u8)
+        }
+    }
+    move out
+}
+
+/// The pictures of a glTF file that lie beside it and not in it. A missing one leaves the materials that show it.
+fn PictureShelf.fill_hollow(
+    mut shelf: PictureShelf, mut materials: Vec<PbrMaterial>, mut scene: ImportedScene, file: str,
+    archive: Option<view ArchiveMap>, brought: Option<view pe_codec.SortedMap<Vec<u8>>>,
+) {
+    for i in 0u64..shelf.own {
+        if !shelf.images[i].encoded_bytes.is_empty() || !shelf.images[i].rgba_pixels.is_empty() { continue }
+        let uri = shelf.images[i].uri.clone()
+        let found = false
+        if !uri.is_empty() {
+            let spelled: Vec<str> = [uri.clone()]
+            let places = places_of(spelled.view_of(), file)
+            for place in places {
+                if companion_view(file, place, archive, brought) is .Some(raw) { shelf.images[i] = EmbeddedImage.from_raw(shelf.images[i].name, shelf.images[i].mime, raw.view_of()); found = true; break }
+            }
+            if found { continue }
+            let open = false
+            for place in places { if shelf.unasked(place, brought) { want_companion(mut shelf.wants, place); open = true } }
+            if open { continue }
+        }
+        for m in 0u64..materials.len() {
+            for slot in materials[m].forget_image(i.to_u32()) {
+                scene.add_warning("${materials[m].name} names the $slot picture ${if uri.is_empty() { shelf.images[i].name } else { uri }}, which is neither beside the model nor in it. Put it there, or name one in settings.materials.${materials[m].name}.$slot")
+            }
+        }
+    }
+}
+priv fn forget_slot(mut slot: Option<TextureRef>, image: u32, name: str, mut out: Vec<str>) {
+    if slot is .Some(t) && t.image_index == image { slot = .None; out.push(name.clone()) }
+}
+/// Takes an image that is not there from every place where the material shows it, and says which those were.
+priv fn PbrMaterial.forget_image(mut m: PbrMaterial, image: u32) -> Vec<str> {
+    let out = Vec.new<str>()
+    forget_slot(mut m.base_color_tex, image, "color", mut out)
+    forget_slot(mut m.normal_tex, image, "normal", mut out)
+    forget_slot(mut m.metallic_roughness_tex, image, "orm", mut out)
+    forget_slot(mut m.occlusion_tex, image, "occlusion", mut out)
+    forget_slot(mut m.emissive_tex, image, "emissive", mut out)
+    forget_slot(mut m.height_tex, image, "height", mut out)
+    forget_slot(mut m.anisotropy_tex, image, "anisotropy", mut out)
+    forget_slot(mut m.scattering_tex, image, "scattering", mut out)
+    forget_slot(mut m.cavity_tex, image, "cavity", mut out)
+    move out
+}

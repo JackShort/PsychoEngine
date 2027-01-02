@@ -10,6 +10,37 @@ struct SurfaceImages {
     emissive: Option<DecodedModelImage>
 }
 
+/// The longest side of its pictures in the file and as they are kept. Whoever set nothing is told that they got smaller.
+fn SurfaceImages.size_report(
+    maps: SurfaceImages, name: str, settings: std.json.Value, cap: u32, mut warnings: Vec<str>,
+) -> Option<(str, std.json.Value)> {
+    let largest = 0u32
+    for map in [as_view(maps.color), as_view(maps.orm), as_view(maps.normal), as_view(maps.occlusion), as_view(maps.emissive)] {
+        if map is .Some(m) { largest = mo_max_u32(largest, mo_max_u32(m.width, m.height)) }
+    }
+    if largest == 0u32 { return .None }
+    let row = std.json.object()
+    row.push("sourceSize", j_u64(largest.to_u64()))
+    row.push("kept", j_u64(mo_min_u32(largest, cap).to_u64()))
+    if largest > cap {
+        row.push("setting", j_str("textureEdge"))
+        if mo_mat_option(settings, name, "textureEdge") is .None {
+            warnings.push("the pictures of $name are $largest wide and kept at $cap. textureEdge keeps more")
+        }
+    }
+    .Some((name.clone(), row.finish()))
+}
+
+/// `pictures` of the report: the materials that have some
+fn picture_sizes(cooked: [Option<CookedMaterialEntry>]) -> Option<std.json.Value> {
+    let out = std.json.object()
+    let any = false
+    for entry in cooked {
+        if entry is .Some(e) && e.picture_report is .Some((name, row)) { out.push(name.clone(), row.clone()); any = true }
+    }
+    if any { .Some(out.finish()) } else { .None }
+}
+
 /// Puts one of `edge` texels in the coordinates of the lightmap in the place of each texture of the first set. The
 /// light itself stays as it is. `flip` is for a normal map whose green points down.
 fn SurfaceImages.draw(mut maps: SurfaceImages, layout: LightmapLayout, mesh: ImportMesh, edge: u32, flip: bool) fails { ImportError } {

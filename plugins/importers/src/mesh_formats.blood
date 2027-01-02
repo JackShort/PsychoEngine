@@ -133,9 +133,10 @@ pub struct MtlTexLink {
     pub strength: f32
     pub scale: [f32; 2]
     pub offset: [f32; 2]
+    /// Of `-imfchan`: 0 red, 1 green, 2 blue, 3 alpha
+    pub channel: Option<u32> = .None
 }
 
-@derive(Eq, Show)
 pub struct MtlMaterial {
     pub name: str
     pub diffuse: Option<[f32; 3]>
@@ -151,6 +152,11 @@ pub struct MtlMaterial {
     pub map_emissive: Option<MtlTexLink>
     pub map_alpha: Option<MtlTexLink>
     pub map_ao: Option<MtlTexLink>
+    pub map_gloss: Option<MtlTexLink> = .None
+    /// Whether `map_normal` comes from a bump entry, which may hold a height
+    pub bumped: bool = false
+    /// Entries for which a material here has no place, with the pictures that they name
+    pub unread: Vec<(str, str)> = []
 }
 
 pub fn MtlMaterial.default_named(name: str) -> MtlMaterial {
@@ -235,6 +241,7 @@ priv fn parse_mtl_tex_link(rest: str) -> MtlTexLink fails { ImportError } {
     let strength: f32 = 1.0f32
     let scale: [f32; 2] = [1.0f32, 1.0f32]
     let offset: [f32; 2] = [0.0f32, 0.0f32]
+    let channel: Option<u32> = .None
     let i: u64 = 0u64
     while i < toks.len() && toks[i].starts_with("-") {
         let opt = ascii_lower(toks[i])
@@ -261,8 +268,14 @@ priv fn parse_mtl_tex_link(rest: str) -> MtlTexLink fails { ImportError } {
             if opt == "-o" { offset = [vals[0u64], vals[1u64]] }
         } else if opt == "-mm" {
             i += 2u64
+        } else if opt == "-imfchan" {
+            if i < toks.len() {
+                let of = ascii_lower(toks[i])
+                channel = if of == "r" || of == "l" { .Some(0u32) } else if of == "g" { .Some(1u32) } else if of == "b" { .Some(2u32) } else if of == "m" { .Some(3u32) } else { .None }
+            }
+            i += 1u64
         } else if opt == "-blendu" || opt == "-blendv" || opt == "-clamp" || opt == "-cc"
-            || opt == "-imfchan" || opt == "-type" || opt == "-texres" || opt == "-boost"
+            || opt == "-type" || opt == "-texres" || opt == "-boost"
         {
             i += 1u64
         } else {
@@ -276,7 +289,7 @@ priv fn parse_mtl_tex_link(rest: str) -> MtlTexLink fails { ImportError } {
         i += 1u64
     }
     if path.is_empty() { fail .InvalidData { reason: "MTL map statement lacks filename" } }
-    MtlTexLink { path, strength, scale, offset }
+    MtlTexLink { path, strength, scale, offset, channel }
 }
 
 /// Parses a Wavefront `.mtl` file into `Vec<MtlMaterial>` (matching `obj_scene.rs::library`).
@@ -342,11 +355,13 @@ pub fn parse_mtl_library(bytes: [u8]) -> Vec<MtlMaterial> fails { ImportError } 
             out[mi].map_emissive = .Some(parse_mtl_tex_link(rest)?)
         } else if key == "map_d" {
             out[mi].map_alpha = .Some(parse_mtl_tex_link(rest)?)
-        } else if key == "norm" {
+        } else if key == "norm" || key == "map_kn" {
             out[mi].map_normal = .Some(parse_mtl_tex_link(rest)?)
-        } else if key == "map_bump" || key == "bump" || key == "map_kn" {
+            out[mi].bumped = false
+        } else if key == "map_bump" || key == "bump" {
             if out[mi].map_normal is .None {
                 out[mi].map_normal = .Some(parse_mtl_tex_link(rest)?)
+                out[mi].bumped = true
             }
         } else if key == "map_pr" {
             out[mi].map_roughness = .Some(parse_mtl_tex_link(rest)?)
@@ -354,6 +369,10 @@ pub fn parse_mtl_library(bytes: [u8]) -> Vec<MtlMaterial> fails { ImportError } 
             out[mi].map_metallic = .Some(parse_mtl_tex_link(rest)?)
         } else if key == "map_ka" {
             out[mi].map_ao = .Some(parse_mtl_tex_link(rest)?)
+        } else if key == "map_ns" {
+            out[mi].map_gloss = .Some(parse_mtl_tex_link(rest)?)
+        } else if key == "disp" || key == "decal" || key == "refl" || key == "map_ks" || key == "map_ps" {
+            out[mi].unread.push((key.clone(), parse_mtl_tex_link(rest)?.path.clone()))
         }
     }
     out
@@ -393,7 +412,6 @@ pub fn mtl_to_pbr(name: str, mtl_opt: Option<view MtlMaterial>) -> PbrMaterial {
                 pe_math.f32_clamp(ke[2u64], 0.0f32, 128.0f32),
             ]
         }
-        if m.map_normal is .Some(nl) { mat.normal_scale = nl.strength }
     }
     mat
 }

@@ -1,0 +1,259 @@
+/// Tests for the pictures that the file of a model names: in it, in its ZIP, beside it, and nowhere.
+namespace pe_importers
+
+priv fn lp_raw(text: str) -> Vec<u8> { let out = Vec.new<u8>(); push_bytes(mut out, text); move out }
+priv fn lp_near(what: str, got: f64, wanted: f64, by: f64) needs { std.test.Asserts } { if std.f64.abs(got - wanted) > by { std.test.assert_eq("$what is $got", got, wanted) } }
+/// A picture of one color, 8 texels wide.
+priv fn lp_plain(c: [u8; 4]) -> Vec<u8> { opt_png(8u64, |_: u64, _: u64| -> [u8; 4] { c }) }
+
+/// Brings files as a host does, and says which ones the import asked for and did not get.
+priv fn lp_scene(file: str, bytes: [u8], files: [(str, Vec<u8>)], settings: str, mut asked: Vec<str>) -> ImportedScene fails { ImportError } {
+    let brought = pe_codec.SortedMap.new<Vec<u8>>()
+    for round in 0u64..4u64 {
+        let scene = import_selected_scene(file, bytes, settings, ImportLimits.default(), if round == 0u64 { .None } else { .Some(brought) }, true)?
+        if scene.wants.is_empty() { return move scene }
+        for want in scene.wants {
+            asked.push(want.clone())
+            let found = Vec.new<u8>()
+            for (name, raw) in files { if name == want { found = raw.clone() } }
+            let _ = brought.insert(want.clone(), move found)
+        }
+    }
+    fail .InvalidData { reason: "asks for ever" }
+}
+/// What a material shows, as `slot:picture` with the channel where it is not the first.
+priv fn lp_shown(s: ImportedScene, name: str) -> str {
+    let .Some(m) = (for i in 0u64..s.materials.len() { if s.materials[i].name == name { break Option<u64>.Some(i) } } else { Option<u64>.None }) else { return "no $name" }
+    let out = Vec.new<str>()
+    let all: Vec<(str, Option<TextureRef>)> = [
+        ("color", s.materials[m].base_color_tex), ("normal", s.materials[m].normal_tex), ("orm", s.materials[m].metallic_roughness_tex),
+        ("roughness", s.materials[m].roughness_tex), ("metallic", s.materials[m].metallic_tex), ("occlusion", s.materials[m].occlusion_tex),
+        ("emissive", s.materials[m].emissive_tex), ("alpha", s.materials[m].alpha_tex),
+    ]
+    for (slot, tex) in all {
+        let .Some(t) = tex else { continue }
+        out.push("$slot:${s.images[t.image_index.to_u64()].name}${if t.channel > 0u32 { ".${t.channel}" } else { "" }}${if t.invert { "-" } else { "" }}")
+    }
+    std.text.join(out, " ")
+}
+priv fn lp_warned(s: ImportedScene, words: str) -> bool { for w in s.warnings { if w.contains(words) { break true } } else { false } }
+
+/// A square of two triangles that have a material each, written as FBX text. `more` adds objects, `links` connections.
+priv fn lp_fbx(materials: str, more: str, links: str, creator: str = "Tool") -> Vec<u8> {
+    lp_raw("; FBX 7.4.0 project file\nFBXHeaderExtension: {\n FBXVersion: 7400\n Creator: \"$creator\"\n}\nGlobalSettings: {\n Properties70: {\n  P: \"UnitScaleFactor\", \"double\", \"Number\", \"\",1\n }\n}\nObjects: {\n Geometry: 100, \"Geometry::Panel\", \"Mesh\" {\n  Vertices: *12 { a: 0,0,0,100,0,0,100,100,0,0,100,0 }\n  PolygonVertexIndex: *6 { a: 0,1,-3,0,2,-4 }\n  LayerElementUV: 0 {\n   MappingInformationType: \"ByPolygonVertex\"\n   ReferenceInformationType: \"IndexToDirect\"\n   UV: *8 { a: 0,0,1,0,1,1,0,1 }\n   UVIndex: *6 { a: 0,1,2,0,2,3 }\n  }\n  LayerElementMaterial: 0 {\n   MappingInformationType: \"ByPolygon\"\n   ReferenceInformationType: \"IndexToDirect\"\n   Materials: *2 { a: 0,1 }\n  }\n }\n Model: 200, \"Model::Panel\", \"Mesh\" { Version: 232 }\n$materials\n$more\n}\nConnections: {\n C: \"OO\",100,200\n C: \"OO\",200,0\n C: \"OO\",300,200\n C: \"OO\",301,200\n$links\n}\n")
+}
+priv const LP_TWO: str = " Material: 300, \"Material::wood\", \"\" {\n  ShadingModel: \"phong\"\n  Properties70: {\n   P: \"DiffuseColor\", \"Color\", \"\", \"A\",0.5,0.25,1\n   P: \"DiffuseFactor\", \"Number\", \"\", \"A\",0.5\n   P: \"ShininessExponent\", \"Number\", \"\", \"A\",25\n  }\n }\n Material: 301, \"Material::iron\", \"\" { ShadingModel: \"phong\" }"
+
+test "an FBX keeps both materials of a mesh, and none of them is metal by itself" {
+    let asked = Vec.new<str>()
+    let s = lp_scene("panel.fbx", lp_fbx(LP_TWO, "", "").view_of(), [], "{}", mut asked)?
+    std.test.assert_eq("nothing asked", asked.len(), 0u64)
+    std.test.assert_eq("parts", s.meshes.len(), 2u64)
+    for i in 0u64..2u64 {
+        std.test.assert_eq("triangles of part $i", s.meshes[i].indices.len(), 3u64)
+        std.test.assert_eq("corners of part $i", s.meshes[i].positions.len(), 3u64)
+        assert s.meshes[i].material_index == .Some(i.to_u32())
+        assert s.meshes[i].node_index == .Some(0u32)
+    }
+    let wood = s.materials[0u64]
+    assert wood.metallic == 0.0f32 && s.materials[1u64].metallic == 0.0f32
+    assert approx_f32(wood.base_color[0u64], 0.25f32, 1.0e-6f32) && approx_f32(wood.base_color[2u64], 0.5f32, 1.0e-6f32)
+    assert approx_f32(wood.roughness, 0.5f32, 1.0e-6f32)
+}
+
+test "an FBX brings pictures that lie in it and beside it, and names the one that is missing" {
+    let inside = lp_plain([10u8, 200u8, 30u8, 255u8])
+    let text = pe_codec.base64_encode(inside.view_of())
+    let more = " Texture: 400, \"Texture::a\", \"\" {\n  FileName: \"C:\\work\\wood_color.png\"\n  RelativeFilename: \"..\\maps\\wood_color.png\"\n  ModelUVTranslation: 0.25,0\n  ModelUVScaling: 2,3\n }\n Video: 500, \"Video::a\", \"Clip\" {\n  RelativeFilename: \"..\\maps\\wood_color.png\"\n  Content: ,\n  \"$text\"\n }\n Texture: 401, \"Texture::b\", \"\" {\n  FileName: \"D:\\x\\wood_n.png\"\n  RelativeFilename: \"wood_n.png\"\n }\n Texture: 402, \"Texture::c\", \"\" {\n  FileName: \"D:\\x\\gone.png\"\n  RelativeFilename: \"gone.png\"\n }\n Texture: 403, \"Texture::d\", \"\" { RelativeFilename: \"tex\\iron_ORM.png\" }\n Texture: 404, \"Texture::e\", \"\" { RelativeFilename: \"iron_gloss.png\" }"
+    let links = " C: \"OO\",500,400\n C: \"OP\",400,300,\"DiffuseColor\"\n C: \"OP\",401,300,\"NormalMap\"\n C: \"OP\",402,300,\"EmissiveColor\"\n C: \"OP\",403,301,\"Maya|TEX_roughness_map\"\n C: \"OP\",404,300,\"ShininessExponent\""
+    let model = lp_fbx(LP_TWO, more, links)
+    let files: Vec<(str, Vec<u8>)> = [("wood_n.png", lp_plain([128u8, 128u8, 255u8, 255u8])), ("textures/iron_ORM.png", lp_plain([200u8, 90u8, 255u8, 255u8])), ("iron_gloss.png", lp_plain([40u8, 40u8, 40u8, 255u8]))]
+    let asked = Vec.new<str>()
+    let s = lp_scene("panel.fbx", model.view_of(), files.view_of(), "{}", mut asked)?
+    std.test.assert_eq("wood", lp_shown(s, "wood"), "color:..\\maps\\wood_color.png normal:wood_n.png roughness:iron_gloss.png-")
+    std.test.assert_eq("iron", lp_shown(s, "iron"), "roughness:tex\\iron_ORM.png.1 metallic:tex\\iron_ORM.png.2 occlusion:tex\\iron_ORM.png")
+    for name in asked { assert !name.contains(":") && !name.contains("wood_color") }
+    assert lp_warned(s, "wood names the emissive picture gone.png") && lp_warned(s, "settings.materials.wood.emissive")
+    assert lp_warned(s, "The pictures of wood lie on it in different ways")
+    std.test.assert_eq("warnings", s.warnings.len(), 2u64)
+    // The picture shows as it is, and the metal map decides about metal
+    assert s.materials[0u64].base_color == [1.0f32; 4] && s.materials[1u64].metallic == 1.0f32 && s.materials[1u64].roughness == 1.0f32
+    assert s.materials[0u64].emissive == [0.0f32; 3]
+    // Two times across and three times up, from a quarter on. The lower left corner is (0, 1) here.
+    let corner = s.meshes[0u64].uv0[0u64]
+    let right = s.meshes[0u64].uv0[1u64]
+    let top = s.meshes[0u64].uv0[2u64]
+    assert approx_f32(corner[0u64], 0.25f32, 1.0e-6f32) && approx_f32(corner[1u64], 1.0f32, 1.0e-6f32)
+    assert approx_f32(right[0u64], 2.25f32, 1.0e-6f32) && approx_f32(top[1u64], -2.0f32, 1.0e-6f32)
+    // The settings say more than the file: nobody asks for what they give
+    let second = Vec.new<str>()
+    let own = lp_scene("panel.fbx", model.view_of(), files.view_of(), "{\"materials\":{\"wood\":{\"normal\":null,\"emissive\":null,\"roughness\":0.3},\"iron\":{\"orm\":\"wood_n.png\"}}}", mut second)?
+    std.test.assert_eq("wood by the settings", lp_shown(own, "wood"), "color:..\\maps\\wood_color.png roughness:iron_gloss.png-")
+    std.test.assert_eq("iron by the settings", lp_shown(own, "iron"), "orm:wood_n.png occlusion:wood_n.png")
+    assert own.warnings.len() == 1u64 && lp_warned(own, "different ways")
+}
+
+test "what a host cannot bring is a warning for the model and an error for the settings" {
+    let more = " Texture: 400, \"Texture::a\", \"\" { RelativeFilename: \"wood_color.png\" }"
+    let model = lp_fbx(LP_TWO, more, " C: \"OP\",400,300,\"DiffuseColor\"")
+    let out = import_selected_model("panel.fbx", model.view_of(), "{}", ImportLimits.default())?
+    assert out.report_json.contains("wood names the color picture wood_color.png")
+    match try import_selected_model("panel.fbx", model.view_of(), "{\"materials\":{\"wood\":{\"color\":\"other.png\"}}}", ImportLimits.default()) {
+        .Ok(_) => { assert false }
+        .Err(e) => { assert e.message().contains("names other.png, which is neither beside the model nor in it") }
+    }
+}
+
+test "the report has the size of the pictures in the file and as they are kept" {
+    let more = " Texture: 400, \"Texture::a\", \"\" { RelativeFilename: \"wood_color.png\" }"
+    let model = lp_fbx(LP_TWO, more, " C: \"OP\",400,300,\"DiffuseColor\"")
+    let files = pe_codec.SortedMap.new<Vec<u8>>()
+    let _ = files.insert("wood_color.png", opt_png(600u64, |x: u64, y: u64| -> [u8; 4] { [(x % 256u64).to_u8(), (y % 256u64).to_u8(), 90u8, 255u8] }))
+    for (settings, kept, told) in [
+        ("{}", "\"pictures\":{\"wood\":{\"sourceSize\":600,\"kept\":512,\"setting\":\"textureEdge\"}}", true),
+        ("{\"textureEdge\":512}", "\"kept\":512,\"setting\":\"textureEdge\"", false),
+        ("{\"materials\":{\"wood\":{\"textureEdge\":1024}}}", "\"pictures\":{\"wood\":{\"sourceSize\":600,\"kept\":600}}", false),
+    ] {
+        let .Cooked(out) = import_model_with_files("panel.fbx", model.view_of(), settings, ImportLimits.default(), .Some(files))? else { assert false; return }
+        if !out.report_json.contains(kept) { std.test.assert_eq("$settings gives ${out.report_json}", "", kept) }
+        assert out.report_json.contains("the pictures of wood are 600 wide and kept at 512. textureEdge keeps more") == told
+    }
+}
+
+test "Blender's entries and an opacity in an FBX" {
+    let materials = " Material: 300, \"Material::leaf\", \"\" {\n  Properties70: {\n   P: \"EmissiveColor\", \"Color\", \"\", \"A\",1,1,1\n   P: \"EmissiveFactor\", \"Number\", \"\", \"A\",0\n   P: \"Shininess\", \"Number\", \"\", \"A\",36\n   P: \"ReflectionFactor\", \"Number\", \"\", \"A\",0.75\n  }\n }\n Material: 301, \"Material::iron\", \"\" {}"
+    let more = " Texture: 400, \"Texture::a\", \"\" { RelativeFilename: \"leaf.png\" }\n Texture: 401, \"Texture::b\", \"\" { RelativeFilename: \"leaf2.png\" }"
+    let links = " C: \"OP\",400,300,\"DiffuseColor\"\n C: \"OP\",400,300,\"TransparencyFactor\"\n C: \"OP\",401,301,\"DiffuseColor\""
+    // Clear on the left half
+    let leaf = opt_png(8u64, |x: u64, _: u64| -> [u8; 4] { [60u8, 120u8, 30u8, if x < 4u64 { 0u8 } else { 255u8 }] })
+    let files: Vec<(str, Vec<u8>)> = [("leaf.png", leaf.clone()), ("leaf2.png", leaf.clone())]
+    let asked = Vec.new<str>()
+    let s = lp_scene("leaf.fbx", lp_fbx(materials, more, links, "Blender (stable FBX IO)").view_of(), files.view_of(), "{}", mut asked)?
+    let m = s.materials[0u64]
+    // It does not glow, its roughness is 1 - 0.6, and the alpha of its own color cuts it
+    assert m.emissive == [0.0f32; 3] && approx_f32(m.roughness, 0.4f32, 1.0e-6f32) && approx_f32(m.metallic, 0.75f32, 1.0e-6f32)
+    assert m.alpha_mode is .Mask && m.alpha_cutoff == 0.5f32 && m.alpha_tex is .None
+    // Nothing says that the second one has holes, but its picture does
+    assert s.materials[1u64].alpha_mode is .Mask
+}
+
+test "an OBJ finds its library and the pictures that the library names" {
+    let model = lp_raw("mtllib parts/kit.mtl\no Panel\nusemtl wood\nv 0 0 0\nv 1 0 0\nv 1 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nf 1/1 2/2 3/3\nusemtl iron\nf 1/1 3/3 2/2\n")
+    let library = lp_raw("newmtl wood\nKd 0.2 0.3 0.4\nmap_Kd -s 2 2 wood color.png\nmap_bump -bm 2 -s 2 2 wood_h.png\nmap_d -imfchan g -s 2 2 mask.png\nnewmtl iron\nKd 0.5 0.5 0.5\nmap_Ns iron_rough.png\nmap_Ks spec.png\nmap_Ka iron_ao.png\n")
+    // A ramp that rises to the right over the whole picture
+    let ramp = opt_png(64u64, |x: u64, _: u64| -> [u8; 4] { let v = (x * 4u64).to_u8(); [v, v, v, 255u8] })
+    let files: Vec<(str, Vec<u8>)> = [
+        ("parts/kit.mtl", library.clone()), ("parts/wood color.png", lp_plain([9u8, 9u8, 9u8, 255u8])), ("parts/wood_h.png", ramp.clone()), ("mask.png", lp_plain([0u8, 255u8, 0u8, 255u8])),
+        ("parts/iron_rough.png", lp_plain([80u8, 80u8, 80u8, 255u8])), ("parts/iron_ao.png", lp_plain([99u8, 99u8, 99u8, 255u8])),
+    ]
+    let asked = Vec.new<str>()
+    let s = lp_scene("kit.obj", model.view_of(), files.view_of(), "{}", mut asked)?
+    std.test.assert_eq("first asked", asked[0u64], "parts/kit.mtl")
+    std.test.assert_eq("wood", lp_shown(s, "wood"), "color:parts/wood color.png normal:parts/wood_h.png alpha:parts/mask.png.1")
+    std.test.assert_eq("iron", lp_shown(s, "iron"), "roughness:parts/iron_rough.png occlusion:parts/iron_ao.png")
+    assert lp_warned(s, "iron names the picture spec.png for map_ks, which is not read")
+    std.test.assert_eq("warnings: ${std.text.join(s.warnings, " / ")}", s.warnings.len(), 1u64)
+    // The height has become a normal map that leans away from the rise: 4/255 each texel over 64 of them, twice a hundredth
+    let .Some(t) = s.materials[0u64].normal_tex else { assert false; return }
+    let map = s.images[t.image_index.to_u64()]
+    let texel = 4u64 * (32u64 * 64u64 + 32u64)
+    lp_near("lean", map.rgba_pixels[texel].to_f64(), 125.0, 1.0)
+    lp_near("level up", map.rgba_pixels[texel + 1u64].to_f64(), 128.0, 1.0)
+    assert map.rgba_pixels[texel + 2u64] > 250u8
+    // Without its library the model still comes in, and says so
+    let again = Vec.new<str>()
+    let bare = lp_scene("kit.obj", model.view_of(), [], "{}", mut again)?
+    assert lp_warned(bare, "Material library parts/kit.mtl is neither beside the model nor in its archive")
+    // In a ZIP all of it lies together
+    let zip = build_stored_zip([("m/kit.obj", model.clone()), ("m/parts/kit.mtl", library.clone()), ("m/parts/wood color.png", lp_plain([9u8, 9u8, 9u8, 255u8]))])
+    let packed = lp_scene("kit.zip", zip.view_of(), [], "{}", mut again)?
+    std.test.assert_eq("wood in a ZIP", lp_shown(packed, "wood"), "color:parts/wood color.png")
+    assert lp_warned(packed, "wood names the normal picture parts/wood_h.png")
+}
+
+test "pictures whose links are lost are found by their names, and never for another material" {
+    let model = lp_fbx(LP_TWO, "", "")
+    let dot = lp_plain([1u8, 2u8, 3u8, 255u8])
+    let zip = build_stored_zip([
+        ("s/panel.fbx", model.clone()), ("t/T_Wood_BaseColor_2k.png", dot.clone()), ("t/T_Wood_NormalDX.png", lp_plain([128u8, 100u8, 255u8, 255u8])), ("t/T_Wood_NormalGL.png", dot.clone()),
+        ("t/T_Wood_ORM.png", dot.clone()), ("t/iron_albedo.jpg", dot.clone()), ("t/glass_opacity.png", dot.clone()), ("t/readme_n.txt", dot.clone()),
+    ])
+    let asked = Vec.new<str>()
+    let s = lp_scene("kit.zip", zip.view_of(), [], "{}", mut asked)?
+    std.test.assert_eq("wood", lp_shown(s, "wood"), "color:t/T_Wood_BaseColor_2k.png normal:t/T_Wood_NormalGL.png orm:t/T_Wood_ORM.png occlusion:t/T_Wood_ORM.png")
+    std.test.assert_eq("iron", lp_shown(s, "iron"), "color:t/iron_albedo.jpg")
+    // A map whose name says that its green points down is turned round
+    let down = build_stored_zip([("panel.fbx", model.clone()), ("wood_NormalDX.png", lp_plain([128u8, 100u8, 255u8, 255u8]))])
+    let turned = lp_scene("kit.zip", down.view_of(), [], "{}", mut asked)?
+    let .Some(t) = turned.materials[0u64].normal_tex else { assert false; return }
+    std.test.assert_eq("green", turned.images[t.image_index.to_u64()].rgba_pixels[1u64], 155u8)
+    std.test.assert_eq("nothing asked", asked.len(), 0u64)
+}
+
+priv const LP_USD: str = "#usda 1.0\n(\n metersPerUnit = 1\n upAxis = \"Y\"\n)\ndef Xform \"Root\"\n{\n def Mesh \"Panel\"\n {\n  uniform token subdivisionScheme = \"none\"\n  point3f[] points = [(0,0,0),(1,0,0),(1,1,0),(0,1,0)]\n  int[] faceVertexCounts = [3,3]\n  int[] faceVertexIndices = [0,1,2,0,2,3]\n  texCoord2f[] primvars:UVChannel_1 = [(0,0),(1,0),(1,1),(0,1)] (\n   interpolation = \"faceVarying\"\n  )\n  int[] primvars:UVChannel_1:indices = [0,1,2,0,2,3]\n  rel material:binding = </Root/Looks/wood>\n  def GeomSubset \"iron\"\n  {\n   uniform token elementType = \"face\"\n   uniform token familyName = \"materialBind\"\n   int[] indices = [1]\n   rel material:binding = </Root/Looks/iron>\n  }\n }\n def Scope \"Looks\"\n {\n  def Material \"wood\"\n  {\n   asset inputs:picture = @maps/wood.png@\n   token outputs:surface.connect = </Root/Looks/wood/Surface.outputs:surface>\n   def Shader \"Surface\"\n   {\n    uniform token info:id = \"UsdPreviewSurface\"\n    color3f inputs:diffuseColor.connect = </Root/Looks/wood/Color.outputs:rgb>\n    float inputs:roughness.connect = </Root/Looks/wood/Packed.outputs:g>\n    float inputs:metallic.connect = </Root/Looks/wood/Packed.outputs:b>\n    float inputs:occlusion.connect = </Root/Looks/wood/Packed.outputs:r>\n    normal3f inputs:normal.connect = </Root/Looks/wood/Normal.outputs:rgb>\n    float inputs:opacity.connect = </Root/Looks/wood/Color.outputs:a>\n    float inputs:opacityThreshold = 0.25\n    token outputs:surface\n   }\n   def Shader \"Color\"\n   {\n    uniform token info:id = \"UsdUVTexture\"\n    asset inputs:file.connect = </Root/Looks/wood.inputs:picture>\n    float2 inputs:st.connect = </Root/Looks/wood/Lie.outputs:result>\n    float3 outputs:rgb\n    float outputs:a\n   }\n   def Shader \"Packed\"\n   {\n    uniform token info:id = \"UsdUVTexture\"\n    asset inputs:file = @./maps/packed.png@\n    float2 inputs:st.connect = </Root/Looks/wood/Lie.outputs:result>\n   }\n   def Shader \"Normal\"\n   {\n    uniform token info:id = \"UsdUVTexture\"\n    asset inputs:file = @maps/gone.png@\n    float4 inputs:scale = (2, 2, 2, 1)\n    float4 inputs:bias = (-1, -1, -1, 0)\n    float2 inputs:st.connect = </Root/Looks/wood/Lie.outputs:result>\n   }\n   def Shader \"Lie\"\n   {\n    uniform token info:id = \"UsdTransform2d\"\n    float2 inputs:in.connect = </Root/Looks/wood/Reader.outputs:result>\n    float inputs:rotation = 90\n    float2 inputs:scale = (2, 2)\n    float2 inputs:translation = (0.5, 0)\n   }\n   def Shader \"Reader\"\n   {\n    uniform token info:id = \"UsdPrimvarReader_float2\"\n    string inputs:varname = \"UVChannel_1\"\n   }\n  }\n  def Material \"iron\"\n  {\n   token outputs:surface.connect = </Root/Looks/iron/S.outputs:surface>\n   def Shader \"S\"\n   {\n    uniform token info:id = \"UsdPreviewSurface\"\n    color3f inputs:diffuseColor = (0.5, 0.5, 0.5)\n    float inputs:metallic = 1\n    float inputs:roughness.connect = </Root/Looks/iron/Noise.outputs:out>\n   }\n   def Shader \"Noise\" { uniform token info:id = \"ND_noise2d\" }\n  }\n }\n}\n"
+
+test "a USD brings its pictures with their channels and their lie, and each part of a mesh its material" {
+    let files: Vec<(str, Vec<u8>)> = [("maps/wood.png", lp_plain([9u8, 9u8, 9u8, 200u8])), ("maps/packed.png", lp_plain([10u8, 20u8, 30u8, 255u8]))]
+    let asked = Vec.new<str>()
+    let s = lp_scene("panel.usda", lp_raw(LP_USD).view_of(), files.view_of(), "{}", mut asked)?
+    std.test.assert_eq("wood", lp_shown(s, "wood"), "color:maps/wood.png roughness:maps/packed.png.1 metallic:maps/packed.png.2 occlusion:maps/packed.png")
+    std.test.assert_eq("parts", s.meshes.len(), 2u64)
+    std.test.assert_eq("first part", s.meshes[0u64].material_name ?? "", "wood")
+    std.test.assert_eq("second part", s.meshes[1u64].material_name ?? "", "iron")
+    assert s.materials[0u64].alpha_mode is .Mask && s.materials[0u64].alpha_cutoff == 0.25f32
+    assert lp_warned(s, "wood names the normal picture maps/gone.png") && lp_warned(s, "iron takes its roughness from the shader ND_noise2d")
+    // (1, 0) in the file: doubled, turned by a quarter and moved it is (0.5, 2), which is (0.5, -1) from above
+    let uv = s.meshes[0u64].uv0[1u64]
+    lp_near("u", uv[0u64].to_f64(), 0.5, 1.0e-5)
+    lp_near("v", uv[1u64].to_f64(), -1.0, 1.0e-5)
+    // The iron lies as the file has it. Its second corner comes through the list of numbers.
+    assert s.meshes[1u64].uv0[1u64] == [1.0f32, 0.0f32]
+    // In a package the pictures lie with the stage
+    let package = build_stored_zip([("panel.usda", lp_raw(LP_USD)), ("maps/wood.png", lp_plain([9u8, 9u8, 9u8, 200u8])), ("maps/packed.png", lp_plain([10u8, 20u8, 30u8, 255u8]))])
+    let inside = lp_scene("panel.usdz", package.view_of(), [], "{\"materials\":{\"wood\":{\"normal\":null}}}", mut asked)?
+    std.test.assert_eq("wood in a package", lp_shown(inside, "wood"), "color:maps/wood.png roughness:maps/packed.png.1 metallic:maps/packed.png.2 occlusion:maps/packed.png")
+}
+
+test "the cook puts the channels of linked pictures where they belong" {
+    let package = build_stored_zip([("panel.usda", lp_raw(LP_USD)), ("maps/wood.png", lp_plain([90u8, 60u8, 30u8, 255u8])), ("maps/packed.png", lp_plain([10u8, 200u8, 50u8, 255u8]))])
+    let out = import_selected_model("panel.usdz", package.view_of(), "{}", ImportLimits.default())?
+    let t = opt_tile(out, out.model_file.model.pieces[0u64].material.texture)?
+    let texel = opt_at(t, t.response.view_of(), 0.5f32, 0.5f32)
+    assert std.i64.abs(texel[2u64] - 200i64) <= 3i64 && std.i64.abs(texel[3u64] - 50i64) <= 3i64
+}
+
+test "a glTF takes its geometry and its pictures from beside it" {
+    let bin = Vec.new<u8>()
+    for v in [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32] { push_f32_le(mut bin, v) }
+    let model = lp_raw("{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"material\":0,\"attributes\":{\"POSITION\":0}}]}],\"materials\":[{\"name\":\"wood\",\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}},\"normalTexture\":{\"index\":1}}],\"textures\":[{\"source\":0},{\"source\":1}],\"images\":[{\"uri\":\"textures/wood%20color.png\"},{\"uri\":\"textures/gone.png\"}],\"buffers\":[{\"uri\":\"my%20model.bin\",\"byteLength\":36}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":36}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]}]}")
+    let asked = Vec.new<str>()
+    let files: Vec<(str, Vec<u8>)> = [("my model.bin", bin.clone()), ("textures/wood color.png", lp_plain([1u8, 2u8, 3u8, 255u8]))]
+    let s = lp_scene("model.gltf", model.view_of(), files.view_of(), "{}", mut asked)?
+    std.test.assert_eq("asked", asked[0u64], "my model.bin")
+    assert s.materials[0u64].base_color_tex is .Some(_) && s.materials[0u64].normal_tex is .None
+    assert lp_warned(s, "wood names the normal picture textures/gone.png")
+    match try import_selected_model("model.gltf", model.view_of(), "{}", ImportLimits.default()) {
+        .Ok(_) => { assert false }
+        .Err(e) => { assert e.message().contains("neither beside it nor in its archive: my model.bin") }
+    }
+}
+
+test "a model takes its pictures in every format that the guide names" {
+    let more = |name: str| -> str { " Texture: 400, \"Texture::a\", \"\" { RelativeFilename: \"$name\" }" }
+    // Eight by eight texels of one colour, the TGA with an alpha that its tool left empty
+    let tga: Vec<u8> = [0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 8u8, 0u8, 8u8, 0u8, 32u8, 8u8]
+    for _ in 0u64..64u64 { for v in [40u8, 90u8, 160u8, 0u8] { tga.push(v) } }
+    let webp = std.enc.hex_decode_vec("524946466000000057454250565038580a00000010000000000000000000414c50480a00000001cd552022025d888804565038202f000000f000009d012a010001000ff85a00000dc0fef7c45ffffd8cdfffd19bfffa337f600ffffb19bfffa337fff466feb28000") catch { e => { std.test.assert_eq("$e", false, true); return } }
+    let seen = art.webp_decode_rgba(webp.view_of()) catch { e => { std.test.assert_eq("$e", false, true); return } }
+    for (name, raw, wanted) in [("wood.png", lp_plain([160u8, 90u8, 40u8, 255u8]), [160u8, 90u8, 40u8]), ("wood.tga", tga.clone(), [160u8, 90u8, 40u8]), ("wood.webp", webp.clone(), [seen.rgba[0u64], seen.rgba[1u64], seen.rgba[2u64]])] {
+        let files = pe_codec.SortedMap.new<Vec<u8>>()
+        let _ = files.insert(name.clone(), raw.clone())
+        let got = try import_model_with_files("panel.fbx", lp_fbx(LP_TWO, more(name), " C: \"OP\",400,300,\"DiffuseColor\"").view_of(), "{}", ImportLimits.default(), .Some(files))
+        let why = match got { .Ok(_) => "", .Err(e) => e.message() }
+        std.test.assert_eq("$name $why", why.is_empty(), true)
+        let .Ok(.Cooked(out)) = got else { return }
+        let t = opt_tile(out, out.model_file.model.pieces[0u64].material.texture)?
+        let texel = opt_at(t, t.color.view_of(), 0.5f32, 0.5f32)
+        for c in 0u64..3u64 { std.test.assert_eq("$name channel $c is ${texel[c]}", std.i64.abs(texel[c] - wanted[c].to_i64()) <= 3i64, true) }
+    }
+}

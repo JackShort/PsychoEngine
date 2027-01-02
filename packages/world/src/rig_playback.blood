@@ -91,9 +91,20 @@ priv fn rig_layer(r: Rig, tracks: RigTracks, mut dst: RigPose, layer: ClipLayer,
 }
 
 /// Mesh parts often share the order of their targets, and a list of weights often follows it. `near` is
-/// where the last name was found, so that the search for the next one begins behind it.
+/// where the last name was found, so that the search for the next one begins behind it. With `names` nothing is
+/// searched, and a name that no mesh has costs as little as one that it has.
 @budget(max_heap_allocs: 0)
-fn rig_named_weight(r: Rig, mut dst: Vec<Vec<f32>>, target: str, weight: f32, mix: f32, mut near: u64) -> bool {
+fn rig_named_weight(r: Rig, mut dst: Vec<Vec<f32>>, target: str, weight: f32, mix: f32, mut near: u64, names: Option<view ShapeNames> = .None) -> bool {
+    if names is .Some(known) {
+        let places = known.find(target)
+        for at in places {
+            let (row, k) = (at[0u64].to_u64(), at[1u64].to_u64())
+            let base = dst[row][k]
+            let value = if mix == 1.0f32 { weight } else { base + (weight - base) * mix }
+            dst[row][k] = pe_math.f32_clamp(value, -VISUAL_MORPH_LIMIT, VISUAL_MORPH_LIMIT)
+        }
+        return places.len() > 0u64
+    }
     let hit = false
     let slot = near + 1u64
     for i in 0u64..r.morphs.len() {
@@ -116,8 +127,8 @@ fn rig_named_weight(r: Rig, mut dst: Vec<Vec<f32>>, target: str, weight: f32, mi
     hit
 }
 
-priv fn rig_morph(r: Rig, mut dst: RigPose, m: MorphControl, mut near: u64) -> bool {
-    if m.node == "*" { return rig_named_weight(r, mut dst.weights, m.target, m.weight, m.mix, mut near) }
+priv fn rig_morph(r: Rig, mut dst: RigPose, m: MorphControl, mut near: u64, names: Option<view ShapeNames>) -> bool {
+    if m.node == "*" { return rig_named_weight(r, mut dst.weights, m.target, m.weight, m.mix, mut near, names) }
     let .Some(node) = r.node(m.node) else { return false }
     for i in 0u64..r.morphs.len() {
         if r.morphs[i].node != node { continue }
@@ -225,15 +236,15 @@ priv fn apply_own_clip(mut out: RigPose, r: Rig, tracks: RigTracks, a: Animation
     }
 }
 
-priv fn apply_animation_clips(mut out: RigPose, r: Rig, tracks: RigTracks, a: Animation, speed: f32, looping: bool, mut stats: RigMotion) {
+priv fn apply_animation_clips(mut out: RigPose, r: Rig, tracks: RigTracks, a: Animation, speed: f32, looping: bool, mut stats: RigMotion, names: Option<view ShapeNames>) {
     if !apply_graph(mut out, r, tracks, a, speed, mut stats) { apply_own_clip(mut out, r, tracks, a, speed, looping, mut stats) }
     for layer in a.layers { rig_layer(r, tracks, mut out, layer, mut stats) }
     let near = 0u64
     for m in a.morphs {
-        if rig_morph(r, mut out, m, mut near) { stats.morphs += 1u64 } else { stats.unresolved += 1u64 }
+        if rig_morph(r, mut out, m, mut near, names) { stats.morphs += 1u64 } else { stats.unresolved += 1u64 }
     }
     for weight in a.expressions {
-        if rig_named_weight(r, mut out.weights, weight.name, weight.value, 1.0f32, mut near) {
+        if rig_named_weight(r, mut out.weights, weight.name, weight.value, 1.0f32, mut near, names) {
             stats.expressions += 1u64
         } else {
             stats.unresolved += 1u64
@@ -269,11 +280,12 @@ priv fn apply_animation_ik(mut out: RigPose, r: Rig, a: Animation, model: pe_mat
 }
 
 /// Apply controls to the base clip at its sampled time. A new palette describes
-/// exactly the same bones as the contact report, including post-IK edits.
-pub fn RigPose.controlled(mut out: RigPose, r: Rig, tracks: RigTracks, actor: ActorLook, model: pe_math.Mat4, speed: f32, looping: bool, bodies: [DrivenBone] = []) -> RigMotion {
+/// exactly the same bones as the contact report, including post-IK edits. `names` are those of this rig, for whoever
+/// poses it again and again.
+pub fn RigPose.controlled(mut out: RigPose, r: Rig, tracks: RigTracks, actor: ActorLook, model: pe_math.Mat4, speed: f32, looping: bool, bodies: [DrivenBone] = [], names: Option<view ShapeNames> = .None) -> RigMotion {
     let stats = RigMotion {}
     if actor.animation is .Some(ab) {
-        apply_animation_clips(mut out, r, tracks, ab.view(), speed, looping, mut stats)
+        apply_animation_clips(mut out, r, tracks, ab.view(), speed, looping, mut stats, names)
     }
     if actor.staged is .Some(sb) {
         let sv = sb.view()
@@ -300,7 +312,7 @@ pub fn RigPose.controlled(mut out: RigPose, r: Rig, tracks: RigTracks, actor: Ac
         let av = ab.view()
         if av.locomotion is .Some(gait) { rig_measure_plants(r, out, gait, model, mut stats) }
     }
-    if !r.bends.is_empty() { out.follow_bends(r, if actor.animation is .Some(ab) { .Some(ab.view()) } else { .None }) }
+    if !r.bends.is_empty() { out.follow_bends(r, if actor.animation is .Some(ab) { .Some(ab.view()) } else { .None }, names) }
     out.palette(r)
     stats
 }

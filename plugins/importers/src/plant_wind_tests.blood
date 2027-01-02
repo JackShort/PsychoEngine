@@ -1,0 +1,79 @@
+/// Tests for the wind in imported trees and plants.
+namespace pe_importers
+
+/// A tree of 4 m: a narrow stem from the ground to its top, and a crown of leaves from 1.5 m that reaches 1.5 m to each
+/// side. The places are rows of four corners, the first three of bark and the last three of leaf. `weights` go into the
+/// leaves as `_WIND_WEIGHT`, and `colors` too.
+priv fn pwt_tree(weights: bool, colors: bool) -> Vec<u8> {
+    let rows: [(f32, f32, f32); 6] = [(0.0f32, 0.1f32, 0.0f32), (2.0f32, 0.08f32, 0.0f32), (4.0f32, 0.02f32, 0.0f32),
+        (1.5f32, 1.5f32, 0.4f32), (2.0f32, 1.5f32, 0.4f32), (4.0f32, 0.5f32, 0.2f32)]
+    let bin = Vec.new<u8>()
+    for (y, x, z) in rows { for side in [-1.0f32, 1.0f32] { for k in [x * side, y, z] { push_f32_le(mut bin, k) } } }
+    for _ in 0u64..12u64 { for k in [0.0f32, 0.0f32, 1.0f32] { push_f32_le(mut bin, k) } }
+    for i in 0u64..6u64 { push_f32_le(mut bin, i.to_f32() / 5.0f32) }
+    for i in 0u64..6u64 { for k in [0.5f32, 0.25f32, 1.0f32, i.to_f32() / 5.0f32] { push_f32_le(mut bin, k) } }
+    for i in [0u16, 1u16, 2u16, 1u16, 3u16, 2u16, 2u16, 3u16, 4u16, 3u16, 5u16, 4u16] { push_u16_le(mut bin, i) }
+    let more = if weights { ",\"_WIND_WEIGHT\":4" } else { "" }
+    let tint = if colors { ",\"COLOR_0\":5" } else { "" }
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"material\":0,\"indices\":6,\"attributes\":{\"POSITION\":0,\"NORMAL\":2}},{\"material\":1,\"indices\":6,\"attributes\":{\"POSITION\":1,\"NORMAL\":3$more$tint}}]}],\"materials\":[{\"name\":\"bark\"},{\"name\":\"leaf\"}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":144},{\"buffer\":0,\"byteOffset\":144,\"byteLength\":144},{\"buffer\":0,\"byteOffset\":288,\"byteLength\":24},{\"buffer\":0,\"byteOffset\":312,\"byteLength\":96},{\"buffer\":0,\"byteOffset\":408,\"byteLength\":24}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":6,\"type\":\"VEC3\",\"min\":[-0.1,0,0],\"max\":[0.1,4,0]},{\"bufferView\":0,\"byteOffset\":72,\"componentType\":5126,\"count\":6,\"type\":\"VEC3\",\"min\":[-1.5,1.5,0.2],\"max\":[1.5,4,0.4]},{\"bufferView\":1,\"componentType\":5126,\"count\":6,\"type\":\"VEC3\"},{\"bufferView\":1,\"byteOffset\":72,\"componentType\":5126,\"count\":6,\"type\":\"VEC3\"},{\"bufferView\":2,\"componentType\":5126,\"count\":6,\"type\":\"SCALAR\"},{\"bufferView\":3,\"componentType\":5126,\"count\":6,\"type\":\"VEC4\"},{\"bufferView\":4,\"componentType\":5123,\"count\":12,\"type\":\"SCALAR\"}],\"buffers\":[{\"byteLength\":432}]}"
+    mmt_pack_glb(json, bin.view_of())
+}
+priv struct Swayed {
+    m: CookedModelOutput
+}
+priv fn pwt_import(file: [u8], settings: str) -> Swayed fails { ImportError } { Swayed { m: opt_import(file, settings)? } }
+/// How far the vertex nearest to a place follows the wind, 0 to 1, in the material with leaves or that with bark.
+priv fn Swayed.at(s: Swayed, x: f32, y: f32) -> f32 {
+    let (best, far) = (0.0f32, 1.0e9f32)
+    for v in s.m.model_file.stream.vertices {
+        let d = std.f32.abs(v.pos[0u64] - x) + std.f32.abs(v.pos[1u64] - y)
+        if d < far { far = d; best = v.normal[3u64].to_f32() / 127.0f32 }
+    }
+    best
+}
+priv fn Swayed.winds(s: Swayed) -> u64 {
+    let n = 0u64
+    for p in s.m.model_file.model.pieces { if p.material.wind is .Some(_) { n += 1u64 } }
+    n
+}
+priv fn pwt_close(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.012f32 }
+
+test "an imported tree bends in the wind, its stem less than its crown" {
+    let file = pwt_tree(false, false)
+    let still = pwt_import(file.view_of(), "{}")?
+    assert still.winds() == 0u64 && still.at(1.5f32, 2.0f32) == 0.0f32
+    let tree = pwt_import(file.view_of(), "{\"wind\":true}")?
+    let (root, stem, crown, top) = (tree.at(0.1f32, 0.0f32), tree.at(0.08f32, 2.0f32), tree.at(1.5f32, 2.0f32), tree.at(0.02f32, 4.0f32))
+    std.test.assert_eq("$root $stem $crown $top", root == 0.0f32 && pwt_close(top, 1.0f32) && pwt_close(crown, 0.354f32) && stem > 0.2f32 && stem < crown * 0.75f32, true)
+    assert tree.m.report_json.contains("\"wind\":{\"pieces\":") && tree.winds() > 0u64
+    let .Some(w) = tree.m.model_file.model.pieces[0u64].material.wind else { assert false; return }
+    // A plant of 4 m: about 23 cm at its tips, slower than a flower.
+    assert pwt_close(w.amplitude, 0.226f32) && w.frequency > 1.0f32 && w.frequency < 1.2f32
+    // By height alone, and with numbers of its own
+    let plain = pwt_import(file.view_of(), "{\"wind\":{\"stem\":0,\"exponent\":1,\"rootHeight\":1,\"tipHeight\":3,\"amplitude\":0.5,\"flutter\":0,\"frequency\":2}}")?
+    assert pwt_close(plain.at(0.08f32, 2.0f32), 0.5f32) && pwt_close(plain.at(1.5f32, 2.0f32), 0.5f32) && plain.at(1.5f32, 1.5f32) > 0.2f32
+    assert plain.m.model_file.model.pieces[0u64].material.wind == .Some(art.VisualWind { amplitude: 0.5f32, flutter: 0.0f32, frequency: 2.0f32 })
+    // One material alone
+    assert pwt_import(file.view_of(), "{\"materials\":{\"leaf\":{\"wind\":true}}}")?.winds() == 1u64
+    assert pwt_import(file.view_of(), "{\"wind\":true,\"materials\":{\"bark\":{\"wind\":false}}}")?.winds() == 1u64
+}
+
+test "the weights of a file or of its colors say how far a plant follows the wind" {
+    let own = pwt_import(pwt_tree(true, true).view_of(), "{}")?
+    assert own.winds() == 1u64 && pwt_close(own.at(0.5f32, 4.0f32), 1.0f32) && pwt_close(own.at(1.5f32, 1.5f32), 0.2f32) && own.at(0.02f32, 4.0f32) == 0.0f32
+    assert pwt_import(pwt_tree(true, false).view_of(), "{\"wind\":null}")?.winds() == 0u64
+    let file = pwt_tree(false, true)
+    let alpha = pwt_import(file.view_of(), "{\"materials\":{\"leaf\":{\"wind\":{\"source\":\"colorAlpha\"}}}}")?
+    assert pwt_close(alpha.at(0.5f32, 4.0f32), 1.0f32) && pwt_close(alpha.at(1.5f32, 1.5f32), 0.2f32)
+    // A color that says how far it bends is no color any more.
+    let green = pwt_import(file.view_of(), "{\"materials\":{\"leaf\":{\"wind\":{\"source\":\"colorGreen\"}}}}")?
+    assert pwt_close(green.at(0.5f32, 4.0f32), 0.25f32)
+    for v in green.m.model_file.stream.vertices { assert v.color[1u64] == 255u8 }
+    assert opt_refused(file.view_of(), "{\"wind\":{\"speed\":2}}").contains("has no speed")
+    assert opt_refused(file.view_of(), "{\"wind\":{\"amplitude\":9}}").contains("amplitude from")
+    assert opt_refused(file.view_of(), "{\"wind\":{\"rootHeight\":2,\"tipHeight\":1}}").contains("above its rootHeight")
+    assert opt_refused(file.view_of(), "{\"materials\":{\"leaf\":{\"wind\":true,\"shading\":{\"family\":\"skin\"}}}}").contains("standard or foliage")
+    assert pwt_import(file.view_of(), "{\"wind\":true,\"materials\":{\"leaf\":{\"shading\":{\"family\":\"skin\"}}}}")?.winds() == 1u64
+    let none = pwt_import(pwt_tree(false, false).view_of(), "{\"wind\":{\"source\":\"attribute\"}}")?
+    assert none.winds() == 0u64 && none.m.report_json.contains("_WIND_WEIGHT, so it stands still")
+}

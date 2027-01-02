@@ -1,0 +1,86 @@
+/// Tests for the settings and the pictures that a material of a glTF file brings along.
+namespace pe_importers
+
+priv fn cmt_block(carried: str, more: str = "") -> Vec<u8> { opt_block(false, 1.0f32, "\"extras\":{\"psychoengine\":$carried},$more") }
+priv fn cmt_finish(carried: str, settings: str = "{}", more: str = "") -> art.Finish fails { ImportError } {
+    opt_import(cmt_block(carried, more).view_of(), settings)?.model_file.model.pieces[0u64].material.clone()
+}
+priv fn cmt_wrong(carried: str) -> str { opt_refused(cmt_block(carried).view_of(), "{}") }
+
+test "a second layer that lies in the file arrives with its mask" {
+    provide { std.sys.SystemFs } {
+        let file = std.sys.Fs.read("tests/fixtures/shading.assets/blend-tile.glb")?
+        let m = opt_import(file.view_of(), "{}")?
+        let fin = m.model_file.model.pieces[0u64].material
+        assert fin.layer_map is .Some(_) && fin.relief_map is .Some(_)
+        let mask = opt_tile(m, fin.relief_map)?
+        let bare = opt_at(mask, mask.color.view_of(), 0.1f32, 0.5f32)
+        let full = opt_at(mask, mask.color.view_of(), 0.9f32, 0.5f32)
+        assert bare[1u64] == 0i64 && full[1u64] == 255i64
+        let over = opt_tile(m, fin.layer_map)?
+        assert (opt_at(over, over.response.view_of(), 0.9f32, 0.5f32)[2u64] - 64i64).abs() < 4i64
+        assert m.report_json.contains("\"carried\":{\"version\":1,\"materials\":[")
+        // What the import names for the material takes its place.
+        let name = scene_name(file.view_of())?
+        assert opt_import(file.view_of(), "{\"materials\":{\"$name\":{\"layer\":null}}}")?.model_file.model.pieces[0u64].material.layer_map is .None
+    }
+}
+priv fn scene_name(file: [u8]) -> str fails { ImportError } {
+    let m = opt_import(file, "{}")?
+    let v = std.json.Value.parse(m.report_json) catch { _ => fail .InvalidData { reason: "no report" } }
+    let .Some(c) = v.get_view("carried") else { fail .InvalidData { reason: "nothing carried" } }
+    let .Some(.List { items }) = c.get_view("materials") else { fail .InvalidData { reason: "no names" } }
+    items[0u64].as_str() ?? ""
+}
+
+test "what a file says of its material ranks between the material's settings and the model's" {
+    let wet = "{\"version\":1,\"wetness\":0.25,\"loadEarly\":true,\"shading\":{\"family\":\"skin\",\"ior\":1.4}}"
+    let own = cmt_finish(wet, "{\"wetness\":0.5}")?
+    assert own.wetness == 0.25f32 && own.load_early && own.shading is .Some(s) && s.family == .Skin && s.ior == 1.4f32
+    assert cmt_finish(wet, "{\"materials\":{\"stone\":{\"wetness\":0.75}}}")?.wetness == 0.75f32
+    assert cmt_finish("{\"version\":1}", "{\"wetness\":0.5}")?.wetness == 0.5f32
+    assert cmt_finish(wet, "{\"materials\":{\"stone\":{\"shading\":null}}}")?.shading is .None
+}
+
+test "a file can set how much of the light skin reflects" {
+    let shine = |shading: str| -> Result<(Option<f32>, f32), ImportError> {
+        match try cmt_finish("{\"version\":1,\"shading\":$shading}", "{}", "\"extensions\":{\"KHR_materials_specular\":{\"specularFactor\":0.3},\"KHR_materials_ior\":{\"ior\":1.42}},") {
+            .Ok(f) => .Ok(match f.shading { .Some(s) => (s.skin_specular, s.ior), .None => (.None, 0.0f32) })
+            .Err(e) => .Err(e)
+        }
+    }
+    assert shine("{\"family\":\"skin\"}")? == (.Some(0.3f32), 1.42f32)
+    assert shine("{\"family\":\"skin\",\"skinSpecular\":0.9,\"ior\":1.3}")? == (.Some(0.9f32), 1.3f32)
+    assert shine("{\"family\":\"foliage\"}")?.0 is .None
+}
+
+test "a file can say that its plant moves in the wind" {
+    let own = cmt_finish("{\"version\":1,\"wind\":{\"amplitude\":0.25,\"flutter\":0.01,\"frequency\":2}}")?
+    assert own.wind == .Some(art.VisualWind { amplitude: 0.25f32, flutter: 0.01f32, frequency: 2.0f32 })
+    assert cmt_finish("{\"version\":1,\"wind\":true}")?.wind is .Some(_)
+    assert cmt_finish("{\"version\":1,\"wind\":true}", "{\"materials\":{\"stone\":{\"wind\":false}}}")?.wind is .None
+    // What the whole model gets stands behind what the file says of one material
+    assert cmt_finish("{\"version\":1,\"wind\":false}", "{\"wind\":true}")?.wind is .None
+    assert cmt_wrong("{\"version\":1,\"wind\":{\"speed\":2}}").contains("has no speed")
+}
+
+test "what a file says wrong is an error with its name" {
+    for (said, want) in [
+        ("{\"version\":1,\"sheen\":2}", "unknown setting sheen"),
+        ("{\"version\":2}", "has version 2"),
+        ("[]", "must be an object"),
+        ("{\"version\":1,\"height\":\"rough.png\"}", "height in extras.psychoengine of the material stone must be {\"index\":N}"),
+        ("{\"version\":1,\"height\":{\"index\":7}}", "names texture 7, and the file has 2"),
+        ("{\"version\":1,\"layer\":{\"color\":{\"index\":9}}}", "names texture 9"),
+        ("{\"version\":1,\"layer\":{\"surface\":\"moss\"}}", "can't name a surface"),
+        ("{\"version\":1,\"layers\":{}}", "must be a list of layers"),
+        ("{\"version\":1,\"wetness\":3}", "stone: wetness must be from 0 to 1"),
+        ("{\"version\":1,\"loadEarly\":3}", "stone: loadEarly must be true or false"),
+        ("{\"version\":1,\"heightMm\":\"high\"}", "stone: heightMm must be from 0 to"),
+        ("{\"version\":1,\"shading\":{\"family\":\"jelly\"}}", "shading"),
+        ("{\"version\":1,\"cavity\":{\"index\":0,\"texCoord\":0},\"wrinkles\":{\"regions\":{\"index\":0}}}", "needs a stretched or a compressed map"),
+    ] {
+        let got = cmt_wrong(said)
+        std.test.assert_eq("$said: $got", got.contains(want), true)
+    }
+}

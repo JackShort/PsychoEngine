@@ -14,6 +14,9 @@ priv const FILL_SIDE: u64 = 4u64
 priv const FILL_TRIANGLES: u64 = 8192u64
 /// Points on all of them together, more or less
 priv const FILL_POINTS: u64 = 32768u64
+/// A piece whose surface is less than this share of a wall around its boxes lets light through: branches, railings,
+/// chains. A roof or a wall that stands askew in its box has about half.
+priv const AIRY: f32 = 0.2f32
 /// Most joints of a skin that get a box of their own
 priv const SKIN_BOXES: u64 = 24u64
 
@@ -216,9 +219,32 @@ pub fn BouncePiece.of(p: art.Piece) -> BouncePiece {
 /// The box and the parts of a shape, which comes with neither.
 pub fn BouncePiece.divide(mut b: BouncePiece, shape: LightShape) { b.solids = shape.solids.clone() }
 
+/// How much of the sides of its boxes a closed shape hides, as seen along the axes.
+priv fn BouncePiece.hides(b: BouncePiece, vertices: [art.ModelVertex], indices: [u32]) -> f32 {
+    let sides = |d: pe_math.Vec3| -> f32 { d.x * d.y + d.y * d.z + d.z * d.x }
+    let around = 0.0f32
+    for part in b.solids { around += sides(part.hi.sub(part.lo)) }
+    if b.solids.is_empty() { around = sides(b.rest.hi.sub(b.rest.lo)) }
+    let count = indices.len() / 3u64
+    let step = std.num.max((count + FILL_TRIANGLES - 1u64) / FILL_TRIANGLES, 1u64)
+    let corner = |i: u64| -> pe_math.Vec3 { pe_math.Vec3.from_array(vertices[indices[i].to_u64()].pos) }
+    let (seen, at) = (0.0f32, 0u64)
+    while at < count {
+        let a = corner(at * 3u64)
+        let flat = corner(at * 3u64 + 1u64).sub(a).cross(corner(at * 3u64 + 2u64).sub(a)).abs()
+        // Half for the triangle, and half since a closed shape has two sides.
+        seen += (flat.x + flat.y + flat.z) * 0.25f32 * step.to_f32()
+        at += step
+    }
+    if around > 0.0f32 { seen / around } else { 1.0f32 }
+}
+
+/// Leaves and branches fill little of their boxes, whether a texture with holes or the triangles themselves draw them.
 priv fn BouncePiece.measure_fill(mut b: BouncePiece, p: art.Piece, s: art.VisualStream, range: [u32; 2]) {
-    if p.material.cutoff <= 0.0f32 || b.skinned || b.ground { return }
+    if b.skinned || b.ground { return }
     let indices = s.indices[range[0u64].to_u64()..range[0u64].to_u64() + range[1u64].to_u64()]
+    let plant = p.material.wind is .Some(_) || (p.material.shading is .Some(look) && look.family == .Foliage)
+    if p.material.cutoff <= 0.0f32 && !plant && b.hides(s.vertices, indices) >= AIRY { return }
     b.fills = box_fills([b.rest], s.vertices, indices)
     let parts = [BoxSpan { lo: b.solids[i].lo, hi: b.solids[i].hi } for i in 0u64..b.solids.len()]
     b.fills.append_move(box_fills(parts, s.vertices, indices))

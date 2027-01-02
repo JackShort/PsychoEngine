@@ -1,0 +1,94 @@
+/// What a material of a glTF file brings along in `extras.psychoengine`: settings in the form that an import takes them,
+/// and pictures that lie in the file as its textures.
+namespace pe_importers
+
+/// Settings that the cook ranks between those of the material and those of the whole model.
+priv const CARRIED_SETTINGS: str = " shading groom wind wetness loadEarly relief heightMm material displacement "
+
+/// The texture of the file that `v` names with `{"index":N}`.
+priv fn carried_picture(given: std.json.Value, at: str, tex_sources: [u32]) -> Result<Option<TextureRef>, ImportError> {
+    let wrong = |why: str| -> ImportError { ImportError.ValidationFailed { reason: "$at $why" } }
+    if given is .Null { return .Ok(.None) }
+    let .Some(index) = json_u64_opt(given, "index") else { return .Err(wrong("must be {\"index\":N} with a texture of the file")) }
+    if index >= tex_sources.len() { return .Err(wrong("names texture $index, and the file has ${tex_sources.len()}")) }
+    .Ok(texture_ref(given, tex_sources, .None))
+}
+
+priv fn carried_layer(v: std.json.Value, at: str, name: str, tex_sources: [u32]) -> LayerSource fails { ImportError } {
+    LayerSource.read(v, at, name, |one: std.json.Value, place: str, surface: bool| -> Result<Vec<TextureRef>, ImportError> {
+        if surface { return .Err(.ValidationFailed { reason: "$place can't name a surface of a project in a file. Give it pictures of the file" }) }
+        .Ok(match carried_picture(one, place, tex_sources)? { .Some(found) => [found], .None => [] })
+    })?
+}
+
+fn read_carried(mut mat: PbrMaterial, pe: std.json.Value, tex_sources: [u32]) fails { ImportError } {
+    let from = "extras.psychoengine of the material ${mat.name}"
+    let .Object { keys, values } = pe else { fail .ValidationFailed { reason: "$from must be an object" } }
+    let version = json_u64_opt(pe, "version") ?? 0u64
+    if version != CARRIED_EXTRAS_VERSION {
+        fail .Unsupported { reason: "$from has version $version. This importer reads version $CARRIED_EXTRAS_VERSION" }
+    }
+    let kept = std.json.object()
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        let given = values[i]
+        let at = "${key} in $from"
+        if key == "version" { continue }
+        if CARRIED_SETTINGS.contains(" $key ") {
+            if key == "material" && given.as_str() is .Some(id) { mat.material_ref = .Some(id.clone()) }
+            kept.push(key, given)
+            continue
+        }
+        if key == "height" { mat.height_tex = carried_picture(given, at, tex_sources)? }
+        else if key == "scattering" { mat.scattering_tex = carried_picture(given, at, tex_sources)? }
+        else if key == "cavity" { mat.cavity_tex = carried_picture(given, at, tex_sources)? }
+        else if key == "wrinkles" {
+            mat.wrinkles = WrinkleSource.read(given, at, |all: std.json.Value, map: str, place: str| -> Result<Option<TextureRef>, ImportError> {
+                match all.get_view(map) { .Some(one) => carried_picture(one, place, tex_sources), .None => .Ok(.None) }
+            })?
+        } else if key == "layer" {
+            if !(given is .Null) { mat.layer = .Some(carried_layer(given, at, "layer", tex_sources)?) }
+        } else if key == "layers" {
+            if given is .Null { continue }
+            let .List { items } = given else { fail .ValidationFailed { reason: "$at must be a list of layers, from the bottom up" } }
+            if items.len() > MOST_LAYERS { fail .ValidationFailed { reason: "$at has ${items.len()} layers. The limit is $MOST_LAYERS" } }
+            for k in 0u64..items.len() { mat.layers.push(carried_layer(items[k], "$at, layer ${k + 1u64},", "layer ${k + 1u64}", tex_sources)?) }
+        } else { fail .ValidationFailed { reason: "$from has an unknown setting $key" } }
+    }
+    mat.carried = .Some(std.json.encode<std.json.Value>(kept.finish()))
+}
+
+/// The settings of one material in the order that they count: those that the import names for it, those that its file
+/// carries, and those for the whole model.
+struct MaterialSettings {
+    carried: Option<std.json.Value>
+}
+fn MaterialSettings.of(pm: PbrMaterial) -> MaterialSettings {
+    let .Some(text) = pm.carried else { return MaterialSettings { carried: .None } }
+    MaterialSettings { carried: match try std.json.Value.parse(text) { .Ok(v) => .Some(move v), .Err(_) => .None } }
+}
+fn MaterialSettings.get(m: MaterialSettings, settings: std.json.Value, name: str, key: str) -> Option<std.json.Value> {
+    if !mo_has_explicit_mat_option(settings, name, key) && m.carried is .Some(c) && c.get_view(key) is .Some(v) { return .Some(v.to_owned()) }
+    mo_mat_option(settings, name, key)
+}
+/// Whether the value was given for this material alone.
+fn MaterialSettings.own(m: MaterialSettings, settings: std.json.Value, name: str, key: str) -> bool {
+    mo_has_explicit_mat_option(settings, name, key) || (m.carried is .Some(c) && c.get_view(key) is .Some(_))
+}
+
+/// Skin takes its shine from the glTF extensions where the settings say nothing of it.
+fn skin_shine(mut skin: world.Shading, pm: PbrMaterial, given: std.json.Value, mut warnings: Vec<str>) {
+    if given.get_view("ior") is .None { skin.ior = pe_math.f32_clamp(pm.ior, 1.0f32, 2.5f32) }
+    if skin.skin_specular is .None && pm.specular_factor < 1.0f32 { skin.skin_specular = .Some(pm.specular_factor) }
+    if pm.specular_maps { warnings.push("${pm.name} uses only the factor of its specular reflection. Its pictures and its tint are not used") }
+}
+
+/// `report.carried`: the materials whose file brought something along.
+fn carried_report(materials: [PbrMaterial]) -> Option<std.json.Value> {
+    let names = [text_json(m.name) for m in materials if m.carried is .Some(_)]
+    if names.is_empty() { return .None }
+    let out = std.json.object()
+    out.push("version", j_u64(CARRIED_EXTRAS_VERSION))
+    out.push("materials", j_list(move names))
+    .Some(out.finish())
+}

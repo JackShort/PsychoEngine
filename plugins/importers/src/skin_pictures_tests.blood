@@ -1,0 +1,98 @@
+/// Tests for what skin brings beside its color: scattering, cavity and wrinkles.
+namespace pe_importers
+
+priv const SKIN: str = "\"shading\":{\"family\":\"skin\",\"weight\":1,\"ior\":1.4}"
+
+/// A picture that is `a` in the left half of the wall, and `b` elsewhere.
+priv fn skt_halves(edge: u64, a: [u8; 4], b: [u8; 4]) -> Vec<u8> { opt_png(edge, |x: u64, _: u64| -> [u8; 4] { if x < edge / 4u64 { a } else { b } }) }
+priv fn skt_near(got: i64, want: i64) -> bool { (got - want).abs() <= 3i64 }
+/// The relief map at a point: how far light scatters, how much the pores keep, and the four regions.
+priv fn skt_at(t: art.MaterialTile, u: f32) -> [i64; 6] {
+    let (c, r) = (opt_at(t, t.color.view_of(), u, 0.5f32), opt_at(t, t.response.view_of(), u, 0.5f32))
+    [c[2u64], r[3u64], c[0u64], c[1u64], c[3u64], r[2u64]]
+}
+priv fn skt_warns(m: CookedModelOutput, what: str) -> bool { m.report_json.contains(what) }
+priv fn skt_folds(m: CookedModelOutput) -> Vec<(str, [f32; 4])> {
+    let out: Vec<(str, [f32; 4])> = []
+    for row in m.model_file.model.rig.morphs { for t in row.targets { out.push((t.name.clone(), t.wrinkle)) } }
+    out
+}
+
+test "skin takes the maps of its scattering and of its pores" {
+    let files: Vec<(str, Vec<u8>)> = [
+        ("deep.png", skt_halves(1024u64, [64u8, 0u8, 0u8, 255u8], [255u8, 0u8, 0u8, 255u8])),
+        ("pores.png", skt_halves(256u64, [128u8, 0u8, 0u8, 255u8], [255u8, 0u8, 0u8, 255u8])),
+    ]
+    let model = opt_block(false)
+    let said = "$SKIN,\"materials\":{\"stone\":{\"scattering\":\"deep.png\",\"cavity\":\"pores.png\"}}"
+    match import_model_with_files("block.glb", model.view_of(), "{$said}", ImportLimits.default(), .None)? {
+        .Wants(names) => std.test.assert_eq("wants", std.text.join(names, " "), "deep.png pores.png")
+        .Cooked(_) => { assert false }
+    }
+    let m = opt_import(model.view_of(), "{$said}", files.view_of())?
+    let fin = m.model_file.model.pieces[0u64].material
+    assert fin.texture is .Some(_) && fin.height == 0.0f32 && fin.stretched_map is .None && fin.compressed_map is .None
+    let t = opt_tile(m, fin.relief_map)?
+    // The share of the scattering is stored as its root
+    let (left, right) = (skt_at(t, 0.1f32), skt_at(t, 0.8f32))
+    assert t.edge == 512u32 && skt_near(left[0u64], 128i64) && skt_near(left[1u64], 128i64)
+    assert skt_near(right[0u64], 255i64) && skt_near(right[1u64], 255i64)
+    assert m.report_json.contains("\"scattering\":true") && m.report_json.contains("\"cavity\":true") && !m.report_json.contains("\"detail\"")
+
+    // They follow the sharpness of the skin, as far as their pictures have it, unless somebody saves the memory.
+    let sharp = opt_import(model.view_of(), "{$said,\"textureEdge\":2048}", files.view_of())?
+    assert opt_tile(sharp, sharp.model_file.model.pieces[0u64].material.relief_map)?.edge == 1024u32
+    assert sharp.report_json.contains("\"detail\":{\"edge\":1024,")
+    let saved = opt_import(model.view_of(), "{$said,\"textureEdge\":2048,\"skinMapEdge\":512}", files.view_of())?
+    assert opt_tile(saved, saved.model_file.model.pieces[0u64].material.relief_map)?.edge == 512u32
+
+    // Skin without them is what it was, and whatever is not skin says so.
+    let bare = opt_import(model.view_of(), "{$SKIN}")?
+    assert bare.model_file.model.pieces[0u64].material.relief_map is .None
+    let stone = opt_import(model.view_of(), "{\"maps\":{\"cavity\":\"pores.png\"}}", files.view_of())?
+    assert skt_warns(stone, "since it is not skin") && stone.model_file.model.pieces[0u64].material.relief_map is .None
+    let flat = opt_import(model.view_of(), "{$said,\"relief\":false}", files.view_of())?
+    assert skt_warns(flat, "since relief is false") && flat.model_file.model.pieces[0u64].material.relief_map is .None
+    assert opt_refused(model.view_of(), "{$SKIN,\"skinMapEdge\":4096}").contains("512, 1024 or 2048")
+}
+
+test "the wrinkles of a face lie in regions, and its blend shapes fold them" {
+    provide { std.sys.SystemFs } {
+        let face = std.sys.Fs.read("tests/fixtures/shading.assets/wrinkle-tile.glb")?
+        let m = opt_import(face.view_of(), "{}")?
+        let fin = m.model_file.model.pieces[0u64].material
+        // Each is a normal map in a place of its own
+        let lean = |map: Option<u32>, k: u64| -> i64 { match try opt_tile(m, map) { .Ok(t) => opt_at(t, t.response.view_of(), 0.5f32, 0.5f32)[k], .Err(_) => 0i64 } }
+        assert lean(fin.stretched_map, 0u64) > 180i64 && lean(fin.compressed_map, 1u64) > 180i64 && skt_near(lean(fin.texture, 0u64), 128i64)
+        let t = opt_tile(m, fin.relief_map)?
+        let (left, right) = (skt_at(t, 0.25f32), skt_at(t, 0.75f32))
+        assert left[2u64] > 250i64 && left[3u64] < 5i64 && right[2u64] < 5i64 && right[3u64] > 250i64
+        assert skt_folds(m) == [("raise", [1.0f32, 0.0f32, 0.0f32, 0.0f32]), ("frown", [0.0f32, -1.0f32, 0.0f32, 0.0f32])]
+        assert m.report_json.contains("\"wrinkles\":{\"stretched\":true,\"compressed\":true,\"regions\":true,\"shapes\":[\"raise\",\"frown\"]}")
+
+        // The settings take their place. Without a map of regions the first one is everywhere.
+        let own = |folds: str| -> str { "{\"maps\":{\"wrinkles\":{\"stretched\":\"fold.png\",\"shapes\":$folds}}}" }
+        let files: Vec<(str, Vec<u8>)> = [("fold.png", opt_png(64u64, |_: u64, _: u64| -> [u8; 4] { [60u8, 128u8, 220u8, 255u8] }))]
+        let whole = opt_import(face.view_of(), own("{\"frown\":[0.5]}"), files.view_of())?
+        let wf = whole.model_file.model.pieces[0u64].material
+        let all = skt_at(opt_tile(whole, wf.relief_map)?, 0.75f32)
+        assert wf.compressed_map is .None && all[2u64] > 250i64 && all[3u64] < 5i64
+        assert skt_folds(whole) == [("raise", [0.0f32; 4]), ("frown", [0.5f32, 0.0f32, 0.0f32, 0.0f32])]
+        assert skt_warns(opt_import(face.view_of(), own("{\"frown\":[0,1]}"), files.view_of())?, "without a map of regions")
+        assert skt_warns(opt_import(face.view_of(), own("{}"), files.view_of())?, "never show")
+        let wrong = |folds: str| -> str { match try opt_import(face.view_of(), own(folds), files.view_of()) { .Ok(_) => "", .Err(e) => e.message() } }
+        assert wrong("{\"smile\":[1]}").contains("no blend shape of this model") && wrong("{\"frown\":[2]}").contains("from -1 to 1") && wrong("{\"frown\":[]}").contains("one to four")
+        assert opt_refused(face.view_of(), "{\"maps\":{\"wrinkles\":{\"regions\":null,\"shapes\":{}}}}").contains("needs a stretched or a compressed map")
+    }
+}
+
+test "what lies on skin keeps the light out of it and has no wrinkles" {
+    provide { std.sys.SystemFs } {
+        let face = std.sys.Fs.read("tests/fixtures/shading.assets/wrinkle-tile.glb")?
+        let m = opt_import(face.view_of(), "{\"maps\":{\"layers\":[{\"color\":[\"#2e2116\",\"#5a432c\"],\"thickMm\":0,\"mask\":\"mask.png\",\"uneven\":0}]}}",
+            [("mask.png", opt_png(64u64, |x: u64, _: u64| -> [u8; 4] { let b = if x < 32u64 { 255u8 } else { 0u8 }; [b, b, b, 255u8] }))])?
+        let t = opt_tile(m, m.model_file.model.pieces[0u64].material.relief_map)?
+        let (mud, skin) = (skt_at(t, 0.2f32), skt_at(t, 0.8f32))
+        assert mud[0u64] < 20i64 && mud[2u64] < 20i64 && skin[0u64] > 250i64 && skin[3u64] > 250i64
+    }
+}

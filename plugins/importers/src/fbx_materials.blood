@@ -1,0 +1,188 @@
+/// The materials of an FBX document and the pictures that it links to them.
+namespace pe_importers
+
+/// A picture of a document: a texture with its place on the surface, or the file that one or more of them show.
+priv struct FbxPicture {
+    id: i64
+    names: Vec<str>
+    content: Vec<u8>
+    lie: PictureLie
+}
+
+/// What an FBX document has that its materials show.
+priv struct FbxPictures {
+    textures: Vec<FbxPicture> = []
+    videos: Vec<FbxPicture> = []
+    layered: Vec<i64> = []
+    /// Blender writes a roughness where the format has a shininess, and metal where it has a reflection
+    blender: bool = false
+}
+
+/// A property by its meaning: `Maya|TEX_base_color_map`, `BaseColor` and `base_color` are one.
+priv fn fbx_meaning(prop: str) -> str {
+    let low = ascii_lower(prop).replace("_", "").replace(" ", "")
+    let last = match str_rfind_byte(low, 124u8) { .Some(bar) => str_slice(low, bar + 1u64, low.len()), .None => low }
+    if last.ends_with("map") && last.len() > 3u64 { last = str_slice(last, 0u64, last.len() - 3u64) }
+    if last.starts_with("tex") && last.len() > 3u64 { last = str_slice(last, 3u64, last.len()) }
+    last
+}
+priv fn is_among(word: str, words: str) -> bool { " $words ".contains(" $word ") }
+
+priv fn fbx_first_str(n: FbxNode) -> str { for p in n.props { if p.as_str() is .Some(s) && !s.is_empty() { break s } } else { "" } }
+
+fn FbxPictures.read_creator(mut all: FbxPictures, roots: [FbxNode]) {
+    for r in roots {
+        if r.name == "Creator" && fbx_first_str(r).contains("Blender") { all.blender = true }
+        if r.name == "FBXHeaderExtension" { for c in r.children { if c.name == "Creator" && fbx_first_str(c).contains("Blender") { all.blender = true } } }
+    }
+}
+
+/// Takes a texture, the file of one, or a layered texture. Says whether the object was one of them.
+fn FbxPictures.take(mut all: FbxPictures, obj: FbxNode, id: i64) -> bool fails { ImportError } {
+    if obj.name == "LayeredTexture" { all.layered.push(id); return true }
+    if obj.name != "Texture" && obj.name != "Video" { return false }
+    let p = FbxPicture { id, names: [], content: [], lie: PictureLie {} }
+    let (relative, whole) = ("", "")
+    for c in obj.children {
+        if c.name == "RelativeFilename" { relative = fbx_first_str(c) }
+        else if c.name == "FileName" || c.name == "Filename" { whole = fbx_first_str(c) }
+        else if c.name == "Content" { p.content = fbx_content(c)? }
+        else if c.name == "ModelUVTranslation" || c.name == "ModelUVScaling" {
+            let v = fbx_node_f64_arr(c)
+            if v.len() >= 2u64 {
+                if c.name == "ModelUVScaling" { p.lie.scale = [v[0u64].to_f32(), v[1u64].to_f32()] } else { p.lie.offset = [v[0u64].to_f32(), v[1u64].to_f32()] }
+            }
+        } else if c.name == "Properties70" {
+            for q in c.children {
+                if q.name != "P" || q.props.len() < 5u64 { continue }
+                let what = q.props[0u64].as_str() ?? ""
+                if what == "Scaling" { let v = fbx_parse_props70_vec3(q); p.lie.scale = [v[0u64].to_f32(), v[1u64].to_f32()] }
+                else if what == "Translation" { let v = fbx_parse_props70_vec3(q); p.lie.offset = [v[0u64].to_f32(), v[1u64].to_f32()] }
+                else if what == "Rotation" { let v = fbx_parse_props70_vec3(q); p.lie.turn = v[2u64].to_f32() * pe_math.PI_F32 / 180.0f32 }
+                else if what == "Path" && whole.is_empty() { whole = q.props[4u64].as_str() ?? "" }
+            }
+        }
+    }
+    for name in [relative, whole] { if !name.is_empty() { want_companion(mut p.names, name) } }
+    for v in [p.lie.scale[0u64], p.lie.scale[1u64], p.lie.offset[0u64], p.lie.offset[1u64], p.lie.turn] { if !std.f32.is_finite(v) { p.lie = PictureLie {}; break } }
+    if obj.name == "Texture" { all.textures.push(move p) } else { all.videos.push(move p) }
+    true
+}
+/// The bytes of an embedded file. The text form has them as base64, in one string or several.
+priv fn fbx_content(n: FbxNode) -> Vec<u8> fails { ImportError } {
+    let text = Vec.new<str>()
+    for p in n.props {
+        if p is .Raw { v } { return v.clone() }
+        if p.as_str() is .Some(s) { text.push(s) }
+    }
+    let all = std.text.join(text, "")
+    if all.is_empty() { return [] }
+    pe_codec.base64_decode(all) catch { std.Malformed => fail .InvalidData { reason: "a picture in the FBX file is damaged" } }
+}
+
+/// The values of a material. Those of a physical surface win over the older ones beside them.
+fn fbx_material(obj: FbxNode, name: str, blender: bool) -> PbrMaterial {
+    let m = PbrMaterial.default_named(name)
+    m.base_color = [0.8f32, 0.8f32, 0.8f32, 1.0f32]
+    m.roughness = 0.65f32
+    m.metallic = 0.0f32
+    let (diffuse, glow) = (1.0f32, 1.0f32)
+    let (clear, opacity): (Option<f32>, Option<f32>) = (.None, .None)
+    for physical in [false, true] {
+        for c in obj.children {
+            if c.name != "Properties70" { continue }
+            for p in c.children {
+                if p.name != "P" || p.props.len() < 5u64 { continue }
+                let what = fbx_meaning(p.props[0u64].as_str() ?? "")
+                let one = (p.props[4u64].as_f64() ?? 0.0f64).to_f32()
+                if !std.f32.is_finite(one) { continue }
+                let color = || -> [f32; 3] { let v = fbx_parse_props70_vec3(p); [v[0u64].to_f32(), v[1u64].to_f32(), v[2u64].to_f32()] }
+                let whole = p.props.len() >= 7u64
+                if !physical {
+                    if what == "diffusecolor" && whole { let v = color(); m.base_color = [v[0u64], v[1u64], v[2u64], 1.0f32] }
+                    else if what == "diffusefactor" { diffuse = one }
+                    else if what == "emissivecolor" && whole { m.emissive = color() }
+                    else if what == "emissivefactor" { glow = one }
+                    else if what == "shininess" || what == "shininessexponent" { m.roughness = pe_math.f32_clamp(1.0f32 - std.f32.sqrt(pe_math.f32_max(one, 0.0f32)) * 0.1f32, 0.0f32, 1.0f32) }
+                    else if what == "reflectionfactor" && blender { m.metallic = pe_math.f32_clamp(one, 0.0f32, 1.0f32) }
+                    else if what == "opacity" { opacity = .Some(one) }
+                    else if what == "transparencyfactor" && blender { clear = .Some(one) }
+                } else {
+                    if what == "basecolor" && whole { let v = color(); m.base_color = [v[0u64], v[1u64], v[2u64], 1.0f32]; diffuse = 1.0f32 }
+                    else if (what == "emissioncolor" || what == "emissive") && whole { m.emissive = color(); glow = 1.0f32 }
+                    else if what == "roughness" || what == "specularroughness" { m.roughness = pe_math.f32_clamp(one, 0.04f32, 1.0f32) }
+                    else if what == "metallic" || what == "metalness" { m.metallic = pe_math.f32_clamp(one, 0.0f32, 1.0f32) }
+                }
+            }
+        }
+    }
+    for k in 0u64..3u64 {
+        m.base_color[k] = pe_math.f32_clamp(m.base_color[k] * diffuse, 0.0f32, 1.0f32)
+        m.emissive[k] = pe_math.f32_clamp(m.emissive[k] * glow, 0.0f32, 128.0f32)
+    }
+    let seen = opacity ?? (match clear { .Some(c) => 1.0f32 - c, .None => 1.0f32 })
+    m.base_color[3u64] = pe_math.f32_clamp(seen, 0.0f32, 1.0f32)
+    if m.base_color[3u64] < 0.999f32 { m.alpha_mode = .Blend }
+    move m
+}
+
+/// Links the pictures to the materials of `scene`, which are in the order of `ids`.
+fn FbxPictures.link(mut all: FbxPictures, conns: [FbxConn], ids: [i64], mut scene: ImportedScene) {
+    let textures = pe_codec.SortedMap.new<u64>()
+    let videos = pe_codec.SortedMap.new<u64>()
+    for i in 0u64..all.textures.len() { let _ = textures.insert("${all.textures[i].id}", i) }
+    for i in 0u64..all.videos.len() { let _ = videos.insert("${all.videos[i].id}", i) }
+    // The file of each texture, and the lowest picture of each that has several layers
+    let file_of = Vec.filled<Option<u64>>(all.textures.len(), .None)
+    let first_of = pe_codec.SortedMap.new<u64>()
+    for c in conns {
+        if textures.get_cloned("${c.parent}") is .Some(t) { if videos.get_cloned("${c.child}") is .Some(v) { file_of[t] = .Some(v) } }
+        else if textures.get_cloned("${c.child}") is .Some(t) && for id in all.layered { if id == c.parent { break true } } else { false } {
+            if first_of.get_cloned("${c.parent}") is .None { let _ = first_of.insert("${c.parent}", t) }
+        }
+    }
+    for at in 0u64..ids.len() {
+        scene.guess_pictures.push(at.to_u32())
+        let held = Vec.new<PictureLink>()
+        for c in conns {
+            if c.kind != "OP" || c.parent != ids[at] { continue }
+            let child = "${c.child}"
+            let found: Option<u64> = match textures.get_cloned(child) { .Some(t) => .Some(t), .None => first_of.get_cloned(child) }
+            let .Some(t) = found else { continue }
+            let names = all.textures[t].names.clone()
+            if file_of[t] is .Some(v) { for name in all.videos[v].names { want_companion(mut names, name) } }
+            let name = if names.is_empty() { "without a name" } else { names[0u64].clone() }
+            let lie = all.textures[t].lie
+            let hold = |slot: str, channel: u32, invert: bool| {
+                if for l in held { if l.slot == slot { break true } } else { false } { return }
+                held.push(PictureLink {
+                    material: at.to_u32(), slot: slot.clone(), names: names.clone(), channel, invert, level: if slot == "alpha" { 0.5f32 } else { 1.0f32 }, lie
+                    bytes: match file_of[t] { .Some(v) => all.videos[v].content.clone(), .None => all.textures[t].content.clone() }
+                })
+            }
+            let what = fbx_meaning(c.prop)
+            let packed = picture_is(name, "orm arm occlusionroughnessmetallic")
+            if packed || picture_is(name, "metallicroughness") {
+                hold("roughness", 1u32, false)
+                hold("metallic", 2u32, false)
+                if packed { hold("occlusion", 0u32, false) }
+            } else if is_among(what, "diffusecolor diffuse basecolor color albedo maincolor") { hold("color", 0u32, false) }
+            else if is_among(what, "normal norm normalcamera") { hold("normal", 0u32, false) }
+            else if what == "bump" { hold("bump", 0u32, false) }
+            else if is_among(what, "roughness specularroughness") { hold("roughness", 0u32, false) }
+            else if is_among(what, "shininess shininessexponent glossiness") {
+                let rough = picture_is(name, "roughness rough")
+                let gloss = picture_is(name, "gloss glossiness smoothness smooth shininess")
+                hold("roughness", 0u32, !rough && (gloss || !all.blender))
+            } else if is_among(what, "metallic metalness") || (what == "reflectionfactor" && (all.blender || picture_is(name, "metallic metalness metal"))) { hold("metallic", 0u32, false) }
+            else if is_among(what, "ambientocclusion ao occlusion") || (is_among(what, "ambientcolor ambientfactor ambient reflectioncolor") && picture_is(name, "ao occlusion ambientocclusion")) { hold("occlusion", 0u32, false) }
+            else if is_among(what, "opacity cutout alpha") { hold("alpha", 0u32, false) }
+            else if is_among(what, "transparentcolor transparencyfactor transparency") {
+                // White is clear there by definition. Most tools link an opacity all the same, or the color for its alpha.
+                hold("alpha", 0u32, picture_is(name, "transparency transparent"))
+            } else if is_among(what, "emissivecolor emissivefactor emissive emissioncolor emission emitcolor selfillumination") { hold("emissive", 0u32, false) }
+            else { scene.add_warning("${scene.materials[at].name} names the picture $name for ${c.prop}, which is not read") }
+        }
+        for l in move held { scene.links.push(move l) }
+    }
+}

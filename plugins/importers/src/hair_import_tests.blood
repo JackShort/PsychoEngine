@@ -167,3 +167,49 @@ def BasisCurves "BezierBangs"
     assert std.f32.abs(cooked_z.strand_points[0u64][1u64] - 1.70f32) < 1.0e-4f32
     assert cooked_z.strand_widths[0u64] > cooked_z.strand_widths[7u64]
 }
+
+/// Two groups with a curve each: one of points with widths at the joints, one with a width for the curve.
+priv const HG_TWO: str = """
+#usda 1.0
+( upAxis = "Y"
+ metersPerUnit = 1 )
+def BasisCurves "Scalp"
+{
+    uniform token type = "cubic"
+    uniform token basis = "bspline"
+    int[] curveVertexCounts = [5]
+    point3f[] points = [(0, 1.7, 0), (0, 1.68, 0.02), (0, 1.66, 0.04), (0, 1.64, 0.06), (0, 1.62, 0.08)]
+    float[] widths = [0.0004, 0.0002, 0.0001] ( interpolation = "varying" )
+}
+def BasisCurves "Brow"
+{
+    uniform token type = "linear"
+    int[] curveVertexCounts = [2, 2]
+    point3f[] points = [(0.03, 1.6, 0.1), (0.03, 1.61, 0.1), (-0.03, 1.6, 0.1), (-0.03, 1.61, 0.1)]
+    float[] widths = [0.0001, 0.0003] ( interpolation = "uniform" )
+}
+"""
+
+test "every group of hair in a file arrives, each with its widths and its way of bending" {
+    let raw: [u8] = HG_TWO
+    let groups = import_hair_curves_auto("head.usda", raw, ImportLimits.default())?
+    std.test.assert_eq("groups", groups.len(), 2u64)
+    assert groups[0u64].basis == .BSpline && groups[1u64].basis == .Linear
+    // Three widths at the joints of two segments, over five points
+    for (i, wide) in [(0u64, 0.0004f32), (1u64, 0.0003f32), (2u64, 0.0002f32), (4u64, 0.0001f32)] {
+        assert approx_f32(groups[0u64].widths[i], wide, 1.0e-8f32)
+    }
+    let cfg = HairGroomCookConfig.default()
+    cfg.cvs_per_strand = 3u32
+    cfg.child_strands_per_guide = 0u32
+    let groom = cook_hair_groom(groups.view_of(), cfg)?
+    std.test.assert_eq("strands", groom.strand_count, 3u32)
+    // The last strand is the second of the brow: straight, and as wide as its curve says at the root
+    let middle = groom.strand_points[7u64]
+    assert approx_f32(middle[0u64], -0.03f32, 1.0e-6f32) && approx_f32(middle[1u64], 1.605f32, 1.0e-6f32)
+    assert approx_f32(groom.strand_widths[6u64], 0.0003f32, 1.0e-8f32)
+    // No two strands have one seed
+    assert groom.strand_attrs[0u64].seed != groom.strand_attrs[1u64].seed && groom.strand_attrs[1u64].seed != groom.strand_attrs[2u64].seed
+    let out = cook_hair_groom_hgrm("head.usda", raw, "{}", ImportLimits.default())?
+    std.test.assert_eq("names", out.name, "Scalp, Brow")
+}

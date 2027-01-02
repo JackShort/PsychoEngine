@@ -5,8 +5,8 @@ namespace pe_importers
 // Pure-Blood LZ4 Block Decompressor & Compressor + OpenUSD Framing
 // ============================================================================
 
-priv const USDC_MAX_ARRAY_ELEMS: u64 = 4_194_304u64
-priv const USDC_MAX_ARRAY_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+/// The longest list of numbers in a crate, which takes 2 GiB
+priv const USDC_MAX_INTS: u64 = 512u64 * 1024u64 * 1024u64
 
 @inline
 priv fn check_usd_bounds(total: u64, start: u64, len: u64, reason: str) fails { ImportError } {
@@ -222,7 +222,7 @@ pub fn usd_lz4_compress(src: [u8]) -> Vec<u8> {
 /// Decodes OpenUSD delta-encoded `i32` array from an LZ4-compressed integer coding payload.
 pub fn usd_decode_ints(comp_bytes: [u8], count: u64) -> Vec<i32> fails { ImportError } {
     if count == 0u64 { return Vec.new<i32>() }
-    if count > USDC_MAX_TABLE * 8u64 {
+    if count > USDC_MAX_INTS {
         fail .LimitExceeded { reason: "USDC integer array count exceeds budget" }
     }
     // Worst-case uncompressed buffer size: 4 + ceil(count/4) + count*4
@@ -258,6 +258,27 @@ pub fn usd_decode_ints(comp_bytes: [u8], count: u64) -> Vec<i32> fails { ImportE
         }
         prev = prev.wrapping_add(delta)
         out.push(prev)
+    }
+    out
+}
+
+/// The same for whole numbers of 64 bits, whose steps have 16, 32 or 64.
+fn usd_decode_longs(packed: [u8], count: u64) -> Vec<i64> fails { ImportError } {
+    if count == 0u64 { return Vec.new<i64>() }
+    if count > USDC_MAX_INTS / 2u64 { fail .LimitExceeded { reason: "USDC integer array count exceeds budget" } }
+    let codes = (count + 3u64) / 4u64
+    let raw = lz4_decompress_unknown_size(packed, 8u64 + codes + count * 8u64)?
+    if raw.len() < 8u64 + codes { fail .Truncated { reason: "truncated USDC integer-coded buffer" } }
+    let common = read_u64_le(raw.view_of(), 0u64)?.to_i64()
+    let out = Vec.with_capacity<i64>(count)
+    let at = 8u64 + codes
+    let before = 0i64
+    for i in 0u64..count {
+        let code = (raw[8u64 + (i >> 2u64)] >> ((i & 3u64).to_u8() * 2u8)) & 3u8
+        let step = if code == 0u8 { common } else if code == 1u8 { read_i16_le(raw.view_of(), at)?.to_i64() } else if code == 2u8 { read_i32_le(raw.view_of(), at)?.to_i64() } else { read_u64_le(raw.view_of(), at)?.to_i64() }
+        at += if code == 0u8 { 0u64 } else if code == 1u8 { 2u64 } else if code == 2u8 { 4u64 } else { 8u64 }
+        before = before.wrapping_add(step)
+        out.push(before)
     }
     out
 }

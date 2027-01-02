@@ -12,20 +12,19 @@ pub struct CookedMaterialEntry {
     pub relief_report: Option<(str, std.json.Value)>
     /// How much of the surface each painted layer covers
     pub layer_report: Option<(str, std.json.Value)> = .None
+    /// How large its pictures were and how large they are kept
+    pub picture_report: Option<(str, std.json.Value)> = .None
+    /// What the blend shapes of the model fold on this skin
+    pub wrinkles: Vec<WrinkleFold> = []
+    /// How the wind moves it, and whether it may without a word in the settings
+    pub wind: Option<PlantWind> = .None
+    pub may_sway: bool = false
     pub warnings: Vec<str> = []
 }
 
 /// What the heights of a material do to its surface: nothing, or move it by as much as `displacement`
 /// says, or else by as much as the parallax of `relief_mm` would show. `true` asks for the latter.
-priv fn mo_displacement(settings: std.json.Value, name: str, carried: Option<str>, relief_mm: f32) -> Option<art.Displacement> fails { ImportError } {
-    let own = mo_has_explicit_mat_option(settings, name, "displacement")
-    let asked: Option<std.json.Value> = if own {
-        mo_mat_option(settings, name, "displacement")
-    } else if carried is .Some(text) {
-        match try std.json.Value.parse(text) { .Ok(v) => .Some(move v), .Err(_) => .None }
-    } else {
-        match settings.get_view("displacement") { .Some(v) => .Some(v.to_owned()), .None => .None }
-    }
+priv fn mo_displacement(asked: Option<std.json.Value>, relief_mm: f32) -> Option<art.Displacement> fails { ImportError } {
     let .Some(v) = asked else { return .None }
     if v is .Null { return .None }
     if v.as_bool() is .Some(on) {
@@ -94,7 +93,8 @@ fn cook_scene_pbr_material<E: ImpExec + Copy>(
     ]
     fin.blend = pm.alpha_mode == .Blend
     fin.cutoff = if pm.alpha_mode == .Mask { pe_math.f32_clamp(pm.alpha_cutoff, 0.0f32, 1.0f32) } else { 0.0f32 }
-    fin.material_ref = match pm.material_ref { .Some(r) => .Some(r.clone()), .None => .None }
+    fin.material_ref = pm.material_ref.clone()
+    let own = MaterialSettings.of(pm)
 
     // 1. glTF KHR extensions -> `world.Shading` (`origin/main:gltf_scene.rs:270-314`).
     let clamped_ior = pe_math.f32_clamp(pm.ior, 1.0f32, 2.5f32)
@@ -143,70 +143,57 @@ fn cook_scene_pbr_material<E: ImpExec + Copy>(
         }
     }
 
-    // Shading override (explicit per-material > carried > model-wide)
-    let shading_val_opt: Option<std.json.Value> = if mo_has_explicit_mat_option(settings, name, "shading") {
-        mo_mat_option(settings, name, "shading")
-    } else if pm.carried_shading_json is .Some(cs) {
-        match try std.json.Value.parse(cs) { .Ok(v) => .Some(move v), .Err(_) => .None }
-    } else {
-        match settings.get_view("shading") { .Some(v) => .Some(v.to_owned()), .None => .None }
-    }
+    // Every setting counts in this order: given for the material, carried by its file, given for the whole model
+    let shading_val_opt = own.get(settings, name, "shading")
     if shading_val_opt is .Some(sv) {
         let has_explicit_rough = sv.get_view("roughness") is .Some(_)
+        let given = sv.clone()
         fin.shading = mo_parse_shading_value(move sv)?
+        if fin.shading is .Some(s) && s.family == .Skin && s.weight > 0.0f32 {
+            let skin = s
+            skin_shine(mut skin, pm, given, mut warnings)
+            fin.shading = .Some(skin)
+        }
         if fin.shading is .Some(sh) && sh.family == .Skin && sh.weight > 0.0f32 && has_explicit_rough {
             fin.roughness = sh.roughness
         }
     }
 
-    // Groom setting (explicit per-material > carried > model-wide; only grows on Hair family)
+    // Strands grow on hair alone
     let is_hair = match fin.shading { .Some(sh) => sh.family == .Hair, .None => false }
-    let explicit_groom = mo_has_explicit_mat_option(settings, name, "groom")
-    let groom_val_opt: Option<std.json.Value> = if explicit_groom {
-        mo_mat_option(settings, name, "groom")
-    } else if pm.carried_groom_json is .Some(cg) {
-        match try std.json.Value.parse(cg) { .Ok(v) => .Some(move v), .Err(_) => .None }
-    } else {
-        match settings.get_view("groom") { .Some(v) => .Some(v.to_owned()), .None => .None }
-    }
+    let groom_val_opt = own.get(settings, name, "groom")
     let groom_opt: Option<GroomSetting> = match groom_val_opt {
         .Some(gv) => GroomSetting.parse(gv)?
         .None => .None
     }
-    if !is_hair && groom_opt is .Some(_) && (explicit_groom || pm.carried_groom_json is .Some(_)) {
+    if !is_hair && groom_opt is .Some(_) && own.own(settings, name, "groom") {
         fail .ValidationFailed { reason: "groom grows on a material of the hair family" }
     }
     if !is_hair { groom_opt = .None }
 
-    // Wetness, loadEarly, material ref, cutoff overrides
-    if mo_has_explicit_mat_option(settings, name, "wetness") {
-        if mo_mat_option(settings, name, "wetness") is .Some(wv) {
-            if wv is .Null { fin.wetness = 1.0f32 }
-            else if mo_json_f64_opt(wv) is .Some(wf) && wf >= 0.0 && wf <= 1.0 { fin.wetness = wf.to_f32() }
-            else { fail .ValidationFailed { reason: "wetness must be in 0..1 or null" } }
-        }
-    } else if pm.carried_wetness is .Some(cw) {
-        fin.wetness = pe_math.f32_clamp(cw, 0.0f32, 1.0f32)
-    } else if settings.get_view("wetness") is .Some(wv) {
-        if wv is .Null { fin.wetness = 1.0f32 }
-        else if mo_json_f64_opt(wv.to_owned()) is .Some(wf) && wf >= 0.0 && wf <= 1.0 { fin.wetness = wf.to_f32() }
+    if own.get(settings, name, "wetness") is .Some(v) {
+        if v is .Null { fin.wetness = 1.0f32 }
+        else if mo_json_f64_opt(v) is .Some(x) && x >= 0.0 && x <= 1.0 { fin.wetness = x.to_f32() }
+        else { fail .ValidationFailed { reason: "$name: wetness must be from 0 to 1 or null" } }
     }
-
-    if mo_has_explicit_mat_option(settings, name, "loadEarly") {
-        if mo_mat_option(settings, name, "loadEarly") is .Some(lv) {
-            let .Some(lb) = lv.as_bool() else { fail .ValidationFailed { reason: "loadEarly must be a boolean" } }
-            fin.load_early = lb
+    let wind: Option<PlantWind> = .None
+    let leafy = match fin.shading { .Some(s) => s.family == .Standard || s.family == .Foliage, .None => true }
+    let asked = own.get(settings, name, "wind")
+    if asked is .Some(v) {
+        wind = PlantWind.read(v, "the wind of $name")?
+        if wind is .Some(_) && !leafy {
+            if own.own(settings, name, "wind") { fail .ValidationFailed { reason: "wind moves a material of the standard or foliage family, and $name has another" } }
+            wind = .None
         }
-    } else if pm.carried_load_early is .Some(cl) {
-        fin.load_early = cl
-    } else if settings.get_view("loadEarly") is .Some(lv) {
-        if lv.as_bool() is .Some(lb) { fin.load_early = lb }
     }
-
-    if mo_mat_option(settings, name, "material") is .Some(mref_v) {
-        if mref_v is .Null { fin.material_ref = .None }
-        else if mref_v.as_str() is .Some(ms) { fin.material_ref = .Some(ms.clone()) }
-        else { fail .ValidationFailed { reason: "materials.${name}.material must be a string or null" } }
+    if own.get(settings, name, "loadEarly") is .Some(v) {
+        let .Some(on) = v.as_bool() else { fail .ValidationFailed { reason: "$name: loadEarly must be true or false" } }
+        fin.load_early = on
+    }
+    if own.get(settings, name, "material") is .Some(v) {
+        if v is .Null { fin.material_ref = .None }
+        else if v.as_str() is .Some(id) { fin.material_ref = .Some(id.clone()) }
+        else { fail .ValidationFailed { reason: "$name: material must be the name of a material or null" } }
     }
 
     if mo_mat_option(settings, name, "cutoff") is .Some(cv) {
@@ -226,38 +213,18 @@ fn cook_scene_pbr_material<E: ImpExec + Copy>(
         .Some(sh) => sh.family == .Skin || sh.family == .Hair
         .None => false
     }
-    let want_relief = if mo_has_explicit_mat_option(settings, name, "relief") {
-        match mo_mat_option(settings, name, "relief") {
-            .Some(rv) => match rv.as_bool() { .Some(b) => b, .None => fail .ValidationFailed { reason: "relief must be a boolean" } }
-            .None => true
-        }
-    } else if pm.carried_relief is .Some(cr) {
-        cr
-    } else if settings.get_view("relief") is .Some(rv) {
-        match rv.as_bool() { .Some(b) => b, .None => fail .ValidationFailed { reason: "relief must be a boolean" } }
-    } else {
-        true
+    let want_relief = match own.get(settings, name, "relief") {
+        .Some(v) => match v.as_bool() { .Some(on) => on, .None => fail .ValidationFailed { reason: "$name: relief must be true or false" } }
+        .None => true
     }
-
     let max_mm = art.MAX_RELIEF_M.to_f64() * 1000.0
-    let height_mm: f32 = if mo_has_explicit_mat_option(settings, name, "heightMm") {
-        match mo_mat_option(settings, name, "heightMm") {
-            .Some(hv) => {
-                let .Some(hf) = mo_json_f64_opt(hv) else { fail .ValidationFailed { reason: "heightMm must be in 0..${max_mm}" } }
-                if hf < 0.0 || hf > max_mm { fail .ValidationFailed { reason: "heightMm must be in 0..${max_mm}" } }
-                hf.to_f32()
-            }
-            .None => RELIEF_DEFAULT_HEIGHT_MM
+    let height_mm: f32 = match own.get(settings, name, "heightMm") {
+        .Some(v) => {
+            let .Some(mm) = mo_json_f64_opt(v) else { fail .ValidationFailed { reason: "$name: heightMm must be from 0 to $max_mm" } }
+            if mm < 0.0 || mm > max_mm { fail .ValidationFailed { reason: "$name: heightMm must be from 0 to $max_mm" } }
+            mm.to_f32()
         }
-    } else if pm.height_mm is .Some(ch) {
-        if ch < 0.0f32 || ch.to_f64() > max_mm { fail .ValidationFailed { reason: "heightMm must be in 0..${max_mm}" } }
-        ch
-    } else if settings.get_view("heightMm") is .Some(hv) {
-        let .Some(hf) = mo_json_f64_opt(hv.to_owned()) else { fail .ValidationFailed { reason: "heightMm must be in 0..${max_mm}" } }
-        if hf < 0.0 || hf > max_mm { fail .ValidationFailed { reason: "heightMm must be in 0..${max_mm}" } }
-        hf.to_f32()
-    } else {
-        RELIEF_DEFAULT_HEIGHT_MM
+        .None => RELIEF_DEFAULT_HEIGHT_MM
     }
 
     // 4. Texture edge / virtual / flipGreen / gain / foliage options
@@ -278,11 +245,12 @@ fn cook_scene_pbr_material<E: ImpExec + Copy>(
         color: img_cache.get_or_decode(images, pm.base_color_tex)?
         orm: img_cache.get_or_decode(images, pm.metallic_roughness_tex)?
         normal: img_cache.get_or_decode(images, pm.normal_tex)?
-        occlusion: img_cache.get_or_decode(images, pm.occlusion_tex)?
+        occlusion: img_cache.one_channel(images, pm.occlusion_tex)?
         emissive: img_cache.get_or_decode(images, pm.emissive_tex)?
     }
-    maps.color = with_alpha(move maps.color, img_cache.get_or_decode(images, pm.alpha_tex)?)
-    maps.orm = with_channels(move maps.orm, img_cache.get_or_decode(images, pm.roughness_tex)?, img_cache.get_or_decode(images, pm.metallic_tex)?)
+    maps.color = with_alpha(move maps.color, img_cache.one_channel(images, pm.alpha_tex)?)
+    maps.orm = with_channels(move maps.orm, img_cache.one_channel(images, pm.roughness_tex)?, img_cache.one_channel(images, pm.metallic_tex)?)
+    let picture_report = maps.size_report(name, settings, cap, mut warnings)
     let normal_scale = pm.normal_scale
     if pm.lightmap is .Some(layout) && scene is .Some(source) {
         // A normal is scaled before it is turned into the atlas.
@@ -294,7 +262,7 @@ fn cook_scene_pbr_material<E: ImpExec + Copy>(
     let height_img = img_cache.get_or_decode(images, pm.height_tex)?
     let aniso_img = img_cache.get_or_decode(images, pm.anisotropy_tex)?
 
-    let displacement = mo_displacement(settings, name, pm.carried_displacement_json, height_mm)?
+    let displacement = mo_displacement(own.get(settings, name, "displacement"), height_mm)?
     if displacement is .Some(_) && height_img is .None && mo_has_explicit_mat_option(settings, name, "displacement") {
         fail .ValidationFailed { reason: "materials.${name}.displacement needs a height map: give the material a height image, and no lightmap" }
     }
@@ -304,6 +272,8 @@ fn cook_scene_pbr_material<E: ImpExec + Copy>(
     let second: Option<SecondLayer> = .None
     let below: Option<(SurfaceImages, DecodedModelImage, BareFactors)> = .None
     let painted_scale = normal_scale
+    let skin = match fin.shading { .Some(sh) => sh.family == .Skin, .None => false }
+    let hidden: Option<DecodedModelImage> = .None
     if (!pm.layers.is_empty() || pm.layer is .Some(_)) && scene is .Some(source) && stage is .Some(standing) {
         let is_hair_or_skin = living
         let sites = standing.sites(source, index, cap)
@@ -315,7 +285,8 @@ fn cook_scene_pbr_material<E: ImpExec + Copy>(
                 // Light on the second set belongs to the place and not to the surface.
                 let baked = pm.lightmap is .Some(layout) && layout.emissive
                 if baked { for l in pm.layers { if l.glows() { warnings.push("the layer ${l.name} of $name gives off no light, since the emission of $name holds baked light") } } }
-                let (painted, touched) = paint_layers<E>(exec, mut maps, as_view(height_img), mut fin, normal_scale, pm.layers.view_of(), images, mut img_cache, places, flip_green, !baked)?
+                let (painted, touched, over) = paint_layers<E>(exec, mut maps, as_view(height_img), mut fin, normal_scale, pm.layers.view_of(), images, mut img_cache, places, flip_green, !baked, skin)?
+                hidden = move over
                 below = .Some((move file_maps, move touched, factors))
                 painted_scale = 1.0f32
                 let rows: Vec<std.json.Value> = []
@@ -351,12 +322,15 @@ fn cook_scene_pbr_material<E: ImpExec + Copy>(
         && pm.lightmap is .None
         && (maps.occlusion is .Some(_) || height_img is .Some(_) || has_aniso || second is .Some(_))
 
+    let flesh = SkinMaps.of(pm, skin, want_relief, images, mut img_cache, move hidden, settings, cap, mut warnings)?
+    let folds: Vec<WrinkleFold> = match flesh { .Some(_) => match pm.wrinkles { .Some(w) => w.shapes.clone(), .None => [] }, .None => [] }
+
     // 6. Encode primary colour + response texture stream into `pool`
     let colour_virtual_edge: Option<u32> = .None
     let pigment_opt: Option<GroomPigment> = .None
     let relief_report: Option<(str, std.json.Value)> = .None
 
-    if mapped || use_relief {
+    if mapped || use_relief || flesh is .Some(_) {
         let flags = art.MAT_FLAG_MODEL
         if has_alpha { flags = flags | art.MAT_FLAG_ALPHA }
         if foliage { flags = flags | art.MAT_FLAG_LEAVES }
@@ -461,6 +435,9 @@ fn cook_scene_pbr_material<E: ImpExec + Copy>(
                 ro.push("layer", l.report())
             }
             relief_report = .Some((name.clone(), ro.finish()))
+        } else if flesh is .Some(s) {
+            let said = s.cook(pm, images, mut img_cache, mut pool, mut fin, cap, colour_virtual_edge is .Some(_), flip_green)?
+            relief_report = .Some((name.clone(), said))
         }
     }
 
@@ -491,6 +468,10 @@ fn cook_scene_pbr_material<E: ImpExec + Copy>(
         pigment: pigment_opt
         relief_report
         layer_report
+        picture_report
+        wrinkles: move folds
+        wind
+        may_sway: leafy && asked is .None
         warnings: move warnings
     }
 }

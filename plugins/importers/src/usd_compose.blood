@@ -1,0 +1,459 @@
+/// Puts the layers of a USD stage together: sublayers, references, payloads, patterns and variants.
+///
+/// Each prim of the stage has its places: the layers that say something of it, strongest first. OpenUSD orders them as
+/// what the layer itself says, then inherited patterns, variants, references, payloads, and at last specialized prims.
+/// A prim keeps the places of the one above it, with its own name added to each.
+namespace pe_importers
+
+priv const MOST_FILES: u64 = 1024u64
+/// Layers that lie over each other, counted again for each way that leads to one
+priv const MOST_STACKED: u64 = 4096u64
+priv const MOST_PRIMS: u64 = 1048576u64
+priv const MOST_PLACES: u64 = 4096u64
+priv const MOST_DEEP: u64 = 256u64
+
+@derive(Copy, Eq, Show)
+priv enum UsdWay { Own, Inherit, Variant, Reference, Payload, Specialize }
+priv fn UsdWay.rank(w: UsdWay) -> u64 { match w { .Own => 0u64, .Inherit => 1u64, .Variant => 2u64, .Reference => 3u64, .Payload => 4u64, .Specialize => 5u64 } }
+
+/// A layer and those below it, each with how its times become the times of the first one.
+priv struct UsdStack { layers: Vec<(u32, f64, f64)> }
+
+/// A place in a stack of layers that says something of a prim, and how it was reached.
+struct UsdPlace {
+    stack: u32
+    path: str
+    way: UsdWay
+    /// Weaker places that this one leads to, strongest first
+    below: Vec<u32>
+    /// The place that led here. What lies under `from` here lies under `to` there.
+    above: Option<u32>
+    from: str
+    to: str
+    /// The same layers, so that all other paths mean the same on both sides
+    same: bool
+    offset: f64
+    scale: f64
+    /// How deep the prim lies that led here. What a prim takes itself counts more than what the ones above it take.
+    level: i64 = 0i64
+    /// Whether what it takes from elsewhere was looked at
+    seen: bool = false
+}
+
+/// The files of a stage, and what was found out about them.
+struct UsdShelf {
+    root: str
+    layers: Vec<UsdLayer>
+    names: Vec<str>
+    known: std.BTreeMap<str, Option<u32>>
+    stacks: Vec<UsdStack>
+    stack_of: std.BTreeMap<u32, u32>
+    /// The files of packages in the stage, and how large they may be together
+    packed: pe_codec.SortedMap<Vec<u8>>
+    most: u64
+    /// The prims of a stack whose places are being looked for
+    busy: Vec<(u32, str)>
+    /// Layers that nobody has, and the layer that names each
+    lost: Vec<(str, str)>
+    warnings: Vec<str>
+    /// What the settings choose: the variant for a set, by the name of the set or by `/prim{set}`
+    wanted: std.BTreeMap<str, str>
+    /// The variants of each prim: path, set, names and the chosen one
+    offers: Vec<UsdOffer>
+}
+pub struct UsdOffer {
+    pub prim: str
+    pub set: str
+    pub names: Vec<str>
+    pub chosen: str
+}
+
+fn UsdShelf.new(root: str, most: u64) -> UsdShelf {
+    UsdShelf {
+        root: root.clone(), layers: [], names: [], known: std.BTreeMap.new<str, Option<u32>>(), stacks: [], stack_of: std.BTreeMap.new<u32, u32>()
+        packed: pe_codec.SortedMap.new<Vec<u8>>(), most, busy: [], lost: [], warnings: [], wanted: std.BTreeMap.new<str, str>(), offers: []
+    }
+}
+fn UsdShelf.warn(mut s: UsdShelf, text: str) { if !(for w in s.warnings { if w == text { break true } } else { false }) { s.warnings.push(text.clone()) } }
+
+/// The name of a file that `layer` calls `asset`, from the folder of the root layer.
+fn usd_beside(layer: str, asset: str) -> str {
+    // Inside a package every name means a file of the package
+    if layer.ends_with("]") && str_find_byte(layer, 91u8) is .Some(open) { return "${str_slice(layer, 0u64, open)}[${usd_beside(str_slice(layer, open + 1u64, layer.len() - 1u64), asset)}]" }
+    let told = asset.replace("\\", "/")
+    let parts = Vec.new<str>()
+    if !told.starts_with("/") { for part in layer.split("/") { parts.push(part.clone()) }; if !parts.is_empty() { parts.truncate(parts.len() - 1u64) } }
+    let out = Vec.new<str>()
+    for part in told.split("/") { parts.push(part.clone()) }
+    for part in parts {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." && !out.is_empty() && out[out.len() - 1u64] != ".." { out.truncate(out.len() - 1u64) } else { out.push(part.clone()) }
+    }
+    std.text.join(out, "/")
+}
+
+/// Adds a layer that was read.
+fn UsdShelf.add(mut s: UsdShelf, name: str, move layer: UsdLayer) -> u32 {
+    let at = s.layers.len().to_u32()
+    s.layers.push(move layer)
+    s.names.push(name.clone())
+    let _ = s.known.insert(name.clone(), .Some(at))
+    at
+}
+
+/// Reads a layer in either form.
+fn read_usd_layer(bytes: [u8]) -> UsdLayer fails { ImportError } { if bytes_starts_with_str(bytes, "PXR-USDC") { parse_usdc_layer(bytes)? } else { parse_usda_layer(bytes)? } }
+
+/// The layer that `asset` means in `layer`. One that is missing or can't be read is named once.
+fn UsdShelf.open(mut s: UsdShelf, layer: u32, asset: str, files: Option<view ArchiveMap>) -> Option<u32> fails { ImportError } {
+    let by = s.names[layer.to_u64()].clone()
+    let name = usd_beside(by, asset)
+    if s.known.get_cloned(name) is .Some(there) { return there }
+    let raw: Option<view Vec<u8>> = if s.packed.get_view(name) is .Some(inside) { .Some(inside) } else { match files { .Some(all) => all.files.get_view(name), .None => .None } }
+    let .Some(bytes) = raw else {
+        let _ = s.known.insert(name.clone(), .None)
+        s.lost.push((name, by))
+        return .None
+    }
+    if s.layers.len() >= MOST_FILES { fail .LimitExceeded { reason: "the USD stage has more than $MOST_FILES layers" } }
+    if bytes_starts_with(bytes.view_of(), [80u8, 75u8, 3u8, 4u8]) {
+        // A package: its first file is the layer
+        let .Some(first) = zip_first_usd_member(bytes.view_of()) else { fail .InvalidFormat { reason: "the first file of $name is no USD layer" } }
+        let inside = parse_zip_archive(bytes.view_of(), s.most)?
+        let .Some(top) = inside.files.get_view(first) else { fail .InvalidData { reason: "$name lost its first layer" } }
+        let read = read_usd_layer(top.view_of()) catch { e => fail .InvalidData { reason: "the USD layer $name: ${e.message()}" } }
+        let size = bytes.len()
+        for k in s.packed.keys_view() { if s.packed.get_view(k) is .Some(x) { size += x.len() } }
+        for k in inside.files.keys_view() { if inside.files.get_view(k) is .Some(x) { size += x.len() } }
+        if size > s.most { fail .LimitExceeded { reason: "the packages of the USD stage hold more than ${s.most} bytes" } }
+        for k in inside.files.keys_view() { if inside.files.get_view(k) is .Some(x) { let _ = s.packed.insert("$name[$k]", x.to_owned()) } }
+        let at = s.add("$name[$first]", move read)
+        let _ = s.known.insert(name, .Some(at))
+        return .Some(at)
+    }
+    if !bytes_starts_with_str(bytes.view_of(), "PXR-USDC") && !bytes_starts_with_str(bytes.view_of(), "#usda") {
+        let _ = s.known.insert(name.clone(), .None)
+        s.warn("$by takes a part of the model from $name, which is no USD layer. That part is missing. Save it as a layer of its own")
+        return .None
+    }
+    let read = read_usd_layer(bytes.view_of()) catch { e => fail .InvalidData { reason: "the USD layer $name: ${e.message()}" } }
+    .Some(s.add(name, move read))
+}
+
+/// How many time codes of `inner` a time code of `outer` is long.
+fn UsdShelf.rate(s: UsdShelf, outer: u32, inner: u32) -> f64 { s.layers[outer.to_u64()].stage.time_codes_per_second / s.layers[inner.to_u64()].stage.time_codes_per_second }
+
+/// The layer with all below it, strongest first.
+fn UsdShelf.stack(mut s: UsdShelf, layer: u32, files: Option<view ArchiveMap>) -> u32 fails { ImportError } {
+    if s.stack_of.get_view(layer) is .Some(there) { return there }
+    let out = Vec.new<(u32, f64, f64)>()
+    s.pile(layer, 0.0, 1.0, files, [layer], mut out)?
+    let at = s.stacks.len().to_u32()
+    s.stacks.push(UsdStack { layers: move out })
+    let _ = s.stack_of.insert(layer, at)
+    at
+}
+fn UsdShelf.pile(mut s: UsdShelf, layer: u32, offset: f64, scale: f64, files: Option<view ArchiveMap>, above: [u32], mut out: Vec<(u32, f64, f64)>) fails { ImportError } {
+    if out.len() >= MOST_STACKED || above.len() > MOST_DEEP { fail .LimitExceeded { reason: "the USD layer ${s.names[layer.to_u64()]} has more than $MOST_STACKED layers below it" } }
+    out.push((layer, offset, scale))
+    for i in 0u64..s.layers[layer.to_u64()].sublayers.len() {
+        let arc = s.layers[layer.to_u64()].sublayers[i].clone()
+        let .Some(under) = s.open(layer, arc.asset, files)? else { continue }
+        // One that lies below itself would never end
+        if (for a in above { if a == under { break true } } else { false }) { s.warn("The USD layer ${s.names[under.to_u64()]} lies below itself. It counts once"); continue }
+        let deeper = above.to_vec()
+        deeper.push(under)
+        s.pile(under, offset + arc.offset * scale, scale * arc.scale * s.rate(layer, under), files, deeper.view_of(), mut out)?
+    }
+}
+
+/// A prim without the variants in its path: `/Chair{size=big}Leg` is `/Chair/Leg`.
+fn usd_plain(path: str) -> str {
+    if !path.contains("{") { return path.clone() }
+    let raw: [u8] = path
+    let out = Vec.new<u8>()
+    let i = 0u64
+    while i < raw.len() {
+        if raw[i] == 123u8 {
+            while i < raw.len() && raw[i] != 125u8 { i += 1u64 }
+            i += 1u64
+            if i < raw.len() && raw[i] != 47u8 && raw[i] != 46u8 && raw[i] != 123u8 { out.push(47u8) }
+            continue
+        }
+        out.push(raw[i])
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+/// `path` with `from` at its start taken for `to`, or nothing when it lies elsewhere.
+priv fn usd_moved(path: str, from: str, to: str) -> Option<str> {
+    if from == to { return .Some(path.clone()) }
+    let rest = if from == "/" { path.clone() } else if path == from { "" } else if path.starts_with("$from/") || path.starts_with("$from.") { str_slice(path, from.len(), path.len()) } else { return .None }
+    if to == "/" { return .Some(if rest.is_empty() { "/" } else { rest }) }
+    .Some("$to$rest")
+}
+
+/// The places of one prim. The first one is the root layer's.
+struct UsdPlaces { all: Vec<UsdPlace>, level: i64 = 0i64 }
+
+/// What a path of a place means in the stage.
+fn UsdPlaces.outside(p: UsdPlaces, place: u32, path: str) -> Option<str> {
+    let (at, now) = (place, usd_plain(path))
+    while true {
+        let x = p.all[at.to_u64()]
+        let .Some(up) = x.above else { return .Some(now) }
+        now = match usd_moved(now, x.from, x.to) { .Some(there) => there, .None => if x.same { now } else { return .None } }
+        at = up
+    }
+    .None
+}
+
+/// The places in the order in which they count.
+fn UsdPlaces.order(p: UsdPlaces) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let last = Vec.new<u32>()
+    p.walk(0u32, mut out, mut last)
+    // What is specialized counts less than everything else
+    let i = 0u64
+    while i < last.len() {
+        let from = last[i]
+        out.push(from)
+        for b in p.all[from.to_u64()].below { p.walk(b, mut out, mut last) }
+        i += 1u64
+    }
+    move out
+}
+fn UsdPlaces.walk(p: UsdPlaces, at: u32, mut out: Vec<u32>, mut last: Vec<u32>) {
+    if p.all[at.to_u64()].way == .Specialize { last.push(at); return }
+    out.push(at)
+    for b in p.all[at.to_u64()].below { p.walk(b, mut out, mut last) }
+}
+
+/// The prims of the layers of a place, as layer and number, strongest first.
+fn UsdShelf.says(s: UsdShelf, place: UsdPlace) -> Vec<(u32, u32, u64)> {
+    let out = Vec.new<(u32, u32, u64)>()
+    let stack = s.stacks[place.stack.to_u64()].layers
+    for i in 0u64..stack.len() { if s.layers[stack[i].0.to_u64()].stage.find_prim(place.path) is .Some(prim) { out.push((stack[i].0, prim, i)) } }
+    move out
+}
+
+/// Puts a weaker place under another one.
+fn UsdPlaces.hang(mut p: UsdPlaces, move place: UsdPlace) -> u32 {
+    let at = p.all.len().to_u32()
+    let up = place.above ?? 0u32
+    let rank = place.way.rank()
+    place.level = p.level
+    p.all.push(move place)
+    let list = std.mem.replace(mut p.all[up.to_u64()].below, Vec.new<u32>())
+    let out = Vec.with_capacity<u32>(list.len() + 1u64)
+    let done = false
+    for b in list {
+        let other = p.all[b.to_u64()].way.rank()
+        if !done && (other > rank || other == rank && p.all[b.to_u64()].level < p.level) { out.push(at); done = true }
+        out.push(b)
+    }
+    if !done { out.push(at) }
+    p.all[up.to_u64()].below = move out
+    at
+}
+
+/// Follows what the places take from elsewhere, until nothing new comes.
+fn UsdShelf.follow(mut s: UsdShelf, mut p: UsdPlaces, files: Option<view ArchiveMap>, depth: u64) fails { ImportError } {
+    if depth > MOST_DEEP { fail .LimitExceeded { reason: "the USD stage has references that lead on more than $MOST_DEEP times" } }
+    while true {
+        let next: Option<u64> = .None
+        for i in 0u64..p.all.len() { if !p.all[i].seen { next = .Some(i); break } }
+        if next is .Some(at) {
+            s.follow_one(mut p, at.to_u32(), files, depth)?
+            p.all[at].seen = true
+            continue
+        }
+        if !s.choose(mut p, depth == 0u64)? { break }
+    }
+}
+
+fn UsdShelf.follow_one(mut s: UsdShelf, mut p: UsdPlaces, at: u32, files: Option<view ArchiveMap>, depth: u64) fails { ImportError } {
+    if p.all.len() > MOST_PLACES { fail .LimitExceeded { reason: "${p.all[at.to_u64()].path} of the USD stage comes from more than $MOST_PLACES places" } }
+    let said = s.says(p.all[at.to_u64()])
+    if said.is_empty() { return }
+    for (way, what) in [(UsdWay.Inherit, 0u64), (UsdWay.Reference, 1u64), (UsdWay.Payload, 2u64), (UsdWay.Specialize, 3u64)] {
+        // The list of the stack, with the layer that each part stands in
+        let list = Vec.new<UsdArc>()
+        let from = Vec.new<(UsdArc, u32, u64)>()
+        for k in 0u64..said.len() {
+            let (layer, prim, level) = said[said.len() - 1u64 - k]
+            let .Some(arcs) = s.layers[layer.to_u64()].arcs.get_view(prim) else { continue }
+            let edit: view UsdListEdit<UsdArc> = if what == 0u64 { arcs.inherits } else if what == 1u64 { arcs.references } else if what == 2u64 { arcs.payloads } else { arcs.specializes }
+            if !edit.says() { continue }
+            for part in [edit.first.view_of(), edit.last.view_of(), edit.added.view_of(), match edit.whole { .Some(all) => all.view_of(), .None => edit.added.view_of() }] { for arc in part { from.push((arc.clone(), layer, level)) } }
+            list = edit.over(list.view_of())
+        }
+        for arc in list {
+            let .Some((layer, level)) = (for k in 0u64..from.len() { if from[from.len() - 1u64 - k].0 == arc { break Option<(u32, u64)>.Some((from[from.len() - 1u64 - k].1, from[from.len() - 1u64 - k].2)) } } else { Option<(u32, u64)>.None }) else { continue }
+            s.lead(mut p, at, way, arc, layer, level, files, depth)?
+        }
+    }
+}
+
+/// Adds the place that an arc leads to, with everything that leads on from there.
+fn UsdShelf.lead(mut s: UsdShelf, mut p: UsdPlaces, at: u32, way: UsdWay, arc: UsdArc, layer: u32, level: u64, files: Option<view ArchiveMap>, depth: u64) fails { ImportError } {
+    let own = p.all[at.to_u64()].clone()
+    let here = usd_plain(own.path)
+    let same = arc.asset.is_empty()
+    let (stack, first) = if same { (own.stack, s.stacks[own.stack.to_u64()].layers[0u64].0) } else {
+        let .Some(there) = s.open(layer, arc.asset, files)? else { return }
+        (s.stack(there, files)?, there)
+    }
+    let path = if !arc.prim.is_empty() { usd_plain(arc.prim) } else {
+        let told = s.layers[first.to_u64()].default_prim
+        if told.is_empty() { s.warn("$here takes the USD layer ${s.names[first.to_u64()]} without saying which prim, and that layer names none. It is missing"); return }
+        if told.starts_with("/") { told.clone() } else { "/$told" }
+    }
+    // Something that takes itself would never end
+    let round = |of: u32, prim: str| -> bool { of == stack && (prim == path || prim.starts_with("$path/") || path.starts_with("$prim/") && way != .Inherit && way != .Specialize) }
+    let again = for (of, prim) in s.busy { if round(of, prim) { break true } } else { false }
+    let up: Option<u32> = .Some(at)
+    while up is .Some(k) { let x = p.all[k.to_u64()]; if round(x.stack, usd_plain(x.path)) { again = true }; up = x.above }
+    if again { s.warn("$here of the USD stage takes its content from itself. That is left out"); return }
+    let (_, offset, scale) = s.stacks[own.stack.to_u64()].layers[level]
+    let speed = if same { 1.0 } else { s.rate(layer, first) }
+    let inner: (f64, f64) = if same { (0.0, 1.0) } else { (offset + arc.offset * scale, scale * arc.scale * speed) }
+    // The prim there, with all that the prims above it bring to it
+    s.busy.push((stack, path.clone()))
+    let there = s.places_of(stack, path, files, depth + 1u64)?
+    s.busy.truncate(s.busy.len() - 1u64)
+    if (for x in there.all { if !s.says(x).is_empty() { break false } } else { true }) {
+        s.warn("$here of the USD stage takes its content from $path${if same { "" } else { " of ${s.names[first.to_u64()]}" }}, which is not there")
+        return
+    }
+    let base = p.all.len().to_u32()
+    for i in 0u64..there.all.len() {
+        let x = there.all[i].clone()
+        if i == 0u64 {
+            x.way = way
+            x.from = path.clone()
+            x.to = here.clone()
+            x.same = same
+            x.offset = own.offset + inner.0 * own.scale
+            x.scale = own.scale * inner.1
+            x.seen = false
+            x.above = .Some(at)
+            x.below = Vec.new<u32>()
+            let _ = p.hang(move x)
+            continue
+        }
+        x.offset = own.offset + (inner.0 + x.offset * inner.1) * own.scale
+        x.scale = own.scale * inner.1 * x.scale
+        x.level += p.level - there.level
+        x.above = match x.above { .Some(k) => .Some(k + base), .None => .None }
+        x.below = Vec.new<u32>()
+        p.all.push(move x)
+    }
+    for i in 0u64..there.all.len() { let down = Vec.new<u32>(); for b in there.all[i].below { down.push(b + base) }; p.all[base.to_u64() + i].below = move down }
+    // What the prim itself takes was followed already. A variant may be chosen from outside yet.
+    for i in 0u64..there.all.len() { p.all[base.to_u64() + i].seen = true }
+    for i in 0u64..there.all.len() { if p.all[base.to_u64() + i].way == .Inherit { s.imply(mut p, base + i.to_u32()) } }
+}
+
+/// A pattern of a referenced file can be changed where that file is used, under the same name.
+fn UsdShelf.imply(mut s: UsdShelf, mut p: UsdPlaces, pattern: u32) {
+    let x = p.all[pattern.to_u64()].clone()
+    let (path, from, to) = (usd_plain(x.path), x.from.clone(), x.to.clone())
+    let k = x.above ?? pattern
+    while true {
+        let way = p.all[k.to_u64()].clone()
+        let .Some(outer) = way.above else { break }
+        path = usd_moved(path, way.from, way.to) ?? path
+        from = usd_moved(from, way.from, way.to) ?? from
+        let .Some(there) = usd_moved(to, way.from, way.to) else { break }
+        to = move there
+        if way.way == .Reference || way.way == .Payload {
+            let out = p.all[outer.to_u64()].clone()
+            let over = UsdPlace { stack: out.stack, path: path.clone(), way: .Inherit, below: [], above: .Some(outer), from: from.clone(), to: to.clone(), same: true, offset: out.offset, scale: out.scale }
+            let known = for b in out.below { if p.all[b.to_u64()].way == .Inherit && p.all[b.to_u64()].path == path { break true } } else { false }
+            if !known && !s.says(over).is_empty() { let _ = p.hang(move over) }
+        }
+        k = outer
+    }
+}
+
+/// The places of a prim of a stack, without what stands outside of it.
+fn UsdShelf.places_of(mut s: UsdShelf, stack: u32, path: str, files: Option<view ArchiveMap>, depth: u64) -> UsdPlaces fails { ImportError } {
+    let p = UsdPlaces { all: [UsdPlace { stack, path: "/", way: .Own, below: [], above: .None, from: "/", to: "/", same: true, offset: 0.0, scale: 1.0, seen: true }] }
+    let names = Vec.new<str>()
+    for part in path.split("/") { if !part.is_empty() { names.push(part.clone()) } }
+    for i in 0u64..names.len() {
+        p.descend(names[i])
+        // The choice of a variant waits for the prim itself, where the stage may have a say
+        if i + 1u64 < names.len() { s.follow(mut p, files, depth)? } else { s.follow_arcs(mut p, files, depth)? }
+    }
+    move p
+}
+fn UsdShelf.follow_arcs(mut s: UsdShelf, mut p: UsdPlaces, files: Option<view ArchiveMap>, depth: u64) fails { ImportError } {
+    if depth > MOST_DEEP { fail .LimitExceeded { reason: "the USD stage has references that lead on more than $MOST_DEEP times" } }
+    while true {
+        let .Some(at) = (for i in 0u64..p.all.len() { if !p.all[i].seen { break Option<u64>.Some(i) } } else { Option<u64>.None }) else { break }
+        s.follow_one(mut p, at.to_u32(), files, depth)?
+        p.all[at].seen = true
+    }
+}
+fn UsdPlaces.descend(mut p: UsdPlaces, name: str) {
+    p.level += 1i64
+    for i in 0u64..p.all.len() { p.all[i].path = usd_child_path(p.all[i].path, name); p.all[i].seen = false }
+}
+
+/// Chooses one variant that is still open, and says whether there was one.
+fn UsdShelf.choose(mut s: UsdShelf, mut p: UsdPlaces, outer: bool) -> bool fails { ImportError } {
+    let order = p.order()
+    for at in order {
+        let place = p.all[at.to_u64()].clone()
+        let said = s.says(place)
+        let sets = Vec.new<str>()
+        for k in 0u64..said.len() {
+            let (layer, prim, _) = said[said.len() - 1u64 - k]
+            let .Some(arcs) = s.layers[layer.to_u64()].arcs.get_view(prim) else { continue }
+            sets = arcs.sets.over(sets.view_of())
+            for (set, _, _) in arcs.variants { if !(for x in sets { if x == set { break true } } else { false }) { sets.push(set.clone()) } }
+        }
+        for set in sets {
+            let begin = "${place.path}{$set="
+            if (for b in place.below { if p.all[b.to_u64()].way == .Variant && p.all[b.to_u64()].path.starts_with(begin) { break true } } else { false }) { continue }
+            let names = Vec.new<str>()
+            for (layer, prim, _) in said {
+                let .Some(arcs) = s.layers[layer.to_u64()].arcs.get_view(prim) else { continue }
+                for (of, name, _) in arcs.variants { if of == set && !(for x in names { if x == name { break true } } else { false }) { names.push(name.clone()) } }
+            }
+            let prim = p.outside(0u32, p.all[0u64].path) ?? ""
+            let chosen = s.chosen(p, order.view_of(), prim, set)
+            let own: Option<str> = if outer { s.wanted.get_cloned("$prim{$set}") } else { .None }
+            let general: Option<str> = s.wanted.get_cloned(set)
+            let only_here = own is .Some(_)
+            let asked: str = (move own) ?? ((move general) ?? "")
+            if !asked.is_empty() {
+                if (for x in names { if x == asked { break true } } else { false }) { chosen = .Some(asked.clone()) }
+                else if only_here { fail .ValidationFailed { reason: "settings.variants chooses $asked for $set of $prim. There is ${std.text.join(names, ", ")}" } }
+            }
+            let name = chosen ?? ""
+            if outer && !(for o in s.offers { if o.prim == prim && o.set == set { break true } } else { false }) { s.offers.push(UsdOffer { prim: prim.clone(), set: set.clone(), names: names.clone(), chosen: name.clone() }) }
+            let inside = UsdPlace { stack: place.stack, path: "$begin$name}", way: .Variant, below: [], above: .Some(at), from: "/", to: "/", same: true, offset: place.offset, scale: place.scale }
+            if !(for x in names { if x == name { break true } } else { false }) {
+                let why = if name.is_empty() { "and the file chooses none" } else { "and the file chooses $name, which is none of them" }
+                s.warn("${if prim.is_empty() { "A prim" } else { prim }} of the USD stage has the variants ${std.text.join(names, ", ")} of $set, $why. What they bring is missing. Choose one with settings.variants.$set")
+                inside.seen = true
+            }
+            let _ = p.hang(move inside)
+            return true
+        }
+    }
+    false
+}
+/// The strongest word on a set.
+fn UsdShelf.chosen(s: UsdShelf, p: UsdPlaces, order: [u32], prim: str, set: str) -> Option<str> {
+    for at in order {
+        for (layer, number, _) in s.says(p.all[at.to_u64()]) {
+            let .Some(arcs) = s.layers[layer.to_u64()].arcs.get_view(number) else { continue }
+            for (of, name) in arcs.choices { if of == set { return .Some(name.clone()) } }
+        }
+    }
+    .None
+}

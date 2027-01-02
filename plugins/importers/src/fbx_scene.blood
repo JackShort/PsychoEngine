@@ -70,6 +70,8 @@ pub fn parse_fbx_scene(file: str, bytes: [u8], limits: ImportLimits) -> Imported
     let cnodes = Vec.new<FbxCurveNodeRec>()
     let curves = Vec.new<FbxCurveRec>()
     let conns = Vec.new<FbxConn>()
+    let pictures = FbxPictures {}
+    pictures.read_creator(roots.view_of())
 
     for ri in 0u64..roots.len() {
         let r = roots[ri]
@@ -160,34 +162,9 @@ pub fn parse_fbx_scene(file: str, bytes: [u8], limits: ImportLimits) -> Imported
                     }
                     geoms.push(move g)
                 } else if obj.name == "Material" {
-                    let pm = PbrMaterial.default_named(oname)
-                    for ci in 0u64..obj.children.len() {
-                        if obj.children[ci].name == "Properties70" {
-                            let ps = obj.children[ci].children.view_of()
-                            for pi in 0u64..ps.len() {
-                                let p = ps[pi]
-                                if p.name == "P" && p.props.len() >= 5u64 {
-                                    let pn = p.props[0u64].as_str() ?? ""
-                                    if pn == "DiffuseColor" || pn == "BaseColor" {
-                                        let c = fbx_parse_props70_vec3(p)
-                                        pm.base_color = [c[0u64].to_f32(), c[1u64].to_f32(), c[2u64].to_f32(), pm.base_color[3u64]]
-                                    } else if pn == "EmissiveColor" {
-                                        let c = fbx_parse_props70_vec3(p)
-                                        pm.emissive = [c[0u64].to_f32(), c[1u64].to_f32(), c[2u64].to_f32()]
-                                    } else if pn == "Opacity" {
-                                        let op = p.props[4u64].as_f64() ?? 1.0f64
-                                        pm.base_color[3u64] = pe_math.f32_clamp(op.to_f32(), 0.0f32, 1.0f32)
-                                        if op < 0.999f64 { pm.alpha_mode = .Blend }
-                                    } else if pn == "Roughness" {
-                                        pm.roughness = pe_math.f32_clamp((p.props[4u64].as_f64() ?? 0.55f64).to_f32(), 0.04f32, 1.0f32)
-                                    } else if pn == "Metallic" {
-                                        pm.metallic = pe_math.f32_clamp((p.props[4u64].as_f64() ?? 0.0f64).to_f32(), 0.0f32, 1.0f32)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    mats.push(FbxMatRec { id: oid, mat: move pm })
+                    mats.push(FbxMatRec { id: oid, mat: fbx_material(obj, oname, pictures.blender) })
+                } else if pictures.take(obj, oid)? {
+                    // A texture or its file
                 } else if obj.name == "Deformer" {
                     if osub == "Skin" {
                         skins.push(oid)
@@ -298,7 +275,9 @@ pub fn parse_fbx_scene(file: str, bytes: [u8], limits: ImportLimits) -> Imported
     scene.meters_per_unit = 1.0f32
 
     // Materials
-    for mi in 0u64..mats.len() { scene.materials.push(mats[mi].mat.clone_full()) }
+    let mat_ids = Vec.with_capacity<i64>(mats.len())
+    for mi in 0u64..mats.len() { scene.materials.push(mats[mi].mat.clone()); mat_ids.push(mats[mi].id) }
+    pictures.link(conns.view_of(), mat_ids.view_of(), mut scene)
 
     // Map Model ID -> SceneNode index
     let model_to_node = Vec.with_capacity<u32>(models.len())
@@ -504,11 +483,8 @@ pub fn parse_fbx_scene(file: str, bytes: [u8], limits: ImportLimits) -> Imported
         let im = ImportMesh.new(if !model.name.is_empty() { model.name } else { g.name })
         im.node_index = .Some(node_i)
         im.skin_index = skin_idx_opt
-        if !model_mats.is_empty() {
-            let m0 = model_mats[0u64]
-            im.material_index = .Some(m0)
-            im.material_name = .Some("${scene.materials[m0.to_u64()].name}")
-        }
+        // The material of each triangle, when the model has any
+        let tri_mats = Vec.new<u32>()
 
         let out_ctrl_pts = Vec.new<u64>()
         let poly_start: u64 = 0u64
@@ -570,7 +546,10 @@ pub fn parse_fbx_scene(file: str, bytes: [u8], limits: ImportLimits) -> Imported
                             im.weights.push(pw)
                         }
                     }
+                    let slot = if g.mat_mapping == "AllSame" { 0u64 } else { poly_idx }
+                    let own = if slot < g.mat_indices.len() && g.mat_indices[slot] >= 0i64 && g.mat_indices[slot].to_u64() < model_mats.len() { g.mat_indices[slot].to_u64() } else { 0u64 }
                     for k in 1u64..(n_corners - 1u64) {
+                        if !model_mats.is_empty() { tri_mats.push(model_mats[own]) }
                         im.indices.push(base_v)
                         im.indices.push(base_v + k.to_u32())
                         im.indices.push(base_v + (k + 1u64).to_u32())
@@ -644,7 +623,8 @@ pub fn parse_fbx_scene(file: str, bytes: [u8], limits: ImportLimits) -> Imported
 
         im.recompute_bounds()
         let mesh_i = scene.meshes.len().to_u32()
-        scene.meshes.push(move im)
+        let parts = im.by_material(tri_mats.view_of(), scene.materials.view_of())
+        for part in move parts { scene.meshes.push(move part) }
         scene.nodes[node_i.to_u64()].mesh = .Some(mesh_i)
         if skin_idx_opt is .Some(sk) { scene.nodes[node_i.to_u64()].skin = .Some(sk) }
     }

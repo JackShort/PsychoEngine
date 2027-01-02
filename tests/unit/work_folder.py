@@ -12,6 +12,7 @@ import unittest
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 from native_player import posix_sh
+import work_folder
 
 # Says where its temporary files go, leaves some there, and then waits for a line.
 WORKER = """
@@ -130,6 +131,49 @@ class WorkFolder(unittest.TestCase):
         run.communicate("\n")
         self.assert_gone(folder)
 
+    def watched(self, first="pass"):
+        """A run with a folder, and the watch over them, which does `first` before anything else."""
+        run = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+        folder = self.own / "tmp" / str(run.pid)
+        folder.mkdir(parents=True)
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); import pathlib, work_folder; "
+                f"{first}; work_folder.main(int(sys.argv[2]), pathlib.Path(sys.argv[3]))")
+        watch = subprocess.Popen([sys.executable, "-B", "-c", code, str(SCRIPTS), str(run.pid), str(folder)],
+                                 stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        for end in (watch.stderr.close, watch.wait, run.stdin.close, run.wait, watch.kill, run.kill):
+            self.addCleanup(end)
+        return run, watch, folder
+
+    def assert_watched_to_the_end(self, run, watch, folder):
+        """What the watch had to say."""
+        with self.assertRaises(subprocess.TimeoutExpired):
+            watch.wait(1)
+        self.assertTrue(folder.exists())
+        run.communicate(b"\n")
+        said = watch.communicate(timeout=30)[1]
+        self.assertFalse(folder.exists())
+        return said
+
+    def test_the_first_run_of_all_is_watched_to_its_end(self):
+        self.assertEqual(self.assert_watched_to_the_end(*self.watched()), "")
+
+    def test_a_fault_with_the_folders_of_others_does_not_end_the_watch(self):
+        said = self.assert_watched_to_the_end(*self.watched("work_folder.sweep = None"))
+        self.assertIn("TypeError", said)
+
+    def test_two_runs_may_sweep_at_the_same_time(self):
+        folders = self.home / "swept"
+        for name in "abc":
+            (folders / name).mkdir(parents=True)
+
+        def done(folder):
+            if folder.name == "b":
+                # The other run is faster.
+                folder.rmdir()
+            return folder.stat().st_mtime > 0
+
+        work_folder.sweep(folders, done)
+        self.assertEqual(list(folders.iterdir()), [])
 
     def test_compiled_scripts_stay_until_no_run_uses_their_compiler(self):
         scripts, now = self.own / "scripts", time.time()

@@ -1,0 +1,72 @@
+/// Tests for how much of their boxes leaves, branches and walls fill, for the light that bounces about.
+namespace pe_render
+
+/// A piece in boxes of 1 m, with what `draw` puts into each of them.
+priv fn bft_piece(mut g: art.VisualStream, boxes: u64, draw: |u64| -> Vec<[pe_math.Vec3; 3]>) -> art.Piece {
+    let first = g.indices.len().to_u32()
+    let p = art.Piece { first, count: 0u32, min: [0.0f32; 3], max: [boxes.to_f32(), 1.0f32, 1.0f32] }
+    for b in 0u64..boxes {
+        p.boxes.push([[b.to_f32(), 0.0f32, 0.0f32], [b.to_f32() + 1.0f32, 1.0f32, 1.0f32]])
+        for t in draw(b) {
+            for corner in t {
+                g.indices.push(g.vertices.len().to_u32())
+                g.vertices.push(art.ModelVertex.new(corner.add(pe_math.vec3(b.to_f32(), 0.0f32, 0.0f32)), pe_math.Vec3.unit_y(), pe_math.Vec2.zero()))
+            }
+        }
+    }
+    p.count = g.indices.len().to_u32() - first
+    move p
+}
+/// A closed box from `lo` to `hi`.
+priv fn bft_solid(lo: pe_math.Vec3, hi: pe_math.Vec3) -> Vec<[pe_math.Vec3; 3]> {
+    let d = hi.sub(lo)
+    let out: Vec<[pe_math.Vec3; 3]> = []
+    for (u, v) in [(pe_math.vec3(d.x, 0.0f32, 0.0f32), pe_math.vec3(0.0f32, d.y, 0.0f32)), (pe_math.vec3(0.0f32, d.y, 0.0f32), pe_math.vec3(0.0f32, 0.0f32, d.z)), (pe_math.vec3(0.0f32, 0.0f32, d.z), pe_math.vec3(d.x, 0.0f32, 0.0f32))] {
+        out.push([lo, lo.add(u), lo.add(v)]); out.push([lo.add(u), lo.add(u).add(v), lo.add(v)])
+        out.push([hi, hi.sub(u), hi.sub(v)]); out.push([hi.sub(u), hi.sub(u).sub(v), hi.sub(v)])
+    }
+    move out
+}
+/// How much of its first box a piece stops. `finish` is its material.
+priv fn bft_stops(draw: |u64| -> Vec<[pe_math.Vec3; 3]>, finish: art.Finish) -> f32 {
+    let g = art.VisualStream.new()
+    let p = bft_piece(mut g, 2u64, draw)
+    p.material = finish.clone()
+    let m = art.Model.none()
+    let range = [p.first, p.count]
+    m.pieces.push(move p)
+    let b = BounceModel.of(m)
+    b.place(m, g, [range])
+    b.pieces[0u64].filled(.Some(0u64), BoxSpan { lo: pe_math.Vec3.zero(), hi: pe_math.Vec3.splat(1.0f32) }, pe_math.Mat4.identity(), 1.0f32)
+}
+
+test "leaves and branches that triangles draw let light through" {
+    let plain = art.Finish {}
+    let blown = art.Finish { wind: .Some(art.VisualWind.default()) }
+    // 60 leaves of 8 cm, each turned another way.
+    let crown = |b: u64| -> Vec<[pe_math.Vec3; 3]> {
+        let d = pe_math.Dice.new(7u32 + b.to_u32())
+        let out: Vec<[pe_math.Vec3; 3]> = []
+        for _ in 0u64..60u64 {
+            let at = pe_math.vec3(d.f(0.05f32, 0.95f32), d.f(0.05f32, 0.95f32), d.f(0.05f32, 0.95f32))
+            let u = pe_math.vec3(d.f(-0.05f32, 0.05f32), d.f(-0.05f32, 0.05f32), d.f(-0.05f32, 0.05f32))
+            let v = pe_math.vec3(d.f(-0.05f32, 0.05f32), d.f(-0.05f32, 0.05f32), d.f(-0.05f32, 0.05f32))
+            out.push([at, at.add(u), at.add(v)])
+        }
+        move out
+    }
+    let wall = |_: u64| -> Vec<[pe_math.Vec3; 3]> { bft_solid(pe_math.Vec3.zero(), pe_math.Vec3.splat(1.0f32)) }
+    let rod = |_: u64| -> Vec<[pe_math.Vec3; 3]> { bft_solid(pe_math.vec3(0.48f32, 0.0f32, 0.48f32), pe_math.vec3(0.52f32, 1.0f32, 0.52f32)) }
+    for windy in [false, true] {
+        let look: view art.Finish = if windy { blown } else { plain }
+        let (c, w, r) = (bft_stops(crown, look), bft_stops(wall, look), bft_stops(rod, look))
+        std.test.assert_eq("crown $c wall $w rod $r", c > 0.01f32 && c < 0.25f32 && w == 1.0f32 && r > 0.02f32 && r < 0.2f32, true)
+    }
+    // A wall askew stays one, or a roof would let the sky into the house.
+    let roof = |_: u64| -> Vec<[pe_math.Vec3; 3]> {
+        let (a, b, c, d) = (pe_math.Vec3.zero(), pe_math.vec3(1.0f32, 0.0f32, 0.0f32), pe_math.vec3(0.0f32, 1.0f32, 1.0f32), pe_math.Vec3.splat(1.0f32))
+        [[a, b, c], [b, d, c]]
+    }
+    assert bft_stops(roof, plain) == 1.0f32
+    assert bft_stops(crown, art.Finish { shading: .Some(world.Shading { family: .Foliage }) }) < 0.25f32
+}

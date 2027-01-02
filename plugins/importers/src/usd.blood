@@ -1,19 +1,8 @@
-/// Pure-Blood OpenUSD importer:
-/// - Pure-Blood LZ4 block decompressor & compressor + OpenUSD multi-chunk `TfFastCompression`
-/// - Pure-Blood OpenUSD integer coding (`Usd_IntegerCompression`)
-/// - Pure-Blood binary USDC (`PXR-USDC`) crate reader & writer (v0.4..0.12)
-/// - Pure-Blood text USDA (`#usda 1.0`) parser
-/// - Pure-Blood USDZ archive loader (via `parse_zip_archive`)
-/// - Unified `UsdStage` -> `ImportedScene` extractor (`UsdGeomMesh`, `Xform` op stacks,
-///   `UsdPreviewSurface` + `UsdUVTexture` + `UsdTransform2d`, `UsdSkel` skeletons,
-///   `SkelAnimation`, `BlendShape` + progressive inbetweens, `Camera`, lights,
-///   and `upAxis`/`metersPerUnit` normalization matching `plugins/importers/src/model/usd_scene.rs`).
-/// Zero capabilities (`caps: []`), zero `std.Unsafe`, zero FFI, Wasm32-clean.
+/// What the USD readers give: the layers of a stage as they are written, and the stage that they make together.
+///
+/// `usd_text.blood` and `usd_crate.blood` read a layer, `usd_compose.blood` puts the layers of a stage together, and
+/// `usd_scene.blood` takes the meshes, skeletons and materials of the finished stage.
 namespace pe_importers
-
-// ============================================================================
-// Unified USD Stage IR (Shared by USDA Text Parser and USDC Crate Reader)
-// ============================================================================
 
 pub enum UsdValue {
     Bool { v: bool }
@@ -42,17 +31,47 @@ pub struct UsdTimeSample {
 pub struct UsdAttr {
     pub name: str
     pub value: Option<UsdValue>
+    /// `None` in the file: it has no value, whatever weaker layers say
+    pub blocked: bool = false
+    /// Whether it moves by a curve, which is not read
+    pub curve: bool = false
     pub time_samples: Vec<UsdTimeSample>
     pub interpolation: Option<str>
     pub element_size: Option<u32>
     pub weight: Option<f64>
+    /// The property that gives the value instead. Empty when a layer cuts a connection.
     pub connection: Option<str>
 }
 
 pub struct UsdRel {
     pub name: str
-    pub targets: Vec<str>
+    /// In a finished stage always the whole list
+    pub targets: UsdListEdit<str>
 }
+
+/// A list as one layer writes it: whole, or as changes to what weaker layers say.
+pub struct UsdListEdit<T> {
+    pub whole: Option<Vec<T>>
+    pub first: Vec<T>
+    pub last: Vec<T>
+    pub added: Vec<T>
+    pub gone: Vec<T>
+}
+
+/// A prim of another layer, or of the same one, that lends its content to the prim that names it.
+@derive(Eq, Show)
+pub struct UsdArc {
+    /// The layer as the file names it. Empty for the same one.
+    pub asset: str
+    /// Empty for the prim that the layer names as its own default
+    pub prim: str
+    pub offset: f64 = 0.0
+    pub scale: f64 = 1.0
+}
+
+/// How a layer writes a prim: as one that is there, as changes to one, or as a pattern for others.
+@derive(Copy, Eq, Show)
+pub enum UsdSpecifier { Def, Over, Class }
 
 pub struct UsdPrim {
     pub path: str
@@ -62,6 +81,39 @@ pub struct UsdPrim {
     pub children: Vec<u32>
     pub attrs: Vec<UsdAttr>
     pub rels: Vec<UsdRel>
+    pub specifier: UsdSpecifier = .Def
+    pub active: Option<bool> = .None
+    /// For a prim of a finished stage, the places in the layers that it comes from. Two prims with the same places
+    /// have the same content.
+    pub origin: str = ""
+}
+
+/// What a prim takes from elsewhere, and the order of its children.
+pub struct UsdArcs {
+    pub references: UsdListEdit<UsdArc>
+    pub payloads: UsdListEdit<UsdArc>
+    pub inherits: UsdListEdit<UsdArc>
+    pub specializes: UsdListEdit<UsdArc>
+    /// The names of its variant sets, and the choice in each that this layer makes
+    pub sets: UsdListEdit<str>
+    pub choices: Vec<(str, str)>
+    /// Set, variant and the prim with its content, whose path ends with `{set=variant}`
+    pub variants: Vec<(str, str, u32)>
+    pub order: Vec<str>
+    /// Whether it takes its movement from other files, which is not read
+    pub clips: bool = false
+}
+
+/// One file of a stage. Its prims stand as it writes them, and the variants are among them.
+pub struct UsdLayer {
+    pub stage: UsdStage
+    pub arcs: std.BTreeMap<u32, UsdArcs>
+    pub sublayers: Vec<UsdArc>
+    pub default_prim: str
+    /// Whether it says itself how many time codes a second has
+    pub timed: bool = false
+    /// What it uses that no import reads
+    pub unread: Vec<str> = []
 }
 
 pub struct UsdStage {
@@ -70,6 +122,9 @@ pub struct UsdStage {
     pub time_codes_per_second: f64
     pub start_time_code: Option<f64>
     pub prims: Vec<UsdPrim>
+    pub by_path: std.BTreeMap<str, u32>
+    /// The files of packages in it, as `chair.usdz[wood.png]`
+    pub packed: pe_codec.SortedMap<Vec<u8>>
 }
 
 pub fn UsdStage.new() -> UsdStage {
@@ -79,25 +134,63 @@ pub fn UsdStage.new() -> UsdStage {
         time_codes_per_second: 24.0
         start_time_code: .None
         prims: Vec.new<UsdPrim>()
+        by_path: std.BTreeMap.new<str, u32>()
+        packed: pe_codec.SortedMap.new<Vec<u8>>()
     }
-    // Root pseudo-prim at index 0
-    s.prims.push(UsdPrim {
-        path: "/"
-        name: ""
-        type_name: ""
-        parent: .None
-        children: Vec.new<u32>()
-        attrs: Vec.new<UsdAttr>()
-        rels: Vec.new<UsdRel>()
-    })
+    // Everything hangs below prim 0
+    let _ = s.by_path.insert("/", 0u32)
+    s.prims.push(UsdPrim.new("/", "", .None))
     s
 }
 
+fn UsdPrim.new(path: str, name: str, parent: Option<u32>) -> UsdPrim {
+    UsdPrim { path: path.clone(), name: name.clone(), type_name: "", parent, children: [], attrs: [], rels: [] }
+}
+
+/// Puts a prim under `parent`, or finds the one that is there.
+fn UsdStage.put(mut s: UsdStage, path: str, name: str, parent: u32, child: bool) -> u32 {
+    if s.by_path.get_view(path) is .Some(there) { return there }
+    let at = s.prims.len().to_u32()
+    s.prims.push(UsdPrim.new(path, name, .Some(parent)))
+    if child { s.prims[parent.to_u64()].children.push(at) }
+    let _ = s.by_path.insert(path.clone(), at)
+    at
+}
+
 pub fn UsdStage.find_prim(s: UsdStage, path: str) -> Option<u32> {
-    for i in 0u64..s.prims.len() {
-        if s.prims[i].path == path { return .Some(i.to_u32()) }
+    match s.by_path.get_view(path) { .Some(at) => .Some(at), .None => .None }
+}
+
+fn UsdListEdit.none<T>() -> UsdListEdit<T> { UsdListEdit { whole: .None, first: [], last: [], added: [], gone: [] } }
+fn UsdListEdit.of<T>(move whole: Vec<T>) -> UsdListEdit<T> { UsdListEdit { whole: .Some(move whole), first: [], last: [], added: [], gone: [] } }
+fn UsdListEdit.says<T>(e: UsdListEdit<T>) -> bool { e.whole is .Some(_) || e.first.len() + e.last.len() + e.added.len() + e.gone.len() > 0u64 }
+
+/// What becomes of the list of the weaker layers.
+fn UsdListEdit.over<T: std.Eq + std.Clone>(e: UsdListEdit<T>, weaker: [T]) -> Vec<T> {
+    let has = |list: [T], x: T| -> bool { for y in list { if y == x { break true } } else { false } }
+    let out = Vec.new<T>()
+    if e.whole is .Some(all) { for x in all { if !has(out.view_of(), x) { out.push(x.clone()) } }; return move out }
+    for x in e.first { if !has(out.view_of(), x) { out.push(x.clone()) } }
+    for x in weaker { if !has(e.gone.view_of(), x) && !has(e.first.view_of(), x) && !has(e.last.view_of(), x) { out.push(x.clone()) } }
+    for x in e.added { if !has(out.view_of(), x) && !has(e.last.view_of(), x) { out.push(x.clone()) } }
+    for x in e.last { if !has(out.view_of(), x) { out.push(x.clone()) } }
+    move out
+}
+
+fn UsdArcs.none() -> UsdArcs {
+    UsdArcs {
+        references: UsdListEdit.none<UsdArc>(), payloads: UsdListEdit.none<UsdArc>(), inherits: UsdListEdit.none<UsdArc>()
+        specializes: UsdListEdit.none<UsdArc>(), sets: UsdListEdit.none<str>(), choices: [], variants: [], order: []
     }
-    .None
+}
+fn UsdLayer.new() -> UsdLayer { UsdLayer { stage: UsdStage.new(), arcs: std.BTreeMap.new<u32, UsdArcs>(), sublayers: [], default_prim: "" } }
+
+/// The first prim that a relationship names.
+fn UsdPrim.target(p: UsdPrim, name: str) -> Option<str> {
+    match p.find_rel_idx(name) {
+        .Some(at) => match p.rels[at].targets.whole { .Some(all) => if all.is_empty() { .None } else { .Some(all[0u64].clone()) }, .None => .None }
+        .None => .None
+    }
 }
 
 fn UsdPrim.find_attr_idx(p: UsdPrim, name: str) -> Option<u64> {

@@ -1,0 +1,107 @@
+/// The pictures of a USD material: the shaders that its surface reads, and how they lie.
+namespace pe_importers
+
+/// A longer chain of connections is a loop.
+priv const MOST_LINKS: u64 = 16u64
+
+/// Where an input gets its value: from a shader, or from itself.
+priv struct UsdSource {
+    value: Option<UsdValue> = .None
+    /// The shader and the name of its output
+    shader: Option<(u32, str)> = .None
+}
+
+/// Follows an input through the connections of its material and node graphs.
+fn UsdStage.source_of(s: UsdStage, prim: u32, input: str) -> UsdSource {
+    let (at, name) = (prim, "inputs:$input")
+    for _ in 0u64..MOST_LINKS {
+        let p = s.prims[at.to_u64()]
+        let .Some(ai) = p.find_attr_idx(name) else { return UsdSource {} }
+        let .Some(link) = p.attrs[ai].connection else { return UsdSource { value: p.attrs[ai].value.clone() } }
+        let .Some(dot) = str_rfind_byte(link, 46u8) else { return UsdSource {} }
+        let .Some(owner) = s.find_prim(str_slice(link, 0u64, dot)) else { return UsdSource {} }
+        let property = str_slice(link, dot + 1u64, link.len())
+        if s.prims[owner.to_u64()].type_name == "Shader" && property.starts_with("outputs:") {
+            return UsdSource { shader: .Some((owner, str_slice(property, 8u64, property.len()))) }
+        }
+        at = owner
+        name = property
+    }
+    UsdSource {}
+}
+fn UsdStage.number_of(s: UsdStage, prim: u32, input: str) -> Option<f32> {
+    match s.source_of(prim, input).value { .Some(v) => match usd_val_as_f64(v) { .Some(f) => if std.f64.is_finite(f) { .Some(f.to_f32()) } else { .None }, .None => .None }, .None => .None }
+}
+fn UsdStage.color_of(s: UsdStage, prim: u32, input: str) -> Option<[f32; 3]> {
+    match s.source_of(prim, input).value { .Some(v) => usd_val_as_vec3(v), .None => .None }
+}
+priv fn UsdStage.pair_of(s: UsdStage, prim: u32, input: str, usual: [f32; 2]) -> [f32; 2] {
+    match s.source_of(prim, input).value { .Some(.Vec2 { v }) => if std.f32.is_finite(v[0u64]) && std.f32.is_finite(v[1u64]) { v } else { usual }, _ => usual }
+}
+priv fn UsdStage.text_of(s: UsdStage, prim: u32, input: str) -> str {
+    match s.source_of(prim, input).value { .Some(v) => usd_val_as_str(v) ?? "", .None => "" }
+}
+/// What kind of shader it is, such as `UsdUVTexture`.
+fn UsdStage.shader_kind(s: UsdStage, prim: u32) -> str {
+    let p = s.prims[prim.to_u64()]
+    match p.find_attr_idx("info:id") { .Some(ai) => match p.attrs[ai].value { .Some(v) => usd_val_as_str(v) ?? "", .None => "" }, .None => "" }
+}
+
+/// A file inside a package is written `model.usdz[textures/wood.png]`.
+priv fn usd_file_name(asset: str) -> str {
+    match str_find_byte(asset, 91u8) { .Some(open) => if asset.ends_with("]") { str_slice(asset, open + 1u64, asset.len() - 1u64) } else { asset.clone() }, .None => asset.clone() }
+}
+
+/// The picture that the `input` of a surface shows, if there is one. `reads` becomes the name of the coordinates that
+/// it asks for. `package` has the files that lie in the same USDZ.
+fn UsdStage.picture_of(
+    s: UsdStage, surface: u32, input: str, slot: str, material: u32, name: str,
+    package: Option<view ArchiveMap>, root: str, mut reads: str, mut scene: ImportedScene,
+) -> Option<PictureLink> {
+    let .Some((shader, output)) = s.source_of(surface, input).shader else { return .None }
+    let kind = s.shader_kind(shader)
+    if kind != "UsdUVTexture" {
+        scene.add_warning("${name} takes its $slot from the shader ${if kind.is_empty() { s.prims[shader.to_u64()].name } else { kind }}, which is not read. Name a picture in settings.materials.${name}.$slot")
+        return .None
+    }
+    let asset = s.text_of(shader, "file")
+    if asset.is_empty() { scene.add_warning("${name} takes its $slot from a texture without a file"); return .None }
+    let link = PictureLink { material, slot: slot.clone(), names: [if s.packed.contains(asset) { asset.clone() } else { usd_file_name(asset) }] }
+    if s.packed.get_view(asset) is .Some(raw) { push_bytes(mut link.bytes, raw.view_of()) }
+    else if package is .Some(files) && files.lookup_view(root, link.names[0u64]) is .Some(raw) { push_bytes(mut link.bytes, raw.view_of()) }
+    link.channel = if output == "g" { 1u32 } else if output == "b" { 2u32 } else if output == "a" { 3u32 } else { 0u32 }
+    let stretch: Option<[f32; 4]> = match s.source_of(shader, "scale").value { .Some(.Vec4 { v }) => .Some(v), _ => .None }
+    let shift: Option<[f32; 4]> = match s.source_of(shader, "bias").value { .Some(.Vec4 { v }) => .Some(v), _ => .None }
+    if slot == "color" || slot == "emissive" {
+        link.channel = 0u32
+        if stretch is .Some(v) { link.factor = [v[0u64], v[1u64], v[2u64]] }
+    } else if slot == "normal" {
+        // A normal map of 8 bits is stretched to twice its range. More than that makes it stronger.
+        if stretch is .Some(v) && shift is .Some(_) { link.level = std.f32.abs(v[0u64]) * 0.5f32 }
+        link.channel = 0u32
+    } else if stretch is .Some(v) {
+        let (by, from) = (v[link.channel.to_u64()], match shift { .Some(b) => b[link.channel.to_u64()], .None => 0.0f32 })
+        if by < 0.0f32 { link.invert = true }
+        if !(by == 1.0f32 && from == 0.0f32) && !(by == -1.0f32 && from == 1.0f32) { scene.add_warning("${name} stretches the values of its $slot picture, which is not read") }
+    }
+    // Where it lies: a transform that may be left out, and then the coordinates of the mesh by their name
+    let node = s.source_of(shader, "st").shader
+    for _ in 0u64..3u64 {
+        let .Some((at, _)) = node else { break }
+        let what = s.shader_kind(at)
+        if what == "UsdTransform2d" {
+            let degrees = s.number_of(at, "rotation") ?? 0.0f32
+            link.lie = PictureLie { scale: s.pair_of(at, "scale", [1.0f32; 2]), turn: degrees * pe_math.PI_F32 / 180.0f32, offset: s.pair_of(at, "translation", [0.0f32; 2]) }
+            node = s.source_of(at, "in").shader
+        } else {
+            if what.starts_with("UsdPrimvarReader") && reads.is_empty() { reads = s.text_of(at, "varname") }
+            break
+        }
+    }
+    .Some(move link)
+}
+
+/// The values of a primvar that are written once and named by number, in the order in which the mesh asks for them.
+fn UsdPrim.primvar_index(p: UsdPrim, attr: u64) -> Option<view Vec<i64>> {
+    match p.find_attr_idx("${p.attrs[attr].name}:indices") { .Some(ai) => match p.attrs[ai].value { .Some(.IntList { items }) => .Some(items), _ => .None }, .None => .None }
+}
