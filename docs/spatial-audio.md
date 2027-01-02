@@ -139,12 +139,22 @@ A sound behind geometry is quieter and duller. Each obstacle between the listene
 | `rays` | 5 | Rays per measurement, 1–9. The first goes to the source. The others fan out on a disc of `radius` around it so an edge closes gradually. |
 | `radius` | 0.35 | Metres. |
 | `clearance` | 0.5 | Hits this close to the source or the listener are ignored, so a source's own collider does not muffle it. |
-| `budget` | 96 | Rays per simulation tick shared by every voice. |
+| `budget` | 96 | Rays per simulation tick for the straight lines and the portals, shared by every voice. `diffraction.budget` comes on top. |
 | `smoothMs` | 90 | Time constant of the glide toward a new measurement. |
 | `layer`, `mask` | all | Collision filter of the rays. |
-| `diffraction` | on | `{enabled, margin, maxDetour, maxEdges}`. A sound also comes around the edge of the collider that blocks it, when no portal connects source and listener (`margin` 0.02–2 m default 0.2, `maxDetour` 0.5–100 m default 16, `maxEdges` 1–8 default 4). A way costs 2 rays for each edge that is tried, and only for a sound that is blocked. A sound that came around an edge checks that one alone the next 7 times, so it costs 2 rays more than the direct ones and not 8. `{"enabled": false}` switches it off. |
+| `diffraction` | on | `{enabled, budget, margin, maxDetour, maxEdges}`. A blocked sound also comes [around the corner](#around-corners). `budget` 0–65536 rays per tick on top, default a quarter of `occlusion.budget`. `margin` 0.02–2 m default 0.2, `maxDetour` 0.5–100 m default 16, `maxEdges` 1–8 default 4. `{"enabled": false}` switches it off. |
 
 A body is one obstacle however thick it is. Sensors never block.
+
+#### Around corners
+
+A sound that something blocks is also heard around it: past a pillar, through a door, over a hill. That second path comes from the corner. It is the quieter and duller the longer the detour and the sharper the bend. It applies when no portal connects source and listener, since a portal has a path of its own.
+
+- **The edges of the blocking body come first.** They give the exact way around a crate or a wall that stands alone. A way costs 2 rays for each edge that is tried, and a known edge is checked alone for the next 7 turns.
+- **Otherwise the sound looks into the open.** This is for a hall that is one body, and for the ground. Each look is one ray from the listener or the source, in a fixed order without chance. Where two looks meet there is a way. It is pulled tight, checked each turn and moved along as somebody walks. It takes up to 48 rays to find one. A sound that has found its best way rests at 2 to 4 rays a turn, and one that finds none at 4 rays every eighth turn.
+- **Changes glide.** A sound goes over to another way in a quarter of a second, and a way that something stands in fades out while it looks for the next. A sound that starts is at once as loud as it stays. It takes over the way of a sound that came from within 3 m of it before.
+
+**What it costs.** One tick casts at most `occlusion.budget` rays for the straight lines and `diffraction.budget` for the corners, by default 96 and 24. What the straight lines leave over goes to the corners. They never take a ray from the straight lines, so those are measured as often as without them. When many sounds are blocked their turns go around, longest waiting first, and a sound keeps its last way until its next turn. With `"budget": 0` corners only get what is left over. In a hall of 32,000 triangles that is one body, 100 sounds of which about 30 are blocked took 0.26 ms a tick in a release build on a busy Apple M-series laptop, and 0.20 ms with corners switched off.
 
 ### How it is measured
 
@@ -156,7 +166,7 @@ The mixer does not touch the physics world. Obstruction reaches it as `mix.acous
 
 `voice` is the trigger's `id`, or the `instance` of a continuous sound. An instance that starts more than once can have two starts sounding at a time, the release of one and the next. `start` picks one, counted from 0 in time order. Without it a row belongs to the latest start at that time. Two rows for one start at the same sample are refused. A time is a `sample` or a `tick`. The value of the first row holds from the start of the voice, the last row holds to its end and values between rows are interpolated, then smoothed by `smoothMs`. Optional `diffraction` carries the diffracting silhouette edge position (`edge`), total bent path length (`length`), diffraction attenuation (`gain`) and low-pass cutoff (`lowpass`), steering the apparent virtual source toward the corner as direct sight closes. A voice with no rows is unobstructed. Up to 65536 rows fit in one request.
 
-`audio.render` with a `run` writes these rows for you. During the private replay it follows every positional voice, also one that a sound cursor plays, and casts rays from the camera through the [scene query](scene-queries.md) index of that tick, the same queries NPC hearing uses. It is the probe of [live play](#live-occlusion) with the same budget, so walls, portals and corners are heard as in the game. The reply's `source.acoustics` reports `voices`, `rows`, `probes`, `rays`, `peakRaysPerTick`, `deferred` and `budget`. When a zone is [tied to an entity](audio.md#rooms-that-follow-an-entity), the replay also writes `mix.rooms`, and `source.rooms` counts its reports.
+`audio.render` with a `run` writes these rows for you. During the private replay it follows every positional voice, also one that a sound cursor plays, and casts rays from the camera through the [scene query](scene-queries.md) index of that tick, the same queries NPC hearing uses. It is the probe of [live play](#live-occlusion) with the same budget, so walls, portals and corners are heard as in the game. The reply's `source.acoustics` reports `voices`, `rows`, `probes`, `rays`, `peakRaysPerTick`, `deferred`, `budget` and `cornerBudget`. `peakRaysPerTick` is at most the sum of the two budgets. When a zone is [tied to an entity](audio.md#rooms-that-follow-an-entity), the replay also writes `mix.rooms`, and `source.rooms` counts its reports.
 
 Each tick the rays are shared out under `budget`. A voice that has just started is measured first, then the voices measured longest ago. With five rays and one opening a measurement costs seven rays, so the default budget measures 13 voices a tick and 32 voices about every third tick. A voice waits at most a few ticks for its first measurement and, since the rows are known before the mix starts, it begins already muffled. Results change on a 256-sample control lattice with linear ramps on every gain, corner and delay, so a wall edge never clicks.
 
@@ -284,7 +294,7 @@ A web export keeps the audio worklet when the bank has a `spatial` block or a co
 ## Limits
 
 - Occlusion sees colliders, not render meshes. A wall without a body does not block. Use a zone `wall` for that.
-- A sound finds its way around one corner. `occlusion.diffraction` tries the edges of the collider that blocks first, not the way around two colliders in a row. Live play and `audio.render` place the sound at the edge in the same way.
+- A sound finds its way around one corner, not around two in a row. Live play and `audio.render` place the sound at the edge in the same way.
 - Sound takes no time to arrive. Doppler comes from velocity alone.
 - Live occlusion only approximates the replay's, as described under [Live occlusion](#live-occlusion).
 - In the browser the stream and the page's own clip voices each allow `graphMix.voices`, so a spatial bank can sound up to twice that many at once.
