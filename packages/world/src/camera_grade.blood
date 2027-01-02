@@ -360,7 +360,26 @@ priv fn grade_aces2_inv(y: f32) -> f32 {
     std.f32.pow(p, 1.0f32 / 0.42f32)
 }
 
-priv fn grade_aces2(raw: pe_math.Vec3, peak: f32) -> pe_math.Vec3 {
+/// Film has a layer for each colour. One that has all the light it can take passes the rest on to the others,
+/// so that a bright pure colour becomes white too. `white` is the brightest the display goes.
+@deterministic
+pub fn film_spill(v: pe_math.Vec3, white: f32) -> pe_math.Vec3 {
+    let over = |c: f32| -> f32 { 0.02f32 * pe_math.f32_max(c - 2.0f32 * white, 0.0f32) }
+    let (r, g, b) = (over(v.x), over(v.y), over(v.z))
+    pe_math.Vec3.new(v.x + 0.5f32 * g + 0.3f32 * b, v.y + r + b, v.z + 0.6f32 * r + 0.5f32 * g)
+}
+
+/// The `film` curve alone, without its tint.
+@deterministic
+pub fn grade_film(raw: pe_math.Vec3) -> pe_math.Vec3 {
+    let w = film_spill(raw, 1.0f32)
+    let curve = |v: f32| -> f32 { pe_math.f32_clamp((v * (2.51f32 * v + 0.03f32)) / (v * (2.43f32 * v + 0.59f32) + 0.14f32), 0.0f32, 1.0f32) }
+    pe_math.Vec3.new(curve(w.x), curve(w.y), curve(w.z))
+}
+
+/// The `aces2` curve alone, as `aces2_tonemap` in `screen.wgsl`. `peak` is the brightest the display goes.
+@deterministic
+pub fn grade_aces2(raw: pe_math.Vec3, peak: f32) -> pe_math.Vec3 {
     let pk = pe_math.f32_max(peak, 1.0f32)
     let r = pe_math.f32_max(raw.x, 0.0f32)
     let g = pe_math.f32_max(raw.y, 0.0f32)
@@ -394,15 +413,21 @@ priv fn grade_aces2(raw: pe_math.Vec3, peak: f32) -> pe_math.Vec3 {
     let og_raw = -1.0520842f32 * l_out + 2.1798976f32 * m_out - 0.1278134f32 * s_out
     let ob_raw = 0.0076059f32 * l_out - 0.2226954f32 * m_out + 1.2150895f32 * s_out
     let mn = pe_math.f32_min(or_raw, pe_math.f32_min(og_raw, ob_raw))
-    let mx = pe_math.f32_max(or_raw, pe_math.f32_max(og_raw, ob_raw))
     let t_scale = 1.0f32
-    if mn < 0.0f32 && y_ts > 0.0f32 { t_scale = pe_math.f32_min(t_scale, y_ts / pe_math.f32_max(y_ts - mn, 1.0e-6f32)) }
-    if mx > pk && y_ts < pk { t_scale = pe_math.f32_min(t_scale, (pk - y_ts) / pe_math.f32_max(mx - y_ts, 1.0e-6f32)) }
-    pe_math.Vec3.new(
-        pe_math.f32_clamp(y_ts + (or_raw - y_ts) * t_scale, 0.0f32, pk),
-        pe_math.f32_clamp(y_ts + (og_raw - y_ts) * t_scale, 0.0f32, pk),
-        pe_math.f32_clamp(y_ts + (ob_raw - y_ts) * t_scale, 0.0f32, pk),
+    if mn < 0.0f32 && y_ts > 0.0f32 { t_scale = y_ts / pe_math.f32_max(y_ts - mn, 1.0e-6f32) }
+    let fit = pe_math.Vec3.new(
+        pe_math.f32_max(y_ts + (or_raw - y_ts) * t_scale, 0.0f32),
+        pe_math.f32_max(y_ts + (og_raw - y_ts) * t_scale, 0.0f32),
+        pe_math.f32_max(y_ts + (ob_raw - y_ts) * t_scale, 0.0f32),
     )
+    let mx = pe_math.f32_max(fit.x, pe_math.f32_max(fit.y, fit.z))
+    if mx <= pk { return fit }
+    // The strongest channel stays full and the others catch up with it, the stronger ones first.
+    // So fire runs through orange and yellow to white, and not through pink.
+    let room = pe_math.f32_clamp((pk - y_ts) / pe_math.f32_max(mx - y_ts, 1.0e-6f32), 1.0e-5f32, 1.0f32)
+    let way = std.f32.pow(room, -0.6f32)
+    let filled = |c: f32| -> f32 { pk * (1.0f32 - std.f32.pow(pe_math.f32_max(1.0f32 - c / mx, 0.0f32), way)) }
+    pe_math.Vec3.new(filled(fit.x), filled(fit.y), filled(fit.z))
 }
 
 priv fn grade_agx(raw: pe_math.Vec3, punchy: bool) -> pe_math.Vec3 {
@@ -432,6 +457,16 @@ priv fn grade_agx(raw: pe_math.Vec3, punchy: bool) -> pe_math.Vec3 {
     pe_math.Vec3.new(std.f32.pow(or_, 2.2f32), std.f32.pow(og_, 2.2f32), std.f32.pow(ob_, 2.2f32))
 }
 
+/// Contrast round mid grey, as `screen.wgsl::even_contrast`. Shadows are counted in stops from there, and highlights the
+/// same way from `white` downward, so neither end is cut off.
+@deterministic
+pub fn even_contrast(c: f32, contrast: f32, white: f32) -> f32 {
+    if c <= 0.18f32 { return 0.18f32 * std.f32.pow(pe_math.f32_max(c, 1.0e-7f32) / 0.18f32, contrast) }
+    if c >= white { return c }
+    let room = white - 0.18f32
+    white - room * std.f32.pow(pe_math.f32_max(white - c, 1.0e-7f32) / room, contrast)
+}
+
 /// Exact reference HDR display transform matching `crates/world/src/grading.rs::Transform::apply`.
 @deterministic
 pub fn GradeTransform.apply(gt: GradeTransform, hdr: pe_math.Vec3, exposure: f32, r2: f32) -> pe_math.Vec3 {
@@ -452,21 +487,15 @@ pub fn GradeTransform.apply(gt: GradeTransform, hdr: pe_math.Vec3, exposure: f32
     let peak_out = if hdr_out { fin.w } else { 1.0f32 }
 
     let mapped = if balance.w == 0.0f32 {
-        let fx = (raw.x * (2.51f32 * raw.x + 0.03f32)) / (raw.x * (2.43f32 * raw.x + 0.59f32) + 0.14f32)
-        let fy = (raw.y * (2.51f32 * raw.y + 0.03f32)) / (raw.y * (2.43f32 * raw.y + 0.59f32) + 0.14f32)
-        let fz = (raw.z * (2.51f32 * raw.z + 0.03f32)) / (raw.z * (2.43f32 * raw.z + 0.59f32) + 0.14f32)
         if hdr_out {
-            pe_math.Vec3.new(
-                pe_math.f32_min(fx, 1.0f32) + (fin.w - 1.0f32) * grade_film_highlight(raw.x, fin.w),
-                pe_math.f32_min(fy, 1.0f32) + (fin.w - 1.0f32) * grade_film_highlight(raw.y, fin.w),
-                pe_math.f32_min(fz, 1.0f32) + (fin.w - 1.0f32) * grade_film_highlight(raw.z, fin.w),
-            )
+            let w = film_spill(raw, fin.w)
+            let lit = |v: f32| -> f32 {
+                let base = (v * (2.51f32 * v + 0.03f32)) / (v * (2.43f32 * v + 0.59f32) + 0.14f32)
+                pe_math.f32_min(base, 1.0f32) + (fin.w - 1.0f32) * grade_film_highlight(v, fin.w)
+            }
+            pe_math.Vec3.new(lit(w.x), lit(w.y), lit(w.z))
         } else {
-            pe_math.Vec3.new(
-                pe_math.f32_clamp(fx, 0.0f32, 1.0f32),
-                pe_math.f32_clamp(fy, 0.0f32, 1.0f32),
-                pe_math.f32_clamp(fz, 0.0f32, 1.0f32),
-            )
+            grade_film(raw)
         }
     } else if balance.w == 1.0f32 {
         let peak = pe_math.f32_max(pe_math.f32_max(raw.x, raw.y), raw.z)
@@ -502,11 +531,7 @@ pub fn GradeTransform.apply(gt: GradeTransform, hdr: pe_math.Vec3, exposure: f32
     }
 
     if fin.y != 1.0f32 {
-        mapped = pe_math.Vec3.new(
-            (mapped.x - 0.18f32) * fin.y + 0.18f32,
-            (mapped.y - 0.18f32) * fin.y + 0.18f32,
-            (mapped.z - 0.18f32) * fin.y + 0.18f32,
-        )
+        mapped = pe_math.Vec3.new(even_contrast(mapped.x, fin.y, peak_out), even_contrast(mapped.y, fin.y, peak_out), even_contrast(mapped.z, fin.y, peak_out))
     }
     let y_luma = grade_luma(mapped)
     let dx = pe_math.f32_max((y_luma + (mapped.x - y_luma) * gain.w) * gain.x + lift.x, 0.0f32)
