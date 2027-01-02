@@ -223,6 +223,7 @@ PY
   fi
 fi
 
+. "$ROOT/scripts/disk_room.sh"
 build_cli_now() {
   echo "==> [build] Building Pure-Venom CLI (targets/pe -> target/release/engine$exe, $opt_desc)..."
   # Per-entry slot (`--slot pe`) avoids cross-entry check thrashing against player/test.
@@ -232,10 +233,10 @@ build_cli_now() {
     if [ -n "${VENOM_DB:-}" ]; then
       mkdir -p "$VENOM_DB"
       # shellcheck disable=SC2086
-      "$VENOM_BIN" build pe.main $opt_desc --db "$VENOM_DB" -o "$raw_bin"
+      with_disk_room scripts "$VENOM_BIN" build pe.main $opt_desc --db "$VENOM_DB" -o "$raw_bin"
     else
       # shellcheck disable=SC2086
-      "$VENOM_BIN" build pe.main $opt_desc --slot pe -o "$raw_bin"
+      with_disk_room scripts "$VENOM_BIN" build pe.main $opt_desc --slot pe -o "$raw_bin"
     fi
   )
   rm -f "$raw_bin.publish.lock" "$tmp_bin" "$tmp_bin.publish.lock" "$out_bin.publish.lock"
