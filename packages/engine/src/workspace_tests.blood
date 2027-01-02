@@ -198,6 +198,35 @@ fn takes_outside_edits() -> Result<(), EngineFault> needs { std.sys.Env, Errands
     opens_quietly(root, rev)
 }
 
+priv const BRASS: str = "{\"op\":\"material.set\",\"id\":\"brass\",\"material\":{\"color\":\"#c9a24b\",\"roughness\":0.3}}"
+priv const WORN: str = "material-instances/worn.json"
+
+test "a file from outside may name what only `main` has" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, ShaderCompiler.Unavailable, Errands.Folder(words()) } {
+        ended_well(takes_a_file_that_needs_main())
+    }
+}
+
+fn takes_a_file_that_needs_main() -> Result<(), EngineFault> needs { std.sys.Env, Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, sid) = service_with_folder("needs-main")?
+    let root = db.root.clone()
+    let asked = "\"session\":\"${sid}\""
+    let own = patch_main(mut svc, sid, BRASS, "a")?
+    assert (try std.sys.Fs.make_dir_all("${root}/material-instances")).is_ok()
+    write_text(root, WORN, "{\"parent\":\"brass\",\"roughness\":0.6}\n")
+    let disk = value_in(folder_asks(mut svc, "workspace.status", asked), "disk")
+    let answer = folder_asks(mut svc, "workspace.import", "${asked},\"base\":\"${own}\",\"disk\":\"${disk}\",\"requestKey\":\"b\"")
+    assert answer.contains("\"changedFiles\":[\"${WORN}\"]")
+    let rev = svc.store.branch_head("main")?
+    assert rev != own && !sync_at(mut svc, sid, rev, "c").contains("disk_conflict")
+    // One that nobody can make sense of stays out
+    write_text(root, WORN, "{\"parent\":\"gold\",\"roughness\":0.6}\n")
+    let now = value_in(folder_asks(mut svc, "workspace.status", asked), "disk")
+    assert folder_asks(mut svc, "workspace.import", "${asked},\"base\":\"${rev}\",\"disk\":\"${now}\",\"requestKey\":\"d\"").starts_with("validation_failed\n")
+    assert svc.store.branch_head("main")? == rev
+    end_service(mut svc, db)
+}
+
 test "files that go against `main`, or that nobody has looked at, stay outside" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, ShaderCompiler.Unavailable, Errands.Folder(words()) } {
         ended_well(leaves_files_outside())
