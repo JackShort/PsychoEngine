@@ -66,7 +66,7 @@ Slot keys resolve in priority order: `"*"` (wildcard) < piece index (`"0"`..`"31
 | `sheenRoughness` | `[0, 1]` | Overrides the fuzz / sheen slab roughness dynamically |
 | `uvOffset` | `[u, v]` in `[-1000, 1000]` | Adds a UV translation in tiled texture space (`v.uv * repeat * uvScale + uvOffset`) |
 | `uvScale` | `[su, sv]` in `[-1000, 1000]`, `\|s\| >= 1e-4` | Scales piece UVs on top of authored `repeat` |
-| `params` | `{ <name>: value \| null }` (up to 16) | Overrides declared named parameters on a bound custom `Material` / `MaterialInstance` for this actor slot (see [Custom programmable materials](custom-materials.md#60-hz-gameplay-overrides)) |
+| `params` | `{ <name>: value \| null }` (up to 64) | Overrides declared named parameters on a bound custom `Material` / `MaterialInstance` for this actor slot (see [Custom programmable materials](custom-materials.md#60-hz-gameplay-overrides)) |
 
 All numeric override fields interpolate smoothly between simulation ticks and round-trip deterministically through snapshots, recordings, seek and replay.
 

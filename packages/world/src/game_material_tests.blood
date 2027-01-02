@@ -294,7 +294,7 @@ test "a library has room for so many of each" {
 
     let wide = MaterialLibrary {}
     let heavy = MasterMaterial {}
-    for i in 0u64..MAX_MATERIAL_PARAMS { let _ = heavy.params.insert("v_${i}", MaterialParam { kind: .Vec4, initial: .Vec4([0.0f32; 4]) }) }
+    for i in 0u64..MAX_ROWS_PER_MATERIAL { let _ = heavy.params.insert("v_${i}", MaterialParam { kind: .Vec4, initial: .Vec4([0.0f32; 4]) }) }
     let _ = wide.masters.insert("heavy", heavy)
     // One master with 16 rows and 127 instances fill the table.
     for i in 0u64..127u64 { let _ = wide.instances.insert("inst_${i}", MaterialInstance { parent: "heavy" }) }
@@ -306,8 +306,28 @@ test "a library has room for so many of each" {
         for i in 0u64..=MAX_MATERIAL_PARAMS { let _ = more.params.insert("p_${i}", MaterialParam { kind: .Scalar, initial: .Scalar(0.0f32) }) }
         let big = MaterialLibrary {}
         let _ = big.masters.insert("big", more)
-        assert refused_with(big) == "materials.big: at most 16 parameters (got 17)"
+        assert refused_with(big) == "materials.big: at most 64 parameters (got 65)"
     }
+}
+
+test "a material may have sixty-four numbers, and no more rows than sixteen" {
+    let many = |count: u64, kind: MaterialKind, value: MaterialValue| -> str {
+        let m = MasterMaterial {}
+        for i in 0u64..count { let _ = m.params.insert("p_${100u64 + i}", MaterialParam { kind, initial: value.clone() }) }
+        let l = MaterialLibrary {}
+        let _ = l.masters.insert("m", m)
+        refused_with(l)
+    }
+    assert many(64u64, .Scalar, .Scalar(0.5f32)) == ""
+    assert many(32u64, .Vec2, .Vec2([1.0f32, 2.0f32])) == ""
+    assert many(16u64, .Vec3, .Vec3([1.0f32, 2.0f32, 3.0f32])) == ""
+    assert many(17u64, .Vec3, .Vec3([1.0f32, 2.0f32, 3.0f32])).starts_with("materials.m: its parameters take 17 rows of four numbers, and 16 are allowed")
+    // A function is called with its parameters, so it keeps a shorter list.
+    let f = MaterialFunction { returns: .F32, body: "return 1.0;" }
+    for i in 0u64..=MAX_FUNCTION_PARAMS { f.params.push(FunctionParam { name: "a_${i}", kind: .F32 }) }
+    let l = MaterialLibrary {}
+    let _ = l.functions.insert("f", f)
+    assert refused_with(l) == "materialFunctions.f: at most 16 parameters"
 }
 
 test "parameters fill their rows in the order of their names and never span two" {
