@@ -208,8 +208,14 @@ pub fn capture_project_screenshot(
 }
 
 /// Copies a folder, if it is there, and leaves the files that `dst` already has. A file that goes away
-/// meanwhile is left out: a running light bake makes and removes some.
+/// meanwhile is left out. Where the disk can, a copy shares its blocks with the original until one of them
+/// is written.
 pub fn copy_tree_if_present(src: str, dst: str, depth: u32) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    copy_tree_without(src, dst, depth, "")
+}
+
+/// The same without the folder `left` at the top.
+priv fn copy_tree_without(src: str, dst: str, depth: u32, left: str) -> Result<(), EngineFault> needs { std.sys.Fs } {
     if depth >= 8u32 { return .Ok(()) }
     let entries = std.sys.Fs.list(src) catch {
         std.sys.IoError { kind, .. } => {
@@ -226,33 +232,37 @@ pub fn copy_tree_if_present(src: str, dst: str, depth: u32) -> Result<(), Engine
         let s = "${src}/${name}"
         let d = "${dst}/${name}"
         if entries[i].kind is std.sys.FileKind.Dir {
-            copy_tree_if_present(s, d, depth + 1u32)?
+            if name != left { copy_tree_if_present(s, d, depth + 1u32)? }
             continue
         }
         if !(entries[i].kind is std.sys.FileKind.File) { continue }
-        if std.sys.Fs.exists(d) catch { std.sys.IoError { .. } => false } { continue }
-        let raw = std.sys.Fs.read(s) catch {
+        let _ = std.sys.Fs.copy_file_with(s, d, std.sys.CopyOptions { overwrite: .FailIfExists, mode: .Default }) catch {
             std.sys.IoError { kind, .. } => {
-                if kind is .NotFound { continue }
-                return .Err(EngineFault.new("io_error", "cannot read '${s}': ${kind.message()}"))
+                if kind is .Exists || !(std.sys.Fs.exists(s) catch { std.sys.IoError { .. } => true }) { continue }
+                return .Err(EngineFault.new("io_error", "cannot copy '${s}' to '${d}': ${kind.message()}"))
             }
-        }
-        std.sys.Fs.write(d, raw) catch {
-            std.sys.IoError { kind, .. } => return .Err(EngineFault.new("io_error", "cannot write '${d}': ${kind.message()}"))
         }
     }
     .Ok(())
 }
 
-/// Copies a project's binary asset blobs, imported asset sources/models, UI assets, and baked
-/// lightmaps from `source_root` into `stage_dir` so `--preview-worker` / `--project` rendering
-/// resolves every imported texture, model, sky, UI font/image, and lightmap for any revision.
-priv fn stage_project_blobs_if_present(source_root: str, stage_dir: str) -> Result<(), EngineFault> needs { std.sys.Fs } {
-    copy_tree_if_present("${source_root}/.engine/blobs", "${stage_dir}/.engine/blobs", 0u32)?
-    copy_tree_if_present("${source_root}/.engine/light", "${stage_dir}/.engine/light", 0u32)?
-    copy_tree_if_present("${source_root}/assets", "${stage_dir}/assets", 0u32)?
-    copy_tree_if_present("${source_root}/ui", "${stage_dir}/ui", 0u32)?
-    .Ok(())
+/// Brings into the copy of a revision what its texts do not hold: the interface and the files below `assets`.
+/// Those that are named by their content stay where they are. They are most of a project, never change, and
+/// whoever reads the copy finds them through `pe_project.stored_path`, as it lies in the `.engine` folder of
+/// the project. A copy that lies elsewhere gets them too.
+pub fn stage_project_files(source_root: str, stage_dir: str) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    let inside = match pe_project.copied_from(stage_dir) { .Some(home) => is_same_folder(home, source_root), .None => false }
+    if !inside { copy_tree_if_present("${source_root}/.engine/blobs", "${stage_dir}/.engine/blobs", 0u32)? }
+    copy_tree_without("${source_root}/assets", "${stage_dir}/assets", 0u32, if inside { "data" } else { "" })?
+    copy_tree_if_present("${source_root}/ui", "${stage_dir}/ui", 0u32)
+}
+
+/// Whether two paths lead to one folder, however they are written.
+priv fn is_same_folder(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a == b { return true }
+    let one = std.sys.Fs.resolve(a) catch { std.sys.IoError { .. } => return false }
+    let other = std.sys.Fs.resolve(b) catch { std.sys.IoError { .. } => return false }
+    one == other
 }
 
 /// Canonical public pass name matching `origin/main` `crates/engine/src/preview/frame.rs::public`.
