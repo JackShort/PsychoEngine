@@ -256,3 +256,25 @@ test "an import asks for all files with clips at once" {
     let next = import_model_with_files("figure.glb", model.view_of(), "{\"clipFiles\":[\"a.fbx\",\"b.fbx\"]}", ImportLimits.default(), .Some(brought))?
     match next { .ReadFbx(files) => { assert files.len() == 2u64 }, .Cooked(_) | .Wants(_) => { assert false } }
 }
+
+/// A movement as USD writes it, in centimetres, with a skeleton or without one. It goes 2 m forward and turns the spine.
+priv fn cf_usd(skeleton: bool) -> Vec<u8> {
+    let joints = "uniform token[] joints = [\"Hips\", \"Hips/Spine\", \"Hips/Spine/Arm\"]"
+    let place = |x: u32, y: u32| -> str { "((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), ($x, $y, 0, 1))" }
+    let bones = if skeleton { "def Skeleton \"Bones\" {\n $joints\n uniform matrix4d[] restTransforms = [${place(0u32, 100u32)}, ${place(0u32, 50u32)}, ${place(30u32, 20u32)}]\n uniform matrix4d[] bindTransforms = [${place(0u32, 100u32)}, ${place(0u32, 150u32)}, ${place(30u32, 170u32)}]\n rel skel:animationSource = </Take>\n}\n" } else { "" }
+    let text = "#usda 1.0\n(\n metersPerUnit = 0.01\n upAxis = \"Y\"\n)\n${bones}def SkelAnimation \"Take\" {\n $joints\n float3[] translations.timeSamples = { 0: [(0, 100, 0), (0, 50, 0), (30, 20, 0)], 24: [(0, 100, 200), (0, 50, 0), (30, 20, 0)], }\n quatf[] rotations.timeSamples = { 0: [(1, 0, 0, 0), (1, 0, 0, 0), (1, 0, 0, 0)], 24: [(1, 0, 0, 0), (0.70710677, 0, 0, 0.70710677), (1, 0, 0, 0)], }\n half3[] scales = [(1, 1, 1), (1, 1, 1), (1, 1, 1)]\n}\n"
+    std.bytes.of_str(text)
+}
+
+test "the movement of a USD moves the figure of another file, with a skeleton beside it or without" {
+    let model = cf_glb(cf_figure().view_of(), true, [])
+    for skeleton in [true, false] {
+        let made = cf_import(model.view_of(), "{\"clipFiles\":[\"Walk.usda\"]}", [("Walk.usda", cf_usd(skeleton))])?
+        cf_near("hips $skeleton", cf_end(made, "Walk", "Hips"), 0.0f32, 1.0f32, 2.0f32)
+        cf_near("arm $skeleton", cf_end(made, "Walk", "Arm"), -0.2f32, 1.8f32, 2.0f32)
+        // Alone it is a library
+        let library = import_selected_model("Walk.usda", cf_usd(skeleton).view_of(), "{}", ImportLimits.default())?
+        assert library.model_file.model.pieces.is_empty() && library.model_file.model.rig.clips[0u64].name == "Walk"
+        cf_near("library $skeleton", cf_end(library, "Walk", "Arm"), -0.2f32, 1.8f32, 2.0f32)
+    }
+}
