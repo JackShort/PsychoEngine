@@ -3,9 +3,9 @@
 namespace pe_importers
 
 @inline
-priv fn sure(x: f32) -> f32 { pe_math.f32_clamp(x, 0.0f32, 1.0f32) }
+fn sure(x: f32) -> f32 { pe_math.f32_clamp(x, 0.0f32, 1.0f32) }
 @inline
-priv fn rise(a: f32, b: f32, x: f32) -> f32 { let t = sure((x - a) / (b - a)); t * t * (3.0f32 - 2.0f32 * t) }
+fn rise(a: f32, b: f32, x: f32) -> f32 { let t = sure((x - a) / (b - a)); t * t * (3.0f32 - 2.0f32 * t) }
 
 /// The relief of a material, as its pictures have it.
 struct LayerRelief {
@@ -198,6 +198,9 @@ struct LayerMask {
     /// How far each term about edges and cavities holds
     on: Vec<Vec<f32>>
     except: Vec<Vec<f32>>
+    grows: Vec<Vec<f32>>
+    /// Whether the picture says where veins grow, and not where they are cut off
+    sown: bool
     /// Slopes as wide as a tuft sees them, when a term asks which way the surface faces
     leans: Vec<[f32; 2]>
     seed: u64
@@ -209,11 +212,13 @@ struct LayerMask {
     body: f32
     /// How many lumps fit into pictures that repeat
     tufts: [u32; 2]
+    /// What grows for each term, those of `except` after those of `on`. Empty when nothing does.
+    veins: Vec<Option<Strokes>>
 }
 
 /// How far a term holds at a texel, 0 to 1.
 @inline
-priv fn LayerMask.term(m: LayerMask, t: LayerTerm, there: [f32], i: u64, site: LayerSite) -> f32 {
+priv fn LayerMask.term(m: LayerMask, t: LayerTerm, there: [f32], grown: Option<view Strokes>, i: u64, site: LayerSite) -> f32 {
     let holds = match t.place {
         .Edges { .. } => if there.is_empty() { 0.0f32 } else { there[i] }
         .Cavities { .. } => if there.is_empty() { 0.0f32 } else { there[i] }
@@ -222,6 +227,8 @@ priv fn LayerMask.term(m: LayerMask, t: LayerTerm, there: [f32], i: u64, site: L
             let over = rise(at - half, at + half, site.p.y - m.sites.low)
             if below { 1.0f32 - over } else { over }
         }
+        .Near { at, radius } => 1.0f32 - rise(radius * 0.4f32, radius, line_far(site.p, at.view_of()))
+        .Veins { .. } => if grown is .Some(veins) { veins.at(site, m.sites.texel).0 } else { 0.0f32 }
         .Slope { way, angle } => {
             let n = m.lean(i, site)
             let c = std.f32.cos(angle)
@@ -229,6 +236,71 @@ priv fn LayerMask.term(m: LayerMask, t: LayerTerm, there: [f32], i: u64, site: L
         }
     }
     holds * t.strength
+}
+/// How many metres a texel is from the next border between plates of this length, and a slow wave of -1 to 1 there.
+/// `bend` is how far the borders wander, in lengths.
+priv fn LayerMask.border(m: LayerMask, i: u64, length: f32, bend: f32, seed: u64) -> (f32, f32) {
+    if m.sites.repeats {
+        let (u, v) = (((i % m.sites.edge).to_f32() + 0.5f32) / m.sites.edge.to_f32(), ((i / m.sites.edge).to_f32() + 0.5f32) / m.sites.edge.to_f32())
+        let n = pe_math.f32_clamp(std.f32.round(m.sites.metres / length), 1.0f32, 1024.0f32)
+        let (cells, t) = ([n.to_u32(), n.to_u32()], 1.0f32 / m.sites.edge.to_f32())
+        let (a, b) = (art.wave_cloud_tiled(u, v, cells, 3u64, 0.6f32, seed + 5u64, t) * bend / n, art.wave_cloud_tiled(u, v, cells, 3u64, 0.6f32, seed + 7u64, t) * bend / n)
+        let (off, _) = art.wave_border_tiled(u + a - std.f32.floor(u + a), v + b - std.f32.floor(v + b), cells, seed)
+        return (off * m.sites.metres / n, art.wave_cloud_tiled(u, v, cells, 2u64, 0.5f32, seed + 11u64, t))
+    }
+    let site = m.sites.at(i)
+    let (p, by) = (site.p.as_dvec3(), 1.0 / length.to_f64())
+    let wander = |k: u64| -> f64 { (art.wave_cloud(p.x, p.y, p.z, length, 3u64, 0.6f32, seed + k, m.sites.texel) * bend).to_f64() }
+    let (off, faces) = art.wave_border(p.x * by + wander(5u64), p.y * by + wander(7u64), p.z * by + wander(9u64), seed)
+    // A border that lies almost flat in the surface would be a blot and not a line.
+    let flat = faces.dot(site.n)
+    let along = std.f32.sqrt(pe_math.f32_max(1.0f32 - flat * flat, 0.0f32))
+    (off * length / pe_math.f32_max(along * along, 0.02f32), art.wave_cloud(p.x, p.y, p.z, length * 1.7f32, 2u64, 0.5f32, seed + 11u64, m.sites.texel))
+}
+/// Where the layer has broken: 1 in a crack, 0 on a plate, and below 0 where the rim of a plate has curled up. `full` is
+/// how far the layer reaches around this texel, 0 to 1. Only what is thick breaks when it dries.
+priv fn LayerMask.crack(m: LayerMask, i: u64, full: f32) -> f32 {
+    let thick = rise(0.6f32, 0.95f32, full)
+    if thick <= 0.0f32 { return 0.0f32 }
+    let (open, curl) = (0.0f32, 0.0f32)
+    let (length, wide) = (m.layer.cracks, m.layer.crack_width)
+    for k in 0u64..2u64 {
+        let (off, swell) = m.border(i, length, 0.22f32, m.seed + 211u64 + 37u64 * k)
+        // The second and finer ones do not run everywhere.
+        let real = wide * thick * (if k == 0u64 { 0.75f32 + 0.5f32 * swell } else { rise(-0.1f32, 0.3f32, swell) })
+        let drawn = pe_math.f32_max(real, 1.2f32 * m.sites.texel)
+        open = pe_math.f32_max(open, (1.0f32 - rise(0.25f32, 0.75f32, off / drawn)) * sure(real / (0.7f32 * m.sites.texel)))
+        if k == 0u64 { curl = thick * (1.0f32 - rise(0.0f32, 1.0f32, off / (length * 0.22f32))) }
+        length *= 0.4f32
+        wide *= 0.45f32
+    }
+    if open > 0.0f32 { open } else { -curl }
+}
+/// What grows for a term, with those of `except` after those of `on`.
+@inline
+priv fn LayerMask.grown(m: LayerMask, k: u64) -> Option<view Strokes> { if k < m.veins.len() && m.veins[k] is .Some(v) { .Some(v) } else { .None } }
+/// The place of a texel. A picture that repeats lies flat, its corner at the origin.
+fn LayerMask.spot(m: LayerMask, i: u64) -> LayerSite {
+    if !m.sites.repeats { return m.sites.at(i) }
+    let p = pe_math.Vec3.new(((i % m.sites.edge).to_f32() + 0.5f32) * m.sites.texel, 0.0f32, ((i / m.sites.edge).to_f32() + 0.5f32) * m.sites.texel)
+    LayerSite { p, n: pe_math.Vec3.unit_y(), right: pe_math.Vec3.unit_x(), up: pe_math.Vec3.unit_z().neg() }
+}
+/// How much of the layer lies at a texel, 0 to 1. `value` is how sure it is there without what ran and flew from it.
+fn LayerMask.full(m: LayerMask, i: u64, value: f32, strokes: Option<view Strokes>) -> f32 {
+    let site = m.spot(i)
+    let out = if !m.layer.film() { 1.0f32 } else if value <= 0.45f32 { 0.0f32 } else {
+        // It is thin nearly everywhere and only stands in pools where most of it landed.
+        let pool = rise(-0.3f32, 0.45f32, m.cloud(i, m.layer.patches, 3u64, 0.4f32, 89u64))
+        0.15f32 + 0.3f32 * pool * rise(0.5f32, 0.9f32, value) + 0.7f32 * pool * pool * rise(0.9f32, 1.0f32, value)
+    }
+    if strokes is .Some(s) { let (sure_of, full) = s.at(site, m.sites.texel); if sure_of > 0.3f32 {
+        // It gets thicker from its rim on, so that nothing steps where it crosses a stain.
+        out = pe_math.f32_max(out, if m.layer.film() { 0.15f32 + (full - 0.15f32) * rise(0.5f32, 0.8f32, sure_of) } else { full })
+    } }
+    for k in 0u64..m.veins.len() { if m.veins[k] is .Some(v) { let (sure_of, full) = v.at(site, m.sites.texel); if sure_of > 0.0f32 { out = full } } }
+    // It never dried evenly.
+    if m.layer.film() && out > 0.0f32 { out *= 1.0f32 + 0.35f32 * m.drift(i) }
+    out
 }
 /// Which way the surface faces with its relief.
 @inline
@@ -238,17 +310,34 @@ priv fn LayerMask.lean(m: LayerMask, i: u64, site: LayerSite) -> pe_math.Vec3 {
     site.n.add(site.right.scale(s[0u64] * 0.7f32)).add(site.up.scale(s[1u64] * 0.7f32)).normalize_or_zero()
 }
 
+/// How well veins grow at each texel, 0 to 1, by the picture of the layer and by `where`. Empty when it is all the same.
+fn LayerMask.fertile(m: LayerMask) -> Vec<f32> {
+    if m.layer.grows.is_empty() && !(m.sown && m.picture is .Some(_)) { return [] }
+    let many = m.sites.edge * m.sites.edge
+    let out = Vec.with_capacity<f32>(many)
+    for i in 0u64..many {
+        let holds = if m.sown && m.picture is .Some(own) { own.rgba[4u64 * i].to_f32() / 255.0f32 } else { 1.0f32 }
+        if holds > 0.0f32 && !m.layer.grows.is_empty() && (m.sites.repeats || m.sites.own(i)) {
+            let (site, bare) = (m.spot(i), 1.0f32)
+            for k in 0u64..m.layer.grows.len() { bare *= 1.0f32 - m.term(m.layer.grows[k], m.grows[k].view_of(), .None, i, site) }
+            holds *= 1.0f32 - bare
+        }
+        out.push(holds)
+    }
+    move out
+}
+
 /// How much of its surroundings the layer wants to cover, 0 to 1.
 fn LayerMask.share(m: LayerMask, i: u64) -> f32 {
-    let site = if m.sites.repeats { LayerSite { p: pe_math.Vec3.zero(), n: pe_math.Vec3.unit_y(), right: pe_math.Vec3.unit_x(), up: pe_math.Vec3.unit_z() } } else { m.sites.at(i) }
+    let site = m.spot(i)
     let share = m.layer.amount
-    if m.picture is .Some(own) { share *= own.rgba[4u64 * i].to_f32() / 255.0f32 }
+    if !m.sown && m.picture is .Some(own) { share *= own.rgba[4u64 * i].to_f32() / 255.0f32 }
     if !m.layer.on.is_empty() {
         let bare = 1.0f32
-        for k in 0u64..m.layer.on.len() { bare *= 1.0f32 - m.term(m.layer.on[k], m.on[k].view_of(), i, site) }
+        for k in 0u64..m.layer.on.len() { bare *= 1.0f32 - m.term(m.layer.on[k], m.on[k].view_of(), m.grown(k), i, site) }
         share *= 1.0f32 - bare
     }
-    for k in 0u64..m.layer.except.len() { share *= 1.0f32 - m.term(m.layer.except[k], m.except[k].view_of(), i, site) }
+    for k in 0u64..m.layer.except.len() { share *= 1.0f32 - m.term(m.layer.except[k], m.except[k].view_of(), m.grown(m.layer.on.len() + k), i, site) }
     share
 }
 
@@ -341,6 +430,17 @@ fn LayerMask.wander(m: LayerMask, i: u64) -> f32 {
     let p = m.sites.at(i).p.as_dvec3()
     art.wave_cloud(p.x, p.y, p.z, m.body * 0.7f32, 3u64, 0.6f32, seed, m.sites.texel)
 }
+/// Waves over the surface, the first of them `long` metres, that repeat where the pictures do. About -1 to 1.
+fn LayerMask.cloud(m: LayerMask, i: u64, long: f32, octaves: u64, keep: f32, salt: u64) -> f32 {
+    if !m.sites.repeats { let p = m.sites.at(i).p.as_dvec3(); return art.wave_cloud(p.x, p.y, p.z, long, octaves, keep, m.seed + salt, m.sites.texel) }
+    let edge = m.sites.edge.to_f32()
+    let cells = pe_math.f32_clamp(std.f32.round(m.sites.metres / long), 1.0f32, 1024.0f32).to_u32()
+    art.wave_cloud_tiled(((i % m.sites.edge).to_f32() + 0.5f32) / edge, ((i / m.sites.edge).to_f32() + 0.5f32) / edge, [cells, cells], octaves, keep, m.seed + salt, 1.0f32 / edge)
+}
+/// How dull it is from place to place, 0 to 1.
+fn LayerMask.dull(m: LayerMask, i: u64) -> f32 {
+    rise(-0.45f32, 0.45f32, m.cloud(i, pe_math.f32_max(m.layer.thick * 3.0f32, m.layer.patches * 0.12f32), 4u64, 0.65f32, 79u64))
+}
 /// Large differences within the layer, -1 to 1: where it is old, dry or wet.
 fn LayerMask.drift(m: LayerMask, i: u64) -> f32 {
     let seed = m.seed + 53u64
@@ -359,7 +459,9 @@ enum LayerStep {
     /// The same with what hangs down. `a` has the shares.
     Hang(view LayerStream)
     /// Where the layer is with its drips. `a` has where it is without them.
-    Drip(view LayerDrips)
+    Drip(view Strokes)
+    /// How much of the layer lies at each place. `a` is where it is without what ran and flew from it.
+    Full(Option<view Strokes>)
     /// The mean of the surroundings
     Near(view LayerField)
     /// Where the layer is, 0 to 1. `a` has the shares.
@@ -370,6 +472,8 @@ enum LayerStep {
     Inside
     /// The same, but it only begins at the edge. `a` has the reach.
     Core
+    /// Where it has broken into plates. `a` is how far the layer reaches around each place.
+    Crack
     /// Its tufts. `a` is above 0 where some are.
     Lumps
     /// The reach of a layer that ends in single tufts. `a` has what is inside, spread over the width of a cushion.
@@ -391,7 +495,8 @@ fn LayerPass.fill(p: LayerPass, from: u64, mut row: [f32]) {
         row[j] = match p.step {
             .Share => m.share(i)
             .Hang(stream) => m.hang(i, p.a[i], stream)
-            .Drip(drips) => pe_math.f32_max(p.a[i], drips.at(m.sites.at(i), m.sites.texel))
+            .Drip(drips) => pe_math.f32_max(p.a[i], drips.at(m.sites.at(i), m.sites.texel).0)
+            .Full(strokes) => m.full(i, p.a[i], strokes)
             .Near(field) => field.at(m.sites.at(i))
             .Value => m.value(i, p.a[i])
             .Reach => if p.a[i] > 0.0f32 { m.reach(i, p.a[i]) } else { 0.0f32 }
@@ -401,6 +506,7 @@ fn LayerPass.fill(p: LayerPass, from: u64, mut row: [f32]) {
                 let out = 1.0f32 - sure((p.a[i] - 0.46f32) / 0.54f32)
                 std.f32.sqrt(1.0f32 - out * out)
             }
+            .Crack => m.crack(i, p.a[i])
             .Lumps => if p.a[i] > 0.0f32 {
                 // Young growth at the rim is finer than the middle of a cushion.
                 let old = rise(0.45f32, 1.0f32, p.a[i])
@@ -455,13 +561,23 @@ fn LayerMask.new(layer: LayerSource, sites: view LayerSites, relief: view LayerR
     let across = std.f32.round(sites.metres / layer.patches)
     let cells = pe_math.f32_clamp(across, 1.0f32, 512.0f32).to_u32()
     let faces = |terms: [LayerTerm]| -> bool { for t in terms { if t.place is .Slope { .. } { break true } } else { false } }
-    let leans: Vec<[f32; 2]> = if !relief.slopes.is_empty() && (faces(layer.on.view_of()) || faces(layer.except.view_of())) {
+    let leans: Vec<[f32; 2]> = if !relief.slopes.is_empty() && (faces(layer.on.view_of()) || faces(layer.except.view_of()) || faces(layer.grows.view_of())) {
         relief.leans(pe_math.f32_max(grain * 2.0f32, 0.008f32), sites.texel)
     } else { [] }
     let tufts = if grain > 0.0f32 { pe_math.f32_clamp(std.f32.round(sites.metres / grain), 1.0f32, 2048.0f32).to_u32() } else { 1u32 }
-    LayerMask {
-        leans: move leans, grain, body, tufts: [tufts, tufts]
-        on: measure(layer.on.view_of()), except: measure(layer.except.view_of()), layer: layer.clone(), sites, relief, picture: move picture, mapped
+    let grow = |terms: [LayerTerm]| -> bool { for t in terms { if t.place is .Veins { .. } { break true } } else { false } }
+    let sown = grow(layer.on.view_of())
+    let out = LayerMask {
+        veins: [], leans: move leans, grain, body, tufts: [tufts, tufts]
+        on: measure(layer.on.view_of()), except: measure(layer.except.view_of()), grows: measure(layer.grows.view_of()), sown, layer: layer.clone(), sites, relief, picture: move picture, mapped
         main: move main, seed: layer.seed.to_u64() * 977u64 + place * 131u64, octaves, cells: [cells, cells]
     }
+    if sown || grow(layer.except.view_of()) {
+        let veins: Vec<Option<Strokes>> = []
+        for terms in [layer.on.view_of(), layer.except.view_of()] { for t in terms {
+            veins.push(if t.place is .Veins { apart, width, starts, clumps } { .Some(out.grow(apart, width, starts.view_of(), clumps)) } else { .None })
+        } }
+        out.veins = move veins
+    }
+    move out
 }
