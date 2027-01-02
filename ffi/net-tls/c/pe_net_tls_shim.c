@@ -76,6 +76,25 @@ typedef void *pe_dylib_t;
 #define PE_TLS_MODE PE_TLS_BACKEND_NONE
 #endif
 
+#if PE_TLS_MODE != PE_TLS_BACKEND_NONE
+/* Whether OpenSSL is there. On Windows its two libraries lie beside the program and load late, so a game
+ * without rooms never reads them. A call into a library that is missing would end the program, so everything
+ * that makes a first object of OpenSSL asks here. All other calls take an object that came from those. */
+static int pe_tls_ready(void) {
+#ifdef _WIN32
+    static volatile LONG known = 0; /* 1 there, 2 missing */
+    LONG state = InterlockedCompareExchange(&known, 0, 0);
+    if (state == 0) {
+        state = LoadLibraryW(L"libcrypto-3.dll") && LoadLibraryW(L"libssl-3.dll") ? 1 : 2;
+        InterlockedExchange(&known, state);
+    }
+    return state == 1;
+#else
+    return 1;
+#endif
+}
+#endif
+
 static uint64_t pe_now_ns(void) {
 #ifdef _WIN32
     return (uint64_t)GetTickCount64() * 1000000ull;
@@ -91,7 +110,7 @@ static uint64_t pe_now_ns(void) {
 static uint64_t pe_random_u64(void) {
     uint64_t v = 0u;
 #if PE_TLS_MODE != PE_TLS_BACKEND_NONE
-    if (RAND_bytes((unsigned char *)&v, (int)sizeof(v)) == 1 && v != 0u) {
+    if (pe_tls_ready() && RAND_bytes((unsigned char *)&v, (int)sizeof(v)) == 1 && v != 0u) {
         return v;
     }
 #endif
@@ -221,17 +240,20 @@ static void pe_sockaddr_to_addr(const struct sockaddr_storage *ss, PeNetAddr *ou
 void pe_net_caps(PeNetCaps *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
-    out->tls_backend = PE_TLS_MODE;
+    out->tls_backend = PE_TLS_BACKEND_NONE;
     out->has_udp = 1u;
     out->has_tcp = 1u;
     out->max_datagram_bytes = 1200u;
 #if PE_TLS_MODE != PE_TLS_BACKEND_NONE
-    out->tls_version_num = (uint32_t)(OPENSSL_VERSION_NUMBER & 0xFFFFFFFFu);
-    out->flags |= 1u; /* TLS 1.3 capable */
-    out->flags |= 2u; /* ECDSA P-256 self-signed certgen capable */
-    out->flags |= 4u; /* SPKI SHA-256 pinning capable */
-    out->flags |= 8u; /* DTLS 1.2 datagrams */
-    out->dtls = 1u;
+    if (pe_tls_ready()) {
+        out->tls_backend = PE_TLS_MODE;
+        out->tls_version_num = (uint32_t)(OPENSSL_VERSION_NUMBER & 0xFFFFFFFFu);
+        out->flags |= 1u; /* TLS 1.3 capable */
+        out->flags |= 2u; /* ECDSA P-256 self-signed certgen capable */
+        out->flags |= 4u; /* SPKI SHA-256 pinning capable */
+        out->flags |= 8u; /* DTLS 1.2 datagrams */
+        out->dtls = 1u;
+    }
 #endif
     if (pe_rtc_probe_backend() == PE_RTC_BACKEND_LIBDC) {
         out->flags |= 16u; /* Native libdatachannel loaded dynamically */
@@ -658,6 +680,10 @@ void pe_net_tls_generate_self_signed(
     if (!out) return;
     memset(out, 0, sizeof(*out));
 #if PE_TLS_MODE != PE_TLS_BACKEND_NONE
+    if (!pe_tls_ready()) {
+        out->status = PE_NET_ERR_UNAVAILABLE;
+        return;
+    }
     if (valid_days == 0 || valid_days > 3650u) {
         valid_days = 14u; /* WebTransport 14-day maximum for serverCertificateHashes */
     }
@@ -812,6 +838,10 @@ void pe_net_tls_hash_cert_spki(
         return;
     }
 #if PE_TLS_MODE != PE_TLS_BACKEND_NONE
+    if (!pe_tls_ready()) {
+        out->status = PE_NET_ERR_UNAVAILABLE;
+        return;
+    }
     const unsigned char *p = der_ptr;
     X509 *cert = d2i_X509(NULL, &p, (long)der_len);
     if (!cert) {
@@ -834,6 +864,7 @@ uint64_t pe_net_tls_ctx_new_pem(
 ) {
     if (!cfg) return 0u;
 #if PE_TLS_MODE != PE_TLS_BACKEND_NONE
+    if (!pe_tls_ready()) return 0u;
     const SSL_METHOD *method = cfg->is_server ? TLS_server_method() : TLS_client_method();
     SSL_CTX *ctx = SSL_CTX_new(method);
     if (!ctx) return 0u;
@@ -907,6 +938,11 @@ uint64_t pe_net_tls_ctx_new_pem(
         }
     } else if (!cfg->is_server && cfg->verify_peer) {
         SSL_CTX_set_default_verify_paths(ctx);
+#if defined(_WIN32) && !defined(OPENSSL_IS_BORINGSSL)
+        /* Those are folders that Windows does not have. It keeps the authorities that it trusts in a store. */
+        SSL_CTX_load_verify_store(ctx, "org.openssl.winstore://");
+        ERR_clear_error();
+#endif
     }
 
     if (cfg->verify_peer) {
@@ -1397,6 +1433,7 @@ uint64_t pe_net_dtls_ctx_new(
     const uint8_t *key_pem_ptr,  uint64_t key_pem_len
 ) {
 #if PE_TLS_MODE != PE_TLS_BACKEND_NONE
+    if (!pe_tls_ready()) return 0u;
     SSL_CTX *ctx = SSL_CTX_new(is_server ? DTLS_server_method() : DTLS_client_method());
     if (!ctx) return 0u;
     int ok = SSL_CTX_set_min_proto_version(ctx, DTLS1_2_VERSION) == 1
@@ -1444,8 +1481,8 @@ static unsigned int pe_dtls_wait_us(SSL *ssl, unsigned int last_us) {
 /* One peer. A client's first datagram is ready at once. */
 uint64_t pe_net_dtls_open(uint64_t ctx_handle, uint32_t is_server) {
 #if PE_TLS_MODE != PE_TLS_BACKEND_NONE
-    BIO_METHOD *method = pe_dtls_bio();
-    if (ctx_handle == 0u || !method) return 0u;
+    BIO_METHOD *method = ctx_handle != 0u ? pe_dtls_bio() : NULL;
+    if (!method) return 0u;
     PeDtls *d = (PeDtls *)calloc(1u, sizeof(PeDtls));
     if (!d) return 0u;
     d->ssl = SSL_new((SSL_CTX *)(uintptr_t)ctx_handle);

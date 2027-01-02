@@ -741,6 +741,9 @@ class MultiHostStageAndWindowsPackagingTests(unittest.TestCase):
             player_bytes = make_pe32_plus_x64()
             vc_bytes = self._make_signed_pe_dll()
             sdl_bytes = self._make_signed_pe_dll(version=(3, 4, 22, 0))
+            for folder in ("bin", "native", "native/authoring"):
+                for name in ("libcrypto-3.dll", "libssl-3.dll"):
+                    (stage_src / folder / name).write_bytes(vc_bytes)
             (stage_src / "bin/pe.exe").write_bytes(pe_bytes)
             (stage_src / "bin/vcruntime140.dll").write_bytes(vc_bytes)
             (stage_src / "native/psychoengine-player.exe").write_bytes(player_bytes)
@@ -841,6 +844,8 @@ class MultiHostStageAndWindowsPackagingTests(unittest.TestCase):
                     "psychoengine/bin/vcruntime140.dll",
                     "psychoengine/target/native/psychoengine-player.exe",
                     "psychoengine/target/native/SDL3.dll",
+                    *(f"psychoengine/{folder}/{name}" for folder in ("bin", "target/native", "target/native/authoring")
+                      for name in ("libcrypto-3.dll", "libssl-3.dll")),
                     "psychoengine/target/native/vcruntime140.dll",
                     "psychoengine/target/native/psychoengine-player.json",
                     "psychoengine/target/native/NATIVE-THIRD-PARTY-NOTICES.txt",
