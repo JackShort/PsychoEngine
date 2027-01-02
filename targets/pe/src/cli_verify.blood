@@ -351,45 +351,16 @@ pub fn run_mcp_self_test(
     // 5. Grant enforcement verification: Stage-gated plugin command MUST fail on read-only session!
     let grant_denied_ok = true
     let grant_allowed_ok = true
-    if bundle.filter.has(IDX_NAVIGATION) {
-        let denied = match mcp.handle_raw_with_plugin<StockPluginBundle>(
-            mut svc,
-            .Some(bundle),
-            "{\"jsonrpc\":\"2.0\",\"id\":50,\"method\":\"tools/call\",\"params\":{\"name\":\"navigation_clear\",\"arguments\":{\"base\":\"read-only\",\"requestKey\":\"no-stage\",\"session\":\"${ro_sid}\"}}}",
-        ) { .Some(x) => x, .None => "" }
+    if bundle.filter.has(IDX_MODELER) {
+        let build = |id: u64, session: str, base: str| -> str {
+            let source = std.json.encode("pub fn model() needs { Recipe } { part(\"body\", box(0.2, 0.2, 0.2)) }")
+            "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"model_build\",\"arguments\":{\"id\":\"self-test\",\"source\":$source,\"base\":\"$base\",\"session\":\"$session\",\"requestKey\":\"mcp-build-$id\"}}}"
+        }
+        let denied = mcp.handle_raw_with_plugin<StockPluginBundle>(mut svc, .Some(bundle), build(50u64, ro_sid, "read-only")) ?? ""
         grant_denied_ok = denied.contains("\"isError\":true") && denied.contains("capability_denied")
-
-        let mcp_base = svc.store.branch_head("main")?
-        let allowed = match mcp.handle_raw_with_plugin<StockPluginBundle>(
-            mut svc,
-            .Some(bundle),
-            "{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"tools/call\",\"params\":{\"name\":\"navigation_clear\",\"arguments\":{\"base\":\"${mcp_base}\",\"session\":\"${full_sid}\",\"requestKey\":\"mcp-nav-clear\"}}}",
-        ) { .Some(x) => x, .None => "" }
-        grant_allowed_ok = allowed.contains("\"isError\":false")
-    } else if bundle.filter.has(IDX_OCEAN) {
-        let denied = match mcp.handle_raw_with_plugin<StockPluginBundle>(
-            mut svc,
-            .Some(bundle),
-            "{\"jsonrpc\":\"2.0\",\"id\":50,\"method\":\"tools/call\",\"params\":{\"name\":\"water_clear\",\"arguments\":{\"base\":\"read-only\",\"requestKey\":\"no-stage\",\"session\":\"${ro_sid}\"}}}",
-        ) { .Some(x) => x, .None => "" }
-        grant_denied_ok = denied.contains("\"isError\":true") && denied.contains("capability_denied")
-
-        // Clearing an absent ocean configuration correctly fails. Stage a real
-        // spectrum first, then clear the resulting revision in the same project.
-        let initial_base = svc.store.branch_head("main")?
-        let configured = match mcp.handle_raw_with_plugin<StockPluginBundle>(
-            mut svc,
-            .Some(bundle),
-            "{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"tools/call\",\"params\":{\"name\":\"water_configure\",\"arguments\":{\"base\":\"${initial_base}\",\"session\":\"${full_sid}\",\"requestKey\":\"mcp-water-create\",\"value\":{\"spectral\":{\"level\":0.25,\"wind\":[-8,0],\"fetch\":80000}}}}}",
-        ) { .Some(x) => x, .None => "" }
-        let mcp_base = svc.store.branch_head("main")?
-        let allowed = match mcp.handle_raw_with_plugin<StockPluginBundle>(
-            mut svc,
-            .Some(bundle),
-            "{\"jsonrpc\":\"2.0\",\"id\":52,\"method\":\"tools/call\",\"params\":{\"name\":\"water_clear\",\"arguments\":{\"base\":\"${mcp_base}\",\"session\":\"${full_sid}\",\"requestKey\":\"mcp-water-clear\"}}}",
-        ) { .Some(x) => x, .None => "" }
-        grant_allowed_ok = configured.contains("\"isError\":false") && mcp_base != initial_base
-            && allowed.contains("\"isError\":false")
+        let base = svc.store.branch_head("main")?
+        let allowed = mcp.handle_raw_with_plugin<StockPluginBundle>(mut svc, .Some(bundle), build(51u64, full_sid, base)) ?? ""
+        grant_allowed_ok = allowed.contains("\"isError\":false") && svc.store.branch_head("main")? != base
     }
 
     // 6. resources/read

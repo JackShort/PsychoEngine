@@ -1,0 +1,317 @@
+/// The text of `packages/scene-recipe/src/joints.blood`.
+/// `scripts/recipe_texts.py` writes this file. Change the file it names, then run it.
+namespace pe
+
+const SCENE_RECIPE_JOINTS: str = r##"/// Bodies that hold on to each other: a door in its hinge, a chain, a sword in a hand, the limbs of a fighter. And models
+/// that follow bodies, so a fighter falls with his coat on.
+///
+/// ```
+/// place("arm", shape(capsule(0.05, 0.3)), [0.0, 1.5, 0.0], with: [loose(capsule(0.05, 0.3), 2.0).physical(layer: 4.0, meets: 3.0, drag: 0.2, spin_drag: 1.8, fast: true)])
+/// place("hand", shape(ball(0.05)), [0.0, 1.3, 0.0], with: [loose(ball(0.05), 0.5)])
+/// place("axe", shape(box([0.05, 0.6, 0.05])), [0.0, 1.3, 0.1], with: [loose(together([cylinder(0.02, 0.6), box([0.02, 0.1, 0.2]).at([0.0, 0.25, 0.1])]), 1.4)])
+/// joint("wrist", "hand", "arm", cone_hinge([0.0, 1.0, 0.0], 40.0, twist: [-20.0, 20.0]), on_a: [0.0, 0.05, 0.0], on_b: [0.0, -0.15, 0.0])
+/// joint("grip", "hand", "axe", welded(), on_b: [0.0, -0.2, 0.0], off: true)
+/// ```
+/// The middle of a body is at its thing. The script turns a joint on and off by its ID.
+namespace scene_recipe
+
+// How a body touches and moves.
+
+pub struct PhysicalMore {
+    /// What it is, and what it runs into: numbers of which each bit is a group of things, such as 1, 2, 4 and 8.
+    layer: f64 = UNSET
+    meets: f64 = UNSET
+    /// Bodies with the same number go through each other, such as the limbs of one fighter.
+    family: f64 = UNSET
+    /// Does not pass through thin walls when fast.
+    fast: bool = false
+    /// How much of its speed and of its spin it loses by itself.
+    drag: f64 = UNSET
+    spin_drag: f64 = UNSET
+    /// Where its weight is, and how hard it is to turn about x, y and z. Without these its form says it.
+    balance: [f64; 3] = UNSET3
+    inertia: [f64; 3] = UNSET3
+    /// Not there until the script turns it on.
+    off: bool = false
+    /// Never falls over.
+    upright: bool = false
+    /// Stays awake when it lies still.
+    awake: bool = false
+    /// How it begins to move, and to turn.
+    velocity: [f64; 3] = UNSET3
+    spin: [f64; 3] = UNSET3
+}
+
+/// How a body touches others and how it moves: `loose(box([0.1, 0.1, 0.9]), 1.2).physical(layer: 8.0, family: 51.0, fast: true)`.
+pub fn Part.physical(p: Part, o: PhysicalMore, @caller site: std.Site) -> Part needs { Scene } {
+    if p.name != "Body" { own_refuse("bad_part", "`physical` is for a body, and this is a `${p.name}`.", "with: [loose(box([1.0, 1.0, 1.0]), 2.0).physical(drag: 0.2)]", own_line_of("$site")) }
+    let out = p.clone()
+    out.row.count("layer", o.layer); out.row.count("mask", o.meets); out.row.count("group", o.family)
+    out.row.number("linearDamping", o.drag); out.row.number("angularDamping", o.spin_drag)
+    out.row.numbers("centerOfMass", o.balance); out.row.numbers("inertia", o.inertia)
+    out.row.numbers("velocity", o.velocity); out.row.numbers("angularVelocity", o.spin)
+    if o.off { out.row.flag("enabled", false) }
+    if o.fast { out.row.flag("ccd", true) }
+    if o.upright { out.row.flag("lockRotation", true) }
+    if o.awake { out.row.flag("canSleep", false) }
+    out
+}
+
+// Forms of a body.
+
+/// A form without hollows, by its corners and three numbers of corners for each triangle, counter-clockwise from outside.
+pub fn convex(corners: Vec<[f64; 3]>, triangles: Vec<[u64; 3]>) -> Form {
+    let row = Row.new()
+    row.text("type", "convex"); row.put("vertices", own_list_of([own_plain_value(p) for p in corners]))
+    row.put("triangles", own_list_of([own_list_of([std.json.Value.from_u64(n) for n in t]) for t in triangles]))
+    Form { row, kind: "convex", size: own_size_of(corners) }
+}
+
+/// Several forms as one: `together([cylinder(0.02, 0.9), cone(0.05, 0.1).at([0.0, 0.5, 0.0])])`.
+pub fn together(forms: [Form]) -> Form {
+    let row = Row.new()
+    row.text("type", "compound"); row.put("parts", own_list_of([f.row.value() for f in forms]))
+    Form { row, kind: "compound", size: [1.0, 1.0, 1.0] }
+}
+
+pub struct AtMore {
+    /// A cylinder or a cone lies along this instead of upright.
+    along: [f64; 3] = UNSET3
+}
+
+/// The form somewhere else in the thing, for [[together]].
+pub fn Form.at(f: Form, center: [f64; 3], o: AtMore = AtMore {}, @caller site: std.Site) -> Form needs { Scene } {
+    let out = f.clone()
+    if f.kind == "cylinder" || f.kind == "cone" {
+        out.row.numbers("center", center); out.row.numbers("axis", o.along)
+        return out
+    }
+    if !std.f64.is_nan(o.along[0]) { own_refuse("extra_argument", "Only a cylinder and a cone lie `along` something.", "Give the other sizes of the form the other way round.", own_line_of("$site")) }
+    if f.kind == "box" {
+        // Physics knows a box only about its own middle
+        let corners: Vec<[f64; 3]> = []
+        for z in [-0.5f64, 0.5] { for y in [-0.5f64, 0.5] { for x in [-0.5f64, 0.5] { corners.push([center[0] + x * f.size[0], center[1] + y * f.size[1], center[2] + z * f.size[2]]) } } }
+        return convex(corners, own_BOX_SIDES.to_vec())
+    }
+    if f.kind == "convex" {
+        let moved: Vec<std.json.Value> = []
+        if f.row.value_of("vertices") is .List { items } {
+            for i in 0u64..items.len() { moved.push(own_plain_value([(match items[i].at_view(a) { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }) + center[a] for a in 0u64..3u64])) }
+        }
+        out.row.put("vertices", own_list_of(moved))
+        return out
+    }
+    own_refuse("bad_form", "A `${f.kind}` has its middle at its thing, so it cannot be moved within a form.", "Use a box, a cylinder, a cone or a convex form, or hold a second body with joint(…).", own_line_of("$site"))
+    out
+}
+
+/// The sides of a box whose corners count x first, then y, then z.
+priv const own_BOX_SIDES: [[u64; 3]; 12] = [
+    [0u64, 2u64, 1u64], [1u64, 2u64, 3u64], [4u64, 5u64, 6u64], [5u64, 7u64, 6u64], [0u64, 1u64, 4u64], [1u64, 5u64, 4u64]
+    [2u64, 6u64, 3u64], [3u64, 6u64, 7u64], [0u64, 4u64, 2u64], [2u64, 4u64, 6u64], [1u64, 3u64, 5u64], [3u64, 7u64, 5u64]
+]
+
+priv fn own_size_of(corners: [[f64; 3]]) -> [f64; 3] {
+    if corners.len() == 0u64 { return [0.0, 0.0, 0.0] }
+    let (low, high) = (corners[0u64], corners[0u64])
+    for c in corners { for a in 0u64..3u64 { low[a] = std.f64.min(low[a], c[a]); high[a] = std.f64.max(high[a], c[a]) } }
+    [high[0] - low[0], high[1] - low[1], high[2] - low[2]]
+}
+
+// Joints.
+
+@derive(Copy)
+pub struct SpringMore {
+    damping: f64 = UNSET
+    /// The most it pulls.
+    most: f64 = UNSET
+}
+
+/// Draws a joint back, so hard, to the metres or degrees `rest`: `spring(120.0, 0.0, damping: 8.0)`.
+pub fn spring(stiffness: f64, rest: f64, o: SpringMore = SpringMore {}) -> Data {
+    own_given([("stiffness", stiffness), ("damping", o.damping), ("rest", rest), ("maxForce", o.most)])
+}
+
+/// Turns every way, like a ball in its socket.
+pub fn socket() -> Data { fields().text("type", "ball") }
+
+pub struct WeldedMore {
+    /// How the second stands to the first, as a quaternion.
+    turned: [f64; 4] = own_UNSET4
+}
+
+/// Holds on as if both were one.
+pub fn welded(o: WeldedMore = WeldedMore {}) -> Data {
+    let row = Row.new()
+    row.text("type", "fixed"); row.numbers("rotation", o.turned)
+    Data { row }
+}
+
+/// So many metres apart at the most, like a rope.
+pub fn rope(length: f64) -> Data { fields().text("type", "rope").number("length", length) }
+
+pub struct StrutMore { pull: Data = own_NO_DATA }
+
+/// Always so many metres apart, or drawn there by a [[spring]].
+pub fn strut(length: f64, o: StrutMore = StrutMore {}) -> Data {
+    let row = Row.new()
+    row.text("type", "distance"); row.number("distance", length); row.data("spring", o.pull)
+    Data { row }
+}
+
+pub struct HingeMore {
+    /// The same line as the second body has it, if that one stands another way.
+    other: [f64; 3] = UNSET3
+    /// From how many degrees to how many.
+    limits: [f64; 2] = UNSET2
+    /// A motor: degrees in a second, and the most newton metres.
+    motor: [f64; 2] = UNSET2
+    /// A [[spring]] that draws it to an angle.
+    pull: Data = own_NO_DATA
+}
+
+/// Turns about a line, like a door or an elbow.
+pub fn hinge(line: [f64; 3], o: HingeMore = HingeMore {}) -> Data {
+    let row = Row.new()
+    row.text("type", "hinge"); row.numbers("axisA", line); row.numbers("axisB", if std.f64.is_nan(o.other[0]) { line } else { o.other })
+    row.numbers("limits", [own_radians(o.limits[0]), own_radians(o.limits[1])]); row.number("motorSpeed", own_radians(o.motor[0])); row.number("maxTorque", o.motor[1])
+    row.data("spring", o.pull.angular())
+    Data { row }
+}
+
+pub struct ConeHingeMore {
+    other: [f64; 3] = UNSET3
+    /// How far it turns about the line itself, from how many degrees to how many.
+    twist: [f64; 2] = UNSET2
+    pull: Data = own_NO_DATA
+    /// The turn that the spring draws it to, as a quaternion.
+    target: [f64; 4] = own_UNSET4
+}
+
+/// Leans every way up to so many degrees from a line, like a shoulder, a hip or a neck.
+pub fn cone_hinge(line: [f64; 3], lean: f64, o: ConeHingeMore = ConeHingeMore {}) -> Data {
+    let row = Row.new()
+    row.text("type", "coneTwist"); row.numbers("axisA", line); row.numbers("axisB", if std.f64.is_nan(o.other[0]) { line } else { o.other }); row.number("swing", own_radians(lean))
+    row.numbers("twist", [own_radians(o.twist[0]), own_radians(o.twist[1])]); row.data("spring", o.pull.angular()); row.numbers("target", o.target)
+    Data { row }
+}
+
+pub struct SliderMore {
+    turned: [f64; 4] = own_UNSET4
+    /// From how many metres to how many.
+    limits: [f64; 2] = UNSET2
+    /// A motor: metres in a second, and the most newtons.
+    motor: [f64; 2] = UNSET2
+    pull: Data = own_NO_DATA
+}
+
+/// Slides along a line of the second body, like a drawer.
+pub fn slider(line: [f64; 3], o: SliderMore = SliderMore {}) -> Data {
+    let row = Row.new()
+    row.text("type", "slider"); row.numbers("axisB", line); row.numbers("rotation", o.turned); row.numbers("limits", o.limits)
+    row.number("motorSpeed", o.motor[0]); row.number("maxForce", o.motor[1]); row.data("spring", o.pull)
+    Data { row }
+}
+
+/// A spring whose rest is an angle.
+fn Data.angular(d: Data) -> Data {
+    let out = d.clone()
+    if d.row.value_of("rest").as_f64() is .Some(rest) { out.row.number("rest", own_radians(rest)) }
+    out
+}
+
+/// Without what the arithmetic leaves behind the twelfth digit, so that 90 degrees are the same number everywhere.
+fn own_radians(degrees: f64) -> f64 { std.f64.round(degrees * std.f64.PI / 180.0 * 1.0e12) / 1.0e12 }
+
+pub struct JointMore {
+    /// Where it sits on each of the two, from the middle of that body.
+    on_a: [f64; 3] = UNSET3
+    on_b: [f64; 3] = UNSET3
+    /// The two still run into each other.
+    touch: bool = false
+    /// Holds nothing until the script turns it on.
+    off: bool = false
+    /// Breaks at so many newtons, and at so many newton metres.
+    breaks: [f64; 2] = UNSET2
+}
+
+/// Holds the body of the thing `a` to that of the thing `b`.
+pub fn joint(id: str, a: str, b: str, kind: Data, o: JointMore = JointMore {}, @caller site: std.Site) needs { Scene } {
+    let line = own_line_of("$site")
+    if !own_label(id, "A joint", line) { return }
+    if a == b { own_refuse("own_joint", "`$id` holds `$a` to itself.", "Name two things.", line) }
+    let row = Row.new()
+    row.text("id", id); row.text("a", a); row.text("b", b); row.numbers("anchorA", o.on_a); row.numbers("anchorB", o.on_b); row.put("kind", kind.row.value())
+    if o.touch { row.flag("contacts", true) }
+    if o.off { row.flag("enabled", false) }
+    row.number("breakForce", o.breaks[0]); row.number("breakTorque", o.breaks[1])
+    Scene.open { (mut b: Book) -> () => { b.note_place("play.physics.joints[${b.joints.len()}]", line); b.joints.push(row.value()) } }
+}
+
+// Models that follow bodies.
+
+/// A joint of a model, and the body that carries it.
+pub struct Carried { row: Row }
+
+pub struct CarriedMore {
+    /// How the joint of the model stands at rest, from the thing.
+    at: [f64; 3] = [0.0, 0.0, 0.0]
+    turned: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+    /// How the joint stands in the body.
+    offset: [f64; 3] = [0.0, 0.0, 0.0]
+    offset_turned: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+}
+
+/// The joint `node` of a model goes where the body of the thing `body` goes.
+pub fn carried(node: str, body: str, o: CarriedMore = CarriedMore {}) -> Carried {
+    let row = Row.new()
+    row.text("body", body); row.text("node", node); row.numbers("translation", o.at); row.numbers("rotation", o.turned)
+    row.numbers("offset", o.offset); row.numbers("nodeRotation", o.offset_turned)
+    Carried { row }
+}
+
+pub struct FollowsBodiesMore {
+    /// More things whose models have the same joints, such as the coat and the hair.
+    also: Vec<str> = []
+    /// Of these things some joints follow other bodies.
+    except: Vec<(Vec<str>, Vec<Carried>)> = []
+}
+
+/// The model of the thing `id` bends with the bodies that carry its joints: a fighter, a tentacle, a chain in one piece.
+pub fn follows_bodies(id: str, joints: [Carried], o: FollowsBodiesMore = FollowsBodiesMore {}, @caller site: std.Site) needs { Scene } {
+    let line = own_line_of("$site")
+    if joints.len() == 0u64 { own_refuse("empty", "`$id` follows no body.", "follows_bodies(\"$id\", [carried(\"chest\", \"$id-chest\")])", line); return }
+    let row = Row.new()
+    row.text("actor", id)
+    if o.also.len() != 0u64 { row.put("skins", own_texts(o.also)) }
+    row.put("parts", own_list_of([j.row.value() for j in joints]))
+    let others: Vec<std.json.Value> = []
+    for (who, which) in o.except {
+        let one = Row.new()
+        one.put("skins", own_texts(who))
+        one.put("parts", own_list_of([c.driver() for c in which]))
+        others.push(one.value())
+    }
+    if others.len() != 0u64 { row.put("skinDrivers", own_list_of(others)) }
+    Scene.open { (mut b: Book) -> () => { b.note_place("play.physics.ragdolls[${b.followers.len()}]", line); b.followers.push(row.value()) } }
+}
+
+priv fn Carried.driver(c: Carried) -> std.json.Value {
+    let out = Row.new()
+    for name in ["node", "body", "offset", "nodeRotation"] {
+        let v = c.row.value_of(name)
+        if v != Carried.still(name) { out.put(name, v) }
+    }
+    out.value()
+}
+
+priv fn Carried.still(name: str) -> std.json.Value {
+    if name == "offset" { own_plain_value([0.0, 0.0, 0.0]) } else if name == "nodeRotation" { own_plain_value([0.0, 0.0, 0.0, 1.0]) } else { .Null }
+}
+
+/// Games have thousands of joints, so they wait here and become one setting at the end.
+fn Book.close_physics(mut b: Book) {
+    if b.joints.len() != 0u64 { b.set("play.physics.joints", own_list_of(b.joints.clone()), .None) }
+    if b.followers.len() != 0u64 { b.set("play.physics.ragdolls", own_list_of(b.followers.clone()), .None) }
+}
+"##
