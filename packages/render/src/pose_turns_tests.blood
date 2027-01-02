@@ -1,0 +1,115 @@
+/// The skins of one figure take their turns together.
+namespace pe_render
+
+/// Six men. The first three are the skins of one figure: its body, its head and its beard. `waves` lets the wind
+/// move the third.
+priv struct Figure {
+    poses: Vec<PoseModel>
+    models: Vec<ShownModel>
+    tracks: world.RigTracks
+    cast: SceneCast
+}
+priv fn figure(waves: bool) -> Result<Figure, str> {
+    let (plain, first) = posed_man(.Linear)
+    let (windy, second) = posed_man(.Linear)
+    windy.source = "windy"
+    if waves { windy.pieces[0u64].material.wind = .Some(art.VisualWind.default()) }
+    let poses: Vec<PoseModel> = [
+        PoseModel { shapes: [PoseShape.of(plain.pieces[i], plain, first) for i in 0u64..3u64] },
+        PoseModel { shapes: [PoseShape.of(windy.pieces[i], windy, second) for i in 0u64..3u64] }
+    ]
+    let models: Vec<ShownModel> = [
+        ShownModel { model: move plain, means: Vec.filled<pe_math.Vec3>(3u64, pe_math.Vec3.one()) },
+        ShownModel { model: move windy, means: Vec.filled<pe_math.Vec3>(3u64, pe_math.Vec3.one()) }
+    ]
+    let scene = world.SceneData.new("main")
+    for i in 0u32..6u32 {
+        let e = world.Entity.new(man_name(i), "M")
+        let v = man_look(.Some("walk"))
+        if i == 2u32 { v.asset = .Some("windy") }
+        e.visual = .Some(move v)
+        let body = world.Body.default()
+        body.kind = .Dynamic
+        e.body = .Some(move body)
+        scene.entities.push(move e)
+    }
+    let game = world.Game.default("t", "T")
+    game.terrain = .Some(world.Terrain.default())
+    let made = SceneCast.of(world.Project.new(move game, move scene), models, MaterialBook.of([]), |v: world.VisualSpec| -> Option<u32> {
+        if v.asset is .Some(id) && id == "windy" { .Some(1u32) } else { .Some(0u32) }
+    })
+    let cast = made?
+    cast.ragdolls = [world.RagdollLink { actor: man_name(0u32), parts: [], skins: [man_name(1u32), man_name(2u32)] }]
+    .Ok(Figure { poses: move poses, models: move models, tracks: first.take_tracks(), cast: move cast })
+}
+
+/// How large they are on the screen, and little time for poses.
+priv fn PiecePoses.sizes(mut p: PiecePoses, px: [f32]) {
+    p.budget = 30u32
+    for i in 0u64..px.len() { p.beats[i].load = 60u32; p.beats[i].px = px[i] }
+}
+
+test "the skins of a figure keep their poses together, by the size of the whole figure" {
+    let .Ok(f) = figure(false) else { assert "the scene stands" == ""; return }
+    let p = PiecePoses.new(f.cast, f.models, f.poses)
+    assert [b.leader for b in p.beats] == [.None, .Some(0u32), .Some(0u32), .None, .None, .None]
+    for large in [true, false] {
+        // Beside a large body even a small beard moves in every picture.
+        p.sizes([if large { 400.0f32 } else { 4.0f32 }, 20.0f32, 4.0f32, 4.0f32, 4.0f32, 4.0f32])
+        let (kept, others) = (0u32, 0u32)
+        for n in 1u32..40u32 {
+            p.plan((if large { 1.0f32 } else { 2.0f32 }) + n.to_f32() * 0.016f32, false)
+            for i in 1u64..3u64 {
+                assert p.beats[i].holds == p.beats[0u64].holds && p.beats[i].every == p.beats[0u64].every && p.beats[i].since == p.beats[0u64].since
+            }
+            if p.beats[0u64].holds { kept += 1u32 }
+            if p.beats[4u64].holds { others += 1u32 }
+        }
+        assert (kept == 0u32) == large && others > 20u32
+    }
+}
+
+test "nobody in a figure keeps a pose when one of its skins cannot" {
+    let .Ok(f) = figure(true) else { assert "the scene stands" == ""; return }
+    let p = PiecePoses.new(f.cast, f.models, f.poses)
+    p.sizes([4.0f32, 4.0f32, 4.0f32, 4.0f32, 4.0f32, 4.0f32])
+    let others = 0u32
+    for n in 1u32..20u32 {
+        p.plan(1.0f32 + n.to_f32() * 0.016f32, false)
+        for i in 0u64..3u64 { assert !p.beats[i].holds }
+        if p.beats[4u64].holds { others += 1u32 }
+    }
+    assert others > 10u32
+}
+
+test "a skin that comes into view is posed with the rest of its figure" {
+    let .Ok(f) = figure(false) else { assert "the scene stands" == ""; return }
+    let p = PiecePoses.new(f.cast, f.models, f.poses)
+    let states = ActorStates.new(f.cast.controllers)
+    let (kept, came) = (0u32, 0u32)
+    for n in 0u32..40u32 {
+        let seconds = 1.0f32 + n.to_f32() * 0.016f32
+        // In and out of view at changing places of a turn
+        let seen = (n / 5u32) % 2u32 == 1u32
+        let now = pe_codec.SortedMap.new<TestPose>()
+        for i in 0u32..6u32 {
+            let pose = world.ActorPose.new(world.Presentation.default())
+            pose.look.clip = .Some("walk")
+            pose.look.visible = i != 1u32 || seen
+            let _ = now.insert(man_name(i), TestPose { pose: move pose, seconds })
+        }
+        let standing = poses_at_start(now)
+        states.tick(standing)
+        let _ = states.blend(1.0f32)
+        p.sizes([4.0f32, 4.0f32, 4.0f32, 4.0f32, 4.0f32, 4.0f32])
+        p.make(f.models, f.poses, f.tracks, states, standing, seconds, n == 0u32)
+        if n == 0u32 { continue }
+        if p.parts[0u64].need == .Kept { kept += 1u32 }
+        assert p.parts[2u64].need == p.parts[0u64].need
+        if seen {
+            assert p.parts[1u64].need == p.parts[0u64].need
+            if n % 10u32 == 5u32 { came += 1u32; assert p.parts[1u64].need == .Anew }
+        }
+    }
+    assert kept > 10u32 && came == 4u32
+}
