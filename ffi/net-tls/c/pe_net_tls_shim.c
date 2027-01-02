@@ -1430,15 +1430,28 @@ void pe_net_dtls_say(uint64_t handle, const uint8_t *data_ptr, uint64_t data_len
 #endif
 }
 
-/* The next datagram to send, 0 when there is none. */
+#if PE_TLS_MODE != PE_TLS_BACKEND_NONE
+/* Whether a record belongs to the greeting: a change of keys or a message of the handshake. */
+static int pe_dtls_greets(const PeDtls *d) {
+    return d->count != 0u && (d->out[d->head][0] == 20u || d->out[d->head][0] == 22u);
+}
+#endif
+
+/* The next datagram to send, 0 when there is none. OpenSSL repeats a lost greeting with a datagram for each
+ * message, and all of them have to arrive. Together in one they get through a bad network much sooner. */
 uint64_t pe_net_dtls_next(uint64_t handle, uint8_t *buf_ptr, uint64_t buf_len) {
 #if PE_TLS_MODE != PE_TLS_BACKEND_NONE
     PeDtls *d = (PeDtls *)(uintptr_t)handle;
     if (!d || !buf_ptr || d->count == 0u || buf_len < d->len[d->head]) return 0u;
-    uint64_t n = d->len[d->head];
-    memcpy(buf_ptr, d->out[d->head], (size_t)n);
-    d->head = (d->head + 1u) % PE_DTLS_QUEUE;
-    d->count--;
+    uint64_t n = 0u;
+    int greets;
+    do {
+        greets = pe_dtls_greets(d);
+        memcpy(buf_ptr + n, d->out[d->head], d->len[d->head]);
+        n += d->len[d->head];
+        d->head = (d->head + 1u) % PE_DTLS_QUEUE;
+        d->count--;
+    } while (greets && pe_dtls_greets(d) && n + d->len[d->head] <= PE_DTLS_MTU && n + d->len[d->head] <= buf_len);
     return n;
 #else
     (void)handle; (void)buf_ptr; (void)buf_len;
