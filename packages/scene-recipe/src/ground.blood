@@ -27,8 +27,8 @@ pub struct SculptedMore {
     piece: f64 = UNSET
     /// `draft` while you try things, `author`, or `final`.
     detail: str = ""
-    /// Or exactly, and then this counts: the shortest and the longest edge of its triangles, the grid of its heights and
-    /// that of its caves, in metres.
+    /// Or exactly: the shortest and the longest edge of its triangles, the grid of its heights and that of its caves, all
+    /// in metres. This one counts before `detail`.
     edges: [f64; 4] = [std.f64.NAN, 0.0, 0.0, 0.0]
     materials: Vec<Data> = []
     /// Named places that shapes and layers can be limited to.
@@ -49,11 +49,8 @@ pub fn sculpted(id: str, from: [f64; 2], to: [f64; 2], steps: Vec<Data>, o: Scul
     let (row, bounds) = (Row.new(), Row.new())
     bounds.numbers("min", from); bounds.numbers("max", to); bounds.number("minY", o.low); bounds.number("maxY", o.high)
     row.text("id", id); row.count("seed", o.seed); row.put("bounds", bounds.value()); row.number("partitionSize", o.piece)
-    if std.f64.is_nan(o.edges[0]) { row.text("resolution", o.detail) } else {
-        let exact = Row.new()
-        exact.number("minEdge", o.edges[0]); exact.number("maxEdge", o.edges[1]); exact.number("gridStep", o.edges[2]); exact.number("voxelSize", o.edges[3])
-        row.put("resolution", exact.value())
-    }
+    if std.f64.is_nan(o.edges[0]) { row.text("resolution", o.detail) }
+    else { row.data("resolution", given([("minEdge", o.edges[0]), ("maxEdge", o.edges[1]), ("gridStep", o.edges[2]), ("voxelSize", o.edges[3])])) }
     row.list("materials", o.materials); row.list("regions", o.areas); row.list("modifiers", steps)
     if o.tags.len() != 0u64 { row.put("tags", texts(o.tags)) }
     if o.no_body { row.flag("collision", false) }
@@ -136,7 +133,7 @@ priv fn corners_of(corners: [[f64; 2]]) -> Row {
 
 // What shapes it, in the order of the list.
 
-/// Any shaping by its kind and fields: `overhang`, `noise3d`, `boolean`, `remesh`, and the rest of docs/terrain.md.
+/// Any shaping by its kind and fields, as in docs/terrain.md. All of them have words too.
 pub fn sculpt(kind: str, d: Data) -> Data {
     let row = Row.new()
     row.text("kind", kind)
@@ -154,17 +151,18 @@ pub struct LandformMore {
     /// Metres up or down for the whole.
     lift: f64 = UNSET
     seed: f64 = UNSET
-    /// For `terrace`.
+    /// So many terraces.
     steps: f64 = UNSET
+    /// For `heightmap`: the heights of a real place ([[scan]]).
+    scan: Data = NO_DATA
     /// Only in this [[area]].
     only_in: str = ""
 }
 
-priv const LANDFORMS: [str; 9] = ["fbm", "ridged", "voronoiCrags", "mesa", "island", "valley", "dune", "terrace", "flat"]
+priv const LANDFORMS: [str; 10] = ["fbm", "ridged", "voronoiCrags", "mesa", "island", "valley", "dune", "terrace", "flat", "heightmap"]
 
 /// Hills (`fbm`), sharp ridges (`ridged`), torn rocks (`voronoiCrags`), table mountains (`mesa`), an `island`, a `valley`,
-/// `dune`, `terrace` or `flat` ground, so many metres high and wide. Heights of a real place are
-/// `sculpt("landform", …)` with a `heightmap`, as in docs/terrain.md.
+/// `dune`, `terrace`, `flat` ground or a `heightmap`, so many metres high and wide.
 pub fn landform(shape: str, height: f64, width: f64, o: LandformMore = LandformMore {}, @caller site: std.Site) -> Data needs { Scene } {
     let known = false
     for n in LANDFORMS { if n == shape { known = true } }
@@ -173,11 +171,54 @@ pub fn landform(shape: str, height: f64, width: f64, o: LandformMore = LandformM
     row.text("kind", "landform"); row.text("primitive", shape); row.text("blend", o.blend); row.number("amplitude", height); row.number("wavelength", width)
     row.count("octaves", o.octaves); row.number("lacunarity", o.finer); row.number("gain", o.lower); row.number("offsetY", o.lift)
     row.count("seedOffset", o.seed); row.count("terraceSteps", o.steps); row.text("region", o.only_in)
+    row.data("heightmap", o.scan)
     Data { row }
 }
 
+/// The heights of a real place: numbers from 0 to 1, row after row, that stand for `low` to `high` metres.
+pub fn scan(columns: f64, rows: f64, low: f64, high: f64, values: Vec<f64>) -> Data {
+    let row = Row.new()
+    row.count("columns", columns); row.count("rows", rows); row.number("low", low); row.number("high", high); row.numbers("values", values)
+    Data { row }
+}
+
+@derive(Copy)
+pub struct RainMore {
+    /// How much falls and how much dries up in a step.
+    rate: f64 = UNSET
+    dries: f64 = UNSET
+    /// How much earth it carries, how fast it takes that, and how fast it drops it.
+    carries: f64 = UNSET
+    takes: f64 = UNSET
+    drops: f64 = UNSET
+    /// Metres down to the rock, and how hard its layers stand out, 0 to 1.
+    bedrock: f64 = UNSET
+    layers: f64 = UNSET
+    none: bool = false
+}
+
+/// The water of [[erosion]].
+pub fn rain_wear(o: RainMore) -> Data {
+    let d = given([("rainRate", o.rate), ("evaporation", o.dries), ("sedimentCapacity", o.carries), ("erosionRate", o.takes), ("depositionRate", o.drops), ("bedrockDepth", o.bedrock), ("strataStrength", o.layers)])
+    if o.none { d.flag("enabled", false) } else { d }
+}
+
+@derive(Copy)
+pub struct SlidesMore {
+    /// How much slides in a step, and how much of the rock crumbles.
+    rate: f64 = UNSET
+    crumble: f64 = UNSET
+    none: bool = false
+}
+
+/// The stones of [[erosion]], which slide where it is steeper than so many degrees.
+pub fn stone_slides(steeper: f64, o: SlidesMore = SlidesMore {}) -> Data {
+    let d = given([("talusAngleDeg", steeper), ("rate", o.rate), ("crumble", o.crumble)])
+    if o.none { d.flag("enabled", false) } else { d }
+}
+
 pub struct ErosionMore {
-    /// Fields of the water and of the stones that slide, as in docs/terrain.md.
+    /// [[rain_wear]] and [[stone_slides]].
     water: Data = NO_DATA
     slides: Data = NO_DATA
     /// Only in this [[area]].
@@ -253,21 +294,46 @@ pub struct RiverbedMore {
     uneven: bool = false
 }
 
+@derive(Copy)
+pub struct StreamsMore {
+    /// How many, and how much water has to come together for one, 0 to 1.
+    count: f64 = UNSET
+    gathered: f64 = UNSET
+}
+
+/// The beds of the rivers that the water finds by itself, where it runs together.
+pub fn streams(name: str, width: f64, depth: f64, o: StreamsMore = StreamsMore {}, more: RiverbedMore = RiverbedMore {}) -> Data {
+    let source = given([("minAccumulation", o.gathered)]).text("mode", "autoFlow")
+    river_row(name, if std.f64.is_nan(o.count) { source } else { source.count("count", o.count) }, width, depth, more)
+}
+
 /// The bed of a river along places `[x, z]`, which always goes down. Water is a word of its own.
 pub fn riverbed(name: str, way: Vec<[f64; 2]>, width: f64, depth: f64, o: RiverbedMore = RiverbedMore {}) -> Data {
-    let (row, source) = (Row.new(), Row.new())
+    let source = Row.new()
     source.text("mode", "spline"); source.put("points", list_of([plain_value(p) for p in way]))
-    row.text("kind", "river"); row.text("id", name); row.put("source", source.value()); row.number("width", width); row.number("depth", depth)
+    river_row(name, Data { row: source }, width, depth, o)
+}
+
+priv fn river_row(name: str, source: Data, width: f64, depth: f64, o: RiverbedMore) -> Data {
+    let row = Row.new()
+    row.text("kind", "river"); row.text("id", name); row.data("source", source); row.number("width", width); row.number("depth", depth)
     row.number("bankSlopeDeg", o.bank); row.flag("monotonic", !o.uneven); row.text("bedMaterial", o.bed); row.text("bankMaterial", o.banks)
     Data { row }
 }
 
-pub struct LakebedMore { shore: f64 = UNSET, bed: str = "" }
+pub struct LakebedMore {
+    /// How steep its shore is, in degrees.
+    shore: f64 = UNSET
+    bed: str = ""
+    /// It has the form of this [[area]] instead of a circle.
+    only_in: str = ""
+}
 
 /// A hollow for a lake, `depth` metres below the height of its water.
 pub fn lakebed(name: str, center: [f64; 2], radius: f64, water: f64, depth: f64, o: LakebedMore = LakebedMore {}) -> Data {
     let row = Row.new()
-    row.text("kind", "lake"); row.text("id", name); row.put("shape", circle(center, radius).value()); row.number("waterY", water); row.number("depth", depth)
+    row.text("kind", "lake"); row.text("id", name); row.number("waterY", water); row.number("depth", depth)
+    if o.only_in.is_empty() { row.put("shape", circle(center, radius).value()) } else { row.text("region", o.only_in) }
     row.number("shoreSlopeDeg", o.shore); row.text("bedMaterial", o.bed)
     Data { row }
 }
@@ -277,7 +343,9 @@ pub struct CaveMore {
     radii: Vec<f64> = []
     /// How flat its floor is, from 0 to 1.
     flat: f64 = UNSET
+    /// How far its walls stand out, and how many metres lie from one bump to the next.
     rough: f64 = UNSET
+    bumps: f64 = UNSET
     wall: str = ""
     floor: str = ""
 }
@@ -286,7 +354,7 @@ pub struct CaveMore {
 pub fn cave(name: str, way: Vec<[f64; 3]>, radius: f64, o: CaveMore = CaveMore {}) -> Data {
     let row = Row.new()
     row.text("kind", "cave"); row.text("id", name); row.put("points", list_of([plain_value(p) for p in way])); row.number("radius", radius)
-    row.numbers("radii", o.radii); row.number("floorFlatness", o.flat); row.number("roughnessAmplitude", o.rough)
+    row.numbers("radii", o.radii); row.number("floorFlatness", o.flat); row.number("roughnessAmplitude", o.rough); row.number("roughnessWavelength", o.bumps)
     row.text("wallMaterial", o.wall); row.text("floorMaterial", o.floor)
     Data { row }
 }
@@ -301,8 +369,79 @@ pub fn arch(name: str, from: [f64; 3], to: [f64; 3], rise: f64, width: f64, thic
     Data { row }
 }
 
+pub struct OverhangMore {
+    /// How thick its edge is, and how rough it is, in metres.
+    lip: f64 = UNSET
+    rough: f64 = UNSET
+    material: str = ""
+}
+
+/// A cliff that leans out, along places `[x, z]`, from `foot` to `crest` metres high and `depth` metres to the side `way`.
+pub fn overhang(name: str, along: Vec<[f64; 2]>, foot: f64, crest: f64, depth: f64, way: [f64; 2], o: OverhangMore = OverhangMore {}) -> Data {
+    let row = Row.new()
+    row.text("kind", "overhang"); row.text("id", name); row.put("points", list_of([plain_value(p) for p in along])); row.number("baseY", foot)
+    row.number("crestY", crest); row.number("depth", depth); row.numbers("direction", way); row.number("lipThickness", o.lip)
+    row.number("roughnessAmplitude", o.rough); row.text("material", o.material)
+    Data { row }
+}
+
+pub struct CarvedMore {
+    /// Puts something there instead of taking it away.
+    add: bool = false
+    /// Metres in which it goes over into the ground. Without it 1.5, and with 0 it has a hard edge.
+    soft: f64 = UNSET
+    /// Degrees about x, y and z.
+    turned: [f64; 3] = UNSET3
+    material: str = ""
+}
+
+/// Takes a `sphere`, `box`, `capsule`, `cylinder` or `ellipsoid` out of the ground, by its middle and its size.
+pub fn carved(name: str, shape: str, center: [f64; 3], size: [f64; 3], o: CarvedMore = CarvedMore {}) -> Data {
+    let (row, hard) = (Row.new(), o.soft == 0.0)
+    row.text("kind", "boolean"); row.text("id", name); row.text("shape", shape); row.numbers("center", center); row.numbers("size", size)
+    row.text("op", if o.add { if hard { "add" } else { "smoothAdd" } } else if hard { "subtract" } else { "smoothSubtract" })
+    if !hard { row.number("smoothK", o.soft) }
+    row.numbers("rotationDeg", o.turned); row.text("material", o.material)
+    Data { row }
+}
+
+pub struct RuggedMore {
+    octaves: f64 = UNSET
+    /// Only where it is steeper, in degrees.
+    steeper: f64 = UNSET
+    seed: f64 = UNSET
+    only_in: str = ""
+}
+
+/// Rough rock to all sides, so many metres high and wide.
+pub fn rugged(height: f64, width: f64, o: RuggedMore = RuggedMore {}) -> Data {
+    let row = Row.new()
+    row.text("kind", "noise3d"); row.number("amplitude", height); row.number("wavelength", width); row.count("octaves", o.octaves)
+    row.number("minSlopeDeg", o.steeper); row.count("seedOffset", o.seed); row.text("region", o.only_in)
+    Data { row }
+}
+
+pub struct FinerMore {
+    /// How much smaller the triangles get where it bends, 0 to 1.
+    bends: f64 = UNSET
+    /// Not finer where roads and pads are.
+    plain: bool = false
+    only_in: str = ""
+}
+
+/// Triangles with edges between so many metres, such as finer ones near the path.
+pub fn finer(shortest: f64, longest: f64, o: FinerMore = FinerMore {}) -> Data {
+    let row = Row.new()
+    row.text("kind", "remesh"); row.number("minEdge", shortest); row.number("maxEdge", longest); row.number("curvatureWeight", o.bends)
+    if o.plain { row.flag("gameplayBoost", false) }
+    row.text("region", o.only_in)
+    Data { row }
+}
+
 pub struct LayerMore {
     strength: f64 = 1.0
+    /// How sharp its edge is.
+    sharp: f64 = UNSET
     /// Degrees, metres, and how much the erosion has worn off, from 0 to 1.
     slope_from: f64 = UNSET
     slope_to: f64 = UNSET
@@ -310,6 +449,13 @@ pub struct LayerMore {
     height_to: f64 = UNSET
     worn: f64 = UNSET
     wet: f64 = UNSET
+    /// How much water ran there, and how much earth and how many stones came to lie, from 0 to 1.
+    flowed: f64 = UNSET
+    settled: f64 = UNSET
+    stones: f64 = UNSET
+    /// Hollows are below 0, ridges above.
+    bend_from: f64 = UNSET
+    bend_to: f64 = UNSET
     /// Only inside of caves, and there only above.
     in_caves: bool = false
     ceiling: bool = false
@@ -322,6 +468,8 @@ pub fn layer(material: str, o: LayerMore = LayerMore {}) -> Data {
     let row = Row.new()
     row.text("material", material); row.number("strength", o.strength); row.number("minSlopeDeg", o.slope_from); row.number("maxSlopeDeg", o.slope_to)
     row.number("minElevation", o.height_from); row.number("maxElevation", o.height_to); row.number("minWear", o.worn); row.number("minWetness", o.wet)
+    row.number("sharpness", o.sharp); row.number("minFlow", o.flowed); row.number("minSediment", o.settled); row.number("minTalus", o.stones)
+    row.number("minCurvature", o.bend_from); row.number("maxCurvature", o.bend_to)
     if o.in_caves { row.flag("caveInterior", true) }
     if o.ceiling { row.flag("ceiling", true) }
     row.text("region", o.only_in)
@@ -340,6 +488,7 @@ pub fn stroke(material: str, way: Vec<[f64; 2]>, radius: f64, o: StrokeMore = St
     let row = Row.new()
     row.text("kind", "paint"); row.text("material", material); row.put("points", list_of([plain_value(p) for p in way])); row.number("radius", radius)
     row.number("core", o.core); row.number("weight", o.weight)
+    if o.add { row.text("mode", "add") } else if o.erase { row.text("mode", "erase") }
     Data { row }
 }
 
@@ -348,4 +497,7 @@ pub struct StrokeMore {
     /// How much of the radius is covered entirely, and how strongly.
     core: f64 = UNSET
     weight: f64 = UNSET
+    /// Joins what is there, or takes the material away.
+    add: bool = false
+    erase: bool = false
 }
