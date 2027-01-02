@@ -1,0 +1,77 @@
+/// An old state whose pieces are all whole, but not in the order in which they were saved.
+namespace engine
+
+/// What a command answers, or the code and the words of its fault.
+fn asked(mut svc: EngineService, sid: str, op: str, more: str) -> str needs { std.test.Asserts } {
+    svc.jobs.now += 1u64
+    match svc.call(op, "{\"session\":\"$sid\",\"requestKey\":\"k${svc.jobs.now}\"$more}") { .Ok(text) => text, .Err(f) => "${f.code}: ${f.message} ${f.detail_json}" }
+}
+
+test "a state with whole pieces in the wrong order is told by whoever wants it, and harms no other" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { no_fault(mixed_pieces()) }
+}
+
+fn mixed_pieces() -> Result<(), EngineFault> needs { std.sys.Env, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = saving_project("mixed-pieces")
+    let db = open_saved(root)?
+    let (sess, _) = db.open_session("alice", .Some("main"), "main", all_rights(), all_rights())?
+    let base = db.store.branch_head("main")?
+    let payload = std.text.from_utf8_lossy(journal_sample(480000u64).view_of())
+    let revisions: Vec<Revision> = []
+    for name in ["first", "second", "third"] {
+        let p = db.store.read_revision(base)?
+        assert p.files.set_text("scripts/game.venom", "${DEFAULT_VENOM_SCRIPT}// $name $payload\n") is .Ok(_)
+        let r = db.commit_tree(sess, base, .None, Project.from_json(p.to_json())?, name)?
+        base = r.id.clone()
+        revisions.push(r)
+    }
+    let (first, second, third) = (revisions[0u64].clone_rev(), revisions[1u64].clone_rev(), revisions[2u64].clone_rev())
+    let whole = asked_of(db, "revision.check", "")?
+    std.test.assert_eq(whole, whole.contains("\"damaged\":[]") && whole.contains("\"damagedStages\":[]"), true)
+
+    // The second state gets its first two pieces the other way round, which changes neither a piece nor the length
+    let record = journal_sql(db, "SELECT hex(bytes) FROM trees WHERE digest='${second.tree}';")?
+    assert record[18..26] != record[26..34]
+    let _ = journal_sql(db, "UPDATE trees SET bytes=x'${record[..18]}${record[26..34]}${record[18..26]}${record[34..]}' WHERE digest='${second.tree}';")?
+
+    // Opening goes on, and so do the other states
+    let cold = SqliteProjectStore.look(root, "alice", .Normal)?
+    std.test.assert_eq("the newest", cold.store.read_revision(third.id)?.to_json().contains("// third"), true)
+    std.test.assert_eq("the first", cold.store.read_revision(first.id)?.to_json().contains("// first"), true)
+    let list = asked_of(cold, "revision.check", "")?
+    std.test.assert_eq(list, list.contains(second.id) && !list.contains("\"revision\":\"${first.id}\"") && !list.contains("\"revision\":\"${third.id}\""), true)
+
+    // Whoever wants the damaged one is told so, and a branch never gets there
+    for (op, more) in [
+        ("project.inspect", ",\"revision\":\"${second.id}\"")
+        ("revision.diff", ",\"base\":\"${first.id}\",\"revision\":\"${second.id}\"")
+        ("revision.diff", ",\"base\":\"${second.id}\"")
+        ("revision.revert", ",\"base\":\"${third.id}\",\"revision\":\"${second.id}\"")
+        ("revision.revert", ",\"base\":\"${third.id}\",\"revision\":\"${third.id}\"")
+        ("branch.undo", "")
+        ("branch.fork", ",\"name\":\"old\",\"revision\":\"${second.id}\"")
+        ("project.validate", ",\"revision\":\"${second.id}\"")
+        ("scene.query", ",\"revision\":\"${second.id}\"")
+    ] {
+        let told = asked_of(cold, op, more)?
+        std.test.assert_eq("$op: $told", told.starts_with("store_corrupt: Revision ${second.id} is damaged in the history of this project") && told.contains("revision.check"), true)
+    }
+    // What the jobs for a build, a run and a picture begin with
+    assert cold.store.revision_text(second.id) is .Err(f) && f.code == "store_corrupt" && f.message.contains(second.id)
+    cold.close()
+    db.close()
+    .Ok(())
+}
+
+/// Asks a service of its own, that has just opened this history.
+fn asked_of(db: SqliteProjectStore, op: str, more: str) -> Result<str, EngineFault> needs { std.test.Asserts } {
+    let svc = EngineService.with_actor_and_grants("alice", all_rights(), "", Project.blank("demo", "Demo"))
+    svc.store = db.store.clone_store()
+    svc.jobs.seed = "history"
+    let opened = parse_json_obj(svc.call("session.open", "{\"branch\":\"main\",\"requestKey\":\"open\"}")?)?
+    let sid = j_req_str(opened, "session")?
+    let head = svc.store.branch_head("main")?
+    let told = asked(mut svc, sid, op, more)
+    std.test.assert_eq("$op leaves the branch where it is", svc.store.branch_head("main")?, head)
+    .Ok(told)
+}
