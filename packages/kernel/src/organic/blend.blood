@@ -68,7 +68,6 @@ pub fn blend(pool: [kernel.Shape], items: [u32], minus: [u32], ask: Melting) -> 
     let solids: Vec<u32> = [i.to_u32() for i in 0..field.solid]
     let apart: Vec<f64> = Vec.filled<f64>(minus.len(), 0.0)
     each(mut apart, 1, |k: u64, mut scratch: Scratch| -> f64 {
-        let nearest = kernel.INFINITY
         let tool = field.sources[items.len() + k]
         // One that holds a whole shape is far from every surface, and removes it all the same.
         for i in 0..items.len() {
@@ -76,8 +75,7 @@ pub fn blend(pool: [kernel.Shape], items: [u32], minus: [u32], ask: Melting) -> 
             let first = samples[i][0]
             if tool.body.nearest(first.point, kernel.INFINITY) is .Some(n) { if n.signed < 0.0 { return 0.0 } }
         }
-        for p in samples[items.len() + k] { nearest = kernel.min(nearest, Distance.at(field, p.point, solids, mut scratch).distance) }
-        nearest
+        nearest_to(samples[items.len() + k], cut, |p: DVec3| -> f64 { Distance.at(field, p, solids, mut scratch).distance })
     })
     let missed: Vec<u64> = [k for k in 0u64..minus.len() if apart[k] > cut]
     if !missed.is_empty() {
@@ -126,6 +124,18 @@ pub fn blend(pool: [kernel.Shape], items: [u32], minus: [u32], ask: Melting) -> 
         fail too_thin(name(i, at.triangle), left, i >= items.len(), size, area)
     }
     out
+}
+
+/// How close these points come to something that is `away` from each. One touch is enough, so nothing more is measured
+/// after it. Only a shape that misses is measured whole, to say by how much.
+@deterministic
+priv fn nearest_to(points: [Probe], touch: f64, away: |DVec3| -> f64) -> f64 {
+    let nearest = kernel.INFINITY
+    for p in points {
+        nearest = kernel.min(nearest, away(p.point))
+        if nearest <= touch { break }
+    }
+    nearest
 }
 
 @deterministic
