@@ -269,6 +269,11 @@ pub struct Flights {
     pub analytic_count: u32
     pub stateful_count: u32
     pub count: u32
+    /// A row for each flying emitter once one of them is a liquid, and the states that it may draw
+    pub liquids: Vec<LiquidRow> = []
+    pub liquid_runs: Vec<LiquidRun> = []
+    /// Particles with a state take a step in this picture
+    pub moves: bool = false
 
     /// Rows for `blocks`, samples for `points`, states of all flying particles
     pub block_rows: u32
@@ -394,6 +399,7 @@ priv fn flight_row(c: world.EmitterConfig, seed: u32, kind: u32, first: u32, seg
         row.sub_color = [color[0u64], color[1u64], color[2u64], s.lifetime]
         row.sub_cfg = [s.burst_count.to_f32(), s.spread, s.speed, s.radius]
     }
+    if c.liquid is .Some(_) { flags |= FLIGHT_LIQUID }
     row.ribbon_info[3u64] = flags
     row
 }
@@ -424,6 +430,9 @@ pub fn Flights.new(sources: [FlightSource], limits: FlightLimits) -> Flights {
         let seed = c.seed
         for k in 0u64..raw.len() { seed = world.mix(seed ^ raw[k].to_u32()) }
         if c.uses_gpu_sim() {
+            if f.flying.len() >= LIQUID_ROWS { c.liquid = .None }
+            let liquid = c.liquid
+            if liquid is .Some(_) { c.capacity = liquid_capacity(c.capacity) }
             let segments = if c.ribbon is .Some(r) && r.enabled { std.num.clamp(r.segments, 1u32, 256u32) } else { 0u32 }
             let trails = if segments >= 2u32 { times_up_to(c.capacity, segments + 1u32) } else { 0u32 }
             let sparks = 0u32
@@ -436,9 +445,15 @@ pub fn Flights.new(sources: [FlightSource], limits: FlightLimits) -> Flights {
                 continue
             }
             let site = f.site(s, i, move c, seed)
-            let sprites = times_up_to(site.config.capacity, std.num.max(segments, 1u32))
+            let sprites = if liquid is .Some(_) { 0u32 } else { times_up_to(site.config.capacity, std.num.max(segments, 1u32)) }
             let row = flight_row(site.config, seed, site.kind, f.primary_slots, segments)
             row.ribbon_info[2u64] = trail_states
+            if liquid is .Some(l) {
+                while f.liquids.len() < f.flying.len() { f.liquids.push(LiquidRow.none()) }
+                f.liquids.push(LiquidRow.of(site.config, l, f.primary_slots))
+            } else if !f.liquids.is_empty() {
+                f.liquids.push(LiquidRow.none())
+            }
             f.primary_slots = up_to(f.primary_slots, site.config.capacity)
             trail_states = up_to(trail_states, trails)
             f.spark_slots = all_sparks
@@ -538,6 +553,9 @@ pub fn Flights.collides(f: Flights) -> bool {
 }
 
 pub fn Flights.has_stateful(f: Flights) -> bool { f.primary_slots > 0u32 }
+
+/// One of the emitters is a liquid, so the scene needs its passes.
+pub fn Flights.has_liquid(f: Flights) -> bool { !f.liquids.is_empty() }
 
 /// Emitters whose particles keep a state.
 pub fn Flights.flying_count(f: Flights) -> u64 { f.flying.len() }

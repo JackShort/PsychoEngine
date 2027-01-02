@@ -180,15 +180,11 @@ priv fn open_verified_player(
         } else if !all_cleared {
             warnings.push(NOT_CLEARED_DXC_WARNING.clone())
         }
-        // Stage SDL3.dll beside exported Windows games: prefer the copy staged next to the player
-        // binary, falling back to `ffi/sdl3/vendor/<target>/lib/SDL3.dll` in `engine_home`.
         let player_imports = pe_imported_dlls(bytes.view_of())?
-        let imports_sdl3 = false
         let vc_queue = Vec.new<str>()
         let vc_seen = pe_codec.SortedMap.new<bool>()
         for i in 0u64..player_imports.len() {
             let imp = player_imports[i]
-            if imp == "sdl3.dll" { imports_sdl3 = true }
             if is_approved_vc_runtime_dll(imp) {
                 if !vc_seen.contains(imp) {
                     let _ = vc_seen.insert(imp.clone(), true)
@@ -219,28 +215,19 @@ priv fn open_verified_player(
             }
         }
 
-        let sdl_name = "SDL3.dll"
-        let sdl_beside = "${folder}/${sdl_name}"
-        let sdl_vendor = "${engine_home}/ffi/sdl3/vendor/${target.label()}/lib/${sdl_name}"
-        let sdl_found: Option<(str, Vec<u8>)> = match try std.sys.Fs.read(sdl_beside) {
-            .Ok(sdata) => .Some((sdl_beside.clone(), move sdata))
-            .Err(_) => match try std.sys.Fs.read(sdl_vendor) {
-                .Ok(sdata) => .Some((sdl_vendor.clone(), move sdata))
-                .Err(_) => .None
-            }
-        }
-        if sdl_found is .Some((spath, sdata)) {
-            match identify_binary(sdata.view_of()) {
-                .Some((dt, true)) => {
-                    if dt != target {
-                        return .Err(EngineFault.new("invalid_player", "'${spath}' is not a ${target.label()} library"))
-                    }
+        // Libraries from beside the player, or else from where scripts/native_libraries.py puts them.
+        // OpenSSL goes along with a player that has rooms in it, and SDL with every one.
+        for (package, name) in [("sdl3", "SDL3.dll"), ("net-tls", "libcrypto-3.dll"), ("net-tls", "libssl-3.dll")] {
+            let wanted = false
+            for imp in player_imports { if imp == ascii_lower(name) { wanted = true } }
+            if !wanted && package != "sdl3" { continue }
+            let places = ["${folder}/${name}", "${engine_home}/ffi/${package}/vendor/${target.label()}/lib/${name}"]
+            match windows_library(places, target)? {
+                .Some(data) => extras.push((name.clone(), move data))
+                .None => {
+                    if wanted { return .Err(EngineFault.new("invalid_player", "'${path}' requires '${name}', which is missing beside the player")) }
                 }
-                _ => return .Err(EngineFault.new("invalid_player", "'${spath}' is not a ${target.label()} library"))
             }
-            extras.push((sdl_name.clone(), move sdata))
-        } else if imports_sdl3 {
-            return .Err(EngineFault.new("invalid_player", "'${path}' requires 'SDL3.dll', which is missing beside the player"))
         }
 
         // Stage required Microsoft Visual C++ Redistributable runtime DLLs (transitive closure),
@@ -333,4 +320,16 @@ pub fn find_verified_desktop_player(
         _ => return .Err(EngineFault.new("missing_player", "no ${target.label()} player at '${path}'.${other_msg}"))
     }
     open_verified_player(engine_home, path, move raw, target)
+}
+
+/// The library at the first of these places that has one.
+priv fn windows_library(places: [str], target: DesktopTarget) -> Result<Option<Vec<u8>>, EngineFault> needs { std.sys.Fs } {
+    for path in places {
+        let .Ok(data) = (try std.sys.Fs.read(path)) else { continue }
+        if identify_binary(data.view_of()) != .Some((target, true)) {
+            return .Err(EngineFault.new("invalid_player", "'${path}' is not a ${target.label()} library"))
+        }
+        return .Ok(.Some(move data))
+    }
+    .Ok(.None)
 }

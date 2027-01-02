@@ -85,6 +85,8 @@ Nearest and region searches share a balanced bounding-volume hierarchy across an
 
 The ground itself is code too: `land(…)` takes `paths` and `brushes`, where `path(3.6, curve(points, 12u64))` is a bent road, `raised` a hill or a hollow and `levelled` a flat place. `sculpted(…)` makes [ground with caves, roads and rivers](terrain.md).
 
+A build, and every change by hand, writes back what it does not work with. A `Body` keeps its damping, `ccd`, `gravityScale`, centre of mass and every other field, and components of other plugins stay with their thing. This also holds in prefabs, their copies and the ground. A field or a component that you add to a thing of the code counts as a change by hand, so the next build keeps it. If a command cannot read a thing, a prefab or the ground, it refuses, names it and writes nothing.
+
 ## Random numbers, scatter and copies
 
 `geometry.random` takes a `state` with unsigned 32-bit `seed`, named `stream` and optional `cursor`. Request `count` and a `distribution` of type `uniform`, `integer`, `normal`, `weighted` or `noise`. Uniform values use a half-open interval. Integer endpoints are inclusive. Normal inputs are `mean` and `deviation`. Weighted draws return indices into `weights`. Noise takes XZ `points`, `wavelength`, `octaves`, `lacunarity` and `persistence`. It consumes no random words. Store `next` to resume an ordinary stream at the exact word offset.

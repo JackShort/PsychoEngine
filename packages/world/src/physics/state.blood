@@ -36,9 +36,42 @@ priv fn build_body_slots(entries: [std.Cow<BodyEntry>]) -> Vec<u32> {
     slots
 }
 
+/// What the last tick had to do, summed over its substeps, for whoever measures it. It is in no snapshot and no digest.
+@derive(Copy)
+pub struct PhysicsTally {
+    /// Pairs whose boxes met, and those of them that touch or nearly do
+    pub near: u64 = 0u64
+    pub touching: u64 = 0u64
+    /// Pairs measured in full, and those whose contacts were only carried along
+    pub measured: u64 = 0u64
+    pub carried: u64 = 0u64
+    /// Pairs too fast for the solver alone, and the impacts that they came to
+    pub swept: u64 = 0u64
+    pub impacts: u64 = 0u64
+    /// Pairs swept again behind an impact
+    pub again: u64 = 0u64
+    /// Joints, passes over each, and exact solutions of each
+    pub joints: u64 = 0u64
+    pub joint_passes: u64 = 0u64
+    pub joint_exact: u64 = 0u64
+    pub islands: u64 = 0u64
+}
+
+/// The counts by name.
+pub fn PhysicsTally.named(t: PhysicsTally) -> [(str, u64); 11] {
+    [
+        ("near", t.near), ("touching", t.touching), ("measured", t.measured), ("carried", t.carried), ("swept", t.swept)
+        ("impacts", t.impacts), ("sweptAgain", t.again), ("islands", t.islands), ("joints", t.joints)
+        ("jointPasses", t.joint_passes), ("jointsExact", t.joint_exact)
+    ]
+}
+
 pub struct Physics {
+    pub tally: PhysicsTally = PhysicsTally {}
     /// Goes up with each change of a definition or of the table's rows, not with motion.
     body_revision: u64 = 0u64
+    /// Which bodies were written to since the last tick looked at them, see `row_edits.blood`
+    edits: RowEdits = RowEdits {}
     // Derived collision data only.
     recent_solids: RecentSolids = RecentSolids {}
     // Only actor motion is staged here. The body table keeps its order
@@ -242,7 +275,7 @@ pub fn Physics.inherit_motion(
     if !found {
         return .Err("missing destination body ${id}")
     }
-    let own = w.entries[idx].edit()
+    let own = w.edit_row(idx)
     own[0u64].pose.translation = zero3(translation)
     own[0u64].pose.rotation = unit_quat(rotation)
     own[0u64].pose.enabled = old.enabled
@@ -257,39 +290,6 @@ pub fn Physics.inherit_motion(
     }
     w.forget_sleep_groups()
     .Ok(())
-}
-
-/// Returns IDs of all non-static bodies stopped at the world edge (`>= 99 km`), in canonical order.
-pub fn Physics.bodies_at_edge(w: Physics) -> Vec<str> {
-    let out = Vec.new<str>()
-    for i in 0u64..w.entries.len() {
-        let e = w.entries[i].view()
-        if !(e.body.view().kind is .Static) && physics_at_edge(e.pose.translation) {
-            out.push(e.id.clone())
-        }
-    }
-    out
-}
-
-/// Returns `(total, active, sleeping, static_count)` matching `crates/world/src/physics.rs::body_counts`.
-pub fn Physics.body_counts(w: Physics) -> (u64, u64, u64, u64) {
-    let active: u64 = 0u64
-    let sleeping: u64 = 0u64
-    let stat: u64 = 0u64
-    for i in 0u64..w.entries.len() {
-        let e = w.entries[i].view()
-        match e.body.view().kind {
-            .Static => { stat += 1u64 }
-            _ => {
-                if !e.pose.enabled || e.pose.sleeping {
-                    sleeping += 1u64
-                } else {
-                    active += 1u64
-                }
-            }
-        }
-    }
-    (w.entries.len(), active, sleeping, stat)
 }
 
 /// Builds the lookup hints of a large table, if they are not there. It belongs before many reads:
@@ -435,6 +435,7 @@ fn entry_of(
 /// Bodies came, left or changed their shape, so nothing holds that counts them by their places.
 fn Physics.forget_places(mut w: Physics) {
     w.forget_slots()
+    w.mark_all_rows()
     w.fixed_bvh_valid = false
     w.resting_bvh_valid = false
     w.static_broad_valid = false
@@ -540,7 +541,7 @@ fn Physics.rouse(mut w: Physics, idx: u64) {
     let e = w.entries[idx].view()
     if e.quiet == 0u16 && e.lift is .None && !e.pose.sleeping { return }
     if e.pose.sleeping { w.resting_bvh_valid = false }
-    let own = w.entries[idx].edit()
+    let own = w.edit_row(idx)
     own[0u64].quiet = 0u16
     own[0u64].lift = .None
     own[0u64].pose.sleeping = false
@@ -569,7 +570,7 @@ fn Physics.drop_entry_requests(mut w: Physics, idx: u64) {
         let e = w.entries[idx].view()
         (e.controller is .Some(_), !e.wheels.is_empty())
     }
-    let own = w.entries[idx].edit()
+    let own = w.edit_row(idx)
     own[0u64].drop_requests()
     if had_ctrl && w.controller_body_count != 0u64 { w.controller_body_count -= 1u64 }
     if had_wheels && w.wheel_body_count != 0u64 { w.wheel_body_count -= 1u64 }
@@ -629,14 +630,15 @@ fn Physics.wake_joint(mut w: Physics, index: u64) {
 /// Connects two bodies from the next tick on. The answer is the place of the joint in the list.
 pub fn Physics.add_joint(mut w: Physics, move joint: Joint) -> Result<u64, str> {
     w.check_joint(joint)?
-    let index = w.config.joints.len()
+    let index = w.config.joints.view().len()
     if index >= MAX_JOINTS { return .Err("At most ${MAX_JOINTS} joints") }
     if joint.id is .Some(id) {
         if w.joint_index(id) is .Some(_) { return .Err("Duplicate joint id ${id}") }
         if !w.joint_names.is_empty() { let _ = w.joint_names.insert(id.clone(), index) }
     }
     joint.canonicalize()
-    w.config.joints.push(move joint)
+    let js = w.config.joints.edit()
+    js[0u64].push(move joint)
     if w.joint_body_cache_valid { w.append_joint_ends(index) }
     if !w.joint_impulses.is_empty() {
         w.joint_impulses.push([0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32])
@@ -647,15 +649,17 @@ pub fn Physics.add_joint(mut w: Physics, move joint: Joint) -> Result<u64, str> 
 
 /// Changes what a joint bears before it breaks. The same limits again wake nobody.
 pub fn Physics.set_joint_break(mut w: Physics, index: u64, break_force: Option<f32>, break_torque: Option<f32>) -> Result<(), str> {
-    if index >= w.config.joints.len() { return .Err("Unknown joint ${index}") }
+    if index >= w.config.joints.view().len() { return .Err("Unknown joint ${index}") }
     w.check_cell_joint(index)?
-    let next = w.config.joints[index].clone_joint()
+    let joints: view Vec<Joint> = w.config.joints.view()
+    let next = joints[index].clone_joint()
     next.break_force = break_force
     next.break_torque = break_torque
     w.check_joint(next)?
-    let same = w.config.joints[index].break_force == break_force && w.config.joints[index].break_torque == break_torque
+    let same = joints[index].break_force == break_force && joints[index].break_torque == break_torque
     if same { return .Ok(()) }
-    w.config.joints[index] = move next
+    let js = w.config.joints.edit()
+    js[0u64][index] = move next
     w.wake_joint(index)
     .Ok(())
 }

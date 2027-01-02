@@ -113,16 +113,20 @@ pub fn Seen.text(s: Seen, actor: Option<str>) -> str {
 @derive(Copy)
 struct LiveBody {
     place: u32
-    layer: u32
-    mask: u32
+    bits: pe_plugin.CollisionBits
     /// Of its pose
     mark: BlockerMark
     /// Its box
     box: NearBox
 }
 
-@deterministic @inline
-fn LiveBody.in_way(b: LiveBody, layer: u32, mask: u32) -> bool { (b.mask & layer) != 0u32 && (b.layer & mask) != 0u32 }
+/// All of them that collide with the same bodies, whatever their group
+@derive(Copy)
+struct LiveKind {
+    bits: pe_plugin.CollisionBits
+    count: u64
+    sum: BlockerMark
+}
 
 /// All that anybody who walks on a mesh can meet in a tick, whatever the profile
 pub struct LiveBodies<X> {
@@ -131,6 +135,9 @@ pub struct LiveBodies<X> {
     index: X
     /// The same and all that is fixed
     whole: X
+    kinds: Vec<LiveKind>
+    /// Those that have a group: the group and where they are in `bodies`, in this order
+    groups: Vec<(u32, u32)>
 }
 
 /// What stands in the way of everybody who walks with one profile, for one tick
@@ -141,8 +148,8 @@ pub struct LiveShared<X> {
     pub near_bits: Vec<u64>
     /// What it is as a number: of all that is in the way
     pub sum: Seen
-    layer: u32
-    mask: u32
+    /// What whoever walks with the profile asks with
+    filter: NavQueryFilter
 }
 
 @deterministic
@@ -200,10 +207,12 @@ pub fn NavMesh.live_bodies<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(me
     }
     let bodies: Vec<LiveBody> = []
     let places: Vec<u32> = []
+    let kinds: Vec<LiveKind> = []
+    let groups: Vec<(u32, u32)> = []
     let at = 0u64
     for i in 0u64..physics.len() {
         let b = physics.look(i)
-        if !b.enabled || b.sensor || (b.mask & layers) == 0u32 || (b.layer & masks) == 0u32 { continue }
+        if !b.enabled || b.sensor || (b.bits.mask & layers) == 0u32 || (b.bits.layer & masks) == 0u32 { continue }
         if i < skip.len() && skip[i] { continue }
         let id = physics.name(i)
         let baked = if mesh.is_tiled {
@@ -214,10 +223,21 @@ pub fn NavMesh.live_bodies<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(me
             mesh.fixed.key_at(at) is .Some(k) && k == id
         }
         if baked { continue }
-        bodies.push(LiveBody { place: i.to_u32(), layer: b.layer, mask: b.mask, mark: BlockerMark.from_pose(id, b.at, b.turn), box: physics.bounds(i) })
+        let mark = BlockerMark.from_pose(id, b.at, b.turn)
+        let bits = b.bits
+        if bits.group != 0u32 {
+            groups.push((bits.group, bodies.len().to_u32()))
+            bits.group = 0u32
+        }
+        let kind = for k in 0u64..kinds.len() { if kinds[k].bits == bits { break k } } else { kinds.len() }
+        if kind == kinds.len() { kinds.push(LiveKind { bits, count: 0u64, sum: BlockerMark.zero() }) }
+        kinds[kind].count += 1u64
+        kinds[kind].sum = kinds[kind].sum.plus(mark)
+        bodies.push(LiveBody { place: i.to_u32(), bits: b.bits, mark, box: physics.bounds(i) })
         places.push(i.to_u32())
     }
-    LiveBodies { bodies: move bodies, index: physics.index(places), whole: physics.index_beside(places) }
+    groups.sort_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(b.1)))
+    LiveBodies { bodies: move bodies, index: physics.index(places), whole: physics.index_beside(places), kinds: move kinds, groups: move groups }
 }
 
 /// Where the body at a place of the world is among these
@@ -247,8 +267,9 @@ pub fn LiveShared.collect<X, B: WalkBodies>(mesh: NavMesh, physics: B, all: Live
     let reach = 2.0f32 * profile.radius + profile.padding + pe_math.Vec2.from_array(grid.spacing).length() + 0.05f32
     let count = 0u64
     let sum = BlockerMark.zero()
+    let filter = profile.filter(NO_PLACE)
     for b in all.bodies {
-        if !b.in_way(profile.layer, profile.mask) { continue }
+        if !filter.bits.meets(b.bits) { continue }
         count += 1u64
         sum = sum.plus(b.mark)
         let NearBox { lo, hi } = b.box
@@ -280,9 +301,47 @@ pub fn LiveShared.collect<X, B: WalkBodies>(mesh: NavMesh, physics: B, all: Live
         count
         near_bits: move near_bits
         sum: Seen { head, sum }
-        layer: profile.layer
-        mask: profile.mask
+        filter
     }
+}
+
+/// How many of those in the way of the profile are not in the way of the walker who asks with `f`, and their marks:
+/// itself, what shares its group, and what its body passes through besides
+@deterministic
+priv fn LiveShared.passed<X>(s: LiveShared<X>, f: NavQueryFilter) -> (u64, BlockerMark) {
+    let shared = s.filter.bits
+    let more = f.bits.overlaps & ~shared.overlaps
+    let count = 0u64
+    let sum = BlockerMark.zero()
+    if more != 0u32 {
+        for k in s.all.kinds {
+            if (k.bits.layer & more) == 0u32 || !shared.meets(k.bits) { continue }
+            count += k.count
+            sum = sum.plus(k.sum)
+        }
+    }
+    let alone = |b: LiveBody, mut count: u64, mut sum: BlockerMark| {
+        if (b.bits.layer & more) == 0u32 && shared.meets(b.bits) {
+            count += 1u64
+            sum = sum.plus(b.mark)
+        }
+    }
+    if f.bits.group != 0u32 {
+        let groups = s.all.groups.view_of()
+        let lo = 0u64
+        let hi = groups.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            if groups[mid].0 < f.bits.group { lo = mid + 1u64 } else { hi = mid }
+        }
+        while lo < groups.len() && groups[lo].0 == f.bits.group {
+            alone(s.all.bodies[groups[lo].1.to_u64()], mut count, mut sum)
+            lo += 1u64
+        }
+    } else if s.all.find(f.ignore) is .Some(own) {
+        alone(own, mut count, mut sum)
+    }
+    (count, sum)
 }
 
 @deterministic
@@ -292,7 +351,7 @@ pub fn LiveShared.is_near<X>(s: LiveShared<X>, column: u64) -> bool {
     ((s.near_bits[w] >> (column % 64u64)) & 1u64) == 1u64
 }
 
-/// What one walker sees of it: everything but itself
+/// What one walker sees of it: everything that its body collides with
 pub struct LiveView<G, X, B> {
     shared: view LiveShared<X>
     terrain: view G
@@ -301,6 +360,7 @@ pub struct LiveView<G, X, B> {
     pub actor: Option<str>
     /// The walker itself in the list of the world, or `NO_PLACE`
     place: u32
+    filter: NavQueryFilter
     pub seen: Seen
     /// Whether anything is in its way at all
     pub live: bool
@@ -318,11 +378,10 @@ fn LiveShared.seen_by<G: Ground, X, B: WalkBodies>(s: LiveShared<X>, here: Lent<
 /// The same for the walker at `place`
 @deterministic
 fn LiveShared.seen_from<G: Ground, X, B: WalkBodies>(s: LiveShared<X>, here: Lent<G, B>, place: u32) -> LiveView<G, X, B> {
-    let v: LiveView<G, X, B> = LiveView { shared: s, terrain: here.ground, physics: here.bodies, actor: .None, place, seen: s.sum, live: s.count > 0u64 }
-    if s.all.find(place) is .Some(own) && own.in_way(s.layer, s.mask) {
-        v.seen.sum = s.sum.sum.minus(own.mark)
-        v.live = s.count > 1u64
-    }
+    let filter = s.filter.by<B>(here.bodies, place)
+    let (passed, marks) = s.passed(filter)
+    let v: LiveView<G, X, B> = LiveView { shared: s, terrain: here.ground, physics: here.bodies, actor: .None, place, filter, seen: s.sum, live: s.count > passed }
+    if passed > 0u64 { v.seen.sum = s.sum.sum.minus(marks) }
     v
 }
 
@@ -352,7 +411,7 @@ fn LiveView.whole<G, X, B>(v: LiveView<G, X, B>) -> Among<G, X, B> {
 @deterministic
 fn LiveView.in_way<G, X, B: WalkBodies>(v: LiveView<G, X, B>, id: str) -> bool {
     let .Some(place) = WalkBodies.find<B>(v.physics, id) else { return false }
-    v.shared.all.find(place.to_u32()) is .Some(b) && b.in_way(v.shared.layer, v.shared.mask)
+    v.shared.all.find(place.to_u32()) is .Some(b) && v.filter.bits.meets(b.bits)
 }
 
 /// For a question of one actor or of nobody: what `seen_by` needs, after the checks of the actor
@@ -369,7 +428,7 @@ pub fn LiveShared.alone<X, B: WalkBodies>(mesh: NavMesh, physics: B, all: LiveBo
 pub fn LiveView.blocked<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(v: LiveView<G, X, B>, layer: NavLayer, from: [f32; 3], to: [f32; 3], link: Option<NavLink>) -> Option<Block> {
     if !v.live { return .None }
     let near = v.among()
-    let .Some(h) = near.blocked(layer.profile, from, to, v.place) else { return .None }
+    let .Some(h) = near.blocked(layer.profile, v.filter, from, to) else { return .None }
     let who = near.name(h.place)
     let is_door = match link {
         .Some(l) => match l.body {
@@ -386,7 +445,7 @@ pub fn LiveView.blocked<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(v: Li
 pub fn LiveView.wedged<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(v: LiveView<G, X, B>, layer: NavLayer, from: [f32; 3], to: [f32; 3]) -> bool {
     let bare = layer.profile
     bare.padding = 0.0f32
-    v.among().blocked(bare, from, to, v.place) is .Some(_)
+    v.among().blocked(bare, v.filter, from, to) is .Some(_)
 }
 
 @deterministic
@@ -411,7 +470,7 @@ pub fn LiveView.straight<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(v: L
     if !(layer.pick(b) is .Some(end_c) && end_c == here) { return false }
     let bare = layer.profile
     bare.padding = 0.0f32
-    v.whole().blocked(bare, a, b, v.place) is .None
+    v.whole().blocked(bare, v.filter, a, b) is .None
 }
 
 @deterministic
@@ -464,7 +523,7 @@ pub fn LiveView.beside<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(v: Liv
 @deterministic
 pub fn LiveView.dock<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(v: LiveView<G, X, B>, layer: NavLayer, link: NavLink, at: [f32; 3], tolerance: f32) -> bool {
     let near = v.among()
-    let .Some(hit) = near.support(layer.profile, at, tolerance, v.place) else { return false }
+    let .Some(hit) = near.support(layer.profile, v.filter, at, tolerance) else { return false }
     match link.body {
         .Some(bid) => near.name(hit.place) == bid
         .None => false
@@ -565,7 +624,7 @@ priv fn LiveView.check_passage<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>
     let near = v.among()
     let straight = v.blocked(layer, a.at, b.at, .None)
     if !p.medium.is_walk() || !a.steps_to(b) { return straight }
-    let filter = p.filter(v.place)
+    let filter = v.filter
     let block = match straight {
         .Some(bl) => bl
         .None => {
@@ -584,5 +643,5 @@ priv fn LiveView.check_passage<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>
     {
         return .Some(block)
     }
-    if v.whole().walk(p, v.place, [a.at, b.at]) { .None } else { .Some(block) }
+    if v.whole().walk(p, filter, [a.at, b.at]) { .None } else { .Some(block) }
 }

@@ -56,6 +56,29 @@ fn PweRun.effects_ref(r: PweRun) -> Option<view pe_vfx.VfxState> {
     desktop_visible_vfx(r.linked[0u64].plugins)
 }
 
+/// The cloth, the crowd and the plants that the run shows now. They share their state with it.
+fn PweRun.placed_things(r: PweRun) -> pe_stock.DesktopPluginSet {
+    let out = pe_stock.DesktopPluginSet.new()
+    let all: view pe_stock.DesktopPluginSet = if !r.script.is_empty() { r.script[0u64].plugins } else { r.linked[0u64].plugins }
+    if all.slots.is_empty() { return out }
+    let some = pe_stock.DesktopPluginSlots.empty()
+    let any = false
+    if all.slots[0u64].cloth is .Some(held) && held.view().state.has_picture() {
+        some.cloth = .Some(held.clone())
+        any = true
+    }
+    if all.slots[0u64].crowds is .Some(held) && held.view().crowds.has_picture() {
+        some.crowds = .Some(held.clone())
+        any = true
+    }
+    if all.slots[0u64].vegetation is .Some(held) && held.view().vegetation.has_picture() {
+        some.vegetation = .Some(held.clone())
+        any = true
+    }
+    if any { out.slots.push(move some) }
+    out
+}
+
 fn PweRun.debris_frame(r: PweRun) -> pe_destruction.DebrisFrame {
     if !r.script.is_empty() {
         if desktop_visible_debris(r.script[0u64].plugins) is .Some(game) {
@@ -189,7 +212,11 @@ fn PweRun.step_n(mut r: PweRun, n: u32) -> Result<u32, str> {
 
 /// Plays `ticks` ticks, or fewer if the game ends before, and tells of them.
 fn PweRun.play(mut r: PweRun, ticks: u32) -> Result<u32, str> needs { pe.ffi.wgpu.WgpuRaw } {
-    if !r.linked.is_empty() { return play_compiled(mut r.linked[0u64], ticks) }
+    if !r.linked.is_empty() {
+        // Only a route's report tells how long the ticks took
+        let pace = RoutePace.new()
+        return play_compiled(mut r.linked[0u64], ticks, mut pace)
+    }
     let left = ticks
     while left > 0u32 && r.script[0u64].state.result is .None {
         let n = std.num.min(left, TICKS_IN_A_STEP)

@@ -90,29 +90,34 @@ priv fn rig_layer(r: Rig, tracks: RigTracks, mut dst: RigPose, layer: ClipLayer,
     stats.layers += 1u64
 }
 
-/// Mesh parts often share target ordering. Check the last matching slot
-/// first, falling back to a name search when a part has a different layout.
+/// Mesh parts often share the order of their targets, and a list of weights often follows it. `near` is
+/// where the last name was found, so that the search for the next one begins behind it.
 @budget(max_heap_allocs: 0)
-fn rig_named_weight(r: Rig, mut dst: Vec<Vec<f32>>, target: str, weight: f32, mix: f32) -> bool {
+fn rig_named_weight(r: Rig, mut dst: Vec<Vec<f32>>, target: str, weight: f32, mix: f32, mut near: u64) -> bool {
     let hit = false
-    let slot = 0u64
+    let slot = near + 1u64
     for i in 0u64..r.morphs.len() {
         let targets = r.morphs[i].targets.view_of()
-        if slot >= targets.len() || targets[slot].name != target {
-            slot = 0u64
-            while slot < targets.len() && targets[slot].name != target { slot += 1u64 }
-            if slot == targets.len() { continue }
+        let n = targets.len()
+        if n == 0u64 { continue }
+        if slot >= n { slot = 0u64 }
+        if targets[slot].name != target {
+            let from = slot
+            slot = if from + 1u64 < n { from + 1u64 } else { 0u64 }
+            while slot != from && targets[slot].name != target { slot = if slot + 1u64 < n { slot + 1u64 } else { 0u64 } }
+            if slot == from { continue }
         }
         let base = dst[i][slot]
         let value = if mix == 1.0f32 { weight } else { base + (weight - base) * mix }
         dst[i][slot] = pe_math.f32_clamp(value, -VISUAL_MORPH_LIMIT, VISUAL_MORPH_LIMIT)
+        near = slot
         hit = true
     }
     hit
 }
 
-priv fn rig_morph(r: Rig, mut dst: RigPose, m: MorphControl) -> bool {
-    if m.node == "*" { return rig_named_weight(r, mut dst.weights, m.target, m.weight, m.mix) }
+priv fn rig_morph(r: Rig, mut dst: RigPose, m: MorphControl, mut near: u64) -> bool {
+    if m.node == "*" { return rig_named_weight(r, mut dst.weights, m.target, m.weight, m.mix, mut near) }
     let .Some(node) = r.node(m.node) else { return false }
     for i in 0u64..r.morphs.len() {
         if r.morphs[i].node != node { continue }
@@ -187,7 +192,20 @@ priv fn rig_constraint(r: Rig, mut out: RigPose, c: RigConstraint) -> bool {
     true
 }
 
-priv fn apply_animation_clips(mut out: RigPose, r: Rig, tracks: RigTracks, a: Animation, speed: f32, looping: bool, mut stats: RigMotion) {
+/// An actor that plays a graph shows its clips, and no fade of its own clip. Returns whether it did.
+priv fn apply_graph(mut out: RigPose, r: Rig, tracks: RigTracks, a: Animation, speed: f32, mut stats: RigMotion) -> bool {
+    let .Some(shared) = a.graph else { return false }
+    let graph = shared.view()
+    let shown = false
+    for s in graph.samples { if s.weight > 0.0f32 && std.f32.is_finite(s.seconds) { shown = true } }
+    if !shown { return false }
+    out.fold_graph(r, tracks, graph.samples.view_of(), mut stats)
+    let cuts = if graph.inertialize.is_empty() { a.inertialize.view_of() } else { graph.inertialize.view_of() }
+    if out.inertialized(r, tracks, cuts, speed, true) { stats.inertialized += 1u64 }
+    true
+}
+
+priv fn apply_own_clip(mut out: RigPose, r: Rig, tracks: RigTracks, a: Animation, speed: f32, looping: bool, mut stats: RigMotion) {
     if a.transition is .Some(ending) {
         let repeat = match a.locomotion { .Some(l) => l.previous_looping, .None => looping }
         let source = rig_fade_from(r, tracks, ending, speed, repeat, mut stats)
@@ -205,12 +223,17 @@ priv fn apply_animation_clips(mut out: RigPose, r: Rig, tracks: RigTracks, a: An
     if out.inertialized(r, tracks, a.inertialize.view_of(), speed, !(a.locomotion is .None) || looping) {
         stats.inertialized += 1u64
     }
+}
+
+priv fn apply_animation_clips(mut out: RigPose, r: Rig, tracks: RigTracks, a: Animation, speed: f32, looping: bool, mut stats: RigMotion) {
+    if !apply_graph(mut out, r, tracks, a, speed, mut stats) { apply_own_clip(mut out, r, tracks, a, speed, looping, mut stats) }
     for layer in a.layers { rig_layer(r, tracks, mut out, layer, mut stats) }
+    let near = 0u64
     for m in a.morphs {
-        if rig_morph(r, mut out, m) { stats.morphs += 1u64 } else { stats.unresolved += 1u64 }
+        if rig_morph(r, mut out, m, mut near) { stats.morphs += 1u64 } else { stats.unresolved += 1u64 }
     }
     for weight in a.expressions {
-        if rig_named_weight(r, mut out.weights, weight.name, weight.value, 1.0f32) {
+        if rig_named_weight(r, mut out.weights, weight.name, weight.value, 1.0f32, mut near) {
             stats.expressions += 1u64
         } else {
             stats.unresolved += 1u64
@@ -266,7 +289,13 @@ pub fn RigPose.controlled(mut out: RigPose, r: Rig, tracks: RigTracks, actor: Ac
         for j in sv.joints { if j.after_ik && apply_staged_joint(j, mut out.locals) { changed = true } }
         if changed { compose_rig_world(r, out.locals.view_of(), 0u64, mut out.nodes) }
     }
-    out.from_bodies(r, model, bodies)
+    // A ragdoll that `animation.ragdoll` started brings its bones by itself, each by its share.
+    let blended = false
+    if actor.doll() is .Some(doll) {
+        out.with_ragdoll(r, doll, model, mut stats)
+        blended = true
+    }
+    if !blended { out.from_bodies(r, model, bodies) }
     if actor.animation is .Some(ab) {
         let av = ab.view()
         if av.locomotion is .Some(gait) { rig_measure_plants(r, out, gait, model, mut stats) }

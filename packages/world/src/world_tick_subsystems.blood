@@ -2,7 +2,7 @@
 /// - Multi-level transitions (`carry`) & streamed cell sliding window + floating-origin rebase (`levels_stream.py`)
 /// - Cutscene / sequence playback (`SequenceShot`, follow/lookAt, `SteadyControl` parallel-transport,
 ///   `FramingBox3`, shot lights, `StagedPose`, `voters` skip voting, `CutsceneSkipIsolation`, `cutscene_pictures.py`)
-/// - Animation graphs (`AnimGraphMachine`), 2-bone IK & FABRIK, rig constraints
+/// - 2-bone IK & FABRIK, rig constraints
 /// - Weather transitions, decals, bend volumes, haptics (`rumble`), XR headsets, material/pass overrides,
 ///   flight/navigation intents, NPC policies/spots, and parent-child hierarchy propagation.
 namespace world
@@ -362,11 +362,16 @@ pub struct ArcadeRuntime {
     /// lists share the marks that they have in common.
     pub decals: std.Cow<Vec<std.Cow<RuntimeDecal>>>
     pub decal_serial: u32 = 0u32
+    /// `game.budgets.world.decals`
+    pub decal_limit: u64 = DEFAULT_WORLD_DECALS
+    /// Whether the project set memory aside for lasting paint
+    pub takes_stains: bool = false
+    /// The marks that stay for good. Ticks share the log.
+    pub stains: std.Cow<StainLog>
     /// Requests staged during one tick. No timer state is checkpointed.
     pub rumble: Vec<RumbleState>
     pub xr_json: Option<str>
     pub actor_materials: pe_codec.SortedMap<ActorMaterialSlots>
-    pub anim_graphs: pe_codec.SortedMap<AnimGraphMachine>
     /// Of the actors that fly, as `Poses` numbers them
     pub flights: ByActor<Flight>
     pub spots: pe_codec.SortedMap<str>
@@ -395,10 +400,10 @@ pub fn ArcadeRuntime.empty() -> ArcadeRuntime {
         sound_rt: SoundRuntime.new()
         weather_tx: .None
         decals: std.Cow.new(Vec.new<std.Cow<RuntimeDecal>>())
+        stains: std.Cow.new(StainLog {})
         rumble: Vec.new<RumbleState>()
         xr_json: .None
         actor_materials: pe_codec.SortedMap.new<ActorMaterialSlots>()
-        anim_graphs: pe_codec.SortedMap.new<AnimGraphMachine>()
         flights: ByActor.new<Flight>()
         spots: pe_codec.SortedMap.new<str>()
         policies: pe_codec.SortedMap.new<str>()
@@ -442,41 +447,6 @@ fn ArcadeRuntime.environment_tick(mut rt: ArcadeRuntime, tick: u32, controls: Co
     rt.rumble.clear()
     rt.expire_decals(tick)
     rt.xr_json = match controls.xr_json { .Some(x) => .Some(x.clone()), .None => .None }
-}
-
-/// Step the graphs that drive clip and fade transitions. The rig evaluates
-/// named expressions on every matching node, after explicit morphs. Keep them
-/// separate here so clearing an expression restores the underlying weights.
-pub fn ArcadeRuntime.step_animation_subsystems(mut rt: ArcadeRuntime, mut poses: Poses) {
-    for i in 0u64..rt.anim_graphs.len() {
-        let .Some(actor_id) = rt.anim_graphs.key_at(i) else { continue }
-        let id = actor_id.to_owned()
-        if rt.frozen_actor(id) { continue }
-        let .Some(gm_v) = rt.anim_graphs.val_at_view(i) else { continue }
-        let gm = gm_v.to_owned()
-        if poses.get_view(id) is .Some(p) {
-            if p.look.animation is .Some(ab) {
-                let a = ab.view()
-                for pi in 0u64..a.graph_params.len() {
-                    gm.set_param(a.graph_params[pi].name, .Float(a.graph_params[pi].value))
-                }
-            }
-        }
-        if gm.step(1.0f32 / 60.0f32) is .Some((next_clip, fade_s)) {
-            if poses.ref_of(id) is .Some(who) {
-                let state_name = gm.current_state.clone()
-                let _ = poses.edit_clock(who, |mut pose: ActorLook, mut seconds: f32| -> () {
-                    let a = match pose.animation { .Some(cur) => cur.get(), .None => Animation {} }
-                    a.fade = fade_s
-                    a.graph = .Some(state_name.clone())
-                    let rate = a.rate
-                    pose.set_animation(.Some(move a))
-                    pose.play(mut seconds, next_clip, rate)
-                })
-            }
-        }
-        let _ = rt.anim_graphs.insert(move id, move gm)
-    }
 }
 
 pub fn json_to_param_value(v: std.json.Value) -> Option<ParamValue> {

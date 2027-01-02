@@ -174,8 +174,8 @@ priv fn push_fade(mut jb: JsonBuf, f: ClipFade) {
 }
 
 /// `whole` has the chains and limits of its bone controls too, as a script sent them. The text of a saved
-/// state never had them.
-fn push_animation_json(mut jb: JsonBuf, a: Animation, whole: bool = false) {
+/// state never had them. `held` says that the animation was frozen in this tick.
+fn push_animation_json(mut jb: JsonBuf, a: Animation, whole: bool = false, held: bool = false) {
     push_field(mut jb, "{\"fade\":", a.fade)
     push_field(mut jb, ",\"rate\":", a.rate)
     push_layers(mut jb, a.layers.view_of())
@@ -203,18 +203,13 @@ fn push_animation_json(mut jb: JsonBuf, a: Animation, whole: bool = false) {
         jb.push_raw(",\"fadeMode\":")
         jb.push_str(fm)
     }
-    if a.graph is .Some(g) {
+    if a.graph is .Some(m) {
         jb.push_raw(",\"graph\":")
-        jb.push_str(g)
+        push_graph_json(mut jb, m.view(), held)
     }
-    if !a.graph_params.is_empty() {
-        jb.push_raw(",\"graphParams\":{")
-        for i in 0u64..a.graph_params.len() {
-            if i > 0u64 { jb.push_byte(44u8) }
-            jb.push_key(a.graph_params[i].name)
-            jb.push_f32(a.graph_params[i].value)
-        }
-        jb.push_byte(125u8)
+    if a.ragdoll is .Some(r) {
+        jb.push_raw(",\"ragdoll\":")
+        push_ragdoll_json(mut jb, r.view(), !whole)
     }
     if a.locomotion is .Some(loc) {
         jb.push_raw(",\"locomotion\":")
@@ -335,9 +330,17 @@ pub fn ActorLook.apply_animation_json(mut p: ActorLook, json_text: str) -> Resul
             }
         }
     }
+    if v.get_view("graph") is .Some(g) && !(g is .Null) { apply_graph_request(mut a.graph, g)? }
+    if v.get_view("graphParams") is .Some(set) && !(set is .Null) {
+        // The same as `graph.set`, for a graph that plays
+        let same = std.json.object()
+        same.push("set", set.to_owned())
+        apply_graph_request(mut a.graph, same.finish())?
+    }
     if (a.graph is .Some(_)) && (a.locomotion is .Some(_)) {
         return .Err("animation.graph and animation.locomotion both own the base pose. Disable one before enabling the other")
     }
+    if v.get_view("ragdoll") is .Some(told) && !(told is .Null) { apply_ragdoll_request(mut a.ragdoll, mut a.graph, told)? }
     if v.get_view("layers") is .Some(.List { items }) {
         let next_layers = Vec.with_capacity<ClipLayer>(items.len())
         for i in 0u64..items.len() {

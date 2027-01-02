@@ -544,12 +544,13 @@ class EngineClient:
         if os.name == "nt":
             self.env.setdefault("PYTHONUTF8", "1")
             self.env.setdefault("WGPU_BACKEND", "dx12")
-            # Ensure Windows finds DXC (dxcompiler.dll/dxil.dll) and SDL3.dll for each engine.
+            # Ensure Windows finds DXC (dxcompiler.dll/dxil.dll), SDL3.dll and OpenSSL for each engine.
             path_parts = [p for p in self.env.get("PATH", "").split(os.pathsep) if p]
             for extra_dir in (
                 engine_cfg.native_player.resolve().parent,
                 self.binary.parent,
                 engine_cfg.home.resolve() / "ffi/sdl3/vendor/windows-x64/lib",
+                engine_cfg.home.resolve() / "ffi/net-tls/vendor/windows-x64/lib",
             ):
                 if extra_dir.is_dir():
                     s_dir = str(extra_dir)

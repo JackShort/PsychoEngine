@@ -206,13 +206,23 @@ priv fn LampPlan.is_mapped(p: LampPlan, k: u64, light: art.RadianceLight) -> boo
     p.ids[k].mode == .Map && light.color_watts[3u64] > 0.0f32
 }
 
+/// The most texels that this lamp can give a metre which is a metre away. Going by its largest tile, a choice made
+/// with this stays as it is when the tile changes.
+priv fn lamp_sharpness(budget: LampBudget, light: art.RadianceLight) -> f32 {
+    let side = budget.largest.to_f32()
+    if light.cone[0u64] <= 0.0f32 { return 0.5f32 * side }
+    // Along the axis of a spot something is at least its distance times the cosine of the half angle away.
+    let along = pe_math.f32_clamp(light.direction[3u64], 0.0f32, 1.0f32)
+    0.5f32 * side / pe_math.f32_max(std.f32.sqrt(1.0f32 - along * along), 0.001f32)
+}
+
 /// What the lamps that draw shadow maps reach.
 pub fn LampPlan.reaches(p: LampPlan, lamps: [art.RadianceLight], mut out: Nearby) {
     out.clear()
     for k in 0u64..std.num.min(std.num.min(p.ids.len(), lamps.len()), CLUSTER_MAX_LAMPS) {
         if p.is_mapped(k, lamps[k]) {
             let at = lamps[k].pos_radius
-            out.add(pe_math.vec3(at[0u64], at[1u64], at[2u64]), at[3u64])
+            out.add(pe_math.vec3(at[0u64], at[1u64], at[2u64]), at[3u64], lamp_sharpness(p.budget, lamps[k]))
         }
     }
     out.sort()

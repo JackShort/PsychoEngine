@@ -386,3 +386,38 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         .Err(f) => CliOutcome { exit_code: 1u8, output_json: .Some(f.to_envelope_json("build.custom")), output_text: .None, pretty }
     }
 }
+
+/// Commands that a script of the checkout carries out. What it prints is the answer.
+priv fn run_checkout_script(op: str, script: str, words: [str], why: str, home: str, pretty: bool) -> CliOutcome
+needs { std.sys.Fs, std.sys.Process } {
+    let refused = |kind: str, message: str| -> CliOutcome {
+        CliOutcome { exit_code: 1u8, output_json: .Some(engine.EngineFault.new(kind, message).to_envelope_json(op)), output_text: .None, pretty }
+    }
+    let path = "${home}/scripts/${script}"
+    if !is_regular_file(path) { return refused("missing_sources", "pe ${op} ${why}. Run it from a checkout of them") }
+    let cmd = std.sys.command("python3")
+    for word in ["-B", path] { std.sys.arg(mut cmd, word) }
+    for word in words { if word != "--pretty" { std.sys.arg(mut cmd, word) } }
+    let done = std.sys.Process.run_status(cmd) catch { e => return refused("io_error", "cannot start python3: ${e.kind.message()}") }
+    let exit_code = if done.status is std.sys.Exit.Code { code } { code } else { 1u8 }
+    let text = done.stdout.trim()
+    if text.is_empty() { return refused("invalid_request", done.stderr.trim()) }
+    let json = has_flag(words, "--json")
+    let (output_json, output_text): (Option<str>, Option<str>) = if json { (.Some(text), .None) } else { (.None, .Some(text)) }
+    CliOutcome { exit_code, output_json, output_text, pretty }
+}
+
+/// `pe check [project] [--lint]`: the compiler's word on the packages of a game, without building a player.
+fn cli_handle_check(args: [str], home: str, pretty: bool) -> CliOutcome needs { std.sys.Fs, std.sys.Process } {
+    run_checkout_script("check", "check_game.py", args[1u64..], "compiles a game against the sources of PsychoEngine", home, pretty)
+}
+
+/// `pe pace PLAYER REPORT ...`: how long the pictures of a recorded run take on this screen.
+fn cli_handle_pace(args: [str], home: str, pretty: bool) -> CliOutcome needs { std.sys.Fs, std.sys.Process } {
+    run_checkout_script("pace", "native_pace.py", args[1u64..], "comes with the sources of PsychoEngine", home, pretty)
+}
+
+/// `pe profile PLAYER REPORT` or `pe profile PID`: what the threads do, and what one of them does alone.
+fn cli_handle_profile(args: [str], home: str, pretty: bool) -> CliOutcome needs { std.sys.Fs, std.sys.Process } {
+    run_checkout_script("profile", "native_profile.py", args[1u64..], "comes with the sources of PsychoEngine", home, pretty)
+}

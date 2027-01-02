@@ -52,13 +52,24 @@ priv fn anchor_fields(v:std.json.Value,path:str,known:[str]) fails {pe_plugin.Pl
 
 priv fn anchor_no_replace(asset:std.json.Value,id:str) fails {pe_plugin.PluginError} {
     if asset.get_view("settings") is .Some(settings) && settings.get_view("anchoredCloth") is .Some(_) {
-        fail anchor_bad(id,"This model has fitted cloth. Recook it with model.mesh including anchoredCloth and levels:[], or choose a new id.")
+        fail anchor_bad(id,"This model has fitted cloth. Its levels need sharedVertices:true. Otherwise recook it with model.mesh including anchoredCloth, or choose a new id.")
     }
 }
 
+/// The record of a garment whose vertices stayed as they were, under the new digest of its model.
+priv fn anchor_moved(record:std.json.Value,digest:str)->str {
+    let out=Fields.new()
+    if record is .Object{keys,values} {
+        for i in 0..keys.len() {
+            if keys[i]=="digest" {out.put("digest",digest)} else {out.raw(keys[i],std.json.encode(values[i]))}
+        }
+    }
+    out.text()
+}
+
 priv fn anchor_request(args:std.json.Value,old:std.json.Value) fails {pe_plugin.PluginError} {
-    if !(args.get_view("levels") is .Some(.List{items}) && items.len()==0u64) {
-        fail anchor_bad("levels","Fitted cloth needs a single resident topology. Supply levels:[].")
+    if !bool_arg(args,"sharedVertices",false) && !(args.get_view("levels") is .Some(.List{items}) && items.len()==0u64) {
+        fail anchor_bad("levels","Fitted cloth needs one set of vertices. Supply levels:[] or sharedVertices:true.")
     }
     for key in ["mergeStatic","clustered"] {
         if args.get_view(key) is .Some(v) && !(v is .Bool{value:false}) {
@@ -136,7 +147,7 @@ priv fn anchor_span(row:AnchorSource,p:MeshPiece,file:art.ModelFile,path:str)->u
 
 priv fn anchor_record(args:std.json.Value,rows:[AnchorSource],set:MeshSet,file:art.ModelFile,digest:str)->AnchorRecord fails {pe_plugin.PluginError} {
     let .Some(.List{items})=args.get_view("pieces") else {fail anchor_bad("pieces","Named pieces required.")}
-    if file.model.detail is .Some(_) || file.model.page is .Some(_) || !file.model.steps.is_empty() {
+    if file.model.detail is .Some(_) || file.model.page is .Some(_) {
         fail anchor_bad("pieces","The fitted garment must be a single resident mesh.")
     }
     // The scene cook snaps the whole resident stream to one coordinate

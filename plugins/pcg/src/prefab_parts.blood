@@ -1,0 +1,83 @@
+/// Lays out prefabs by the rule of the core, so a command makes the entities that a game gets from the same prefab.
+namespace pe_pcg
+
+/// One entity that a prefab makes
+pub struct ExpandedPrefabNode {
+    pub path: str
+    pub parent: Option<str>
+    pub name: str
+    pub tags: Vec<str>
+    pub components: Components
+}
+
+/// The entities that a prefab makes, each behind its parent, with all that it takes from other prefabs.
+pub fn PcgProject.expand_prefab(p: PcgProject, name: str) -> Vec<ExpandedPrefabNode> fails { PcgError } {
+    if !p.prefab_trees.contains(name) {
+        // A flat prefab is one entity with nothing to lay out
+        let .Some(own) = p.prefabs.get_view(name) else { fail pcg_err("Unknown prefab $name") }
+        return [ExpandedPrefabNode { path: "", parent: .None, name: name.clone(), tags: [], components: own.clone_components() }]
+    }
+    let out = Vec.new<ExpandedPrefabNode>()
+    match move p.prefab_scene(name)?.expand_prefab(name) {
+        .Ok(parts) => {
+            for part in parts {
+                out.push(ExpandedPrefabNode {
+                    path: part.path.clone(), parent: part.parent.clone(), name: part.name.clone(), tags: part.tags.clone()
+                    components: Components.from_scene(part.components_json())?
+                })
+            }
+        }
+        .Err(why) => fail pcg_err("Cannot lay out prefab $name: $why")
+    }
+    out
+}
+
+/// The components of the first entity that a prefab makes.
+pub fn PcgProject.prefab_root(p: PcgProject, name: str) -> Components fails { PcgError } {
+    p.expand_prefab(name)?[0u64].components.clone_components()
+}
+
+/// A scene of the core with the prefab `name` and every prefab in it. One that is missing is for the core to name.
+priv fn PcgProject.prefab_scene(p: PcgProject, name: str) -> world.SceneData fails { PcgError } {
+    let s = world.SceneData.new("prefabs")
+    let next: Vec<str> = [name.clone()]
+    while !next.is_empty() {
+        let id = next.pop() ?? ""
+        if s.prefabs.contains(id) { continue }
+        let tree = p.prefab_trees.contains(id)
+        let node = world.PrefabNode {}
+        if p.prefab_trees.get_view(id) is .Some(t) { node = t.core_node(mut next)? }
+        else if p.prefabs.get_view(id) is .Some(own) { node.components = own.to_json() }
+        else { continue }
+        let _ = s.prefabs.insert(id.clone(), world.Prefab { root: world.Entity.new(id, id), tree, node: move node })
+    }
+    s
+}
+
+/// The root as the core has it. The prefab that it starts from, its place and its overrides are in `kept`.
+priv fn PrefabTree.core_node(t: PrefabTree, mut used: Vec<str>) -> world.PrefabNode fails { PcgError } {
+    let n = PrefabNode.from_json(t.kept.fields_json())?.core_node(mut used)
+    n.name = t.name.clone()
+    n.tags = t.tags.clone()
+    if t.components is .Some(own) { n.components = own.to_json() }
+    n.children = core_children(t.children, mut used)
+    n
+}
+
+/// A node as the core has it. `used` gets the prefabs that it and its children start from.
+priv fn PrefabNode.core_node(n: PrefabNode, mut used: Vec<str>) -> world.PrefabNode {
+    if n.prefab is .Some(other) { used.push(other.clone()) }
+    world.PrefabNode {
+        name: n.name.clone(), prefab: n.prefab.clone(), at: n.at, rotation: n.rotation, scale: n.scale, tags: n.tags.clone()
+        components: match n.components { .Some(own) => own.to_json(), .None => jnull() }
+        overrides: n.overrides.clone_map(), children: core_children(n.children, mut used)
+    }
+}
+
+priv fn core_children(children: pe_codec.SortedMap<PrefabNode>, mut used: Vec<str>) -> pe_codec.SortedMap<world.PrefabNode> {
+    let out = pe_codec.SortedMap.with_capacity<world.PrefabNode>(children.len())
+    for i in 0u64..children.len() {
+        if children.val_at_view(i) is .Some(child) { let _ = out.insert((children.key_at(i) ?? "").to_owned(), child.core_node(mut used)) }
+    }
+    out
+}

@@ -155,7 +155,18 @@ test "w12c8_mover_steps_before_anim_graph_eliminating_1_tick_lag_and_supports_pl
                 ]
             }
         ],
-        "play": { "physics": { "gravity": [0, -9.81, 0] } }
+        "play": {
+            "physics": { "gravity": [0, -9.81, 0] },
+            "animation": { "graphs": { "walker": {
+                "parameters": { "speed": { "type": "float" }, "crouch": { "type": "float" }, "grounded": { "type": "bool" } },
+                "entry": "idle",
+                "states": { "idle": { "clip": "idle" }, "run": { "clip": "run" }, "crouch": { "clip": "crouch" } },
+                "transitions": [
+                    { "from": "idle", "to": "run", "blend": 0.15, "when": [{ "parameter": "speed", "op": ">", "value": 2 }] },
+                    { "from": "run", "to": "crouch", "blend": 0.15, "when": [{ "parameter": "crouch", "op": ">", "value": 0.5 }] }
+                ]
+            } } }
+        }
     }"##
     let scene = r##"{
         "schema": 1,
@@ -175,7 +186,7 @@ test "w12c8_mover_steps_before_anim_graph_eliminating_1_tick_lag_and_supports_pl
                 "tags": ["player"],
                 "components": {
                     "Transform": { "translation": [0, 0.9, 0] },
-                    "Visual": { "kind": "capsule" },
+                    "Visual": { "kind": "model", "asset": "person", "animation": { "graph": "walker" } },
                     "Body": {
                         "kind": "kinematic",
                         "shape": { "type": "capsule", "radius": 0.3, "halfHeight": 0.6 },
@@ -188,45 +199,37 @@ test "w12c8_mover_steps_before_anim_graph_eliminating_1_tick_lag_and_supports_pl
     }"##
     let texts = ProjectTexts.new(game)
     let _ = texts.scenes.insert("main", scene)
+    let _ = texts.assets.insert("person", r##"{"digest":"0000000000000000000000000000000000000000000000000000000000000000","format":"model","source":"assets/person.glb","license":"CC0","settings":{"motion":{"idle":{"seconds":1},"run":{"seconds":0.8},"crouch":{"seconds":1}}}}"##)
     let _ = texts.scripts.insert("game", "pub fn step(state: str, _input: str) -> Result<str, str> { .Ok(state) }")
     let Reading { project, issues } = read_project(texts)
     assert issues.is_empty()
     let .Ok(run) = Run.from_project(project, "", W12c8NoopModule {}) else { assert false; return }
     assert run.state.play.mover_player_control("hero") == .Some(0u32)
 
-    // Attach a live AnimGraphMachine (`idle` -> `run` when `speed > 2.0`, `run` -> `crouch` when `crouch > 0.5`).
-    let gm = AnimGraphMachine.new("idle")
-    gm.states.push(AnimGraphState { name: "idle", clip: "idle", looping: true, speed: 1.0f32 })
-    gm.states.push(AnimGraphState { name: "run", clip: "run", looping: true, speed: 1.0f32 })
-    gm.states.push(AnimGraphState { name: "crouch", clip: "crouch", looping: true, speed: 1.0f32 })
-    gm.edges.push(AnimGraphEdge {
-        from_state: "idle", to_state: "run",
-        conditions: [AnimCondition { param: "speed", op: .Gt, rhs: .Float(2.0f32) }],
-        fade_duration: 0.15f32, priority: 1i32,
-    })
-    gm.edges.push(AnimGraphEdge {
-        from_state: "run", to_state: "crouch",
-        conditions: [AnimCondition { param: "crouch", op: .Gt, rhs: .Float(0.5f32) }],
-        fade_duration: 0.15f32, priority: 2i32,
-    })
-    let _ = run.state.play.runtime.anim_graphs.insert("hero", move gm)
+    // Tick 1 enters the first state of the graph.
+    assert run.step() is .Ok(_)
+    let .Some(pose0) = run.state.play.poses.get_view("hero") else { assert false; return }
+    std.test.assert_eq("the graph starts", pose0.look.clip ?? "", "idle")
 
-    // Tick 1: Send ONLY raw Enhanced Input KeyW (NO script calling `set_mover_input`!)
-    // Player-control fallback drives Mover 2.0 AND `step_movers` runs BEFORE `step_animation_subsystems`,
-    // transitioning the AnimGraph from "idle" -> "run" on TICK 1 (zero 1-tick lag!).
-    assert run.input(Command.input("w1", 1u32, 0u32, "{\"rawKeys\":{\"KeyW\":1}}")) is .Ok(_)
+    // Tick 2: Send ONLY raw Enhanced Input KeyW (NO script calling `set_mover_input`!)
+    // Player-control fallback drives Mover 2.0 AND `step_movers` runs BEFORE the graph steps,
+    // which goes from "idle" to "run" in the tick of the key (zero 1-tick lag!).
+    assert run.input(Command.input("w1", 2u32, 0u32, "{\"rawKeys\":{\"KeyW\":1}}")) is .Ok(_)
     assert run.step() is .Ok(_)
     let .Some(pose1) = run.state.play.poses.get_view("hero") else { assert false; return }
-    std.test.assert_eq("same-tick anim graph transition on tick 1 (no 1-tick lag)", pose1.look.clip ?? "", "run")
+    std.test.assert_eq("same-tick anim graph transition on tick 2 (no 1-tick lag)", pose1.look.clip ?? "", "run")
     let .Some(st1) = run.mover_state("hero") else { assert false; return }
     assert st1.view().position[2u64] > 0.01f32
+    // It hears just what it declares, each in its type.
+    let text = run.state.play.animation_json("hero", 2u32)
+    assert text.contains("\"grounded\":true") && text.contains("\"state\":\"run\"") && !text.contains("\"mode\"")
 
-    // Tick 2: Hold ControlLeft -> player-control fallback enters Crouching and AnimGraph switches to "crouch" SAME tick!
-    assert run.input(Command.input("c2", 2u32, 0u32, "{\"rawKeys\":{\"KeyW\":1,\"ControlLeft\":1}}")) is .Ok(_)
+    // Tick 3: Hold ControlLeft -> player-control fallback enters Crouching and the graph goes to "crouch" in the SAME tick!
+    assert run.input(Command.input("c2", 3u32, 0u32, "{\"rawKeys\":{\"KeyW\":1,\"ControlLeft\":1}}")) is .Ok(_)
     assert run.step() is .Ok(_)
     assert run.mover_mode("hero") == .Some(.Crouching)
     let .Some(pose2) = run.state.play.poses.get_view("hero") else { assert false; return }
-    std.test.assert_eq("same-tick crouch anim transition on tick 2", pose2.look.clip ?? "", "crouch")
+    std.test.assert_eq("same-tick crouch anim transition on tick 3", pose2.look.clip ?? "", "crouch")
 }
 
 test "w12c8_game_json_archetype_ecs_auto_seeds_dynamic_entities_with_zero_overhead_when_false" {

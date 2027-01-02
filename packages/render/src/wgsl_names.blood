@@ -1,0 +1,49 @@
+/// The names that a shader declares outside its functions.
+///
+/// A shader is put together from several files, and WGSL refuses a name that two of them use. Only a
+/// graphics card would say so, so the tests read the finished texts for it.
+namespace pe_render
+
+/// Each name that the text declares twice outside its functions, in the order of the second one.
+pub fn find_wgsl_twice(text: str) -> Vec<str> {
+    let code = wgsl_strip_line_comments(text)
+    let buf = code.view_of()
+    let (len, at, deep) = (buf.len(), 0u64, 0i32)
+    let seen = std.BTreeSet.new<str>()
+    let twice = Vec.new<str>()
+    while at < len {
+        let b = buf[at]
+        if wgsl_starts_with_at(buf, at, len, "/*") {
+            at += 2u64
+            while at < len && !wgsl_starts_with_at(buf, at, len, "*/") { at += 1u64 }
+            at += 2u64
+            continue
+        }
+        if b == '{' || b == '(' || b == '[' { deep += 1i32 }
+        if b == '}' || b == ')' || b == ']' { deep -= 1i32 }
+        if !wgsl_is_word_byte(b) { at += 1u64; continue }
+        let from = at
+        while at < len && wgsl_is_word_byte(buf[at]) { at += 1u64 }
+        if deep != 0i32 || !wgsl_declares(buf, from, at) { continue }
+        at = wgsl_trim_start(buf, at, len)
+        // `var<storage,read> name`
+        if at < len && buf[at] == '<' {
+            while at < len && buf[at] != '>' { at += 1u64 }
+            at = wgsl_trim_start(buf, at + 1u64, len)
+        }
+        let name_from = at
+        while at < len && wgsl_is_word_byte(buf[at]) { at += 1u64 }
+        if at == name_from { continue }
+        let name = std.text.from_utf8_lossy(buf[name_from..at])
+        if seen.contains(name) { twice.push(move name) } else { let _ = seen.insert(move name) }
+    }
+    twice
+}
+
+/// Whether the word begins a declaration.
+priv fn wgsl_declares(buf: [u8], from: u64, to: u64) -> bool {
+    for word in ["fn", "struct", "var", "const", "override", "alias"] {
+        if wgsl_bytes_eq(buf, from, to, word) { return true }
+    }
+    false
+}

@@ -40,7 +40,8 @@ priv fn FlightSite.stand(mut s: FlightSite, pose: Option<FlightPose>, enabled: b
     s.enabled = enabled && p.pose.visible
     out.pos = if p.direct { pe_math.Vec3.from_array(p.pose.translation) } else { p.pose.matrix().mul_vec4(s.local).truncate() }
     out.scale = s.settings(p)
-    if stateful && p.trail_only {
+    // A liquid has one dye, that of the moment.
+    if stateful && p.trail_only && s.config.liquid is .None {
         out.color = [0.0f32; 4]
         return out
     }
@@ -61,6 +62,7 @@ priv fn Flights.film_run(mut f: Flights, film: u32, first: u32, wanted: u32) {
 pub fn Flights.prepare(mut f: Flights, book: world.EmitterBook, poses: [Option<FlightPose>], now: FlightMoment) {
     f.analytic_count = 0u32
     f.stateful_count = 0u32
+    f.moves = false
     f.count = 0u32
     f.blocks.clear()
     f.points.clear()
@@ -68,6 +70,7 @@ pub fn Flights.prepare(mut f: Flights, book: world.EmitterBook, poses: [Option<F
     f.film_count = 0u32
     f.born.clear()
     f.states.clear()
+    f.liquid_runs.clear()
     let seconds = std.num.clamp(now.seconds, 0.0f32, 86400.0f32)
     let trail_time = world.trail_seconds(now.tick, now.alpha)
     for i in 0u64..f.sites.len() {
@@ -290,6 +293,7 @@ priv fn Flights.fly(mut f: Flights, book: world.EmitterBook, poses: [Option<Flig
         let (film, sprites) = (s.site.film, s.sprites)
         f.flying[i].site.window = window
         if moment.enabled { f.film_run(film, sprite, sprites) }
+        if f.has_liquid() { f.liquid_step(i, stand, dt, live, moment.enabled) }
         sprite = up_to(sprite, sprites)
     }
     let points = ribbon_points(kernel_now)
@@ -300,6 +304,27 @@ priv fn Flights.fly(mut f: Flights, book: world.EmitterBook, poses: [Option<Flig
         shift: [shift.x, shift.y, shift.z, 0.0f32]
     }
     if moment.enabled { f.stateful_count = f.flying_sprites }
+    f.moves = moment.enabled && f.primary_slots > 0u32
+}
+
+/// What the passes of a liquid have to know of the flying emitter `i` in this picture.
+priv fn Flights.liquid_step(mut f: Flights, i: u64, stand: Stand, dt: f32, live: u32, shown: bool) {
+    if f.liquids[i].ring[3u64] == 0u32 { return }
+    let s: view FlyingSite = f.flying[i]
+    f.liquids[i].dye[0u64] = stand.color[0u64]
+    f.liquids[i].dye[1u64] = stand.color[1u64]
+    f.liquids[i].dye[2u64] = stand.color[2u64]
+    f.liquids[i].film[1u64] = dt
+    // Single drops do not hang on the opening.
+    let flows = s.site.rate * f.liquids[i].size[3u64] > LIQUID_LANES.to_f32()
+    f.liquids[i].mouth = [stand.pos.x, stand.pos.y, stand.pos.z, if flows { 1.0f32 } else { 0.0f32 }]
+    if !shown || !s.site.enabled { return }
+    push_ring(mut f.liquid_runs, s.row.slot_info[0u64], s.site.config.capacity, s.births.cursor, live)
+    // Its splashes outlive the drop that left them. They lie among those of all other emitters.
+    if s.site.config.sub_emitter is .Some(e) && s.births.until is .Some(t) && t + e.lifetime.to_f64() + 0.1 > f.clock {
+        let all = LiquidRun { first: f.spark_first, count: f.spark_slots }
+        if f.spark_slots > 0u32 && !(f.liquid_runs.contains(all)) { f.liquid_runs.push(all) }
+    }
 }
 
 /// Leaves the births since the last picture in `fresh`. Says whether it is the first time.
@@ -327,6 +352,10 @@ priv fn FlyingSite.take_births(mut s: FlyingSite, book: world.EmitterBook, stand
 priv fn FlyingSite.fill_states(s: FlyingSite, emitter: u32, stand: Stand, now: f64, squeeze: f64, mut born: Vec<FlightState>, mut states: Vec<StateRun>) {
     if s.births.waiting.is_empty() { return }
     let c: view world.EmitterConfig = s.site.config
+    if c.liquid is .Some(_) {
+        s.fill_liquid(emitter, now, squeeze, mut born, mut states)
+        return
+    }
     let (volume, velocity, spread) = (pe_math.Vec3.from_array(c.volume), pe_math.Vec3.from_array(c.velocity), pe_math.Vec3.from_array(c.spread))
     for k in 0u64..s.births.waiting.len() {
         let (slot, b) = (s.births.waiting[k].slot, s.births.waiting[k].birth)
@@ -337,17 +366,41 @@ priv fn FlyingSite.fill_states(s: FlyingSite, emitter: u32, stand: Stand, now: f
         let at = origin.add(b.rotation.mul_vec3(place.mul(volume).scale(b.scale.size)))
         let v = b.rotation.mul_vec3(velocity.add(away).add(birth_noise(seed.wrapping_add(3u32)).mul(spread))).scale(b.scale.speed)
         let size = b.scale.size * (1.0f32 + c.size_spread * birth_noise(seed.wrapping_add(9u32)).x)
-        let to = s.row.slot_info[0u64] + slot
-        let n = states.len()
-        if n > 0u64 && states[n - 1u64].slot.to_u64() + states[n - 1u64].count == to.to_u64() {
-            states[n - 1u64].count += 1u64
-        } else {
-            states.push(StateRun { slot: to, from: born.len(), count: 1u64 })
-        }
+        push_state(s.row.slot_info[0u64] + slot, born, mut states)
         born.push(FlightState {
             pos_age: [at.x, at.y, at.z, std.num.max((now - b.seconds) * squeeze, 0.0).to_f32()]
             vel_life: [v.x, v.y, v.z, size], color_alpha: b.color, meta: [emitter, seed, PARTICLE_BORN, slot]
             prev_pos_size: [at.x, at.y, at.z, c.radius[0u64] * size]
+        })
+    }
+}
+
+/// Makes room for the state `to`, which comes next in `born`.
+priv fn push_state(to: u32, born: Vec<FlightState>, mut states: Vec<StateRun>) {
+    let n = states.len()
+    if n > 0u64 && states[n - 1u64].slot.to_u64() + states[n - 1u64].count == to.to_u64() {
+        states[n - 1u64].count += 1u64
+    } else {
+        states.push(StateRun { slot: to, from: born.len(), count: 1u64 })
+    }
+}
+
+/// The nodes of a liquid. In place of a colour they know where they came from: their place from the
+/// middle of the opening, and the speed that they left with.
+priv fn FlyingSite.fill_liquid(s: FlyingSite, emitter: u32, now: f64, squeeze: f64, mut born: Vec<FlightState>, mut states: Vec<StateRun>) {
+    let c: view world.EmitterConfig = s.site.config
+    for k in 0u64..s.births.waiting.len() {
+        let (slot, b) = (s.births.waiting[k].slot, s.births.waiting[k].birth)
+        let one = liquid_birth(c, s.site.seed, b.ordinal, slot, b.seconds)
+        let off = b.rotation.mul_vec3(one.place.scale(b.scale.size))
+        let own = b.rotation.mul_vec3(one.velocity).scale(b.scale.speed)
+        let (at, v) = (b.position.add(off), own.add(b.drift))
+        let size = b.scale.size * one.size
+        push_state(s.row.slot_info[0u64] + slot, born, mut states)
+        born.push(FlightState {
+            pos_age: [at.x, at.y, at.z, std.num.max((now - b.seconds) * squeeze, 0.0).to_f32()]
+            vel_life: [v.x, v.y, v.z, size], color_alpha: [off.x, off.y, off.z, own.length()]
+            meta: [emitter, world.mix(b.ordinal ^ s.site.seed), PARTICLE_BORN, slot], prev_pos_size: [at.x, at.y, at.z, c.radius[0u64] * size]
         })
     }
 }

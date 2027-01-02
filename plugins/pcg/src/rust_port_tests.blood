@@ -108,14 +108,14 @@ priv fn rp_mesh_project() -> PcgProject {
 }
 
 /// Real `AuthorCtx` Ask/Answer driver for `PcgAuthorPlugin`, mirroring `EngineService.run_plugin`.
-priv struct PcgHarness {
+pub struct PcgHarness {
     pub plugin: PcgAuthorPlugin
     pub reg: pe_plugin.CommandRegistry
     pub records: pe_codec.SortedMap<str>
     pub blobs: pe_codec.SortedMap<Vec<u8>>
 }
 
-priv fn PcgHarness.new(game_json: str, scene_json: str) -> PcgHarness {
+pub fn PcgHarness.new(game_json: str, scene_json: str) -> PcgHarness {
     let plugin = PcgAuthorPlugin.new()
     let reg = pe_plugin.CommandRegistry.new()
     pe_plugin.AuthorPlugin.register_commands(plugin, mut reg) catch { _ => {} }
@@ -126,7 +126,7 @@ priv fn PcgHarness.new(game_json: str, scene_json: str) -> PcgHarness {
     PcgHarness { plugin, reg: move reg, records: move records, blobs: pe_codec.SortedMap.new<Vec<u8>>() }
 }
 
-priv fn PcgHarness.call(
+pub fn PcgHarness.call(
     mut h: PcgHarness,
     grants: pe_plugin.GrantSet,
     rev: str,
@@ -186,7 +186,7 @@ priv fn rp_strip_affixes(s: str, pre: str, suf: str) -> Option<str> {
     .Some(std.text.from_utf8_lossy(sb[pb.len()..tail]))
 }
 
-priv fn PcgHarness.to_project_texts(h: PcgHarness) -> world.ProjectTexts {
+fn PcgHarness.to_project_texts(h: PcgHarness) -> world.ProjectTexts {
     let g: str = match h.records.get_view("game.json") { .Some(t) => t.to_owned(), .None => "{}" }
     let pt = world.ProjectTexts.new(g)
     let ks = h.records.keys_cloned()
@@ -991,11 +991,45 @@ test "rust_tests_ragdoll_rows_assemble_bodies_and_joints_from_bones" {
         if jget(row, "parts") is .Some(.List { items: parts }) {
             assert parts.len() == 6u64 && jget_str(parts[0u64], "id") == .Some("hero.Hips")
         }
-        if jget(row, "joints") is .Some(.List { items: joints }) { assert joints.len() == 5u64 }
+        let .Some(joints) = jget(row, "joints") else { assert false; return }
+        let issues = Vec.new<world.Issue>()
+        let settings = parse_json_str("{\"joints\":${jencode_canonical(joints)}}")?
+        let config = world.PhysicsConfig.from_json(move settings, "physics", mut issues)
+        assert issues.is_empty() && config is .Some(c) && c.joints.view().len() == 5u64
+            && c.joints.view()[3u64].kind is .Hinge { limits: .Some(_), .. }
         assert jget(row, "link") is .None
     }
     let bad = parse_json_str("{\"items\":[{\"bones\":[{\"name\":\"a\",\"translation\":[0,0,0]}]}]}")?
     assert (try inspect_at(p, "r", "geometry.ragdoll", bad)).is_err()
+}
+
+/// One row of `geometry.ragdoll` for hips and a spine.
+priv fn small_ragdoll(more: str) -> std.json.Value fails { PcgError } {
+    let args = parse_json_str("{\"items\":[{\"bones\":[{\"name\":\"Hips\",\"translation\":[0,1,0]},{\"name\":\"Spine\",\"parent\":0,\"translation\":[0,1.15,0]}]$more}]}")?
+    let rep = inspect_at(PcgProject.blank(), "r", "geometry.ragdoll", args)?
+    let .Some(.List { items }) = jget(rep, "rows") else { fail pcg_err("no rows") }
+    jclone(items[0u64])
+}
+
+test "the command gives every part the options, and refuses what the generator refuses" {
+    for (options, mass, group) in [("", 75.0f32, 1u64), (",\"options\":{\"mass\":30,\"layer\":8,\"mask\":13,\"overlaps\":4,\"group\":7,\"friction\":0.3}", 30.0f32, 7u64)] {
+        let row = small_ragdoll(options)?
+        let .Some(.List { items: parts }) = jget(row, "parts") else { assert false; return }
+        assert parts.len() == 2u64
+        let total = 0.0f32
+        for i in 0u64..parts.len() {
+            let .Some(body) = jget(parts[i], "body") else { assert false; return }
+            total += jget_f32(body, "mass") ?? 0.0f32
+            assert jget_u64(body, "group") == .Some(group) && jhas(body, "overlaps") == (group == 7u64)
+            assert jget_u64(body, "layer") == .Some(if group == 7u64 { 8u64 } else { 1u64 })
+        }
+        assert std.f32.abs(total - mass) < 0.001f32
+    }
+    let .Some(link) = jget(small_ragdoll(",\"actor\":\"hero\"")?, "link") else { assert false; return }
+    assert jget_str(link, "actor") == .Some("hero")
+    for wrong in [",\"options\":{\"overlaps\":-1}", ",\"options\":{\"mass\":0}", ",\"options\":{\"mas\":1}", ",\"actor\":\"\"", ",\"bone\":1"] {
+        assert (try small_ragdoll(wrong)).is_err()
+    }
 }
 
 test "rust_tests_pcg_graph_scatters_nested_prefabs_with_filters_overrides_and_tombstones" {
@@ -1380,10 +1414,12 @@ test "an edit keeps everything that the scene has beside it" {
     // The piece takes a field from its owner that the recipe does not know, and keeps it when it is made anew.
     let text = jencode_canonical(after)
     assert text.contains("\"family\":\"fabric\"") && text.contains("\"kind\":\"static\"")
-    let _ = h.records.insert("scenes/main.scene.json", text.replace("\"kind\":\"static\"", "\"ccd\":true,\"kind\":\"static\""))
+    // Only the piece in the scene, which comes before what the recipe made, or it would look generated.
+    let .Ok(two) = try text.split_once("\"kind\":\"static\"") else { assert false; return }
+    let _ = h.records.insert("scenes/main.scene.json", "${two.before}\"ccd\":true,\"kind\":\"static\"${two.after}")
     let _ = h.call(pe_plugin.GrantSet.all(), "r2", "geometry.generate", piece.replace("COLOR", "#00ff00"))?
     let again = jencode_canonical(rp_scene(h)?)
-    assert again.contains("\"ccd\":true") && again.contains("#00ff00")
+    std.test.assert_eq("the remade piece in $again", again.contains("\"ccd\":true") && again.contains("#00ff00"), true)
 
     // A layer changes the brushes of the terrain and leaves its materials alone.
     let _ = h.records.insert("game.json", "{\"scene\":\"main\",\"terrain\":{\"form\":\"hills\",\"surfaces\":{\"ground\":{\"material\":\"grass\",\"meters\":2}}}}")
@@ -1391,11 +1427,13 @@ test "an edit keeps everything that the scene has beside it" {
     let game = match h.records.get_view("game.json") { .Some(t) => t.to_owned(), .None => "" }
     assert game.contains("\"surfaces\":{\"ground\":{\"material\":\"grass\"") && game.contains("\"radius\":4")
 
-    // What cannot be read stops the edit instead of getting lost.
-    let odd = PcgHarness.new("{\"scene\":\"main\"}", scene(net.replace("fabric", "velvet")))
-    let said = match (try odd.call(pe_plugin.GrantSet.all(), "r1", "geometry.generate", piece.replace("COLOR", "#ff0000"))) {
-        .Err(.ValidationFailed { reason }) => reason
-        _ => ""
-    }
-    assert said.contains("would lose entity net")
+    // What the commands cannot read comes through an edit as it was, here a look of a family that they do not know.
+    let strange = net.replace("fabric", "velvet")
+    let odd = PcgHarness.new("{\"scene\":\"main\"}", scene(strange))
+    let _ = odd.call(pe_plugin.GrantSet.all(), "r1", "geometry.generate", piece.replace("COLOR", "#ff0000"))?
+    let left = rp_scene(odd)?
+    let .Some(.List { items: both }) = jget(left, "entities") else { assert false; return }
+    let whole = jencode_canonical(parse_json_str(strange)?)
+    assert both.len() == 2u64 && jencode_canonical(jget(both[0u64], "components") ?? jnull()) == whole
+    assert jencode_canonical(jget(jget(jget(left, "prefabs") ?? jnull(), "tree") ?? jnull(), "tree") ?? jnull()).contains(whole)
 }

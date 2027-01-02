@@ -76,6 +76,25 @@ typedef void *pe_dylib_t;
 #define PE_TLS_MODE PE_TLS_BACKEND_NONE
 #endif
 
+#if PE_TLS_MODE != PE_TLS_BACKEND_NONE
+/* Whether OpenSSL is there. On Windows its two libraries lie beside the program and load late, so a game
+ * without rooms never reads them. A call into a library that is missing would end the program, so everything
+ * that makes a first object of OpenSSL asks here. All other calls take an object that came from those. */
+static int pe_tls_ready(void) {
+#ifdef _WIN32
+    static volatile LONG known = 0; /* 1 there, 2 missing */
+    LONG state = InterlockedCompareExchange(&known, 0, 0);
+    if (state == 0) {
+        state = LoadLibraryW(L"libcrypto-3.dll") && LoadLibraryW(L"libssl-3.dll") ? 1 : 2;
+        InterlockedExchange(&known, state);
+    }
+    return state == 1;
+#else
+    return 1;
+#endif
+}
+#endif
+
 static uint64_t pe_now_ns(void) {
 #ifdef _WIN32
     return (uint64_t)GetTickCount64() * 1000000ull;
@@ -91,7 +110,7 @@ static uint64_t pe_now_ns(void) {
 static uint64_t pe_random_u64(void) {
     uint64_t v = 0u;
 #if PE_TLS_MODE != PE_TLS_BACKEND_NONE
-    if (RAND_bytes((unsigned char *)&v, (int)sizeof(v)) == 1 && v != 0u) {
+    if (pe_tls_ready() && RAND_bytes((unsigned char *)&v, (int)sizeof(v)) == 1 && v != 0u) {
         return v;
     }
 #endif
@@ -221,17 +240,20 @@ static void pe_sockaddr_to_addr(const struct sockaddr_storage *ss, PeNetAddr *ou
 void pe_net_caps(PeNetCaps *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
-    out->tls_backend = PE_TLS_MODE;
+    out->tls_backend = PE_TLS_BACKEND_NONE;
     out->has_udp = 1u;
     out->has_tcp = 1u;
     out->max_datagram_bytes = 1200u;
 #if PE_TLS_MODE != PE_TLS_BACKEND_NONE
-    out->tls_version_num = (uint32_t)(OPENSSL_VERSION_NUMBER & 0xFFFFFFFFu);
-    out->flags |= 1u; /* TLS 1.3 capable */
-    out->flags |= 2u; /* ECDSA P-256 self-signed certgen capable */
-    out->flags |= 4u; /* SPKI SHA-256 pinning capable */
-    out->flags |= 8u; /* DTLS 1.2 datagrams */
-    out->dtls = 1u;
+    if (pe_tls_ready()) {
+        out->tls_backend = PE_TLS_MODE;
+        out->tls_version_num = (uint32_t)(OPENSSL_VERSION_NUMBER & 0xFFFFFFFFu);
+        out->flags |= 1u; /* TLS 1.3 capable */
+        out->flags |= 2u; /* ECDSA P-256 self-signed certgen capable */
+        out->flags |= 4u; /* SPKI SHA-256 pinning capable */
+        out->flags |= 8u; /* DTLS 1.2 datagrams */
+        out->dtls = 1u;
+    }
 #endif
     if (pe_rtc_probe_backend() == PE_RTC_BACKEND_LIBDC) {
         out->flags |= 16u; /* Native libdatachannel loaded dynamically */
@@ -658,6 +680,10 @@ void pe_net_tls_generate_self_signed(
     if (!out) return;
     memset(out, 0, sizeof(*out));
 #if PE_TLS_MODE != PE_TLS_BACKEND_NONE
+    if (!pe_tls_ready()) {
+        out->status = PE_NET_ERR_UNAVAILABLE;
+        return;
+    }
     if (valid_days == 0 || valid_days > 3650u) {
         valid_days = 14u; /* WebTransport 14-day maximum for serverCertificateHashes */
     }
@@ -812,6 +838,10 @@ void pe_net_tls_hash_cert_spki(
         return;
     }
 #if PE_TLS_MODE != PE_TLS_BACKEND_NONE
+    if (!pe_tls_ready()) {
+        out->status = PE_NET_ERR_UNAVAILABLE;
+        return;
+    }
     const unsigned char *p = der_ptr;
     X509 *cert = d2i_X509(NULL, &p, (long)der_len);
     if (!cert) {
@@ -834,6 +864,7 @@ uint64_t pe_net_tls_ctx_new_pem(
 ) {
     if (!cfg) return 0u;
 #if PE_TLS_MODE != PE_TLS_BACKEND_NONE
+    if (!pe_tls_ready()) return 0u;
     const SSL_METHOD *method = cfg->is_server ? TLS_server_method() : TLS_client_method();
     SSL_CTX *ctx = SSL_CTX_new(method);
     if (!ctx) return 0u;
@@ -907,6 +938,11 @@ uint64_t pe_net_tls_ctx_new_pem(
         }
     } else if (!cfg->is_server && cfg->verify_peer) {
         SSL_CTX_set_default_verify_paths(ctx);
+#if defined(_WIN32) && !defined(OPENSSL_IS_BORINGSSL)
+        /* Those are folders that Windows does not have. It keeps the authorities that it trusts in a store. */
+        SSL_CTX_load_verify_store(ctx, "org.openssl.winstore://");
+        ERR_clear_error();
+#endif
     }
 
     if (cfg->verify_peer) {
@@ -974,6 +1010,48 @@ static void pe_quiet_broken_pipe(int64_t tcp_sock) {
 }
 #endif
 
+#if PE_TLS_MODE != PE_TLS_BACKEND_NONE
+/* A connection that has not started. A client wants a certificate that is good for the name `sni`. */
+static SSL *pe_tls_begin(uint64_t ctx_handle, uint32_t is_server, const uint8_t *sni_ptr, uint64_t sni_len) {
+    SSL *ssl = ctx_handle != 0u ? SSL_new((SSL_CTX *)(uintptr_t)ctx_handle) : NULL;
+    if (!ssl) return NULL;
+    if (is_server) {
+        SSL_set_accept_state(ssl);
+        return ssl;
+    }
+    SSL_set_connect_state(ssl);
+    if (sni_ptr && sni_len > 0 && sni_len < 256u) {
+        char host[256];
+        memcpy(host, sni_ptr, (size_t)sni_len);
+        host[sni_len] = '\0';
+        /* A certificate counts only for the server that it names. Without this, whoever has any
+         * certificate of a known authority could answer for every other server. */
+        X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+        if (X509_VERIFY_PARAM_set1_ip_asc(param, host) != 1) {
+            ERR_clear_error();
+            if (X509_VERIFY_PARAM_set1_host(param, host, 0) != 1) {
+                SSL_free(ssl);
+                return NULL;
+            }
+            SSL_set_tlsext_host_name(ssl, host);
+        }
+    }
+    return ssl;
+}
+
+/* What belongs to a connection of pe_net_tls_wrap_apart. */
+typedef struct PeTlsApart {
+    BIO *far_end;  /* What OpenSSL wrote, and what it has to read */
+    uint64_t owed; /* Bytes that are encrypted and still lie there. The caller has not heard that they went */
+    int hears;     /* Whether the last call was one that may wait for the other side */
+} PeTlsApart;
+
+/* NULL for a connection that OpenSSL reads and writes itself. */
+static PeTlsApart *pe_tls_apart(uint64_t ssl_handle) {
+    return ssl_handle != 0u ? (PeTlsApart *)SSL_get_app_data((SSL *)(uintptr_t)ssl_handle) : NULL;
+}
+#endif
+
 uint64_t pe_net_tls_wrap_fd(
     uint64_t ctx_handle,
     int64_t tcp_sock,
@@ -981,40 +1059,105 @@ uint64_t pe_net_tls_wrap_fd(
     const uint8_t *sni_ptr, uint64_t sni_len
 ) {
 #if PE_TLS_MODE != PE_TLS_BACKEND_NONE
-    if (ctx_handle == 0u || tcp_sock < 0) return 0u;
-    SSL_CTX *ctx = (SSL_CTX *)(uintptr_t)ctx_handle;
-    SSL *ssl = SSL_new(ctx);
+    SSL *ssl = tcp_sock >= 0 ? pe_tls_begin(ctx_handle, is_server, sni_ptr, sni_len) : NULL;
     if (!ssl) return 0u;
     if (SSL_set_fd(ssl, (int)tcp_sock) != 1) {
         SSL_free(ssl);
         return 0u;
     }
     pe_quiet_broken_pipe(tcp_sock);
-    if (is_server) {
-        SSL_set_accept_state(ssl);
-    } else {
-        SSL_set_connect_state(ssl);
-        if (sni_ptr && sni_len > 0 && sni_len < 256u) {
-            char host[256];
-            memcpy(host, sni_ptr, (size_t)sni_len);
-            host[sni_len] = '\0';
-            /* A certificate counts only for the server that it names. Without this, whoever has any
-             * certificate of a known authority could answer for every other server. */
-            X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
-            if (X509_VERIFY_PARAM_set1_ip_asc(param, host) != 1) {
-                ERR_clear_error();
-                if (X509_VERIFY_PARAM_set1_host(param, host, 0) != 1) {
-                    SSL_free(ssl);
-                    return 0u;
-                }
-                SSL_set_tlsext_host_name(ssl, host);
-            }
-        }
-    }
     return (uint64_t)(uintptr_t)ssl;
 #else
     (void)ctx_handle; (void)tcp_sock; (void)is_server; (void)sni_ptr; (void)sni_len;
     return 0u;
+#endif
+}
+
+/* A connection whose encrypted bytes the caller carries: out with pe_net_tls_out and pe_net_tls_went, in with
+ * pe_net_tls_room and pe_net_tls_came. For sockets that OpenSSL cannot use, as those of the standard library on
+ * Windows. pe_net_tls_send counts bytes only after their encrypted form went out, so until then it asks to wait. */
+uint64_t pe_net_tls_wrap_apart(uint64_t ctx_handle, uint32_t is_server, const uint8_t *sni_ptr, uint64_t sni_len) {
+#if PE_TLS_MODE == PE_TLS_BACKEND_OPENSSL
+    SSL *ssl = pe_tls_begin(ctx_handle, is_server, sni_ptr, sni_len);
+    PeTlsApart *apart = ssl ? (PeTlsApart *)calloc(1u, sizeof(PeTlsApart)) : NULL;
+    BIO *near_end = NULL;
+    /* More than the largest record, which has 16 KiB and its wrapping */
+    if (!apart || BIO_new_bio_pair(&near_end, 32768u, &apart->far_end, 32768u) != 1) {
+        free(apart);
+        SSL_free(ssl);
+        ERR_clear_error();
+        return 0u;
+    }
+    SSL_set_bio(ssl, near_end, near_end);
+    SSL_set_app_data(ssl, apart);
+    return (uint64_t)(uintptr_t)ssl;
+#else
+    (void)ctx_handle; (void)is_server; (void)sni_ptr; (void)sni_len;
+    return 0u;
+#endif
+}
+
+/* Copies what has to go out next, and leaves it there. 0 when there is nothing. */
+uint64_t pe_net_tls_out(uint64_t ssl_handle, uint8_t *buf_ptr, uint64_t buf_len) {
+#if PE_TLS_MODE == PE_TLS_BACKEND_OPENSSL
+    PeTlsApart *apart = pe_tls_apart(ssl_handle);
+    char *at = NULL;
+    int there = apart && buf_ptr ? BIO_nread0(apart->far_end, &at) : 0;
+    if (there <= 0) return 0u;
+    uint64_t n = (uint64_t)there < buf_len ? (uint64_t)there : buf_len;
+    memcpy(buf_ptr, at, (size_t)n);
+    return n;
+#else
+    (void)ssl_handle; (void)buf_ptr; (void)buf_len;
+    return 0u;
+#endif
+}
+
+/* This many bytes of pe_net_tls_out are on their way. */
+void pe_net_tls_went(uint64_t ssl_handle, uint64_t count) {
+#if PE_TLS_MODE == PE_TLS_BACKEND_OPENSSL
+    PeTlsApart *apart = pe_tls_apart(ssl_handle);
+    char *at = NULL;
+    if (apart && count > 0u && count <= INT32_MAX) (void)BIO_nread(apart->far_end, &at, (int)count);
+#else
+    (void)ssl_handle; (void)count;
+#endif
+}
+
+/* How many bytes of the other side the last call still wants. More have to stay on the socket: nobody would hear
+ * of them once they are here. So 0 while only bytes of our own have to go out. */
+uint64_t pe_net_tls_room(uint64_t ssl_handle) {
+#if PE_TLS_MODE == PE_TLS_BACKEND_OPENSSL
+    PeTlsApart *apart = pe_tls_apart(ssl_handle);
+    if (!apart || !apart->hears || !SSL_want_read((SSL *)(uintptr_t)ssl_handle)) return 0u;
+    return (uint64_t)BIO_ctrl_get_read_request(apart->far_end);
+#else
+    (void)ssl_handle;
+    return 0u;
+#endif
+}
+
+/* Hands over what the other side sent, no more than there is room for. */
+void pe_net_tls_came(uint64_t ssl_handle, const uint8_t *data_ptr, uint64_t data_len) {
+#if PE_TLS_MODE == PE_TLS_BACKEND_OPENSSL
+    PeTlsApart *apart = pe_tls_apart(ssl_handle);
+    if (apart && data_ptr && data_len > 0u && data_len <= INT32_MAX) (void)BIO_write(apart->far_end, data_ptr, (int)data_len);
+#else
+    (void)ssl_handle; (void)data_ptr; (void)data_len;
+#endif
+}
+
+/* Says goodbye. What has to go out for it still needs pe_net_tls_out before pe_net_tls_close. */
+void pe_net_tls_goodbye(uint64_t ssl_handle) {
+#if PE_TLS_MODE != PE_TLS_BACKEND_NONE
+    if (ssl_handle == 0u) return;
+    PeTlsApart *apart = pe_tls_apart(ssl_handle);
+    if (apart) apart->hears = 0;
+    ERR_clear_error();
+    SSL_shutdown((SSL *)(uintptr_t)ssl_handle);
+    ERR_clear_error();
+#else
+    (void)ssl_handle;
 #endif
 }
 
@@ -1023,6 +1166,8 @@ int32_t pe_net_tls_handshake(uint64_t ssl_handle) {
     if (ssl_handle == 0u) return PE_NET_ERR_INVALID_ARG;
     SSL *ssl = (SSL *)(uintptr_t)ssl_handle;
     /* SSL_get_error also looks at what an earlier connection of this thread left behind. */
+    PeTlsApart *apart = pe_tls_apart(ssl_handle);
+    if (apart) apart->hears = 1;
     ERR_clear_error();
     int rc = SSL_do_handshake(ssl);
     if (rc == 1) return PE_NET_OK;
@@ -1053,9 +1198,27 @@ void pe_net_tls_send(uint64_t ssl_handle, const uint8_t *data_ptr, uint64_t data
         return;
     }
     SSL *ssl = (SSL *)(uintptr_t)ssl_handle;
+    PeTlsApart *apart = pe_tls_apart(ssl_handle);
+    if (apart) apart->hears = apart->owed == 0u;
+    if (apart && apart->owed != 0u) {
+        if (BIO_ctrl_pending(apart->far_end) != 0u) {
+            out->status = PE_NET_ERR_WOULD_BLOCK;
+            out->would_block = 1u;
+        } else {
+            out->bytes = apart->owed;
+            apart->owed = 0u;
+        }
+        return;
+    }
     int chunk = (data_len > 0x7FFFFFFFu) ? 0x7FFFFFFF : (int)data_len;
     ERR_clear_error();
     int n = SSL_write(ssl, data_ptr, chunk);
+    if (n > 0 && apart) {
+        apart->owed = (uint64_t)n;
+        out->status = PE_NET_ERR_WOULD_BLOCK;
+        out->would_block = 1u;
+        return;
+    }
     if (n > 0) {
         out->bytes = (uint64_t)n;
         out->status = PE_NET_OK;
@@ -1086,6 +1249,8 @@ void pe_net_tls_recv(uint64_t ssl_handle, uint8_t *buf_ptr, uint64_t buf_len, Pe
     }
     SSL *ssl = (SSL *)(uintptr_t)ssl_handle;
     int chunk = (buf_len > 0x7FFFFFFFu) ? 0x7FFFFFFF : (int)buf_len;
+    PeTlsApart *apart = pe_tls_apart(ssl_handle);
+    if (apart) apart->hears = 1;
     ERR_clear_error();
     int n = SSL_read(ssl, buf_ptr, chunk);
     if (n > 0) {
@@ -1149,9 +1314,14 @@ void pe_net_tls_close(uint64_t ssl_handle) {
 #if PE_TLS_MODE != PE_TLS_BACKEND_NONE
     if (ssl_handle != 0u) {
         SSL *ssl = (SSL *)(uintptr_t)ssl_handle;
+        PeTlsApart *apart = pe_tls_apart(ssl_handle);
         ERR_clear_error();
         SSL_shutdown(ssl);
         SSL_free(ssl);
+        if (apart) {
+            BIO_free(apart->far_end);
+            free(apart);
+        }
         ERR_clear_error();
     }
 #else
@@ -1263,6 +1433,7 @@ uint64_t pe_net_dtls_ctx_new(
     const uint8_t *key_pem_ptr,  uint64_t key_pem_len
 ) {
 #if PE_TLS_MODE != PE_TLS_BACKEND_NONE
+    if (!pe_tls_ready()) return 0u;
     SSL_CTX *ctx = SSL_CTX_new(is_server ? DTLS_server_method() : DTLS_client_method());
     if (!ctx) return 0u;
     int ok = SSL_CTX_set_min_proto_version(ctx, DTLS1_2_VERSION) == 1
@@ -1310,8 +1481,8 @@ static unsigned int pe_dtls_wait_us(SSL *ssl, unsigned int last_us) {
 /* One peer. A client's first datagram is ready at once. */
 uint64_t pe_net_dtls_open(uint64_t ctx_handle, uint32_t is_server) {
 #if PE_TLS_MODE != PE_TLS_BACKEND_NONE
-    BIO_METHOD *method = pe_dtls_bio();
-    if (ctx_handle == 0u || !method) return 0u;
+    BIO_METHOD *method = ctx_handle != 0u ? pe_dtls_bio() : NULL;
+    if (!method) return 0u;
     PeDtls *d = (PeDtls *)calloc(1u, sizeof(PeDtls));
     if (!d) return 0u;
     d->ssl = SSL_new((SSL_CTX *)(uintptr_t)ctx_handle);
@@ -1430,15 +1601,28 @@ void pe_net_dtls_say(uint64_t handle, const uint8_t *data_ptr, uint64_t data_len
 #endif
 }
 
-/* The next datagram to send, 0 when there is none. */
+#if PE_TLS_MODE != PE_TLS_BACKEND_NONE
+/* Whether a record belongs to the greeting: a change of keys or a message of the handshake. */
+static int pe_dtls_greets(const PeDtls *d) {
+    return d->count != 0u && (d->out[d->head][0] == 20u || d->out[d->head][0] == 22u);
+}
+#endif
+
+/* The next datagram to send, 0 when there is none. OpenSSL repeats a lost greeting with a datagram for each
+ * message, and all of them have to arrive. Together in one they get through a bad network much sooner. */
 uint64_t pe_net_dtls_next(uint64_t handle, uint8_t *buf_ptr, uint64_t buf_len) {
 #if PE_TLS_MODE != PE_TLS_BACKEND_NONE
     PeDtls *d = (PeDtls *)(uintptr_t)handle;
     if (!d || !buf_ptr || d->count == 0u || buf_len < d->len[d->head]) return 0u;
-    uint64_t n = d->len[d->head];
-    memcpy(buf_ptr, d->out[d->head], (size_t)n);
-    d->head = (d->head + 1u) % PE_DTLS_QUEUE;
-    d->count--;
+    uint64_t n = 0u;
+    int greets;
+    do {
+        greets = pe_dtls_greets(d);
+        memcpy(buf_ptr + n, d->out[d->head], d->len[d->head]);
+        n += d->len[d->head];
+        d->head = (d->head + 1u) % PE_DTLS_QUEUE;
+        d->count--;
+    } while (greets && pe_dtls_greets(d) && n + d->len[d->head] <= PE_DTLS_MTU && n + d->len[d->head] <= buf_len);
     return n;
 #else
     (void)handle; (void)buf_ptr; (void)buf_len;

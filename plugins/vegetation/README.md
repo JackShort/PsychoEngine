@@ -1,12 +1,12 @@
 # Vegetation
 
-Plants that live. Each plant is a plot with a species, an age and its share of light, water and soil. Plots grow, flower, shed leaves, spread seeds and die. The plugin also bends grass.
+Plants that live. Each plant is a plot with a species, an age and its share of light, water and soil. Plots grow, flower, shed leaves, spread seeds and die. The plugin also bends grass and draws ground cover.
 
-**The players do not draw a plot or its ground cover yet.** Place a model at the plot and let it follow the size that the game script reads, as [grove.venom](examples/grove.venom) does.
+The players and pictures draw a tuft of leaves for each plot, which grows and sheds with it, and the blades of ground cover, stands and canopies. They sway in the wind and bend under feet. `groundcover` sets the density, height and colours of the blades, and `"groundcover":{"enabled":false}` leaves them out. For a whole tree, place a model at the plot and let it follow the size that the game script reads, as [grove.venom](examples/grove.venom) does. `"budgets":{"maxGpuInstances":0}` turns everything off that the plugin draws itself.
 
 ## Use it
 
-- The word `vegetation` in the [code of the scene](../../docs/scene-recipes.md) turns the plugin on and sets the climate and the season. The others are below. `vegetation.create` resolves the recipe of a species or a biome, and `vegetation.compile` turns it into a growth profile or a scatter of plants. `vegetation.site` tells how well a place suits each kind of plant.
+- The word `vegetation` in the [code of the scene](../../docs/scene-recipes.md) turns the plugin on and sets the climate and the season. The others are below. Without these words its settings go away. Things with a plot, a stand or a trampler keep it on, so take those out too if no plants should be left. `vegetation.create` resolves the recipe of a species or a biome, and `vegetation.compile` turns it into a growth profile or a scatter of plants. `vegetation.site` tells how well a place suits each kind of plant.
 - Every command is listed by `./pe api`. `sdk.types` lists the methods of the game script with their arguments.
 - In the game script, `f.plugin("vegetation")` has the queries and commands. `query` answers at once with the state of the tick before. `call` takes a unique key first, and the answer is in `f.result(key)` on the next tick.
 

@@ -5,7 +5,7 @@
 namespace world
 
 @deterministic
-pub fn wakes_dormant_joint(joint: Joint, a: SolverBody, b: SolverBody, h: f64, dt: f64) -> bool {
+pub fn wakes_dormant_joint(joint: Joint, a: view SolverBody, b: view SolverBody, h: f64, dt: f64) -> bool {
     let rows = Vec.with_capacity<JointRow>(8u64)
     let st = JointState.from_impulses(LocalPair { a: 0u32, b: 1u32 }, 0u32, pe_math.DVec3.zero(), pe_math.DVec3.zero())
     build_substep_rows(joint, mut st, a, b, h, dt, true, mut rows)
@@ -74,7 +74,7 @@ priv struct PinCoupling {
 
 @deterministic
 @inline(always)
-priv fn pin_coupling_vec_in(pc: PinCoupling, group: [JointRow], ia: pe_math.DVec3, ib: pe_math.DVec3) -> pe_math.DVec3 {
+priv fn pin_coupling_vec_in(pc: view PinCoupling, group: [JointRow], ia: pe_math.DVec3, ib: pe_math.DVec3) -> pe_math.DVec3 {
     let c0 = group[0u64].axis.ra.dot(ia) + group[0u64].axis.rb.dot(ib)
     let c1 = group[1u64].axis.ra.dot(ia) + group[1u64].axis.rb.dot(ib)
     let c2 = if pc.dim == 3u64 { group[2u64].axis.ra.dot(ia) + group[2u64].axis.rb.dot(ib) } else { 0.0 }
@@ -83,14 +83,14 @@ priv fn pin_coupling_vec_in(pc: PinCoupling, group: [JointRow], ia: pe_math.DVec
 
 @deterministic
 @inline(always)
-priv fn pin_reaction(pc: PinCoupling, c: pe_math.DVec3) -> pe_math.DVec3 {
+priv fn pin_reaction(pc: view PinCoupling, c: pe_math.DVec3) -> pe_math.DVec3 {
     let p = pc.k_inv.mul_vec3(c)
     if pc.dim == 2u64 { pe_math.DVec3 { x: p.x, y: p.y, z: 0.0 } } else { p }
 }
 
 @deterministic
 @inline(always)
-priv fn apply_pin_reaction_in(pc: PinCoupling, mut group: [JointRow], mut va: SolverVel, mut vb: SolverVel, react: pe_math.DVec3) {
+priv fn apply_pin_reaction_in(pc: view PinCoupling, mut group: [JointRow], mut va: SolverVel, mut vb: SolverVel, react: pe_math.DVec3) {
     let vals: [f64; 3] = [react.x, react.y, react.z]
     for k in 0u64..pc.dim {
         let vk = vals[k]
@@ -121,6 +121,13 @@ priv fn row_apply_at(group: [JointRow], i: u64, mut va: SolverVel, mut vb: Solve
 @deterministic
 priv fn solve_rigid_block_3_in(mut group: [JointRow], i0: u64, i1: u64, i2: u64, mut va: SolverVel, mut vb: SolverVel, use_bias: bool) -> Option<pe_math.DMat3> {
     let ma_mb = (if va.dynamic { va.mass_inv } else { 0.0 }) + (if vb.dynamic { vb.mass_inv } else { 0.0 })
+    let .Some(k_inv) = rigid_block_inverse(group, i0, i1, i2, ma_mb) else { return .None }
+    apply_rigid_block_3(mut group, i0, i1, i2, mut va, mut vb, use_bias, k_inv)
+    .Some(k_inv)
+}
+
+@deterministic
+priv fn rigid_block_inverse(group: [JointRow], i0: u64, i1: u64, i2: u64, ma_mb: f64) -> Option<pe_math.DMat3> {
     let k00 = group[i0].axis.inv_mass
     let k11 = group[i1].axis.inv_mass
     let k22 = group[i2].axis.inv_mass
@@ -134,7 +141,14 @@ priv fn solve_rigid_block_3_in(mut group: [JointRow], i0: u64, i1: u64, i2: u64,
     )
     let det = k.determinant()
     if det <= 1.0e-24 || det <= 1.0e-12 * (k00 * k11 * k22) { return .None }
-    let k_inv = dmat3_inverse(k)
+    .Some(dmat3_inverse(k))
+}
+
+@deterministic
+priv fn apply_rigid_block_3(
+    mut group: [JointRow], i0: u64, i1: u64, i2: u64,
+    mut va: SolverVel, mut vb: SolverVel, use_bias: bool, k_inv: view pe_math.DMat3,
+) {
     let v0 = row_speed_at(group, i0, va, vb)
     let v1 = row_speed_at(group, i1, va, vb)
     let v2 = row_speed_at(group, i2, va, vb)
@@ -161,7 +175,6 @@ priv fn solve_rigid_block_3_in(mut group: [JointRow], i0: u64, i1: u64, i2: u64,
     row_apply_at(group, i0, mut va, mut vb, delta.x)
     row_apply_at(group, i1, mut va, mut vb, delta.y)
     row_apply_at(group, i2, mut va, mut vb, delta.z)
-    .Some(k_inv)
 }
 
 @deterministic
@@ -202,7 +215,7 @@ priv fn solve_rigid_block_2_in(mut group: [JointRow], i0: u64, i1: u64, mut va: 
 
 @deterministic
 priv fn solve_coupled_angular_block_3_in(
-    mut group: [JointRow], pc: PinCoupling,
+    mut group: [JointRow], pc: view PinCoupling,
     i0: u64, i1: u64, i2: u64,
     mut va: SolverVel, mut vb: SolverVel, use_bias: bool,
 ) -> bool {
@@ -261,7 +274,7 @@ priv fn solve_coupled_angular_block_3_in(
 
 @deterministic
 priv fn solve_coupled_angular_block_2_in(
-    mut group: [JointRow], pc: PinCoupling,
+    mut group: [JointRow], pc: view PinCoupling,
     i0: u64, i1: u64,
     mut va: SolverVel, mut vb: SolverVel, use_bias: bool,
 ) -> bool {
@@ -302,7 +315,7 @@ priv fn solve_coupled_angular_block_2_in(
 
 @deterministic
 priv fn solve_coupled_angular_row_in(
-    mut group: [JointRow], pc: PinCoupling, idx: u64,
+    mut group: [JointRow], pc: view PinCoupling, idx: u64,
     mut va: SolverVel, mut vb: SolverVel, inv_h: f64, use_bias: bool,
 ) {
     if group[idx].axis.eff_mass == 0.0 { return }
@@ -419,16 +432,54 @@ priv fn solve_scalar_row_vel(mut row: JointRow, mut va: SolverVel, mut vb: Solve
 }
 
 @deterministic
+priv fn solve_pin_tail(
+    mut group: [JointRow], pc: view PinCoupling,
+    mut va: SolverVel, mut vb: SolverVel, inv_h: f64, use_bias: bool,
+) {
+    let n = group.len()
+    let i = pc.dim
+    while i < n {
+        if i + 3u64 <= n && group[i].axis.is_angular()
+            && same_rigid_block_at(group, i, i + 1u64)
+            && same_rigid_block_at(group, i, i + 2u64)
+        {
+            if solve_coupled_angular_block_3_in(mut group, pc, i, i + 1u64, i + 2u64, mut va, mut vb, use_bias) {
+                i += 3u64
+                continue
+            }
+        } else if i + 2u64 <= n && group[i].axis.is_angular()
+            && same_rigid_block_at(group, i, i + 1u64)
+        {
+            if solve_coupled_angular_block_2_in(mut group, pc, i, i + 1u64, mut va, mut vb, use_bias) {
+                i += 2u64
+                continue
+            }
+        }
+        if group[i].axis.is_angular() {
+            solve_coupled_angular_row_in(mut group, pc, i, mut va, mut vb, inv_h, use_bias)
+        } else {
+            solve_scalar_row_vel(mut group[i], mut va, mut vb, inv_h, use_bias)
+        }
+        i += 1u64
+    }
+}
+
+@deterministic
+@inline
+priv fn has_pin_3(group: [JointRow]) -> bool {
+    group.len() > 3u64 && !group[0u64].axis.is_angular()
+        && same_rigid_block_at(group, 0u64, 1u64)
+        && same_rigid_block_at(group, 0u64, 2u64)
+}
+
+@deterministic
 pub fn solve_joint_group_vel(mut group: [JointRow], mut va: SolverVel, mut vb: SolverVel, inv_h: f64, use_bias: bool) {
     let n = group.len()
     if n == 1u64 {
         solve_scalar_row_vel(mut group[0u64], mut va, mut vb, inv_h, use_bias)
         return
     }
-    let leading_pin_dim: u64 = if n > 3u64 && !group[0u64].axis.is_angular()
-        && same_rigid_block_at(group, 0u64, 1u64)
-        && same_rigid_block_at(group, 0u64, 2u64)
-    {
+    let leading_pin_dim: u64 = if has_pin_3(group) {
         3u64
     } else if n > 2u64 && !group[0u64].axis.is_angular() && same_rigid_block_at(group, 0u64, 1u64) {
         2u64
@@ -445,31 +496,7 @@ pub fn solve_joint_group_vel(mut group: [JointRow], mut va: SolverVel, mut vb: S
         }
         if k_inv_opt is .Some(k_inv) {
             let pc = PinCoupling { k_inv, dim: leading_pin_dim, ms_p }
-            let i = leading_pin_dim
-            while i < n {
-                if i + 3u64 <= n && group[i].axis.is_angular()
-                    && same_rigid_block_at(group, i, i + 1u64)
-                    && same_rigid_block_at(group, i, i + 2u64)
-                {
-                    if solve_coupled_angular_block_3_in(mut group, pc, i, i + 1u64, i + 2u64, mut va, mut vb, use_bias) {
-                        i += 3u64
-                        continue
-                    }
-                } else if i + 2u64 <= n && group[i].axis.is_angular()
-                    && same_rigid_block_at(group, i, i + 1u64)
-                {
-                    if solve_coupled_angular_block_2_in(mut group, pc, i, i + 1u64, mut va, mut vb, use_bias) {
-                        i += 2u64
-                        continue
-                    }
-                }
-                if group[i].axis.is_angular() {
-                    solve_coupled_angular_row_in(mut group, pc, i, mut va, mut vb, inv_h, use_bias)
-                } else {
-                    solve_scalar_row_vel(mut group[i], mut va, mut vb, inv_h, use_bias)
-                }
-                i += 1u64
-            }
+            solve_pin_tail(mut group, pc, mut va, mut vb, inv_h, use_bias)
             return
         }
     }

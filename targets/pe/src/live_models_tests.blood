@@ -1,0 +1,70 @@
+/// What a live change of models says about the fitted colliders of a project that is not right.
+namespace pe
+
+priv const ROCK: str = "{\"id\":\"rock\",\"components\":{\"Transform\":{\"translation\":[0,0,0]}}}"
+/// A rock whose rotation lacks a number, and one of another size that lacks it as well
+priv const BAD_ROCK: str = "{\"id\":\"rock\",\"components\":{\"Transform\":{\"rotation\":[0,0,0]}}}"
+priv const BAD_ROCK_GROWN: str = "{\"id\":\"rock\",\"components\":{\"Transform\":{\"rotation\":[0,0,0],\"scale\":[2,2,2]}}}"
+
+/// A project with a collider that was fitted to the rock
+priv fn fitted(terrain: str, entities: str) -> std.json.Value needs { std.test.Asserts } {
+    let solid = "{\"kind\":\"collision\",\"info\":{\"shapeCount\":1,\"digest\":\"d\",\"source\":{\"entity\":\"rock\",\"matrix\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}}}"
+    match try std.json.Value.parse(
+        "{\"game\":{\"terrain\":$terrain},\"assets\":{},\"scene\":{\"id\":\"main\",\"entities\":[$entities],\"recipes\":{\"geometry.output.solid\":$solid}}}"
+    ) {
+        .Ok(doc) => doc
+        .Err(_) => { assert false; .Null }
+    }
+}
+
+priv fn names(rows: [std.json.Value]) -> Vec<str> {
+    ["${engine.j_opt_str(row, "code") ?? ""} ${engine.j_opt_str(row, "id") ?? "-"}" for row in rows]
+}
+
+/// What the check says, as `code id`, and the sentences. First what stops the change, then what does not.
+priv fn checked(old: std.json.Value, next: std.json.Value, keep: bool) -> (Vec<str>, Vec<str>, str) {
+    let review = LiveReview {
+        entities: [], changed: [], models: [], issues: [], warnings: [], surfaces_only: true
+    }
+    live_check_fits(old, next, keep, mut review)
+    let said = ""
+    for row in review.issues { said.push(engine.j_opt_str(row, "message") ?? "") }
+    for row in review.warnings { said.push(engine.j_opt_str(row, "message") ?? "") }
+    (names(review.issues), names(review.warnings), said)
+}
+
+test "a live change names the entities that the check of fitted colliders cannot read" {
+    let flat = "{\"form\":\"flat\"}"
+    let good = fitted(flat, ROCK)
+    let (issues, warnings, _) = checked(good, good, false)
+    std.test.assert_eq("issues: $issues $warnings", issues.len() + warnings.len(), 0u64)
+
+    // Both projects hide the rock, so the fit has the same fault in both, and its new size went unseen
+    let (issues, warnings, said) = checked(fitted(flat, BAD_ROCK), fitted(flat, BAD_ROCK_GROWN), false)
+    std.test.assert_eq("issues: $issues", issues, ["unreadable_fit_source rock", "stale_collision_fit solid"])
+    assert warnings.is_empty()
+    std.test.assert_eq("said: $said", said.contains("Cannot read entity rock: Invalid Transform.rotation."), true)
+    let (issues, warnings, _) = checked(fitted(flat, BAD_ROCK), fitted(flat, BAD_ROCK_GROWN), true)
+    assert issues.is_empty()
+    std.test.assert_eq("warnings: $warnings", warnings, ["unreadable_fit_source rock", "stale_collision_fit solid"])
+
+    // All of them, also those without a name and those that the fit does not need
+    let (issues, _, said) = checked(good, fitted(flat, "$ROCK,{\"name\":\"Nobody\"},{\"id\":\"hut\",\"components\":{\"Transform\":{\"scale\":1}}}"), false)
+    std.test.assert_eq("issues: $issues", issues, ["unreadable_fit_source -", "unreadable_fit_source hut"])
+    std.test.assert_eq("said: $said", said.contains("entity number 1: ") && said.contains("entity hut: "), true)
+}
+
+test "a live change says that the check of fitted colliders cannot read the terrain" {
+    let good = fitted("{\"form\":\"flat\"}", ROCK)
+    let bad = fitted("{\"form\":\"flat\",\"elevation\":\"high\"}", ROCK)
+    let (issues, _, said) = checked(good, bad, false)
+    std.test.assert_eq("issues: $issues", issues, ["unreadable_fit_source -"])
+    std.test.assert_eq("said: $said", said.contains("terrain") && said.contains("elevation"), true)
+}
+
+test "a player without the geometry plugin says so too" {
+    let fits = live_fit_without_pcg(fitted("{\"form\":\"flat\"}", BAD_ROCK))
+    std.test.assert_eq("faults", fits.faults.len(), 1u64)
+    std.test.assert_eq("why: ${fits.faults[0u64].why}", fits.faults[0u64].why.starts_with("Cannot read the project: "), true)
+    assert fits.rows.is_empty()
+}

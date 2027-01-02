@@ -19,7 +19,7 @@ function pe_thread_module(input, supplied) {
 function pe_thread_init(e, opts) {
   const entry = opts.thread
   if (entry) {
-    if (!opts.memory || !entry.stack || !entry.tls || ![1, 2, 3, 4].includes(entry.role)) {
+    if (!opts.memory || !entry.stack || !entry.tls || ![1, 2, 3, 4, 5].includes(entry.role)) {
       throw new Error('Invalid WebAssembly worker stack')
     }
     e.__stack_pointer.value = entry.stack
@@ -51,7 +51,7 @@ function pe_control(e) {
   if (peControlView && peControlBuf === buf && peControlPtr === ptr) return peControlView
   peControlBuf = buf
   peControlPtr = ptr
-  peControlView = new Int32Array(buf, ptr, 192)
+  peControlView = new Int32Array(buf, ptr, 224)
   return peControlView
 }
 
@@ -73,6 +73,36 @@ export function pe_prepare_run() {
     e.pe_prepare_stopped()
     Atomics.sub(cpu, 1, 1)
   }
+}
+
+// The crew of the simulation takes the jobs of SimPool, such as the islands of the physics. They
+// can be long, so the draw helpers leave them alone. The simulation waits for what the crew has
+// begun, and the drawing thread never waits for the crew.
+const PE_CREW = {pulse:192, ready:193, most:194, parked:195}
+
+export function pe_crew_run() {
+  const e = requireWasm().exports
+  const cpu = pe_control(e)
+  Atomics.add(cpu, PE_CREW.ready, 1)
+  try {
+    for (;;) {
+      const pulse = Atomics.load(cpu, PE_CREW.pulse)
+      if (Atomics.load(cpu, 2)) return
+      e.pe_crew_help()
+      Atomics.add(cpu, PE_CREW.parked, 1)
+      Atomics.wait(cpu, PE_CREW.pulse, pulse)
+      Atomics.sub(cpu, PE_CREW.parked, 1)
+    }
+  } finally {
+    Atomics.sub(cpu, PE_CREW.ready, 1)
+    e.pe_prepare_stopped()
+  }
+}
+
+// Most threads that the simulation uses from its next parallel phase on, itself included. 0 takes
+// all there are. Only the time depends on it, never the result.
+export function pe_crew_limit(threads) {
+  Atomics.store(pe_control(requireWasm().exports), PE_CREW.most, threads >>> 0)
 }
 
 const PE_TICK_PULSE = 6

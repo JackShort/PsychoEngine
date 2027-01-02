@@ -8,10 +8,10 @@
 /// of the poses, serialized state and query hits. The other fixture, ship-locked, exercises
 /// the same lockRotation error at tick 25. Saved state tests also resume at a checkpoint.
 ///
-/// Seven scenes were played again by this engine on 2026-12-31, since its contacts of a flat
-/// round end reach the true rim (`sup_disc_patch`) and those of the old `main` ended at a square in
-/// it: `actions`, `ship`, `shape-cylinder`, `shape-cone`, `round-hills`, `pile-of-shapes` and
-/// `round-lake`. For these, `main` below is that recording.
+/// Where this engine moves bodies otherwise on purpose, a scene is played again and recorded, and `main`
+/// below is then that recording: `PE_RECORD=1 ./scripts/with-env venom test --release packages/engine
+/// -k "small worlds move"` writes the rows that no longer hold and leaves all others as they are, to the
+/// byte. Take back only the change that should have moved them first and see that all rows hold.
 namespace engine
 
 priv const PHYSICS_SCENES: str = "tests/fixtures/physics-scenes"
@@ -691,8 +691,112 @@ priv fn scene_difference(name: str) -> str needs { std.sys.Fs } {
     "${name}${told}\n"
 }
 
+/// Whether whoever started the tests wants the scenes recorded again.
+priv fn records_scenes() -> bool needs { std.sys.Env } { std.sys.Env.var("PE_RECORD") is .Some(_) }
+
+/// The row of a recording that tells of this moment.
+priv fn recorded_row(w: world.Physics, answers: Vec<Vec<world.Hit>>, tick: u32, with_state: bool) -> str {
+    let jb = world.JsonBuf.with_capacity(4096u64)
+    jb.push_raw("  {\"tick\":${tick},\"poses\":\"${scene_hex(hash_scene_bodies(w))}\"")
+    if with_state { jb.push_raw(",\"state\":\"${scene_hex(w.digest_u64())}\"") }
+    if !answers.is_empty() {
+        jb.push_raw(",\"hits\":\"${scene_hex(scene_answers_digest(answers))}\",\"found\":[")
+        for i in 0u64..answers.len() {
+            if i > 0u64 { jb.push_raw(",") }
+            jb.push_raw("[")
+            for k in 0u64..answers[i].len() {
+                if k > 0u64 { jb.push_raw(",") }
+                jb.push_raw("[")
+                jb.push_str(answers[i][k].id)
+                for number in hit_numbers(answers[i][k]) {
+                    jb.push_raw(",")
+                    jb.push_f32(number)
+                }
+                jb.push_raw("]")
+            }
+            jb.push_raw("]")
+        }
+        jb.push_raw("]")
+    }
+    jb.push_raw(",\"at\":{")
+    for i in 0u64..w.entries.len() {
+        let e = w.entries[i].view()
+        if i > 0u64 { jb.push_raw(",") }
+        jb.push_str(e.id)
+        jb.push_raw(":")
+        jb.push_f32_3(e.pose.translation)
+    }
+    jb.push_raw("}}")
+    jb.into_str()
+}
+
+priv fn scene_hex(digest: u64) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let out = Vec.with_capacity<u8>(16u64)
+    for i in 0u64..16u64 { out.push(digits[(digest >> ((15u64 - i) * 4u64).to_u32()) & 15u64]) }
+    std.text.from_utf8(out) ?? ""
+}
+
+/// Plays a scene and writes the rows that no longer hold, with the state beside the first. A text says
+/// why it could not.
+priv fn record_scene(name: str) -> str needs { std.sys.Fs } {
+    let issues = Vec.new<world.Issue>()
+    let .Some(s) = read_physics_scene(name, mut issues) else { return "${name}${scene_faults(issues)}\n" }
+    let PhysicsScene { physics, field, terrain, water_y, steps, queries } = move s
+    let old = read_scene_text("${name}.wanted.json")
+    let lines = Vec.new<str>()
+    let tick = 0u32
+    let rows = 0u64
+    let changed = 0u64
+    for line in old.split("\n") {
+        let text = line.trim()
+        let more = text.ends_with(",")
+        let alone: str = if more { text[0u64..text.len() - 1u64].clone() } else { text.clone() }
+        if !alone.starts_with("{\"tick\"") {
+            lines.push(line.clone())
+            continue
+        }
+        let .Some(row) = world.Fields.of_text(alone, name, mut issues) else { return "${name}${scene_faults(issues)}\n" }
+        let at = row.count("tick", 0u32)
+        let (poses, state, hits) = (row.text("poses", ""), row.text("state", ""), row.text("hits", ""))
+        row.leave(mut issues)
+        while tick < at {
+            tick += 1u32
+            water_y = scene_water(steps, tick, water_y)
+            let wrong = play_scene_tick(mut physics, field, terrain, water_y, steps, tick)
+            if !wrong.is_empty() { return "${name}: ${wrong}\n" }
+        }
+        let answers = Vec.new<Vec<world.Hit>>()
+        let wrong = scene_answers(physics, terrain, queries, mut answers)
+        if !wrong.is_empty() { return "${name}: ${wrong}\n" }
+        let holds = world.digest_prefix_u64(poses) == hash_scene_bodies(physics)
+            && (state.is_empty() || world.digest_prefix_u64(state) == physics.digest_u64())
+            && (answers.is_empty() || world.digest_prefix_u64(hits) == scene_answers_digest(answers))
+        if holds { lines.push(line.clone()) }
+        else {
+            changed += 1u64
+            let fresh = recorded_row(physics, answers, tick, !state.is_empty())
+            lines.push(if more { "${fresh}," } else { move fresh })
+            if rows == 0u64 && !state.is_empty() {
+                std.sys.write_text("${PHYSICS_SCENES}/${name}.state.json", "${physics.snapshot_json()}\n") catch { e => return "${name}: ${e}\n" }
+            }
+        }
+        rows += 1u64
+    }
+    if changed == 0u64 { return "" }
+    std.sys.write_text("${PHYSICS_SCENES}/${name}.wanted.json", std.text.join(lines, "\n")) catch { e => return "${name}: ${e}\n" }
+    ""
+}
+
 test "small worlds move as in main, to the last bit" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot } {
+        if records_scenes() {
+            let failed = ""
+            for name in PLAYED_SCENES { let one = record_scene(name); failed = "${failed}${one}" }
+            for name in CURVED_CONTACT_SCENES { let one = record_scene(name); failed = "${failed}${one}" }
+            assert failed == ""
+            return
+        }
         // All 51 bit-exact scenes in one text, so that one run tells everything
         let told = ""
         for i in 0u64..PLAYED_SCENES.len() {
@@ -944,7 +1048,7 @@ test "small worlds resume bit-exact from saved main states and verify ccd, plana
         }
         assert w_je.digest_u64() == w_je_r.digest_u64()
         assert w_je.apply_joint_edit("elbow", std.json.Value.Null) is .Ok(_)
-        assert w_je.config.joints.is_empty()
+        assert w_je.config.joints.view().is_empty()
     }
 }
 

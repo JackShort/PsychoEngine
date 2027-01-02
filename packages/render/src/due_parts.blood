@@ -1,0 +1,71 @@
+/// Which parts a picture has to look at. Nearly all of a large scene's rest: they are hidden, or stand in
+/// one pose, and only their own state or the page of their model can change that.
+namespace pe_render
+
+/// So many parts share a word, and a task looks at those of one word.
+const DUE_PER_WORD: u64 = 16u64
+
+/// Takes the first part out of a word that has one.
+@inline
+fn next_due(mut word: u32) -> u64 {
+    let at = std.u32.trailing_zeros(word).to_u64()
+    word &= word - 1u32
+    at
+}
+
+struct DueParts {
+    /// A bit for each part that this picture looks at
+    words: Vec<u32> = []
+    /// Those that have been looked at since their skins were last projected
+    unswept: Vec<u32> = []
+    /// The parts that follow each state, and those that show each model
+    by_state: Followers = Followers.of(0u64, [])
+    by_model: Followers = Followers.of(0u64, [])
+    /// Whether the last picture found each model in memory. Empty until there was one.
+    here: Vec<bool> = []
+}
+
+fn DueParts.of(parts: [PosedPart], states: u64, models: u64) -> DueParts {
+    let by_state: Vec<(u32, u32)> = []
+    let by_model: Vec<(u32, u32)> = []
+    for i in 0u64..parts.len() {
+        if parts[i].state is .Some(row) { by_state.push((row, i.to_u32())) }
+        by_model.push((parts[i].model, i.to_u32()))
+    }
+    let words = (parts.len() + DUE_PER_WORD - 1u64) / DUE_PER_WORD
+    let d = DueParts {
+        words: Vec.filled<u32>(words, 0u32), unswept: Vec.filled<u32>(words, 0u32)
+        by_state: Followers.of(states, by_state), by_model: Followers.of(models, by_model)
+    }
+    for i in 0u64..parts.len() { d.add(i.to_u32()) }
+    d
+}
+
+@inline
+fn DueParts.add(mut d: DueParts, part: u32) { d.words[part.to_u64() / DUE_PER_WORD] |= 1u32 << (part % DUE_PER_WORD.to_u32()) }
+
+/// Adds whoever follows a state that is another one, or shows a model that came into memory or left it.
+fn DueParts.gather(mut d: DueParts, stirred: [u32], draw: [DrawModel]) {
+    for row in stirred {
+        for k in d.by_state.firsts[row.to_u64()].to_u64()..d.by_state.firsts[row.to_u64() + 1u64].to_u64() { d.add(d.by_state.others[k]) }
+    }
+    let models = d.by_model.firsts.len() - 1u64
+    let first = d.here.is_empty()
+    for m in 0u64..models {
+        let here = draw.is_empty() || !(draw[m].base is .None)
+        if first { d.here.push(here); continue }
+        if d.here[m] == here { continue }
+        d.here[m] = here
+        for k in d.by_model.firsts[m].to_u64()..d.by_model.firsts[m + 1u64].to_u64() { d.add(d.by_model.others[k]) }
+    }
+    for w in 0u64..d.words.len() { d.unswept[w] |= d.words[w] }
+}
+
+/// Whether the next picture has to look at it whatever happens. One more look is what takes a need back.
+@inline
+fn PosedPart.again(part: view PosedPart, here: bool) -> bool {
+    part.need != .Nothing || (here && (!part.rests || !(part.control is .None) || part.viewmodel))
+}
+
+/// Their skins are those of this picture.
+fn DueParts.swept(mut d: DueParts) { for w in 0u64..d.unswept.len() { d.unswept[w] = 0u32 } }

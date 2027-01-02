@@ -134,14 +134,16 @@ test "a player says nothing to somebody else who answers for the host" {
 
 test "the greeting gets through a network that loses packets" {
     provide { NetTlsRaw, std.sys.Clock.Live } {
-        for loses in [10u32, 30u32] {
+        // The last two lose other packets, and took over 5,000 steps while each repeated message was a datagram
+        for (loses, first) in [(10u32, 0u32), (30u32, 0u32), (30u32, 15u32), (30u32, 17u32)] {
             let .Ok(host) = DatagramPort.open(loopback_v4(0u16)) else { assert false; return }
             let tap = Tap.open(loopback_v4(host.local_port), loses)
             let .Ok(line) = DatagramLine.open(loopback_v4(tap.port), host.pin) else { assert false; return }
             defer { line.close(); host.close(); NetTlsRaw.udp_close(tap.sock) }
+            for _ in 0u32..first { let _ = tap.loss.drops() }
             let now = 0u64
             meet(mut host, mut line, mut tap, mut now)
-            std.test.assert_eq("${loses} of 100 lost", line.why, "")
+            std.test.assert_eq("${loses} of 100 lost from ${first}", line.why, "")
             assert line.state == .Open
         }
     }

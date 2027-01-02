@@ -90,7 +90,8 @@ Omitted `Body` fields take defaults. Unknown fields fail validation. At most 8,1
 | `shape` | Sphere of radius 0.5 | Local geometry. Mesh, convex and compound shapes can have offset vertices |
 | `enabled`, `sensor` | true, false | Disabled bodies disappear from collision and queries. Sensors generate contact events with zero impulse. |
 | `layer`, `mask` | 1, 4294967295 | Membership bits and accepted bits. Both `a.layer & b.mask` and `b.layer & a.mask` must be nonzero. Layer zero is invalid. |
-| `group` | 0 | Bodies sharing a nonzero group never collide with each other, whatever their layers. A ragdoll uses one group for its parts. |
+| `overlaps` | 0 | Layers that the body [passes through](#pass-through-some-layers) while it still reports contacts there |
+| `group` | 0 | Bodies sharing a nonzero group never collide with each other, whatever their layers. A ragdoll uses one group for its parts. `moveAndSlide`, wheels and a `Mover` heed the group of their body as well, and rays find every body. |
 | `terrain` | true | Include the terrain layer if accepted by the mask. The `void` landform has no ground. |
 | `mass` | 1 | Kilograms, 0.001 to 1,000,000 |
 | `inertia` | Automatic | Principal moments about the center in kg·m². A dynamic body can specify a positive triple. |
@@ -108,6 +109,7 @@ Omitted `Body` fields take defaults. Unknown fields fail validation. At most 8,1
 | `partSurfaces` | Empty | Optional per-part surface overrides (`(string \| null)[]`) for `compound` shapes. When nonempty, length must equal `parts.length`; `null` falls back to `surface`. |
 | `surfaces`, `triangleSurfaces` | Empty | Optional surface palette (`string[]`) and per-triangle palette indices (`u16[]`, matching `triangles.length`) for `mesh` shapes. Use `65535` (`NO_SURFACE`) for triangles that fall back to `surface`. |
 | `triangleSections` | Empty | Optional per-triangle piece/section index (`u16[]`, matching `triangles.length`) for `mesh` shapes. `fitted("gate", kind: "mesh")` in the code of a scene fills them in. |
+| `separateSections` | false | Each section of a `mesh` is a solid of its own, like the walls and floors of a building. The sections need rising numbers, and each needs its own vertices. |
 | `uvs` | Empty | Optional per-vertex UV coordinates (`[u, v][]`, finite within ±10,000, matching `vertices.length`) for `mesh` shapes. Interpolated via exact barycentric coordinates on hits. |
 
 | Shape | Example | Dimensions |
@@ -125,7 +127,7 @@ Primitive dimensions range from 0.001 to 1,000 m. A capsule may have zero `halfH
 
 ## Motion and contacts
 
-A gameplay tick reads the last committed actors, searches and contacts. It changes actors by stable ID. Direct changes are `f.set_velocity`, `f.set_angular_velocity`, `f.impulse`, `f.force`, `f.torque` and `f.set_enabled`. On a kinematic body `f.set_translation` or `f.set_rotation` requests one tick of continuous motion unless `f.set_snap(who, true)` is called too. On a dynamic body `f.set_translation` teleports. Velocity and accumulated forces persist through an explicit teleport. `f.set_visible` changes rendering independently of `f.set_enabled`.
+A gameplay tick reads the last committed actors, searches and contacts. It changes actors by stable ID. Direct changes are `f.set_velocity`, `f.set_angular_velocity`, `f.impulse`, `f.force`, `f.torque`, `f.set_enabled` and `f.set_overlaps`. On a kinematic body `f.set_translation` or `f.set_rotation` requests one tick of continuous motion unless `f.set_snap(who, true)` is called too. On a dynamic body `f.set_translation` teleports. Velocity and accumulated forces persist through an explicit teleport. `f.set_visible` changes rendering independently of `f.set_enabled`.
 
 For precise ordering, supply a list of actions with `f.set_field(who, "actions", list)`, as in the example above. The host applies explicit transforms, a single optional [mass property change](mass-properties.md), remaining array entries in order, then the direct physical changes. A later velocity, teleport or target replaces a pending motion request. A change can include up to 32 physical actions.
 
@@ -141,6 +143,7 @@ For precise ordering, supply a list of actions with `f.set_field(who, "actions",
 | `wheel` | Suspension request below | Apply one wheel’s forces to a solid dynamic chassis |
 | `enabled` | Boolean | Disable or re-enable the body. Disabling clears pending drives and forces. |
 | `collisionFilter` | `{"layer":2,"mask":7,"group":4}` (all optional) | Update collision layer (nonzero), mask, and/or non-colliding group at runtime. |
+| `overlaps` | A mask of layers | Set the layers that the body [passes through](#pass-through-some-layers). Zero makes it solid to all again. |
 | `bodyScale` | Three positive numbers | Set absolute XYZ factors for a 3D collision shape about its local origin. |
 | `collisionShape` | A solid shape or `null` | Replace the collision geometry of a dynamic 3D body or restore its original geometry. |
 | `wake` | Omit `value` | Clear the sleep timer |
@@ -150,6 +153,26 @@ For precise ordering, supply a list of actions with `f.set_field(who, "actions",
 `play.inspect.contacts` contains one observation per pair touched during the tick. Each carries `a`, `b`, `phase`, `sensor`, `point`, `normal`, `penetration` and `impulse`, plus optional rich impact metadata omitted when zero or absent: `tangentImpulse` (cumulative tangential friction impulse magnitude in N·s), `closingSpeed` (pre-solve closing speed along the normal in m/s), `tangentSpeed` (pre-solve tangential slip speed in m/s), `partA`/`partB` (zero-based compound part indices), and `surfaceA`/`surfaceB` (resolved physical surface identifiers on each body or `@terrain`). Body IDs are sorted. Ground is always `b = "@terrain"`. The normal points from B toward A. The point lies midway between the deepest contact witnesses. Impulse sums normal response across the tick. The next call of a script has the same contacts in `f.contacts()`, as a list of `pe.Contact`. There `me` is the actor of a behavior, or A in the world script, and `other` is the one it touches.
 
 `begin` means newly touched, `stay` means also touched during the preceding tick, and `end` means the first tick with no touch. A fast sensor traversal can therefore begin and end on consecutive ticks. `run.events` records `contact.begin`, `contact.end`, `trigger.begin` and `trigger.end`. Static pairs are skipped. Resting contacts have a 0.25 mm tolerance. The solver suppresses bounce below a closing speed of 0.5 m/s.
+
+### Pass through some layers
+
+Everything passes through a sensor. `overlaps` does this for chosen layers only: it is a mask of the layers that a body passes through. Two bodies overlap when either of them names the layer of the other. Such a pair reports `begin`, `stay` and `end` with its point, normal, `closingSpeed` and `tangentSpeed`, with `sensor: true` and an impulse of zero. Nothing holds it apart, rubs on it or stops it on its way, and its contacts reach `on_trigger` instead of `on_contact`. All other pairs of the body stay solid. A blade can pass through bodies on one layer and report each of them, while it still stops at walls and at other blades. With `ccd` it also reports the bodies that it passes between two ticks.
+
+`layer`, `mask` and `group` come first: a pair that they rule out reports nothing. Terrain is never overlapped. Use `terrain: false` for that. A character that moves with `moveAndSlide` and the wheels of a vehicle pass through the same bodies. Cloth does too: the `collisionGroup` of a `cloth.Surface` is its layer, 1 by default, and `collisionMask` is its mask. Give cloth a layer of its own if a body that passes through layer 1 should still hold it. Queries such as rays ignore `overlaps` and find the body.
+
+An actor with a `Mover` heeds the `layer`, `mask`, `overlaps` and `group` of its own body too. What the body does not collide with is no wall, floor or ceiling to the mover. To stand on the terrain, the mask needs the `terrainLayer`. The mover climbs bodies on its `climbLayer` even if its mask leaves them out or it overlaps them, but never one of its own group.
+
+Change the mask with `f.set_overlaps(who, layers)`, or with the action of the same name between other actions. The change holds until the next one, also when a pool gives the actor out again. Setting a new mask wakes the body and what rests with it. Setting the same mask again does nothing, so a script may call it every tick.
+
+A pair that touches while it changes goes on with `stay`, and its `sensor` says what it is from that tick on. There is no extra `end` and `begin`. An `end` has the `sensor` of the last touch. A pair that becomes solid starts without stored impulses and is pushed apart if it is still deep inside. Wait for its `end` if that is not wanted.
+
+### Locate a contact on a moving body
+
+Set `play.physics.contactWitnessLayers` to the bit mask of the layers that need exact contact locations. It defaults to zero. When either body matches, a solved contact can retain both local anchors and the orientations and relative velocity from contact preparation. This is useful for placing an effect on a limb that moved again before the next script frame.
+
+For a pair in the current contact list, send `{"type":"contactWitness","a":"tool","b":"target"}` through the frame's scene query. Read `witness.localA` and `witness.localB` relative to the body origins. `rotationA` and `rotationB` are world-space XYZW quaternions. `relative` is the world velocity at A's contact point minus that at B's, including angular motion. Reversing the names swaps the anchors and orientations and negates the velocity.
+
+The query returns `{"witness":null}` when the pair has no retained sample, including sensors, terrain, ended contacts and inactive layers. Use the ordinary event for aggregate impulse and maximum speeds. Those can come from other instants in the same step.
 
 ### Change a collider while retaining its joints
 
@@ -205,7 +228,9 @@ At a steep edge the controller discards horizontal input into the slope before i
 
 Configure `game.play.physics` with `gravity` (default [0, −9.81, 0]), `substeps` (4, range 1–8), `iterations` (4, range 1–32), `terrainLayer` (1), `terrainFriction` (0.7), `terrainRestitution` (0), optional `terrainSurface` (fallback surface ID for `@terrain` hits when `terrain.surfaces` is unset), `joints` (empty), `ragdolls` (empty) and `hitRegions` (empty; see [Animated hit regions](hit-regions.md)). Each joint references two body IDs, at least one dynamic. Its local `anchorA` and `anchorB` default to zero. The connected bodies ignore each other unless `contacts` is true. Disabling either endpoint suspends the constraint.
 
-More `iterations` hold heavy or long joined groups closer together and cost more time. Contacts share them out among the substeps. Joints take at most four times as many passes before the bodies of a substep move and three times as many after it. A joined group ends its passes early once they change no velocity by more than 0.1 mm/s, so an easy joint costs little whatever the number. Joints that take more than three passes and form no loop, or few, are solved exactly together, along with the stops, motors and springs that push. They then hold a heavy load on light bodies at rest with any number of iterations. Where many joints close loops, as in nets and rope bridges, each pass builds on the one before, so that they come to rest under a heavy load too. There the number still counts: if a large one with a heavy load starts to shake, raise it. A rope bridge moves less if it hangs a little than if it is straight between its ends. A long straight one pulls so hard under a load that its light planks start to swing. More `iterations` make that worse. Raise `substeps`, let the bridge hang more or make the planks heavier.
+A joined group without loops, or with only a few, is solved exactly in every substep, along with the stops, motors and springs that push. It holds a heavy load on light bodies at rest with any number of `iterations`, and a skeleton of fifteen joints costs about as much as its contacts. A single joint closes in on the answer in passes instead, and so do groups where many joints close loops, as in nets and rope bridges. They take at most four times as many passes as there are `iterations` before the bodies of a substep move and three times as many after it, and end early once a pass changes no velocity by more than 0.1 mm/s. Each pass builds on the one before, so that a net comes to rest under a heavy load too. There the number still counts: if a large one with a heavy load starts to shake, raise it. Contacts share the `iterations` out among the substeps.
+
+A rope bridge moves less if it hangs a little than if it is straight between its ends. A long straight one pulls so hard under a load that its light planks start to swing. More `iterations` make that worse. Raise `substeps`, let the bridge hang more or make the planks heavier.
 
 ```json
 {
@@ -232,7 +257,7 @@ For a simple vehicle, send one `wheel` action per wheel each tick, up to 16. Loc
 
 Stiffness is in N/m, damping in N·s/m and drive and brake in N. Whole-vehicle handling and wheel visuals remain under game control. The legacy sea and river modes use their waterline and terrain footprint. Authored [water surfaces](water.md) add moving waves, currents, dry regions and local density. Spheres displace a spherical cap. Boxes and capsules use weighted samples for buoyancy, drag and restoring torque. Convex and compound bodies use the clipped volume of each part. Shading ripples have no physical force.
 
-The optional wheel `mask` limits the suspension sweep to layers shared with the chassis collision mask. Omit it to use the whole chassis mask. For a frame that collides with the road on layer 1 and a rider on layer 2, a chassis mask of 3 and a wheel mask of 1 let the suspension ride on the road while preserving physical contact with the rider.
+The optional wheel `mask` limits the suspension sweep to layers shared with the chassis collision mask. Omit it to use the whole chassis mask. For a frame that collides with the road on layer 1 and a rider on layer 2, a chassis mask of 3 and a wheel mask of 1 let the suspension ride on the road while preserving physical contact with the rider. The suspension also leaves out what the chassis passes through and the bodies of its `group`.
 
 ## Joint limits, springs, sliders and cone-twist joints
 
@@ -314,7 +339,20 @@ Behaviors use the same functions. A write needs Body write permission and one co
 | Wrist | `coneTwist` | Swing 0.8, twist ±0.3 |
 | Ankle | `coneTwist` | Swing 0.5, twist ±0.2 |
 
-Masses follow common body-segment proportions of the total, 75 kg by default. Every joint has a light damper so a limp body settles. The parts share one collision `group`.
+Masses follow common body-segment proportions: pelvis 14, spine 13, chest 20 and head 8 parts, and on each side thigh 10, shin 5, upper arm 3, forearm 2, hand 1.5 and foot 1.5. A partial skeleton divides the same total among the parts it has. Every joint has a light damper so a limp body settles.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `prefix` | `ragdoll` | A body's ID is `<prefix>.<bone name>`. A character that an ID cannot hold becomes `_` |
+| `mass` | 75 | Kilograms of all parts together, 0.1–100000 |
+| `regions` | {} | Bone name to region, or to `null` to leave the bone out. The name decides for bones that are not listed |
+| `forward` | From the feet | The way the character faces in model space. Knees and elbows bend by it. Without it the first toe decides, and −Z for a skeleton without toes |
+| `layer`, `mask`, `overlaps` | 1, all, 0 | The [field of the same name](#pass-through-some-layers) in the body of every part. Name in `overlaps` the layers that a limp body falls through, such as curtains |
+| `group` | 1 | The collision `group` of every part, which keeps the parts from colliding with each other. With 0 only parts that share a joint pass through each other. Give every character a number of its own, or two ragdolls fall through each other. Give the character's own body the same one |
+| `friction` | 0.8 | Friction of every part, 0–8 |
+| `damping` | 3 | How fast a joint calms down, per second, 0–1000. It is scaled by the inertia of each limb, so heavy and light limbs settle alike. 0 leaves the joints free |
+
+An unknown option, a value out of range, a region for a bone that the skeleton lacks, or bones that do not form one tree are refused with the reason.
 
 ```json
 {
@@ -330,7 +368,7 @@ Masses follow common body-segment proportions of the total, 75 kg by default. Ev
 }
 ```
 
-Pass this object as an item to `geometry.ragdoll` to receive `parts`, each with a body, its rest pose and its bone offset, and `joints` ready for `game.play.physics.joints`. Add `"local":true` when bone poses are relative to their parents. Add `"actor":"hero"` to also receive a `link` for `game.play.physics.ragdolls`.
+Pass this object as an item to `geometry.ragdoll` to receive `parts`, each with a body, its rest pose and its bone offset, and `joints` ready for `game.play.physics.joints`. A part has the `id` of its body, the `bone` and `region` it carries, the `translation` and `rotation` of the body at rest, the bone's place in the body as `offset` and `nodeRotation`, the limb's `inertia` about its joint, and the IDs of its `parent` body and `joint`. Add `"local":true` when bone poses are relative to their parents. Add `"actor":"hero"` to also receive a `link` for `game.play.physics.ragdolls`.
 
 ### Switch an animated character into its ragdoll
 
@@ -361,7 +399,11 @@ Each group selects at least one secondary skin and one part. Name skins already 
 
 The player resolves these bindings at scene load. Keep the link's first body active and enable each replacement before showing the corresponding skin. Use the same frame for the new body and its initial visual pose to avoid a jump. Changing the binding itself requires reloading the scene.
 
-A script switches the ragdoll on with `f.set_enabled` for each of its bodies, after it has put them where the character is with `f.set_translation` and `f.set_rotation`. The bones follow the bodies in the next picture. There is no blend between the clip and the bodies, so `animation.ragdoll` in a script stops the tick with a message. [Ragdoll blending](animation-graph.md#ragdoll-blending) describes how the blend is meant to work. The actor's own body stays as it is, because a disabled body hides its actor. Give it the ragdoll's `group` so the two never collide.
+The [animation side](animation-graph.md#ragdoll-blending) then decides when the bodies run. When a script sends `animation.ragdoll:{"active":true}` for the actor, every part is switched on with its node where the animation shows it, and moves and turns as that node did since the previous tick. After every physics step each part tells how its node is turned, and the root part also where it is, so the blend shows the simulated body. When the script lets go with `"active":false`, the parts switch off and the animation side holds the last pose. The actor's own body stays as it is, because a disabled body hides its actor. Give it the ragdoll's `group` so the two never collide, and move it with the body if it should follow. The actor needs unit scale. A link takes 1 to 256 parts, and the first is the root.
+
+To start from the animated pose the simulation must know the skeleton of the model, which [`plugin.animation.bind`](animation-bindings.md#bind-the-model) pins. It evaluates the clips, the graph, the layers, the looks and the reaching limbs of the actor. Every linked node must be in that skeleton, or the run stops in the tick in which the ragdoll starts and names the node. Without a pinned model the parts start from the rest pose of the link under the actor and move with its body. Use `blendIn` to ease over the difference.
+
+A script can also do without the blend. If an actor has no `animation.ragdoll`, it may put the bodies where the character is and switch them on with `f.set_enabled`. The model follows them at once.
 
 In the engine, an animation system uses these calls of [`ragdoll_link.blood`](../packages/world/src/physics/ragdoll_link.blood) and keeps ownership of the skeleton.
 
@@ -378,7 +420,39 @@ An animation system can drive the parts directly. It has `pose` for the simulate
 
 ### Active (powered) ragdolls, partial-body blending and impact triggers
 
-The simulation has no motors, weights or impact triggers for the ragdoll of an actor yet. `animation.ragdoll` in a script is refused, and `components.Ragdoll` of an entity is stored but has no effect. A script can do the same with what there is: tune the springs of the named joints with `f.tune_joint`, and switch the bodies on when a [contact](#motion-and-contacts) of the actor in `f.contacts` has a large enough `impulse`.
+Springs, weights by region and bone, and a trigger for hits are either in `components.Ragdoll` of the entity or sent by a script in `animation.ragdoll`:
+
+```json
+{
+  "Ragdoll": {
+    "blendIn": 0.1,
+    "blendOut": 0.4,
+    "drive": {
+      "frequency": 10.0,
+      "dampingRatio": 0.85,
+      "maxAcceleration": 80.0,
+      "regions": {"upperArm": {"frequency": 2.0, "dampingRatio": 0.5}},
+      "bones": {"Head": {"frequency": 14.0, "dampingRatio": 1.0}}
+    },
+    "weights": {
+      "default": 0.0,
+      "regions": {"chest": 0.7, "upperArm": 1.0}
+    },
+    "impactTrigger": {
+      "impulse": 12.0,
+      "regions": ["chest", "head"],
+      "blendIn": 0.05,
+      "impulseScale": 0.75
+    }
+  }
+}
+```
+
+- **Springs (`drive`)**: While the `phase` is `simulated`, every tick pulls the joints of the link toward the pose that the animation shows without the ragdoll. `frequency` is in Hz from 0 to 30, `dampingRatio` from 0 to 100 and the optional `maxAcceleration` in rad/s² up to 1,000,000. What is said of a bone goes before what is said of its region (`pelvis`, `spine`, `chest`, `head`, `upperArm`, `forearm`, `hand`, `thigh`, `shin`, `foot`), and that before the rest. So an arm can hang while the body holds itself. `"drive":null` lets all joints hang.
+- **Weights (`weights`)**: How much of the simulated pose each region or bone takes, from 0 to 1, multiplied by the `weight` of the whole ragdoll. The legs can go on walking (`"default":0`) while an arm is simulated (`"regions":{"upperArm":1}`). What is not listed takes `default`, which is 1.
+- **Hits (`impactTrigger`)**: The ragdoll waits with the phase `armed`, and its bodies are off. If a contact of the actor's own body has an impulse of at least `impulse` N·s, and the linked bone that is nearest to it is among `regions` or `bones`, the ragdoll starts in this tick from the animated pose. All bones count if neither list is there. A sensor does not hit. The hit goes on to that part, times `impulseScale` from 0 to 2. The run tells it as the event `ragdoll.impact` with `actor`, `other`, `impulse`, `region`, `node`, `point` and `normal`, and a script reads it in `lastImpact`. `drive`, `weights` and `blendIn` in the trigger take effect with the hit. After it got up, the actor waits for the next hit.
+
+An actor that waits for a hit keeps its bodies switched off, and nothing is worked out for its bones until something touches it hard enough. All of this is part of the actor's state, so a seek, a restored recording and a replay go the same way.
 
 A hard landing can open a ragdoll joint by a few hundredths of a radian or about a centimetre for a tick or two before it closes again. The limits are met at rest.
 
@@ -410,13 +484,17 @@ Ray, sweep, overlap, `moveAndSlide`, and `wheel` hits report optional surface an
 
 ## Replays and limits
 
-The solver uses double-precision intermediate calculations and portable trigonometry. A uniform-grid broad phase reports exactly the pairs an exhaustive scan would and feeds contact manifolds in stable ID order. It searches once a tick with padded bounds, and every solve filters that list with the exact ones. A body that leaves its padding starts another search. Contact generation for pairs that moved runs on worker threads in native builds once a pass holds enough work to pay for them. A pair with a box, hull, mesh or compound counts as sixteen pairs of spheres and capsules, and each worker needs the equivalent of 128 round pairs. Each contact patch is a pure function of two poses, so the thread count changes speed and never a result. For the same reason, pairs that did not move keep their patch from tick to tick. Bodies connected by contacts and joints form an island, and islands are solved independently on all threads. One island is solved in order on one thread. The number of threads is that of the engine's worker pool, `std.sync.SimPool`. WebAssembly always uses one thread and produces the same state. An iterative impulse solver treats friction, restitution and joints together. Separate position corrections prevent penetration cleanup from adding bounce. The integrator transports angular momentum as the body rotates. Tick outputs use a 2⁻²⁰ grid for position and velocity and 2⁻²³ for quaternion components, subject to f32 precision. Explicit targets preserve the submitted endpoints.
+The solver uses double-precision intermediate calculations and portable trigonometry. A uniform-grid broad phase reports exactly the pairs an exhaustive scan would and feeds contact manifolds in stable ID order. It searches once a tick with room around every body for its way through the tick, and all substeps and the sweep of fast bodies use that one list. Only a body that leaves its room is looked up again. A pair that is farther apart than its two shapes can have come since is left alone, and contacts of a pair that has hardly moved against each other (1 mm, 0.2°) are carried along with the bodies instead of found anew. Contact generation for pairs that moved runs on worker threads once a pass holds enough work to pay for them. A pair with a box, hull, mesh or compound counts as sixteen pairs of spheres and capsules, and each worker needs the equivalent of 128 round pairs. Each contact patch is a pure function of two poses, so the thread count changes speed and never a result. For the same reason, pairs that did not move keep their patch from tick to tick. Bodies connected by contacts and joints form an island, and islands are solved independently on all threads. If one island is more than the share of one thread, as when dozens of ragdolls lie in one heap, the threads share its skeletons, and its contacts are solved in order. The number of threads is that of the engine's worker pool, `std.sync.SimPool`. In the browser only the [player with threads](live.md#optional-threaded-browser-player) has more than one. The ordinary one produces the same state on one. An iterative impulse solver treats friction, restitution and joints together. Separate position corrections prevent penetration cleanup from adding bounce. The integrator transports angular momentum as the body rotates. Tick outputs use a 2⁻²⁰ grid for position and velocity and 2⁻²³ for quaternion components, subject to f32 precision. Explicit targets preserve the submitted endpoints.
 
 A checked `Physics` snapshot contains authored bodies, poses, sleep counters, pending actions and contacts used to initialize the next solve. The fixed-step API publishes only after every substep succeeds. A bad action leaves its target unchanged. A failed gameplay tick discards the staged script, physics and event changes together.
 
 - Positions are bounded to ±100 km, velocity components to ±10,000 m/s and spin components to ±1,000 rad/s. A body that is pushed past the largest speed or spin keeps that much of it. One that falls or flies 99 km away stops there, keeps its place and can fall asleep, and the budget report names it in its warnings. A place beyond ±100 km from a script or a file stays an error. Terrain is sampled at shape support points. Nonplanar casts bracket crossings at roughly 10 cm horizontal intervals up to 16,384 samples. Use a simplified mesh for sharp ledges or overhangs.
 - A box or hull rests on hills with the corners of its lowest face. Where the ground rises more than 0.25 mm into the middle of that face, it stands on that point instead of its highest corner. Uneven ground gives a stack less hold than a flat slope. In a test with 1 m boxes on hills with a relief of 3 m and a wavelength of 19 m, a stack falls in theory at 18° with three boxes, at 14° with four and at 11° with five. On flat slopes every stack stood up to about 1° below that. On the hills 36 of 322 slid or fell. In 27 of these places the slope came within 4° of that angle, and in most of the others the ground rose or sank by 1 to 3 cm under the bottom of the stack.
 - Continuous collision detection uses bounded conservative advancement, with up to 48 iterations per 3D convex cast, 128 when a solid polyhedron is present and a body rotates, or 96 per planar cast. Compound shapes apply the cap separately to each candidate part pair. Angular motion is estimated over each free-flight interval. Increase substeps for thin, rapidly tumbling objects. The number of bodies, joints and impacts has no limit of its own.
+- A sweep is for what the solver cannot hold. The solver sees two bodies before they touch and keeps them from coming together faster than their gap allows, so a pair is swept only if the two can come closer within a substep than it looks ahead. It looks ahead as far as the two can go, up to the width of the thinner one or three eighths of the width of the thicker one (at most four times `speculativeDistance`), and never less than `speculativeDistance`. Two limbs therefore need no sweep up to about 25 m/s at 240 substeps a second, and a stick against a chest none up to about 15 m/s. Two blades are swept above 5 m/s. A body that senses another already is not swept against it.
+- An impact is solved with every body that its crew's joints hold together. After it, a body is swept again only if the blow carries it off its path by more than a quarter of half its own width, or 1 mm. The next substep takes back what is left.
+- An impact looks ahead as well. It takes in what its crews would reach by the end of the substep, and a little beyond, so that a body that the blow speeds up does not need a sweep of its own for the next thing it meets. Pairs that are too fast for that are swept after it.
+- Two bodies that touch already may sink into each other by a quarter of half the width of the thinner one before a sweep stops them. A thin one against a thick one may sink in by the same share of the thick one, up to 5 mm, and any pair by 1 mm. The solver pushes them apart in the next substep. Without this, every limb that rests on another would be stopped again and again.
 - Bodies in one spot make a pair of every two of them, and each pair takes about 4 kB. A tick ends with an error when more than 64 pairs for every body overlap, or more than 524,288 in a world of up to 8,192 bodies. That is 1,024 bodies in one place, usually spawned there by mistake, and the error names one of them. The world stays as it was before the tick. In a pile of 4,096 bodies each one touches 1 to 4 others on average, so piles of any size stay far below it. `game.budgets.world.pairs` sets another limit.
 - The caps were raised as far as the solver benchmark ran cleanly. On one 16-core Apple M3 Max shared with other builds, the median tick for 4,096 resting boxes fell from 19.4 ms to 6.5 ms on one thread and 4.6 ms on eight. 8,192 boxes took 10.3 ms on eight threads. 2,048 spheres in a pit fell from 31.4 ms to 20.1 ms. 4,096 spheres, which the old solver rejected at its contact budget, take about 45 ms. 4,096 chained links took 15 ms and 128 ragdolls 35 ms, when joints were still solved in one place. Every scene produced the same digest before and after the change and at one and eight threads.
 - The table shows a later change on Windows, on a laptop with an i9-13950HX (8 fast and 16 slow cores), in milliseconds a tick, before → after. Old and new build took turns while other work kept the processor at 12 to 55%, and its clock was limited to 2.3 GHz, so compare the columns and not the absolute times with other computers. The figures are the median of two runs, four for 1,024 boxes, from the start of the scene: falling and first contact cost most.

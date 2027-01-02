@@ -1,0 +1,69 @@
+/// Steps the animation graphs of all actors, before the physics, so that whoever asks for a bone in this tick
+/// gets the pose of this tick.
+namespace world
+
+/// Every actor that plays a graph goes one tick on. A world without any asks once. Clips and graphs both lie in
+/// the timelines, and where each actor stands lies in its pose.
+fn Timelines.drive_graphs(t: Timelines, mut poses: Poses, tick: u32, locks: Option<ExperimentLocks>) -> Result<(), str> {
+    let remaining = poses.graph_count()
+    if remaining == 0u64 { return .Ok(()) }
+    for place in 0u64..poses.len() {
+        if remaining == 0u64 { break }
+        if !poses.plays_graph_at(place) { continue }
+        remaining -= 1u64
+        let id = (poses.key_at(place) ?? continue).to_owned()
+        if locks is .Some(l) && l.actor(id) { continue }
+        if t.invalid is .Some(err) { return .Err(err.clone()) }
+        let .Some(shared) = poses.look_at(place).animation else { continue }
+        let (machine, rate): (GraphMachine, f32) = {
+            let a = shared.view()
+            let .Some(m) = a.graph else { continue }
+            (m.get(), a.rate)
+        }
+        let .Some(graph) = t.graphs.get_view(machine.id) else {
+            return .Err("actors.${id}: unknown animation graph ${machine.id}. Write it in the code of the scene with `animation`")
+        }
+        let .Some(binding) = t.actors.get_view(id) else { return .Err("actors.${id}: an animation graph needs a model with clips in its Visual") }
+        let .Some(clips) = t.clips.get_view(binding.asset) else { return .Err("actors.${id}: an animation graph needs a model with clips in its Visual") }
+        let index = t.indexes.get_view(binding.asset)
+        let lead = match machine.step(graph, clips, index, tick, rate) {
+            .Ok(x) => x
+            .Err(why) => return .Err("actors.${id}.animation.graph: ${why}")
+        }
+        let seconds = lead.seconds
+        poses.edit_clock_at(place, |mut look: ActorLook, mut clock: f32| -> () {
+            let same = match look.clip { .Some(c) => c == lead.clip, .None => false }
+            if !same { look.clip = .Some(lead.clip.clone()) }
+            clock = seconds
+            if look.animation.take() is .Some(now) {
+                let own = move now
+                let a = own.edit()
+                // A fade of its own clip would go over the graph. The graph has its own fades.
+                a[0u64].transition = .None
+                a[0u64].history.clear()
+                a[0u64].graph = .Some(std.Cow.new(machine.clone()))
+                look.animation = .Some(move own)
+            }
+        })
+    }
+    .Ok(())
+}
+
+/// What a walker tells the graph of its actor: `speed` in metres a second, `grounded`, `crouch` and the number
+/// of its `mode`. Only those that the graph declares, each as it is declared.
+fn AnimGraph.hear_mover(g: AnimGraph, mut m: GraphMachine, speed: f32, grounded: bool, crouch: bool, mode: f32) {
+    for p in g.parameters {
+        let (number, flag) = match p.name {
+            "speed" => (speed, speed > 0.0f32)
+            "grounded" => (if grounded { 1.0f32 } else { 0.0f32 }, grounded)
+            "crouch" => (if crouch { 1.0f32 } else { 0.0f32 }, crouch)
+            "mode" => (mode, mode != 0.0f32)
+            _ => continue
+        }
+        match p.kind {
+            .Float => set_graph_param(mut m.params, p.name, .Number { value: number })
+            .Bool => set_graph_param(mut m.params, p.name, .Flag { on: flag })
+            .Trigger => {}
+        }
+    }
+}

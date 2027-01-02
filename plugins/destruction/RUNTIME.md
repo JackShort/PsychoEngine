@@ -105,9 +105,11 @@ A queued request has a label for the next receipt, a strictly increasing nonzero
 | `detach` | Supply either one join or a member mask. A group release removes its pins and cuts crossing joins. Internal connections stay intact. |
 | `anchor`, `connect` | Release pins, pin already supported members or reinstate a prepared join where compatible. |
 | `impulse` | Stage a physical impulse in N·s at a world point, separately from damage. One pending impulse per collection. |
-| `clearance`, `restore` | Query the rest volume, optionally shifted, and request restoration. An occupied volume, incompatible cluster or missing support refuses the change. The game script checks occupation again just before the handoff. |
+| `clearance`, `restore` | Query the rest volume, optionally shifted, and request restoration. An occupied volume, incompatible cluster or missing support refuses the change. The game script checks occupation again just before the handoff. `layer`, `mask` and `overlaps` of `Collection` say which bodies can occupy the volume, with the meaning they have in `Body`. |
 | `event`, `events` | Read one sequence number or the next page of at most 32 events after a cursor. |
 | `cue`, `retire`, `bursts`, `landings` | Emit, clean up, inspect or predict cosmetic lanes and landing cues. |
+
+`overlaps` is a mask of the layers that the returning parts pass through. Left out, it is 0. Give the bodies of the parts the same value, so that a part that returns through a curtain also moves through it. See [pass through some layers](../../docs/physics.md#pass-through-some-layers).
 
 `commit` and `abortRestore` end a handoff. Before `commit` the script disables prior owners and enables the prepared replacements. If the old owner has moved, the script also sets the pose of each child and its initial velocity at its centre of mass. Angular velocity carries through. If `restoring` has parts, check `clearance` first and send `abortRestore` when the volume is occupied. The plugin verifies all active bodies and membership records before it accepts. A failed step is rolled back.
 ## Spatial loads

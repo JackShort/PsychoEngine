@@ -1,0 +1,273 @@
+/// Vertices that joints, shapes or cloth move, worked out once for a picture.
+///
+/// A figure in view is drawn for its depth, for its light and for each map that shows its shadow. Each of
+/// these would put the same vertices through the same joints. So where two or more draw them, a small pass
+/// before all others does it once (`move_vertices` in main.wgsl), and they read what it found.
+///
+/// That holds for the vertices that are always there, in runs of 64 beside each other. Detail that comes and
+/// goes moves its own, as do clusters, plants, what the player holds and materials with programs of a game.
+namespace pe_render
+
+/// Vertices of a run, as many as a workgroup of `move_vertices` has
+const RUN_VERTICES: u32 = 64u32
+priv const RUN_BITS: u32 = 6u32
+/// `MovedVertex` in main.wgsl
+priv const MOVED_BYTES: u64 = 32u64
+/// As many as one dispatch has workgroups. They take 128 MiB, which every card can read at once.
+const MOVED_MOST_RUNS: u32 = 65_535u32
+/// Runs for which the first buffer has room
+priv const MOVED_LEAST_RUNS: u64 = 1024u64
+
+/// Where the programs of main.wgsl read moved vertices, in group 0. A plugin for shadow maps has the places 64
+/// to 68. Whoever hands them over takes the number from here, and a test holds it against the shader.
+pub const MOVED_PLACE: u32 = 69u32
+/// Where `move_vertices` writes them, and where it reads which runs to move
+const MOVED_OUT_PLACE: u32 = 70u32
+const MOVED_RUNS_PLACE: u32 = 71u32
+
+/// The runs in which a piece has its vertices at one level, and how many of those it uses.
+@derive(Copy, Eq, Show)
+pub struct VertexSpan {
+    pub first: u32 = 0u32
+    pub runs: u32 = 0u32
+    pub used: u32 = 0u32
+}
+
+/// Which of the vertices that are always there the pieces of a model use.
+pub struct PieceVertices {
+    /// Level by level, each with all pieces. None if nothing moves them.
+    pub spans: Vec<VertexSpan> = []
+    /// The first group of packed vertices that they lie in, and the block where that and each next one starts
+    pub group: u32 = 0u32
+    pub blocks: Vec<u32> = []
+}
+
+/// Of each model whose mesh is always there in `s`, which vertices its pieces use. A shadow may draw any
+/// coarser level than the camera, so each level has the vertices of those as well.
+pub fn know_vertices(mut models: Vec<DrawModel>, s: art.VisualStream) {
+    let starts = art.pack_starts(s.groups)
+    let (indices, blocks): ([u32], [u32]) = (s.indices.view_of(), starts.view_of())
+    let count = models.len()
+    std.sync.SimPool.par_chunks_mut<DrawModel>(mut models.slice_mut(0u64, count), 1u64, |_: u64, mut one: [DrawModel]| {
+        one[0u64].vertices = one[0u64].find_vertices(indices, blocks)
+    })
+}
+
+priv fn DrawModel.find_vertices(d: DrawModel, indices: [u32], blocks: [u32]) -> PieceVertices {
+    let none = PieceVertices {}
+    if d.base != .Some(0u32) { return none }
+    let some_moves = false
+    for p in d.pieces { some_moves = some_moves || p.skinned || p.posed }
+    if !some_moves { return none }
+    let count = d.pieces.len()
+    let levels = if d.shares_vertices() { d.steps.len() + 1u64 } else { 1u64 }
+    let spans = Vec.filled<VertexSpan>(levels * count, VertexSpan {})
+    let bits: Vec<u64> = []
+    let (low, high) = (std.u32.MAX, 0u32)
+    for i in 0u64..count {
+        let piece: view ModelPiece = d.pieces[i]
+        if !(piece.skinned || piece.posed) || !(piece.wind is .None) { continue }
+        let (from, to) = (std.u32.MAX, 0u32)
+        for back in 0u64..levels {
+            let level = levels - 1u64 - back
+            let range = if level == 0u64 { [piece.first, piece.count] } else { d.steps[level - 1u64].ranges[i] }
+            let (first, end) = (range[0u64].to_u64(), range[0u64].to_u64() + range[1u64].to_u64())
+            if range[1u64] == 0u32 || end > indices.len() { continue }
+            let (lo, hi) = (std.u32.MAX, 0u32)
+            for n in indices[first..end] {
+                if n < lo { lo = n }
+                if n > hi { hi = n }
+            }
+            if (hi >> art.VISUAL_PACK_LOCAL_BITS).to_u64() >= blocks.len() { return none }
+            from = std.num.min(from, lo >> RUN_BITS)
+            to = std.num.max(to, hi >> RUN_BITS)
+            spans[level * count + i] = VertexSpan { first: from, runs: to - from + 1u32, used: count_used(mut bits, indices[first..end], lo, hi) }
+        }
+        if from <= to {
+            low = std.num.min(low, from)
+            high = std.num.max(high, to)
+        }
+    }
+    if low > high { return none }
+    let by = art.VISUAL_PACK_LOCAL_BITS - RUN_BITS
+    let (group, last) = (low >> by, high >> by)
+    PieceVertices { spans: move spans, group, blocks: blocks[group.to_u64()..last.to_u64() + 1u64].to_vec() }
+}
+
+/// How many different ones there are, all between `lo` and `hi`.
+priv fn count_used(mut bits: Vec<u64>, indices: [u32], lo: u32, hi: u32) -> u32 {
+    bits.clear()
+    for _ in 0u32..((hi - lo) >> 6u32) + 1u32 { bits.push(0u64) }
+    for n in indices {
+        let at = n - lo
+        bits[(at >> 6u32).to_u64()] |= 1u64 << (at & 63u32).to_u64()
+    }
+    let used = 0u32
+    for word in bits { used += std.u64.popcount(word).to_u32() }
+    used
+}
+
+/// The span of a piece at a level. None if its vertices do not move, or not together.
+@inline
+pub fn PieceVertices.span(v: PieceVertices, level: u8, piece: u64, pieces: u64) -> VertexSpan {
+    let at = level.to_u64() * pieces + piece
+    if at < v.spans.len() { v.spans[at] } else { VertexSpan {} }
+}
+
+/// The first vertex of a run as a triangle on the card would name it.
+@inline
+pub fn PieceVertices.corner(v: PieceVertices, run: u32) -> u32 {
+    let n = run << RUN_BITS
+    art.card_index(v.blocks.view_of(), n - (v.group << art.VISUAL_PACK_LOCAL_BITS), 0u32)
+}
+
+/// How often about a picture draws the vertices of a piece in view, or zero if each pass has to move them
+/// itself. Most maps of the sun draw a coarser level, which has about half of them.
+fn ActorPart.vertex_passes(part: ActorPart, model: DrawModel, piece: u64, hits: PieceHits) -> u32 {
+    if !hits.visible || part.high || part.held || !(model.pieces[piece].wind is .None) { return 0u32 }
+    if piece < part.jobs.len() { if !(part.jobs[piece] is .None) { return 0u32 } }
+    2u32 + (if hits.near { 1u32 } else { 0u32 }) + std.u32.popcount(hits.sun) / 2u32
+}
+
+/// A piece of this picture whose vertices are moved once: its model and run, and the row that it has first.
+@derive(Copy)
+struct MovedPiece {
+    model: u32
+    first: u32
+    runs: u32
+    group: u32
+    object: u32
+}
+
+pub struct MovedPlan {
+    pieces: Vec<MovedPiece> = []
+    pub runs: u32 = 0u32
+    /// Zero has every pass move the vertices itself, for a comparison.
+    pub most: u32 = MOVED_MOST_RUNS
+}
+
+fn MovedPlan.clear(mut p: MovedPlan) {
+    p.pieces.clear()
+    p.runs = 0u32
+}
+
+/// Takes the piece of this ask if that saves more than it costs, and tells its rows where its vertices lie.
+fn MovedPlan.take(mut p: MovedPlan, models: [DrawModel], ask: PoseAsk, group: u32, mut rows: Vec<ObjectRow>) {
+    if ask.objects[1u64] == 0u32 { return }
+    let model: view DrawModel = models[ask.model.to_u64()]
+    let span = model.vertices.span(if model.shares_vertices() { ask.level } else { 0u8 }, ask.piece.to_u64(), model.pieces.len())
+    if span.runs == 0u32 || span.runs * RUN_VERTICES > span.used * ask.passes || span.runs + p.runs > p.most { return }
+    let first = ask.objects[0u64]
+    for n in first.to_u64()..(first + ask.objects[1u64]).to_u64() {
+        // A material of the game or a bake of its light needs the same words.
+        let custom = rows[n].custom
+        if custom[0u64] != 0u32 || custom[3u64] != 0u32 || custom[2u64] & ROW_REAL_RELIEF != 0u32 { return }
+    }
+    let base = std.u32.wrapping_sub(p.runs * RUN_VERTICES, span.first * RUN_VERTICES)
+    for n in first.to_u64()..(first + ask.objects[1u64]).to_u64() {
+        rows[n].custom[2u64] |= ROW_MOVED
+        rows[n].custom[3u64] = base
+    }
+    p.pieces.push(MovedPiece { model: ask.model, first: span.first, runs: span.runs, group, object: first })
+    p.runs += span.runs
+}
+
+/// One workgroup of `move_vertices`
+@pod
+@repr(C, nopad)
+@derive(Copy)
+struct MovedRun {
+    row: u32
+    corner: u32
+}
+
+/// The runs of this picture, once its rows have their final places.
+fn InstanceLists.moved_runs(l: InstanceLists, mut out: Vec<MovedRun>) {
+    out.clear()
+    out.reserve(l.moved.runs.to_u64())
+    for piece in l.moved.pieces {
+        let own: view ActorLists = l.groups[piece.group.to_u64()].lists
+        let row = own.object_slots[piece.object.to_u64()]
+        if row == EPHEMERAL_SLOT { row = own.ephemeral_slots[piece.object.to_u64()] }
+        let vertices: view PieceVertices = l.models[piece.model.to_u64()].vertices
+        for r in piece.first..piece.first + piece.runs { out.push(MovedRun { row, corner: vertices.corner(r) }) }
+    }
+}
+
+/// What does it on the card. Nothing of it is there before a picture has such a piece.
+struct MovedVertices {
+    runs: Vec<MovedRun> = []
+    /// At most one
+    table: Vec<SentRows> = []
+    vertices: Option<pe_gpu_abi.Buffer> = .None
+    pipeline: Option<pe_gpu_abi.ComputePipeline> = .None
+    group: Option<pe_gpu_abi.BindGroup> = .None
+}
+
+/// Brings the runs to the card and makes room for what they give. Returns whether all that reads that has to
+/// be bound anew.
+fn MovedVertices.send(mut v: MovedVertices, mut k: Keeper, lists: InstanceLists) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
+    lists.moved_runs(mut v.runs)
+    if v.runs.is_empty() { return false }
+    let bytes = std.pod.vec_as_bytes<MovedRun>(v.runs)
+    if v.table.is_empty() { v.table.push(SentRows.new(mut k, .Geometry, "runs of moved vertices", gpu.BUF_STORAGE, bytes.len())?) }
+    let grown = v.table[0u64].send(mut k, bytes)?
+    let wants = v.runs.len()
+    let room = match v.vertices { .Some(b) => b.size / (RUN_VERTICES.to_u64() * MOVED_BYTES), .None => 0u64 }
+    if wants > room {
+        // A quarter more, so that a fight that grows does not ask each time.
+        let next = std.num.min(std.num.max(wants + wants / 4u64, MOVED_LEAST_RUNS), MOVED_MOST_RUNS.to_u64())
+        if v.vertices is .Some(old) { k.release_buffer(.Geometry, old) }
+        v.vertices = .None
+        v.vertices = .Some(k.buffer(.Geometry, "moved vertices", next * RUN_VERTICES.to_u64() * MOVED_BYTES, gpu.BUF_STORAGE)?)
+        v.unbind(mut k)
+        return true
+    }
+    if grown { v.unbind(mut k) }
+    false
+}
+
+fn MovedVertices.unbind(mut v: MovedVertices, mut k: Keeper) {
+    if v.group is .Some(g) { k.let_go([g.lease]) }
+    v.group = .None
+}
+
+/// Its program comes with those that light the models, and goes with them.
+fn MovedVertices.release_program(mut v: MovedVertices, mut k: Keeper) {
+    v.unbind(mut k)
+    if v.pipeline is .Some(p) { k.let_go([p.lease]) }
+    v.pipeline = .None
+}
+
+fn MovedVertices.give_back(mut v: MovedVertices, mut k: Keeper) {
+    v.release_program(mut k)
+    if v.vertices is .Some(b) { k.release_buffer(.Geometry, b) }
+    for t in v.table { k.release_buffer(.Geometry, t.buffer) }
+    v.vertices = .None
+    v.table.clear()
+    v.runs.clear()
+}
+
+/// What the vertex stage of a model reads as moved vertices. A program needs something there even if no row
+/// names one, and the packed vertices are never fewer bytes than one of these.
+fn MovedVertices.entry(v: MovedVertices, packed: pe_gpu_abi.Buffer) -> pe_gpu_abi.BindGroupEntry { whole(MOVED_PLACE, v.vertices ?? packed) }
+
+/// Makes the program and its group if this picture needs them and they are not there, after `send`.
+fn SceneModels.bind_moved(mut m: SceneModels, mut k: Keeper, module: pe_gpu_abi.ShaderModule, frame: pe_gpu_abi.Buffer) fails { KeepError, pe_gpu_abi.AbiError } {
+    if m.moved.runs.is_empty() || !(m.moved.group is .None) { return }
+    let .Some(out) = m.moved.vertices else { return }
+    let pipeline = match m.moved.pipeline { .Some(p) => p, .None => k.dev.create_compute_pipeline(0u32, module, "move_vertices", false)? }
+    m.moved.pipeline = .Some(pipeline)
+    // It shares its code with the passes that read the moved vertices, and never gets there itself.
+    m.moved.group = .Some(k.dev.create_bind_group(pipeline.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, frame), whole(14u32, m.geometry.joints), whole(15u32, m.rows.rows.buffer), whole(26u32, m.geometry.deltas)
+        whole(60u32, m.geometry.vertices), whole(MOVED_PLACE, m.geometry.vertices), whole(MOVED_OUT_PLACE, out), whole(MOVED_RUNS_PLACE, m.moved.table[0u64].buffer)
+    ])?)
+}
+
+/// Moves the vertices. This has to come after the cloth and before all that draws a model.
+fn SceneModels.move_vertices(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder) {
+    let runs = m.moved.runs.len().to_u32()
+    if runs == 0u32 { return }
+    if m.moved.pipeline is .Some(pipeline) && m.moved.group is .Some(group) { run_over(mut e, "moved vertices", pipeline, group, runs, 1u32) }
+}

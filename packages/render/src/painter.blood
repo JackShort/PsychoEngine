@@ -21,11 +21,16 @@ pub struct PainterOptions {
     pub skin: bool = true
     /// Links GPU vertex deformation streaming (`WGSL_DEFORMATION`) for live cloth and hair strands
     pub presentation_sim: bool = false
+    /// Sparse morph presence words are already resident in this picture's model table.
+    pub indexed_targets: bool = false
     /// The same renderer will serve a sequence of frames. Stage scenes
     /// can request a film later, after the opening frame has been built.
     pub adaptive_lamps: bool = false
     /// Live light rows can be shared even before the first cell arrives.
     pub opening_lamp_faces: u64 = 0u64
+    /// Bytes that lasting paint on the world may take on the card, and the largest buffer that a shader reads there
+    pub stain_bytes: u64 = 0u64
+    pub binding: u64 = 134217728u64
     /// Atmospheric sky scattering model (`.Legacy` default, opt-in `.Hillaire` 4-LUT multi-scattering).
     pub sky_model: world.SkyModel = .Legacy
     /// Shadow mapping mode (`.Csm` default, opt-in `.Vsm` 16k² virtual shadow maps).
@@ -318,7 +323,7 @@ fn ForwardDepth.new(
     frame: pe_gpu_abi.Buffer, crowd: Crowd, worn: Vec<pe_gpu_abi.BindGroupEntry>, wear: TextureStore, stands: bool,
 ) -> ForwardDepth fails { pe_gpu_abi.AbiError } {
     let coverage: Option<(pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)> = if stands { .Some(ground_coverage(mut k.dev, signals, module, light, frame, worn.view_of())?) } else { .None }
-    let has_tags = signals.ids || signals.material_ids || signals.feedback
+    let has_tags = signals.tags()
     let solid_vs = if has_tags { "visual" } else { "visual_depth" }
     let solid_fs = if has_tags { "solid_coverage" } else { "solid_depth" }
     let solid = forward_pipeline(mut k.dev, signals, module, solid_vs, solid_fs, .Depth, 0u32, crowd_layout())?
@@ -331,7 +336,7 @@ fn ForwardDepth.new(
     let solid_group = drawing(mut k.dev, solid, 0u32, solid_entries.view_of())?
     let pierced: Option<(pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)> = .None
     if crowd.has(|r: Run| r.holes) {
-        let made = forward_pipeline(mut k.dev, signals, module, "visual", "coverage", .Depth, 0u32, crowd_layout())?
+        let made = holes_pipeline(mut k.dev, signals, module)?
         let pierced_entries: Vec<pe_gpu_abi.BindGroupEntry> = [whole(0u32, frame)]
         crowd.entries(mut pierced_entries)
         pierced_entries.append_copy(worn)
@@ -527,7 +532,7 @@ pub fn Painter.over(
     let shown = options.shown ?? [width, height]
     let compact = p.tier.is_compact()
     let wear = p.textures.on_card(mut k, p.tier)?
-    let signals = Signals { presentation_sim: options.presentation_sim, baked: probes is .Some(_) }
+    let signals = Signals { presentation_sim: options.presentation_sim, indexed_targets: options.indexed_targets, baked: probes is .Some(_) }
         .with_skin(options.skin)
         .with_feedback(wear.has_tiles())
         .with_indirect(!compact)
@@ -535,7 +540,8 @@ pub fn Painter.over(
         .with_toggles(options.toggles)
     let samplers = Samplers.new(mut k.dev)?
     let blank = Blank.new(mut k)?
-    let light = Light.new(mut k, p, move traced, !p.live && !options.adaptive_lamps, options.opening_lamp_faces)?
+    let light = Light.new(mut k, p, move traced, !p.live && !options.adaptive_lamps, options.opening_lamp_faces, StainRoom.within(options.stain_bytes, LampLight.words(p.tier), options.binding))?
+    signals.stains = light.lamps.stains.head
     let canvas = Canvas.new(mut k, signals, width, height, shown)?
     let scenery = Scenery.new(mut k, p.scenery)?
     let crowd = Crowd.new(mut k, p.models)?
@@ -659,6 +665,7 @@ pub fn Painter.over(
     extras.clear.precompile(mut k, screen)?
     extras.clear.ensure_scene(mut k)?
     extras.screen.programs = move installed
+    if light.lamps.stains.head != 0u32 { extras.stains = .Some(StainTiles.new(mut k, light.lamps.stains, light.lamps.cells, wear.seen[0u64], samplers.tile)?) }
     let out = Painter {
         drawn: [width, height], shown, smooth: options.smooth, signals, last: move last, settled: 0u32, lit: 0u32, count: 0u32, frame
         light: move light, scenery: move scenery, crowd: move crowd, canvas: move canvas, module, reads: move reads, surfaces, wear: move wear, casters: move casters

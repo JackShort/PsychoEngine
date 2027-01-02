@@ -305,7 +305,15 @@ fn QueryBvh.take_over(mut t: QueryBvh, places: [u32], fresh: [QueryBvhItem]) -> 
         }
         t.items.truncate(kept)
     }
-    // Every node lies before those below it.
+    t.refit_boxes()
+    true
+}
+
+/// Every parent precedes both children. Refresh all leaf boxes before
+/// using them, even if an interval moved beyond the old parent bounds.
+@deterministic
+@budget(max_heap_allocs: 0)
+priv fn QueryBvh.refit_boxes(mut t: QueryBvh) {
     let n = t.nodes.len()
     while n > 0u64 {
         n -= 1u64
@@ -319,7 +327,29 @@ fn QueryBvh.take_over(mut t: QueryBvh, places: [u32], fresh: [QueryBvhItem]) -> 
         for i in from + 1u64..from + node.count.to_u64() { bounds = bounds.union_b(t.items[i].bounds) }
         t.nodes[n].bounds = bounds
     }
-    true
+}
+
+/// Private to one substepped tick. The item index is an interval ordinal,
+/// never a body number. Equal counts allow the partition to be reused
+/// even when the bodies at particular ordinals have changed.
+@deterministic
+fn QueryBvh.sync_mobile_boxes(mut t: QueryBvh, mobile: [BroadInterval]) {
+    let n = mobile.len()
+    if t.items.len() != n {
+        let items = Vec.with_capacity<QueryBvhItem>(n)
+        for i in 0u64..n {
+            items.push(QueryBvhItem { bounds: mobile[i].bounds, entry_idx: i.to_u32() })
+        }
+        let fresh = QueryBvh.build(move items)
+        t.items = move fresh.items
+        t.nodes = move fresh.nodes
+        return
+    }
+    for i in 0u64..n {
+        let ordinal = t.items[i].entry_idx.to_u64()
+        t.items[i].bounds = mobile[ordinal].bounds
+    }
+    t.refit_boxes()
 }
 
 /// Whether every leaf still has something once the unfilled ones of these places are gone.
@@ -404,12 +434,20 @@ fn QueryBvh.next_near(b: QueryBvh, space: Bounds, mut at: BvhWalk) -> Option<u64
     b.next_near_probe(QueryProbe.box_only(space), mut at)
 }
 
+/// A body of the world's fixed tree.
+fn BodyEntry.stays(e: BodyEntry) -> bool { (e.body.view().kind is .Static) && (e.target is .None) }
+
+/// A body of the world's tree of those at rest.
+fn BodyEntry.sleeps(e: BodyEntry) -> bool {
+    (e.body.view().kind is .Dynamic) && e.pose.sleeping && (e.target is .None) && (e.controller is .None) && (e.pose.frame is .None)
+}
+
 pub fn build_fixed_query_bvh(entries: [std.Cow<BodyEntry>], plane: Option<Plane>) -> QueryBvh {
     let items = Vec.new<QueryBvhItem>()
     for i in 0u64..entries.len() {
         let e: view BodyEntry = entries[i].view()
         let b_def: view Body = e.body.view()
-        if e.pose.enabled && (b_def.kind is .Static) && (e.target is .None) {
+        if e.pose.enabled && e.stays() {
             let bt: view Built = e.built.view()
             let b = shape_bounds_in(
                 b_def.shape, bt,
@@ -441,42 +479,49 @@ pub fn build_static_broad_bvh(entries: [std.Cow<BodyEntry>], plane: Option<Plane
     QueryBvh.build(move items)
 }
 
+/// The pairs of body `idx` with the bodies of a tree that its box meets. Each mobile body is asked for, so each
+/// names only those of a higher number, except with `all`.
 @deterministic
 priv fn query_bvh_pairs_one(
     bvh: QueryBvh,
     idx: u64,
     box_b: Bounds,
-    strict_gt: bool,
+    mobile: [BroadInterval],
+    ccd_only: bool,
     bodies: [Rigid],
     excluded: [BodyPair],
     mut out: Vec<BodyPair>,
+    all: bool = false,
 ) {
-    if bvh.nodes.is_empty() { return }
-    let a = bodies[idx]
+    if bvh.nodes.is_empty() || !bvh.nodes[0u64].bounds.intersects(box_b) { return }
+    let a: view Rigid = bodies[idx]
     let a_layer = a.layer
     let a_mask = a.mask
     let a_group = a.group
+    let needs_ccd = ccd_only && !a.ccd
     let stack: [u32; 64] = [0u32; 64]
     let sp: u64 = 1u64
     stack[0u64] = 0u32
     while sp > 0u64 {
         sp -= 1u64
         let ni = stack[sp].to_u64()
-        if !bvh.nodes[ni].bounds.intersects(box_b) { continue }
+        // Only intersecting children enter the stack.
         let cnt = bvh.nodes[ni].count.to_u64()
         if cnt > 0u64 {
             let lo_k = bvh.nodes[ni].first.to_u64()
             for k in lo_k..(lo_k + cnt) {
                 if !bvh.items[k].bounds.intersects(box_b) { continue }
-                let other = bvh.items[k].entry_idx.to_u64()
-                if strict_gt {
+                let entry = bvh.items[k].entry_idx.to_u64()
+                let other = if mobile.is_empty() { entry } else { mobile[entry].index }
+                if !mobile.is_empty() && !all {
                     if other <= idx { continue }
                 } else if other == idx {
                     continue
                 }
                 let lo = if idx < other { idx } else { other }
                 let hi = if idx < other { other } else { idx }
-                let b = bodies[other]
+                let b: view Rigid = bodies[other]
+                if needs_ccd && !b.ccd { continue }
                 if (a_layer & b.mask) != 0u32
                     && (b.layer & a_mask) != 0u32
                     && (a_group == 0u32 || a_group != b.group)
@@ -498,6 +543,15 @@ priv fn query_bvh_pairs_one(
     }
 }
 
+@deterministic
+fn fixed_interval_tree(fixed: [BroadInterval]) -> QueryBvh {
+    let items = Vec.with_capacity<QueryBvhItem>(fixed.len())
+    for i in 0u64..fixed.len() {
+        items.push(QueryBvhItem { bounds: fixed[i].bounds, entry_idx: fixed[i].index.to_u32() })
+    }
+    QueryBvh.build(move items)
+}
+
 /// 2-tree 3D BVH broadphase matching Rust's `BroadPhaseCache::collect_sorted_pairs`:
 /// queries each mobile body against cached `static_bvh` and `mobile_bvh`, parallelized
 /// via `SimPool` when `nm >= 256`, then sorts into canonical `(lo, hi)` order.
@@ -509,13 +563,30 @@ pub fn broad_collect_pairs_bvh(
     excluded: [BodyPair],
     mut out: Vec<BodyPair>,
 ) {
+    let tree = QueryBvh.empty()
+    broad_collect_refit(mobile_in, static_bvh, bodies, excluded, mut out, mut tree)
+}
+
+@deterministic
+fn broad_collect_refit(
+    mobile_in: [BroadInterval], static_bvh: QueryBvh,
+    bodies: [Rigid], excluded: [BodyPair], mut out: Vec<BodyPair>,
+    mut tree: QueryBvh, ccd_only: bool = false,
+) {
+    if mobile_in.is_empty() { return }
+    tree.sync_mobile_boxes(mobile_in)
+    query_pair_trees(mobile_in, tree, static_bvh, bodies, excluded, ccd_only, mut out)
+}
+
+/// Mobile items refer to mobile_in. Static items already contain the
+/// body number. Only canonical body numbers leave this query.
+@deterministic
+priv fn query_pair_trees(
+    mobile_in: [BroadInterval], mobile_bvh: QueryBvh, static_bvh: QueryBvh,
+    bodies: [Rigid], excluded: [BodyPair], ccd_only: bool, mut out: Vec<BodyPair>,
+) {
     let nm = mobile_in.len()
-    if nm == 0u64 { return }
-    let m_items = Vec.with_capacity<QueryBvhItem>(nm)
-    for i in 0u64..nm {
-        m_items.push(QueryBvhItem { bounds: mobile_in[i].bounds, entry_idx: mobile_in[i].index.to_u32() })
-    }
-    let mobile_bvh = QueryBvh.build(move m_items)
+    let fixed: [BroadInterval; 0] = []
     let threads = std.sync.SimPool.configured_threads()
     if nm >= 256u64 && threads > 1u64 {
         let n_tasks = threads * 2u64
@@ -531,8 +602,8 @@ pub fn broad_collect_pairs_bvh(
             let hi = if stop < nm { stop } else { nm }
             for i in start..hi {
                 let iv = mobile_in[i]
-                query_bvh_pairs_one(mobile_bvh, iv.index, iv.bounds, true, bodies, excluded, mut chunk[0u64])
-                query_bvh_pairs_one(static_bvh, iv.index, iv.bounds, false, bodies, excluded, mut chunk[0u64])
+                query_bvh_pairs_one(mobile_bvh, iv.index, iv.bounds, mobile_in, ccd_only, bodies, excluded, mut chunk[0u64])
+                query_bvh_pairs_one(static_bvh, iv.index, iv.bounds, fixed, ccd_only, bodies, excluded, mut chunk[0u64])
             }
         })
         for ti in 0u64..actual_tasks {
@@ -543,8 +614,8 @@ pub fn broad_collect_pairs_bvh(
     } else {
         for i in 0u64..nm {
             let iv = mobile_in[i]
-            query_bvh_pairs_one(mobile_bvh, iv.index, iv.bounds, true, bodies, excluded, mut out)
-            query_bvh_pairs_one(static_bvh, iv.index, iv.bounds, false, bodies, excluded, mut out)
+            query_bvh_pairs_one(mobile_bvh, iv.index, iv.bounds, mobile_in, ccd_only, bodies, excluded, mut out)
+            query_bvh_pairs_one(static_bvh, iv.index, iv.bounds, fixed, ccd_only, bodies, excluded, mut out)
         }
     }
     sort_body_pairs(mut out)
@@ -555,9 +626,7 @@ pub fn build_resting_query_bvh(entries: [std.Cow<BodyEntry>], plane: Option<Plan
     for i in 0u64..entries.len() {
         let e: view BodyEntry = entries[i].view()
         let b_def: view Body = e.body.view()
-        if e.pose.enabled && (b_def.kind is .Dynamic) && e.pose.sleeping
-            && (e.target is .None) && (e.controller is .None) && (e.pose.frame is .None)
-        {
+        if e.pose.enabled && e.sleeps() {
             let bt: view Built = e.built.view()
             let b = shape_bounds_in(
                 b_def.shape, bt,
@@ -576,12 +645,7 @@ pub fn build_moving_query_bvh(entries: [std.Cow<BodyEntry>], plane: Option<Plane
         let e: view BodyEntry = entries[i].view()
         if !e.pose.enabled { continue }
         let b_def: view Body = e.body.view()
-        if (b_def.kind is .Static) && (e.target is .None) { continue }
-        if (b_def.kind is .Dynamic) && e.pose.sleeping
-            && (e.target is .None) && (e.controller is .None) && (e.pose.frame is .None)
-        {
-            continue
-        }
+        if e.stays() || e.sleeps() { continue }
         let bt: view Built = e.built.view()
         let b = shape_bounds_in(
             b_def.shape, bt,

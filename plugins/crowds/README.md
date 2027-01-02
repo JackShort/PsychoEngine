@@ -2,7 +2,7 @@
 
 Groups of people, birds or fish that keep formations, follow shared routes, queue at counters and give way to each other. Members have a physical body. Thousands more can walk in lanes without one.
 
-**The players do not draw the walkers in lanes and the audience yet.** A member is an actor, so it shows the model that you give it.
+The players and pictures draw the walkers in lanes, the seated `audience`, and a figure for each member whose group has a `style`. Without one (`0`) a member shows only the model that you give its actor. Style `1` is a guard in uniform, `2` a visitor who sits down when a served place is reached, `3` is a bird, `4` a fish and `7` a seated person. `5` and `6` look like `2` and stay on their feet. The figure of a member is solid, with fewer parts further away. Walkers in lanes and the audience are flat figures that face the camera.
 
 ## Use it
 

@@ -56,9 +56,11 @@ priv fn PoseSample.none(model: u32) -> PoseSample { PoseSample { model, clip: .N
 fn PoseSample.fill(mut s: PoseSample, r: world.Rig, tracks: world.RigTracks, controllers: [PoseController], rigs: [BodyRig]) {
     s.scheduled = false
     // The time lies within the clip already.
-    s.pose.turn_to(r, tracks, s.clip, s.time, false)
-    if !s.controls.is_empty() {
+    if s.controls.is_empty() {
+        s.pose.turn_to(r, tracks, s.clip, s.time, false)
+    } else {
         let ctrl: view ControlledPose = s.controls[0u64]
+        s.pose.begin(r, tracks, controllers[ctrl.root].actor[0u64].look, s.clip, s.time, false)
         let bones: [world.DrivenBone] = if ctrl.bodies is .Some(id) { rigs[id.to_u64()].bones.view_of() } else { [] }
         let stats = s.pose.controlled(r, tracks, controllers[ctrl.root].actor[0u64].look, ctrl.model, ctrl.speed, ctrl.looping, bones)
         s.controls[0u64].stats = move stats
@@ -178,21 +180,13 @@ priv const POSE_LONGEST: f32 = 4.0f32
 priv const POSE_LAGS: [f32; 4] = [0.25f32, 0.5f32, 0.75f32, 1.0f32]
 /// How fast a limb moves against its body when somebody walks, in body sizes a second
 priv const POSE_STRIDE: f32 = 0.7f32
-/// Parts that one task looks at, and those that one puts in place
-priv const LOOKED_PER_TASK: u64 = 16u64
+/// Samples that one task takes, and pieces that one puts in place
 priv const SAMPLED_PER_TASK: u64 = 8u64
-priv const PLACED_PER_TASK: u64 = 32u64
+priv const PLACED_PER_TASK: u64 = 128u64
 
 priv fn PoseBeat.pictures(b: view PoseBeat, lag: f32, step: f32) -> u32 {
     if b.load == 0u32 { return 1u32 }
     1u32 + pe_math.f32_min(lag / (POSE_STRIDE * pe_math.f32_max(b.px, 1.0f32) * step), POSE_LONGEST - 1.0f32).to_u32()
-}
-
-/// The rows of some parts as a task made them.
-priv struct PlaceTask {
-    from: u64
-    to: u64
-    rows: Vec<PosedPiece>
 }
 
 pub struct PiecePoses {
@@ -213,6 +207,9 @@ pub struct PiecePoses {
     pub shapes: Vec<[u32; 4]>
     pub slab_room: u64
     pub room: u64
+    wide_spans: bool = false
+    /// First borrowed row in the unoccupied tail of the shape table.
+    pub index_floor: u64 = 0u64
     /// Poses everyone for every picture, as a film needs it
     pub every_picture: bool = false
     /// The parts that kept their pose in this picture, how many poses were evaluated anew,
@@ -238,11 +235,11 @@ pub struct PiecePoses {
     picture: u32 = 0u32
     clock: f32 = 0.0f32
     turn: u64 = 0u64
+    due: DueParts = DueParts {}
     /// Of each row of the states whether it has changed
     woken: Vec<bool>
     /// The parts whose rows are out of date
     changed: Vec<u32>
-    tasks: Vec<PlaceTask>
     samples: Vec<PoseSample>
     /// Samples of each model that nobody shows, and its pose without a clip
     spare: Vec<Vec<u32>>
@@ -253,6 +250,8 @@ pub struct PiecePoses {
     /// Resident, visible parts assigned a new pose, including shared clips.
     pub planned: u64 = 0u64
     controller_count: u64 = 0u64
+    /// How many parts of this picture have joints that bodies carry
+    rigs_due: u64 = 0u64
     known: std.Map<(u64, u32), u32>
     older: std.Map<(u64, u32), u32>
     /// The parts for the pieces of broken models, which of them hang on each row of the states, and for each
@@ -273,7 +272,7 @@ pub struct PiecePoses {
 pub fn PiecePoses.new(c: SceneCast, models: [ShownModel], poses: [PoseModel]) -> PiecePoses {
     let p = PiecePoses {
         joints: [], news: [], shapes: [], slab_room: 0u64, room: 0u64, stirred: [], nudged: [], pieces: Vec.filled<PosedPiece>(c.posed.to_u64(), PosedPiece { place: pe_math.Mat4.identity(), bounds: PieceBounds {} })
-        parts: [], beats: [], woken: Vec.filled<bool>(c.controllers.len(), false), changed: [], tasks: [], samples: [], spare: [Vec.new<u32>() for _ in 0u64..models.len()]
+        parts: [], beats: [], woken: Vec.filled<bool>(c.controllers.len(), false), changed: [], samples: [], spare: [Vec.new<u32>() for _ in 0u64..models.len()]
         rests: Vec.filled<Option<u32>>(models.len(), .None), work: [], controllers: []
         rubbles: [], by_row: Followers.of(0u64, []), links: [Followers.of(0u64, []) for _ in 0u64..models.len()], awake: [], restless: [], yard: []
         known: std.Map.new<(u64, u32), u32>(), older: std.Map.new<(u64, u32), u32>(), palettes: std.Map.new<(u32, u32), u32>()
@@ -299,7 +298,10 @@ pub fn PiecePoses.new(c: SceneCast, models: [ShownModel], poses: [PoseModel]) ->
             let own: view art.Model = models[part.model.to_u64()].model
             for n in 0u64..m.shapes.len() {
                 // Each level of its detail has rows of its own.
-                if m.shapes[n].span is .Some(s) { p.room += 2u64 * (1u64 + s.scales.len()) }
+                if m.shapes[n].span is .Some(s) {
+                    p.room += 2u64 * (1u64 + s.scales.len())
+                    if s.scales.len() >= 15u64 && !s.ends.is_empty() { p.wide_spans = true }
+                }
             }
             let joints = 0u64
             for s in own.rig.skins { joints += s.joints.len() }
@@ -328,6 +330,7 @@ pub fn PiecePoses.new(c: SceneCast, models: [ShownModel], poses: [PoseModel]) ->
         most = std.num.max(most, worn)
     }
     p.by_row = Followers.of(c.controllers.len(), rows)
+    p.due = DueParts.of(p.parts, c.controllers.len(), models.len())
     p.slab_room += most
     p.room += p.slab_room
     p
@@ -462,27 +465,6 @@ fn PiecePoses.rubble_of(p: PiecePoses, part: u64) -> Option<view Rubble> {
 @inline
 fn PiecePoses.held_at(p: PiecePoses, part: u64) -> Option<pe_math.Mat4> { if p.parts[part].drift is .None { .None } else { p.parts[part].held } }
 
-/// The rows of a piece whose shapes have these weights now and had others in the last picture, as
-/// `refs[3]` holds them, or 0 if nothing moves it. `slab` is what its paint has there.
-fn PiecePoses.shape_rows(mut p: PiecePoses, s: art.MorphSpan, now: [f32], old: [f32], wrinkle: u32, slab: u32) -> u32 {
-    let at = p.shapes.len()
-    for t in 0u64..now.len() {
-        if now[t] == 0.0f32 && old[t] == 0.0f32 { continue }
-        let (first, end) = shape_block(s, t)
-        if first == end && wrinkle == 0u32 { continue }
-        if p.shapes.len() == at { p.shapes.push([s.vertex, 0u32, s.vertices, wrinkle]) }
-        if first == end { continue }
-        p.shapes[at][1u64] += 1u32
-        let word = ((p.room * SHAPE_ROW_BYTES + first * SHAPE_STEP_BYTES) / 4u64).to_u32()
-        let sparse = if end - first < s.vertices.to_u64() { 0x8000_0000u32 } else { 0u32 }
-        p.shapes.push([word | sparse, std.f32.to_bits(s.scales[t]), std.f32.to_bits(now[t]), std.f32.to_bits(old[t])])
-    }
-    if p.shapes.len() == at { return 0u32 }
-    // With both, the shapes name the row of the shading.
-    if slab != 0u32 { p.shapes[at][2u64] = 0x8000_0000u32 | ((slab >> 8u32) + 1u32) }
-    (p.slab_room + at + 1u64).to_u32() << 8u32
-}
-
 /// Begins the tables of a picture.
 fn PiecePoses.open(mut p: PiecePoses) {
     p.motion_hits.clear()
@@ -553,7 +535,7 @@ priv fn PiecePoses.shape_up(mut p: PiecePoses, s: PoseShape, now: world.RigPose,
     if ask.detail {
         if s.detail is .Some(span) { return p.shape_rows(span, now.weights[w], old.weights[w], wrinkle, ask.slab) }
     } else {
-        if s.span is .Some(span) { return p.shape_rows(span, now.weights[w], old.weights[w], wrinkle, ask.slab) }
+        if s.span is .Some(span) { return p.shape_rows(span, now.weights[w], old.weights[w], wrinkle, ask.slab, s.indexed_at) }
     }
     0u32
 }

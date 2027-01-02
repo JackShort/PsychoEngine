@@ -10,6 +10,7 @@ pub fn PiecePoses.make_resident(
     p.turn += 1u64
     p.planned = 0u64
     p.controller_count = 0u64
+    p.rigs_due = 0u64
     p.stirred.clear()
     p.nudged.clear()
     p.changed.clear()
@@ -23,13 +24,15 @@ pub fn PiecePoses.make_resident(
     for k in 0u64..p.samples.len() { if p.samples[k].turn < p.turn - 1u64 { p.spare[p.samples[k].model.to_u64()].push(k.to_u32()) } }
     p.plan(seconds, cut || p.every_picture)
     for row in states.stirred { p.woken[row.to_u64()] = true }
-    for i in 0u64..p.rigs.len() { p.rigs[i].read(states, now) }
+    p.due.gather(states.stirred, draw)
     let parts = std.mem.take(mut p.parts)
     let own: view PiecePoses = p
-    pe_codec.PreparePool.par_chunks_mut<PosedPart>(mut parts.slice_mut(0u64, parts.len()), LOOKED_PER_TASK, |_: u64, mut some: [PosedPart]| {
+    pe_codec.PreparePool.par_chunks_mut<PosedPart>(mut parts.slice_mut(0u64, parts.len()), DUE_PER_WORD, |word: u64, mut some: [PosedPart]| {
         let beat = std.u32.MAX
         let parent: Option<pe_math.Mat4> = .None
-        for i in 0u64..some.len() {
+        let left = own.due.words[word]
+        while left != 0u32 {
+            let i = next_due(mut left)
             some[i].need = .Nothing
             if !draw.is_empty() && draw[some[i].model.to_u64()].base is .None {
                 // Do not retain a sample that can be recycled while this page is out.
@@ -57,15 +60,22 @@ pub fn PiecePoses.make_resident(
         }
     })
     p.parts = move parts
-    for i in 0u64..p.parts.len() {
-        match p.parts[i].need {
-            .Nothing => {}
-            .Kept | .Anew => { p.settle(i, cut) }
-            .Pieces | .Gone => { p.break_up(i) }
+    for word in 0u64..p.due.words.len() {
+        let left = p.due.words[word]
+        while left != 0u32 {
+            let bit = next_due(mut left)
+            let i = word * DUE_PER_WORD + bit
+            match p.parts[i].need {
+                .Nothing => {}
+                .Kept | .Anew => { p.settle(i, cut) }
+                .Pieces | .Gone => { p.break_up(i) }
+            }
+            if !p.parts[i].again(p.due.here[p.parts[i].model.to_u64()]) { p.due.words[word] &= ~(1u32 << bit.to_u32()) }
         }
     }
     for row in states.stirred { p.woken[row.to_u64()] = false }
     p.sample_controllers(now, states.shown ?? 1.0f32)
+    p.read_bodies(states, now)
     p.fill(models, tracks)
     p.place(poses)
     p.clear_away(models, poses, tracks, states, cut)
@@ -176,6 +186,10 @@ priv fn PiecePoses.settle(mut p: PiecePoses, i: u64, cut: bool) {
         let time = p.parts[i].time
         p.planned += 1u64
         if p.parts[i].control is .Some(place) {
+            if p.parts[i].bodies is .Some(id) {
+                p.rigs[id.to_u64()].due = true
+                p.rigs_due += 1u64
+            }
             let root = p.parts[i].beat.to_u64()
             if p.controllers[root].requested is .None { p.controller_count += 1u64 }
             p.controllers[root].requested = .Some(place)
@@ -277,12 +291,15 @@ priv fn PiecePoses.mark_settled_rubbles(mut p: PiecePoses) {
     }
 }
 
+priv const ROOTS_PER_TASK: u64 = 16u64
+priv const RIGS_PER_TASK: u64 = 8u64
+
 /// A rigged root can have several parts with shared inputs. Blend the transforms, controller
 /// layers and staged joints just once per root. Each worker owns a disjoint span of roots.
 priv fn PiecePoses.sample_controllers(mut p: PiecePoses, now: world.Poses, alpha: f32) {
     if p.controller_count == 0u64 { return }
     let count = p.controllers.len()
-    let width = if count > 2u64 * LOOKED_PER_TASK && prepare_parallel() { LOOKED_PER_TASK } else { std.num.max(count, 1u64) }
+    let width = if count > 2u64 * ROOTS_PER_TASK && prepare_parallel() { ROOTS_PER_TASK } else { std.num.max(count, 1u64) }
     pe_codec.PreparePool.par_chunks_mut<PoseController>(mut p.controllers.slice_mut(0u64, count), width, |_: u64, mut rows: [PoseController]| {
         for i in 0u64..rows.len() {
             let .Some(place) = rows[i].requested else { continue }
@@ -291,6 +308,20 @@ priv fn PiecePoses.sample_controllers(mut p: PiecePoses, now: world.Poses, alpha
             let .Some(actor) = now.shown_actor(place, alpha) else { continue }
             rows[i].actor.clear()
             rows[i].actor.push(move actor)
+        }
+    })
+}
+
+/// Where the bodies stand that carry joints of the new poses
+priv fn PiecePoses.read_bodies(mut p: PiecePoses, states: ActorStates, now: world.Poses) {
+    if p.rigs_due == 0u64 { return }
+    let count = p.rigs.len()
+    let width = if p.rigs_due > 2u64 * RIGS_PER_TASK && prepare_parallel() { RIGS_PER_TASK * std.num.max(count / p.rigs_due, 1u64) } else { count }
+    pe_codec.PreparePool.par_chunks_mut<BodyRig>(mut p.rigs.slice_mut(0u64, count), width, |_: u64, mut some: [BodyRig]| {
+        for i in 0u64..some.len() {
+            if !some[i].due { continue }
+            some[i].due = false
+            some[i].read(states, now)
         }
     })
 }
@@ -325,45 +356,39 @@ priv fn PiecePoses.fill(mut p: PiecePoses, models: [ShownModel], tracks: world.R
     })
 }
 
+/// Puts the pieces of all changed parts in their places. Parts and their pieces are in the same order, so a
+/// worker finds the parts of its own stretch of pieces and writes straight into it.
 priv fn PiecePoses.place(mut p: PiecePoses, poses: [PoseModel]) {
     if p.changed.is_empty() { return }
-    let count = (p.changed.len() + PLACED_PER_TASK - 1u64) / PLACED_PER_TASK
-    let tasks = std.mem.take(mut p.tasks)
-    while tasks.len() < count { tasks.push(PlaceTask { from: 0u64, to: 0u64, rows: [] }) }
-    for i in 0u64..count {
-        tasks[i].from = i * PLACED_PER_TASK
-        tasks[i].to = std.num.min((i + 1u64) * PLACED_PER_TASK, p.changed.len())
-    }
+    let pieces = std.mem.take(mut p.pieces)
     let own: view PiecePoses = p
-    prepare_fill<PlaceTask>(mut tasks.slice_mut(0u64, count), 2u64, |_: u64, mut one: PlaceTask| {
-        one.rows.clear()
-        for i in one.from..one.to { one.put(own, own.changed[i].to_u64(), poses) }
-    })
-    for i in 0u64..count {
-        let row = 0u64
-        for k in tasks[i].from..tasks[i].to {
-            let part: view PosedPart = p.parts[p.changed[k].to_u64()]
-            let first = part.first.to_u64()
-            for n in 0u64..poses[part.model.to_u64()].shapes.len() {
-                let idx = first + n
-                let was_sim = p.pieces[idx].simulated && ((p.pieces[idx].morph | p.pieces[idx].detail_morph) & MOTION_STREAM) != 0u32
-                let keep_morph = p.pieces[idx].morph & ~SHAPES_ACTIVITY
-                let keep_detail = p.pieces[idx].detail_morph & ~SHAPES_ACTIVITY
-                let keep_travel = p.pieces[idx].travel
-                let keep_epoch = p.pieces[idx].motion_epoch
-                p.pieces[idx] = tasks[i].rows[row]
-                if was_sim {
-                    p.pieces[idx].morph = (p.pieces[idx].morph & SHAPES_ACTIVITY) | keep_morph
-                    p.pieces[idx].detail_morph = (p.pieces[idx].detail_morph & SHAPES_ACTIVITY) | keep_detail
-                    p.pieces[idx].travel = pe_math.f32_max(p.pieces[idx].travel, keep_travel)
-                    p.pieces[idx].motion_epoch = keep_epoch
-                    p.pieces[idx].simulated = true
-                }
-                row += 1u64
-            }
+    let last: view PosedPart = own.parts[own.changed[own.changed.len() - 1u64].to_u64()]
+    let from = own.parts[own.changed[0u64].to_u64()].first.to_u64()
+    let end = last.first.to_u64() + poses[last.model.to_u64()].shapes.len()
+    // Where few of many parts have changed, a stretch is longer.
+    let count = 0u64
+    for i in own.changed { count += poses[own.parts[i.to_u64()].model.to_u64()].shapes.len() }
+    let width = if prepare_parallel() { PLACED_PER_TASK * std.num.max((end - from) / std.num.max(count, 1u64), 1u64) } else { std.num.max(end - from, 1u64) }
+    pe_codec.PreparePool.par_chunks_mut<PosedPiece>(mut pieces.slice_mut(from, end), width, |index: u64, mut some: [PosedPiece]| {
+        let start = from + index * width
+        // The last part that begins at `start` or before it, or else the first
+        let (k, past) = (0u64, own.changed.len())
+        while past - k > 1u64 {
+            let middle = (k + past) / 2u64
+            if own.parts[own.changed[middle].to_u64()].first.to_u64() <= start { k = middle } else { past = middle }
         }
-    }
-    p.tasks = move tasks
+        while k < own.changed.len() {
+            let i = own.changed[k].to_u64()
+            let first = own.parts[i].first.to_u64()
+            if first >= start + some.len() { break }
+            let m: view PoseModel = poses[own.parts[i].model.to_u64()]
+            for at in std.num.max(first, start)..std.num.min(first + m.shapes.len(), start + some.len()) {
+                own.put(i, m.shapes[at - first], mut some[at - start])
+            }
+            k += 1u64
+        }
+    })
+    p.pieces = move pieces
 }
 
 /// Which shapes take a piece away from where it was modelled, now or in the last picture.
@@ -399,27 +424,29 @@ fn PoseShape.enter(s: PoseShape, now: world.RigPose, before: world.RigPose, meas
     (offset, stamp)
 }
 
-/// Enters the pieces of a part.
-priv fn PlaceTask.put(mut t: PlaceTask, p: PiecePoses, i: u64, poses: [PoseModel]) {
+/// Enters a piece of a part. What a simulation has told about it stays.
+priv fn PiecePoses.put(p: PiecePoses, i: u64, s: PoseShape, mut row: PosedPiece) {
     let part: view PosedPart = p.parts[i]
-    let m: view PoseModel = poses[part.model.to_u64()]
     let now: view PoseSample = p.samples[(part.sample ?? 0u32).to_u64()]
     let before: view PoseSample = p.samples[(part.before ?? (part.sample ?? 0u32)).to_u64()]
-    t.rows.reserve(m.shapes.len())
-    for n in 0u64..m.shapes.len() {
-        let s: view PoseShape = m.shapes[n]
-        let at = t.rows.len()
-        t.rows.push(PosedPiece { place: part.stood, bounds: PieceBounds {}, drift: part.drift, part: i.to_u32() + 1u32 })
-        let (offset, stamp) = s.enter(now.pose, before.pose, part.drift is .None, mut t.rows[at])
-        let (start, end) = (0u64, 0u64)
-        if s.skin is .Some(skin) {
-            start = now.pose.starts[skin]
-            end = if skin + 1u64 < now.pose.starts.len() { now.pose.starts[skin + 1u64] } else { now.pose.joints.len() }
-            t.rows[at].joints = start.to_u32() + 1u32
-            stamp.word(now.stamps[skin])
-        }
-        // Boxes that only move along are those of the picture that made the pose.
-        t.rows[at].bounds = if part.drift is .None { s.bounds(t.rows[at].place, now.pose.joints[start..end], offset) } else { p.pieces[part.first.to_u64() + n].bounds }
-        t.rows[at].pose = stamp.value
+    let old = PosedPiece { place: part.stood, bounds: row.bounds, drift: part.drift, part: i.to_u32() + 1u32 }
+    std.mem.swap(mut old, mut row)
+    let (offset, stamp) = s.enter(now.pose, before.pose, part.drift is .None, mut row)
+    let (start, end) = (0u64, 0u64)
+    if s.skin is .Some(skin) {
+        start = now.pose.starts[skin]
+        end = if skin + 1u64 < now.pose.starts.len() { now.pose.starts[skin + 1u64] } else { now.pose.joints.len() }
+        row.joints = start.to_u32() + 1u32
+        stamp.word(now.stamps[skin])
+    }
+    // Boxes that only move along are those of the picture that made the pose.
+    if part.drift is .None { row.bounds = s.bounds(row.place, now.pose.joints[start..end], offset) }
+    row.pose = stamp.value
+    if old.simulated && ((old.morph | old.detail_morph) & MOTION_STREAM) != 0u32 {
+        row.morph = (row.morph & SHAPES_ACTIVITY) | (old.morph & ~SHAPES_ACTIVITY)
+        row.detail_morph = (row.detail_morph & SHAPES_ACTIVITY) | (old.detail_morph & ~SHAPES_ACTIVITY)
+        row.travel = old.travel
+        row.motion_epoch = old.motion_epoch
+        row.simulated = true
     }
 }

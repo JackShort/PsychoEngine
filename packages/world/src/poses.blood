@@ -34,6 +34,9 @@ pub struct PoseRow {
 }
 
 const NOWHERE: u32 = 4294967295u32
+/// Who goes after the places of actors: the links between them, see `links.blood`, and their bodies
+const FOR_LINKS: u8 = 1u8
+const FOR_BODIES: u8 = 2u8
 
 /// Written, but perhaps with what was there before
 priv const WRITTEN: u8 = 1u8
@@ -51,15 +54,24 @@ priv struct Pace {
     runs: bool
     /// It walks by itself, so its feet are put on the ground every tick. `Poses.locomotion_count` counts them.
     locomotes: bool
+    /// `PLAYS_GRAPH` and `HAS_RAGDOLL`, each with a count of its own
+    drives: u8
 }
 
+/// A graph chooses its clip.
+priv const PLAYS_GRAPH: u8 = 1u8
+/// Its bones follow bodies, or wait for a hit to do so.
+priv const HAS_RAGDOLL: u8 = 2u8
+
 fn Pace.of(look: ActorLook) -> Pace {
-    let pace = Pace { rate: 1.0f32, plays: look.clip is .Some(_), runs: false, locomotes: false }
+    let pace = Pace { rate: 1.0f32, plays: look.clip is .Some(_), runs: false, locomotes: false, drives: 0u8 }
     if look.animation is .Some(shared) {
         let a = shared.view()
         pace.rate = a.rate
         pace.runs = a.runs()
         pace.locomotes = a.locomotion is .Some(_)
+        if a.graph is .Some(_) { pace.drives = PLAYS_GRAPH }
+        if a.ragdoll is .Some(_) { pace.drives |= HAS_RAGDOLL }
     }
     pace
 }
@@ -122,14 +134,15 @@ pub struct Poses {
     reordered: bool
     /// Between `begin_tick` and `finish_tick`. A write at any other time changes the last tick.
     moved_on: bool
-    /// For each body in the order of the physics: which one that was, and the place of its pose. Made
-    /// anew when either no longer fits.
-    bodies: std.Cow<Vec<BodyRef>>
-    body_places: std.Cow<Vec<u32>>
+    /// Who has to look at the place again since somebody moved that actor: `FOR_LINKS`, `FOR_BODIES`
+    stirred: Vec<u8>
     /// How often a look was copied since the world began
     copies: u64
     /// Exact count of poses whose `animation.locomotion` is `.Some(_)` (O(1) dormancy check).
     locomotion_count: u64 = 0u64
+    /// How many play an animation graph, and how many have a ragdoll. A tick without any asks no more.
+    graph_count: u64 = 0u64
+    ragdoll_count: u64 = 0u64
 }
 
 pub fn Poses.new() -> Poses { Poses.of(Vec.new<str>(), Vec.new<Option<ActorPose>>()) }
@@ -176,8 +189,7 @@ pub fn Poses.of(move names: Vec<str>, move poses: Vec<Option<ActorPose>>) -> Pos
         changed: Vec.new<u32>()
         reordered: true
         moved_on: false
-        bodies: std.Cow.new(Vec.new<BodyRef>())
-        body_places: std.Cow.new(Vec.new<u32>())
+        stirred: Vec.new<u8>()
         copies: 0u64
     }
     p.lay_out(move standing)
@@ -200,7 +212,7 @@ fn Poses.lay_out(mut p: Poses, move standing: Vec<Option<Standing>>) {
     let clocks = Vec.with_capacity<f32>(n)
     let pace = Vec.with_capacity<Pace>(n)
     let off = Vec.with_capacity<bool>(n)
-    let loco_count = 0u64
+    let (loco_count, graph_count, ragdoll_count) = (0u64, 0u64, 0u64)
     for row in 0u64..p.names.len() {
         let number: u32 = p.names.val(row)
         let .Some(Standing { at, look, at_before, look_before, seconds: runs, clock, off: hidden }) =
@@ -210,6 +222,8 @@ fn Poses.lay_out(mut p: Poses, move standing: Vec<Option<Standing>>) {
         rows.push(row.to_u32())
         let pc = Pace.of(look.view())
         if pc.locomotes { loco_count += 1u64 }
+        if pc.drives & PLAYS_GRAPH != 0u8 { graph_count += 1u64 }
+        if pc.drives & HAS_RAGDOLL != 0u8 { ragdoll_count += 1u64 }
         pace.push(pc)
         ats.push(at)
         ats_before.push(at_before)
@@ -232,9 +246,10 @@ fn Poses.lay_out(mut p: Poses, move standing: Vec<Option<Standing>>) {
     p.off = std.Cow.new(move off)
     p.marks = Vec.filled<u8>(n, 0u8)
     p.written.clear()
-    p.bodies = std.Cow.new(Vec.new<BodyRef>())
-    p.body_places = std.Cow.new(Vec.new<u32>())
+    p.stirred = Vec.filled<u8>(n, FOR_LINKS | FOR_BODIES)
     p.locomotion_count = loco_count
+    p.graph_count = graph_count
+    p.ragdoll_count = ragdoll_count
 }
 
 // --- Finding an actor

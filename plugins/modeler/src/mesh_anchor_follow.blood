@@ -1,0 +1,88 @@
+/// Keeps the record of fitted cloth true while the vertices of its model come into another order.
+///
+/// The record counts the vertices of each garment from zero. Levels that share their vertices want those of
+/// the coarsest level first, so that a figure far away moves only the beginning of each row. The finest
+/// triangles keep their order in all of this. So their corners tell where each vertex went.
+namespace pe_modeler
+
+/// A record and, for each of its garments, the corners of the finest triangles as it counts them.
+priv struct AnchorHold {
+    record:AnchorRecord
+    /// Which piece each garment is. It gets no strands of its own, since it counts on its vertices.
+    pieces:Vec<u64>
+    corners:Vec<Vec<u32>>
+}
+
+priv fn anchor_hold(move record:AnchorRecord,file:art.ModelFile)->AnchorHold fails {pe_plugin.PluginError} {
+    let pieces=Vec.with_capacity<u64>(record.surfaces.len())
+    for s in record.surfaces {pieces.push(anchor_piece(s,file)?)}
+    let corners=[anchor_corners(file,i) for i in pieces]
+    AnchorHold{record:move record,pieces:move pieces,corners:move corners}
+}
+
+/// The one that an asset came with, if it has any.
+priv fn anchor_hold_of(asset:std.json.Value,file:art.ModelFile)->Option<AnchorHold> fails {pe_plugin.PluginError} {
+    let .Some(settings)=asset.get_view("settings") else {return .None}
+    let .Some(raw)=settings.get_view("anchoredCloth") else {return .None}
+    let record=std.json.decode<AnchorRecord>(raw.encode()) catch {
+        _=>fail anchor_bad("anchoredCloth","The stored binding can't be read. Make the garment again with model.mesh.")
+    }
+    .Some(anchor_hold(move record,file)?)
+}
+
+priv fn anchor_piece(s:AnchorSurface,file:art.ModelFile)->u64 fails {pe_plugin.PluginError} {
+    let node=file.model.rig.node(s.node)
+    for i in 0..file.model.pieces.len() {
+        let p: view art.Piece=file.model.pieces[i]
+        if p.node==node && p.count.to_u64()==s.index_count && p.material_name is .Some(name) && name==s.material {return i}
+    }
+    fail anchor_bad(s.node,"The model has no piece of ${s.material} with these triangles any more.")
+}
+
+priv fn anchor_corners(file:art.ModelFile,piece:u64)->Vec<u32> {
+    let p: view art.Piece=file.model.pieces[piece]
+    let own=file.stream.indices.view_of()[p.first.to_u64()..p.first.to_u64()+p.count.to_u64()]
+    let lo=std.u32.MAX
+    for v in own {lo=std.num.min(lo,v)}
+    [v-lo for v in own]
+}
+
+/// The record for the same model once its vertices have their last order, under its new name.
+priv fn anchor_follow(move h:AnchorHold,file:art.ModelFile,digest:str)->AnchorRecord fails {pe_plugin.PluginError} {
+    let AnchorHold{record,pieces,corners}=move h
+    for n in 0..record.surfaces.len() {
+        let count=record.surfaces[n].vertex_count
+        let now=anchor_corners(file,pieces[n])
+        let went=Vec.filled<u32>(count,std.u32.MAX)
+        for i in 0..now.len() {
+            let from=corners[n][i].to_u64()
+            if from>=count || now[i].to_u64()>=count || (went[from]!=std.u32.MAX && went[from]!=now[i]) {
+                fail anchor_bad(record.surfaces[n].node,"The triangles of the garment changed.")
+            }
+            went[from]=now[i]
+        }
+        for p in 0..record.surfaces[n].panels.len() {
+            let panel: view AnchorPanel=record.surfaces[n].panels[p]
+            let held=Vec.filled<bool>(count,false)
+            for r in panel.visual_ranges {
+                for v in r[0].to_u64()..(r[0]+r[1]).to_u64() {
+                    if v>=count || went[v]==std.u32.MAX {fail anchor_bad(record.surfaces[n].node,"The panel ${panel.id} has a vertex that no triangle uses.")}
+                    held[went[v].to_u64()]=true
+                }
+            }
+            let ranges=Vec.new<[u32;2]>()
+            let begin=0
+            for v in 0..count+1 {
+                let inside=v<count && held[v]
+                if inside {continue}
+                if v>begin {ranges.push([begin.to_u32(),(v-begin).to_u32()])}
+                begin=v+1
+            }
+            let vertices=[went[v.to_u64()] for v in panel.vertices]
+            record.surfaces[n].panels[p].visual_ranges=move ranges
+            record.surfaces[n].panels[p].vertices=move vertices
+        }
+    }
+    record.digest=digest.clone()
+    record
+}

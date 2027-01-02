@@ -1,0 +1,484 @@
+/// Animation graphs: which clip an actor plays in which state, and what leads from one state to the next
+/// (`docs/animation-graph.md`). A project keeps them under `game.play.animation.graphs`. A graph belongs to
+/// no model. It fits each one that has its clips.
+///
+/// This file reads and checks them. `anim_graph_step.blood` plays one for an actor, and
+/// `anim_graph_text.blood` has what scripts send and read.
+namespace world
+
+pub const GRAPH_MAX_COUNT: u64 = 512u64
+pub const GRAPH_MAX_STATES: u64 = 512u64
+pub const GRAPH_MAX_TRANSITIONS: u64 = 4096u64
+pub const GRAPH_MAX_PARAMETERS: u64 = 512u64
+pub const GRAPH_MAX_CONDITIONS: u64 = 64u64
+pub const GRAPH_MAX_BLENDS: u64 = 512u64
+pub const GRAPH_MAX_CHILDREN: u64 = 128u64
+pub const GRAPH_MAX_EVENT_CLIPS: u64 = 1024u64
+pub const GRAPH_MAX_CLIP_EVENTS: u64 = 512u64
+/// How large a number a parameter takes, on either side of zero
+pub const GRAPH_MAX_NUMBER: f32 = 1.0e6f32
+
+/// What a script sets and a condition compares
+@derive(Copy, Eq, Show)
+pub enum GraphValue {
+    Flag { on: bool }
+    Number { value: f32 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum GraphParameterKind {
+    Float
+    Bool
+    /// It stays set until a transition that asks for it is taken.
+    Trigger
+}
+
+@derive(Eq, Show)
+pub struct GraphParameter {
+    pub name: str
+    pub kind: GraphParameterKind
+    pub default: GraphValue
+}
+
+@derive(Copy, Eq, Show)
+pub enum GraphOp {
+    Above
+    AtLeast
+    Below
+    AtMost
+    Equal
+    Unequal
+}
+
+@derive(Copy, Eq, Show)
+pub struct GraphCondition {
+    /// Which of the parameters
+    pub parameter: u64
+    pub op: GraphOp
+    pub value: GraphValue
+}
+
+@derive(Copy, Eq, Show)
+pub enum GraphCurve {
+    Linear
+    Smooth
+}
+
+/// The way from one state to another. They are listed by priority: a tick takes the first one whose state,
+/// exit time and conditions hold.
+@derive(Eq, Show)
+pub struct GraphTransition {
+    /// None for every state but the one that it leads to
+    pub from: Option<u64>
+    pub to: u64
+    /// All of them have to hold.
+    pub when: Vec<GraphCondition>
+    /// How often the clip of the state has to have played at least. A state that does not repeat ends at 1.
+    pub exit: Option<f32>
+    /// In seconds
+    pub blend: f32
+    pub curve: GraphCurve
+    /// The new clip takes over at once and the difference decays, so the old one is not played on.
+    pub inertialize: bool
+    /// Where the new state starts, as a share of one play
+    pub offset: f32
+}
+
+@derive(Eq, Show)
+pub struct GraphState {
+    pub name: str
+    /// Which of the clips, unless it has a blend
+    pub clip: u64
+    pub blend: Option<u64>
+    pub speed: f32
+    /// A number that multiplies the speed
+    pub speed_parameter: Option<u64>
+    pub looping: bool
+    /// The transitions that may leave it, in their order
+    ways: Vec<u64>
+}
+
+/// Which clips of a blend tell of the markers that they pass
+@derive(Copy, Eq, Show)
+pub enum GraphMarks {
+    /// The one that is seen most, and the first of equals
+    Dominant
+    All
+    None
+}
+
+@derive(Copy, Eq, Show)
+pub struct BlendChild {
+    pub clip: u64
+    /// Where this clip is seen alone. A blend along a line has no `y`.
+    pub x: f32
+    pub y: f32
+}
+
+/// Several clips at once, whose shares follow one or two numbers
+@derive(Eq, Show)
+pub struct GraphBlend {
+    pub name: str
+    /// The children lie in a plane and not on a line.
+    pub planar: bool
+    /// Which parameters. A blend along a line has the same twice.
+    pub axes: [u64; 2]
+    pub children: Vec<BlendChild>
+    pub marks: GraphMarks
+}
+
+/// A graph that was checked. Its parts name each other by their places, and all but the transitions are
+/// sorted by name.
+@derive(Eq, Show)
+pub struct AnimGraph {
+    pub parameters: Vec<GraphParameter>
+    pub entry: u64
+    pub states: Vec<GraphState>
+    pub transitions: Vec<GraphTransition>
+    pub blends: Vec<GraphBlend>
+    /// Every clip that a state can play
+    pub clips: Vec<str>
+    /// The markers that the graph adds to those of the model, for each of the clips
+    pub events: Vec<Vec<ClipMarker>>
+}
+
+/// Where a name stands in a sorted list
+fn place_by_name<T>(list: [T], name: str, name_of: |T| -> view str) -> Option<u64> {
+    let (lo, hi) = (0u64, list.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match pe_codec.cmp_str_bytes(name_of(list[mid]), name) {
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+            .Equal => return .Some(mid)
+        }
+    }
+    .None
+}
+
+fn AnimGraph.parameter(g: AnimGraph, name: str) -> Option<u64> {
+    place_by_name(g.parameters.view_of(), name, |p: GraphParameter| -> view str { p.name })
+}
+
+fn AnimGraph.state(g: AnimGraph, name: str) -> Option<u64> {
+    place_by_name(g.states.view_of(), name, |s: GraphState| -> view str { s.name })
+}
+
+fn AnimGraph.blend(g: AnimGraph, name: str) -> Option<u64> {
+    place_by_name(g.blends.view_of(), name, |b: GraphBlend| -> view str { b.name })
+}
+
+/// Whether one of its clips tells of markers that the model does not know
+fn AnimGraph.has_events(g: AnimGraph) -> bool {
+    for list in g.events { if !list.is_empty() { return true } }
+    false
+}
+
+fn graph_number(x: f32) -> bool { std.f32.abs(x) <= GRAPH_MAX_NUMBER }
+
+priv fn clip_named(name: str) -> bool { !name.trim().is_empty() && name.len() <= VISUAL_MAX_CLIP_NAME }
+
+/// The members of an object, sorted by name. Each name has to be a stable ID.
+priv fn named_parts(mut f: Fields, field: str, what: str, most: u64) -> Vec<(str, std.json.Value)> {
+    let parts = f.members(field)
+    if parts.len() > most { f.issue(field, "takes at most ${most} ${what}") }
+    for part in parts { if !valid_id(part.0) { f.issue("${field}.${part.0}", "needs a stable ID") } }
+    pe_codec.sort_by_indexed(mut parts, |a: (str, std.json.Value), b: (str, std.json.Value)| -> Ordering { pe_codec.cmp_str_bytes(a.0, b.0) })
+    parts
+}
+
+priv fn read_parameters(mut f: Fields) -> Vec<GraphParameter> {
+    let out: Vec<GraphParameter> = []
+    for (name, v) in move named_parts(mut f, "parameters", "parameters", GRAPH_MAX_PARAMETERS) {
+        let .Some(open) = Fields.of(move v, "${f.path}.parameters.${name}", mut f.found) else { continue }
+        let p = move open
+        p.needs(["type"])
+        let kind = match p.choice("type", ["float", "bool", "trigger"], 0u64) {
+            0u64 => GraphParameterKind.Float
+            1u64 => GraphParameterKind.Bool
+            _ => GraphParameterKind.Trigger
+        }
+        let default: GraphValue = match kind {
+            .Float => .Number { value: no_minus(p.maybe_within("default", -GRAPH_MAX_NUMBER, GRAPH_MAX_NUMBER) ?? 0.0f32) }
+            .Bool => .Flag { on: p.maybe_flag("default") ?? false }
+            .Trigger => .Flag { on: false }
+        }
+        p.end([], mut f.found)
+        out.push(GraphParameter { name: move name, kind, default })
+    }
+    out
+}
+
+/// The place of a parameter that is a number. Zero and an issue if there is none of that name.
+priv fn AnimGraph.number_named(g: AnimGraph, mut f: Fields, field: str, name: str) -> u64 {
+    if g.parameter(name) is .Some(i) && g.parameters[i].kind is .Float { return i }
+    f.issue(field, "'${name}' must be a float parameter")
+    0u64
+}
+
+/// A blend with the names of its clips, in the order of its children
+priv fn read_blend(move name: str, move v: std.json.Value, g: AnimGraph, mut f: Fields) -> (GraphBlend, Vec<str>) {
+    let clips: Vec<str> = []
+    let blend = GraphBlend { name: move name, planar: false, axes: [0u64, 0u64], children: [], marks: .Dominant }
+    let .Some(open) = Fields.of(move v, "${f.path}.blends.${blend.name}", mut f.found) else { return (move blend, move clips) }
+    let b = move open
+    b.needs(["kind"])
+    blend.planar = b.choice("kind", ["1d", "2d"], 0u64) == 1u64
+    if blend.planar {
+        let names = b.texts("parameters")
+        if names.len() == 2u64 {
+            blend.axes = [g.number_named(mut b, "parameters", names[0u64]), g.number_named(mut b, "parameters", names[1u64])]
+        } else { b.issue("parameters", "needs the names of two float parameters") }
+    } else {
+        let axis = b.maybe_text("parameter") ?? ""
+        let at = g.number_named(mut b, "parameter", axis)
+        blend.axes = [at, at]
+    }
+    blend.marks = match b.choice("events", ["dominant", "all", "none"], 0u64) { 0u64 => .Dominant, 1u64 => .All, _ => .None }
+    let children = b.objects("children")
+    if children.is_empty() || children.len() > GRAPH_MAX_CHILDREN { b.issue("children", "needs 1 to ${GRAPH_MAX_CHILDREN} clips") }
+    for c in move children {
+        c.needs(["clip", "at"])
+        let clip = c.text("clip", "")
+        if !clip_named(clip) { c.issue("clip", "needs the name of a clip, 1 to ${VISUAL_MAX_CLIP_NAME} bytes") }
+        let (x, y) = (0.0f32, 0.0f32)
+        if blend.planar {
+            let at = c.pair("at", [0.0f32, 0.0f32])
+            x = at[0u64]
+            y = at[1u64]
+        } else { x = c.number("at", 0.0f32) }
+        if !graph_number(x) || !graph_number(y) { c.issue("at", "needs numbers from -${GRAPH_MAX_NUMBER} to ${GRAPH_MAX_NUMBER}") }
+        for other in blend.children {
+            let (dx, dy) = (x - other.x, y - other.y)
+            if blend.planar {
+                if dx * dx + dy * dy < 1.0e-10f32 { c.issue("at", "needs a distinct place for each clip"); break }
+            } else if dx <= 0.0f32 { c.issue("at", "needs ascending numbers"); break }
+        }
+        blend.children.push(BlendChild { clip: 0u64, x, y })
+        clips.push(move clip)
+        c.end([], mut b.found)
+    }
+    b.end([], mut f.found)
+    (move blend, move clips)
+}
+
+/// A state with the name of its clip, empty if it has a blend
+priv fn read_state(move name: str, move v: std.json.Value, g: AnimGraph, mut f: Fields) -> (GraphState, str) {
+    let state = GraphState { name: move name, clip: 0u64, blend: .None, speed: 1.0f32, speed_parameter: .None, looping: true, ways: [] }
+    let .Some(open) = Fields.of(move v, "${f.path}.states.${state.name}", mut f.found) else { return (move state, "") }
+    let s = move open
+    let clip = s.maybe_text("clip")
+    let blend = s.maybe_text("blend")
+    if (clip is .Some(_)) == (blend is .Some(_)) {
+        s.issue("clip", "a state needs either a clip or a blend")
+    } else if clip is .Some(named) {
+        if !clip_named(named) { s.issue("clip", "needs the name of a clip, 1 to ${VISUAL_MAX_CLIP_NAME} bytes") }
+    } else if blend is .Some(named) {
+        state.blend = g.blend(named)
+        if state.blend is .None { s.issue("blend", "unknown blend ${named}") }
+    }
+    state.speed = s.maybe_within("speed", 0.0f32, 32.0f32) ?? 1.0f32
+    if s.maybe_text("speedParameter") is .Some(named) { state.speed_parameter = .Some(g.number_named(mut s, "speedParameter", named)) }
+    state.looping = s.flag("looping", true)
+    s.end([], mut f.found)
+    (move state, clip ?? "")
+}
+
+priv fn read_condition(move c: Fields, g: AnimGraph, mut issues: Vec<Issue>) -> Option<GraphCondition> {
+    c.needs(["parameter"])
+    let name = c.text("parameter", "")
+    let has_op = c.has("op")
+    let op = match c.choice("op", [">", ">=", "<", "<=", "==", "!="], 4u64) {
+        0u64 => GraphOp.Above, 1u64 => GraphOp.AtLeast, 2u64 => GraphOp.Below, 3u64 => GraphOp.AtMost, 4u64 => GraphOp.Equal, _ => GraphOp.Unequal
+    }
+    let told = c.maybe("value")
+    let out: Option<GraphCondition> = .None
+    match g.parameter(name) {
+        .None => c.issue("parameter", "unknown parameter ${name}")
+        .Some(at) => {
+            let value: Option<GraphValue> = match (g.parameters[at].kind, told) {
+                (.Float, .Some(v)) if has_op => match f32_of(v) { .Some(x) if graph_number(x) => .Some(.Number { value: x }), _ => .None }
+                (.Bool, .None) if op is .Equal || op is .Unequal => .Some(.Flag { on: true })
+                (.Bool, .Some(.Bool { value })) if op is .Equal || op is .Unequal => .Some(.Flag { on: value })
+                (.Trigger, .None) if !has_op => .Some(.Flag { on: true })
+                _ => .None
+            }
+            if value is .Some(x) { out = .Some(GraphCondition { parameter: at, op, value: x }) }
+            else { c.issue("value", "a condition on ${name} needs op and a number for a float, true or false for a bool, and nothing more for a trigger") }
+        }
+    }
+    c.end([], mut issues)
+    out
+}
+
+priv fn read_transition(move t: Fields, g: AnimGraph, mut issues: Vec<Issue>) -> GraphTransition {
+    t.needs(["from", "to"])
+    let from = t.text("from", "*")
+    let to = t.text("to", "")
+    let way = GraphTransition { from: .None, to: 0u64, when: [], exit: .None, blend: 0.0f32, curve: .Smooth, inertialize: false, offset: 0.0f32 }
+    if from != "*" {
+        way.from = g.state(from)
+        if way.from is .None { t.issue("from", "unknown state ${from}") }
+    }
+    if g.state(to) is .Some(at) { way.to = at } else { t.issue("to", "unknown state ${to}") }
+    let when = t.objects("when")
+    way.exit = t.maybe_within("exit", 0.0f32, 1000.0f32)
+    if when.is_empty() && way.exit is .None { t.issue("when", "needs a condition or an exit time, or it would be taken at once") }
+    if when.len() > GRAPH_MAX_CONDITIONS { t.issue("when", "takes at most ${GRAPH_MAX_CONDITIONS} conditions") }
+    for c in move when { if read_condition(move c, g, mut t.found) is .Some(read) { way.when.push(read) } }
+    way.blend = t.maybe_within("blend", 0.0f32, 60.0f32) ?? 0.0f32
+    way.offset = t.maybe_within("offset", 0.0f32, 1.0f32) ?? 0.0f32
+    way.curve = if t.choice("curve", ["smooth", "linear"], 0u64) == 1u64 { .Linear } else { .Smooth }
+    way.inertialize = t.choice("mode", ["blend", "inertialize"], 0u64) == 1u64
+    t.end([], mut issues)
+    way
+}
+
+/// The markers that the graph adds, by the clips that a state plays
+priv fn AnimGraph.read_events(mut g: AnimGraph, mut f: Fields) {
+    for _ in 0u64..g.clips.len() { g.events.push([]) }
+    let parts = f.members("events")
+    if parts.len() > GRAPH_MAX_EVENT_CLIPS { f.issue("events", "takes at most ${GRAPH_MAX_EVENT_CLIPS} clips") }
+    for (clip, v) in move parts {
+        let field = "events.${clip}"
+        let .Some(at) = place_by_name(g.clips.view_of(), clip, |name: str| -> view str { name }) else { f.issue(field, "no state plays this clip"); continue }
+        let .List { items } = v else { f.issue(field, "needs a list"); continue }
+        if items.len() > GRAPH_MAX_CLIP_EVENTS { f.issue(field, "takes at most ${GRAPH_MAX_CLIP_EVENTS} events") }
+        for i in 0u64..items.len() {
+            let .Some(open) = Fields.of(items[i].clone(), "${f.path}.${field}[${i}]", mut f.found) else { continue }
+            let e = move open
+            e.needs(["name", "time"])
+            let name = e.text("name", "")
+            if !valid_id(name) { e.issue("name", "needs a stable name") }
+            let time = e.within("time", 0.0f32, 0.0f32, 86400.0f32)
+            e.end([], mut f.found)
+            g.events[at].push(ClipMarker { name: move name, time })
+        }
+    }
+}
+
+/// The names of all clips that a state can play, each of them once. The states and blends then know them by
+/// their places.
+priv fn AnimGraph.number_clips(mut g: AnimGraph, state_clips: [str], blend_clips: [Vec<str>]) {
+    let all: Vec<str> = []
+    for i in 0u64..g.states.len() {
+        match g.states[i].blend {
+            .Some(b) => for name in blend_clips[b] { all.push(name.clone()) }
+            .None => all.push(state_clips[i].clone())
+        }
+    }
+    pe_codec.sort_strings(mut all)
+    for name in move all { if g.clips.is_empty() || g.clips[g.clips.len() - 1u64] != name { g.clips.push(move name) } }
+    let clips = g.clips.view_of()
+    for i in 0u64..g.states.len() { g.states[i].clip = place_by_name(clips, state_clips[i], |n: str| -> view str { n }) ?? 0u64 }
+    for i in 0u64..g.blends.len() {
+        for j in 0u64..g.blends[i].children.len() {
+            // A blend that no state plays keeps a place that nobody asks for.
+            g.blends[i].children[j].clip = place_by_name(clips, blend_clips[i][j], |n: str| -> view str { n }) ?? 0u64
+        }
+    }
+}
+
+/// Reads a graph, with all that is wrong with it. One that left an issue must not be played.
+fn AnimGraph.read(move v: std.json.Value, path: str, mut issues: Vec<Issue>) -> AnimGraph {
+    let g = AnimGraph { parameters: [], entry: 0u64, states: [], transitions: [], blends: [], clips: [], events: [] }
+    let .Some(open) = Fields.of(move v, path, mut issues) else { return g }
+    let f = move open
+    f.needs(["entry", "states"])
+    g.parameters = read_parameters(mut f)
+    let blend_clips: Vec<Vec<str>> = []
+    for (name, part) in move named_parts(mut f, "blends", "blends", GRAPH_MAX_BLENDS) {
+        let (blend, clips) = read_blend(move name, move part, g, mut f)
+        g.blends.push(move blend)
+        blend_clips.push(move clips)
+    }
+    let state_clips: Vec<str> = []
+    for (name, part) in move named_parts(mut f, "states", "states", GRAPH_MAX_STATES) {
+        let (state, clip) = read_state(move name, move part, g, mut f)
+        g.states.push(move state)
+        state_clips.push(move clip)
+    }
+    if g.states.is_empty() { f.issue("states", "needs 1 to ${GRAPH_MAX_STATES} states") }
+    let entry = f.text("entry", "")
+    match g.state(entry) { .Some(at) => { g.entry = at }, .None => f.issue("entry", "unknown state ${entry}") }
+    let ways = f.objects("transitions")
+    if ways.len() > GRAPH_MAX_TRANSITIONS { f.issue("transitions", "takes at most ${GRAPH_MAX_TRANSITIONS} transitions") }
+    for way in move ways { g.transitions.push(read_transition(move way, g, mut f.found)) }
+    for i in 0u64..g.transitions.len() {
+        let (from, to) = (g.transitions[i].from, g.transitions[i].to)
+        if from is .Some(at) { g.states[at].ways.push(i); continue }
+        for at in 0u64..g.states.len() { if at != to { g.states[at].ways.push(i) } }
+    }
+    g.number_clips(state_clips.view_of(), blend_clips.view_of())
+    g.read_events(mut f)
+    f.end([], mut issues)
+    g
+}
+
+/// All graphs of a project, by their names. `text` is `game.play.animation`.
+fn read_graphs(text: str, path: str, mut issues: Vec<Issue>) -> pe_codec.SortedMap<AnimGraph> {
+    let names: Vec<str> = []
+    let graphs: Vec<AnimGraph> = []
+    if Fields.of_text(text, path, mut issues) is .Some(open) {
+        let f = move open
+        for (name, v) in move named_parts(mut f, "graphs", "graphs", GRAPH_MAX_COUNT) {
+            graphs.push(AnimGraph.read(move v, "${path}.graphs.${name}", mut f.found))
+            names.push(move name)
+        }
+        f.end([], mut issues)
+    }
+    pe_codec.SortedMap.from_sorted(move names, move graphs)
+}
+
+/// Whether a model has all that the graph plays
+fn AnimGraph.fits(g: AnimGraph, clips: pe_codec.SortedMap<MotionClip>) -> Result<(), str> {
+    for i in 0u64..g.clips.len() {
+        let name = g.clips[i]
+        let .Some(clip) = clips.get_view(name) else { return .Err("the model has no clip ${name}") }
+        for e in g.events[i] {
+            if e.time > clip.seconds { return .Err("event ${e.name} at ${e.time} s is past the end of clip ${name} (${clip.seconds} s)") }
+        }
+    }
+    .Ok(())
+}
+
+// --- The shares of a blend
+
+/// One share for each of its clips, in their order. Each is within 0..1 and all together are one. It only
+/// adds, multiplies, divides and compares, so every machine gets the same bits.
+@deterministic
+fn GraphBlend.shares(b: GraphBlend, x: f32, y: f32) -> Vec<f32> {
+    let n = b.children.len()
+    let out = Vec.with_capacity<f32>(n)
+    if !b.planar {
+        for _ in 0u64..n { out.push(0.0f32) }
+        if n == 1u64 { out[0u64] = 1.0f32; return out }
+        let at = pe_math.f32_clamp(x, b.children[0u64].x, b.children[n - 1u64].x)
+        // The last gap that starts at or below the number
+        let i = 0u64
+        for k in 1u64..(n - 1u64) { if b.children[k].x <= at { i = k } }
+        let (from, to) = (b.children[i].x, b.children[i + 1u64].x)
+        let t = pe_math.f32_clamp((at - from) / (to - from), 0.0f32, 1.0f32)
+        out[i] = 1.0f32 - t
+        out[i + 1u64] = t
+        return out
+    }
+    // The share of a clip falls off in a line toward each other one, and the smallest of these counts.
+    // So each is seen alone at its own place, and nothing jumps wherever they lie.
+    let sum = 0.0f32
+    for i in 0u64..n {
+        let a = b.children[i]
+        let share = 1.0f32
+        for j in 0u64..n {
+            if i == j { continue }
+            let (dx, dy) = (b.children[j].x - a.x, b.children[j].y - a.y)
+            let along = (x - a.x) * dx + (y - a.y) * dy
+            let h = pe_math.f32_clamp(1.0f32 - along / (dx * dx + dy * dy), 0.0f32, 1.0f32)
+            if h < share { share = h }
+        }
+        out.push(share)
+        sum += share
+    }
+    if sum > 0.0f32 { for i in 0u64..n { out[i] /= sum } } else { out[0u64] = 1.0f32 }
+    out
+}

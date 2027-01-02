@@ -1,10 +1,10 @@
 # Animation graphs
 
-An animation graph is an authored state machine that chooses and blends a character's clips from gameplay parameters. The [code of the scene](scene-recipes.md) makes it with `animation`, and the project keeps it under `play.animation.graphs`.
+An animation graph is an authored state machine that chooses and blends a character's clips from gameplay parameters. The [code of the scene](scene-recipes.md) makes it with `animation`, and the project keeps it under `play.animation.graphs`. An actor binds a graph by name. The fixed 60 Hz simulation then owns every clock, transition and fade, and keeps where the graph stands in the pose of the actor. A seek, a restored recording and a replay all reproduce it exactly.
 
-The engine stores graphs and checks them against models. The simulation does not play them yet. A script that sets `animation.graph` or `animation.graphParams` stops the tick with a message, and so does `animation.ragdoll`. What this page says about a running graph and about the blend of a ragdoll is how they are meant to work.
+Each tick the simulation turns the graph into a short list of clips with a time and a share for each. What draws the actor, and what asks for its bones, needs no more than that list. [Ragdolls](#ragdoll-blending) lay the pose of simulated bodies over it.
 
-What works for every clip that a script plays: [fades and inertialization](#inertialization-transitions), layers, morphs, expressions, look targets, two-bone IK, [full-body IK](#full-body-ik-animationfbik), [rig constraints](#rig-constraints-animationconstraints), and [markers and root motion](#what-a-script-hears-of-a-clip).
+The rest works for the clips of a graph as for every clip that a script plays: [fades and inertialization](#inertialization-transitions), layers, morphs, expressions, look targets, two-bone IK, [full-body IK](#full-body-ik-animationfbik), [rig constraints](#rig-constraints-animationconstraints), and [markers and root motion](#what-a-script-hears-of-a-clip).
 
 ## Author a state machine
 
@@ -56,25 +56,36 @@ A transition needs at least one condition or an exit time. The first listed tran
 
 ## Drive it from gameplay
 
-The simulation does not play graphs yet, and a gameplay script that sets `animation.graph` stops the tick. See [the status of the port](port-status.md). Until then keep the state in the script, and choose the clip and the `fade` of each change yourself. This module does what the graph above describes, for a driven entity `hero`.
+A script names the graph and sends the parameters. What it sends stays until it sends something else, so it may also send only what changes. This module drives the graph above for an entity `hero` with a `Driver`.
 
 ```venom
 @derive(std.Json)
-pub struct State { pub jump: u32 = 0u32 }
+pub struct State { pub state: str = "" }
 
 @derive(std.Json)
-struct Change { fade: f32 }
+struct Change { graph: Graph }
+@derive(std.Json)
+struct Graph { id: str, set: Inputs, fire: Vec<str> }
+@derive(std.Json)
+struct Inputs { speed: f32, grounded: bool }
+
+@derive(std.Json)
+struct Seen { graph: Option<Cursor> = .None }
+@derive(std.Json)
+struct Cursor { state: str = "" }
 
 pub fn step(mut s: State, mut f: pe.Frame) {
-    if s.jump > 0u32 { s.jump -= 1u32 }
-    // The jump clip lasts half a second
-    if f.pressed("jump") { s.jump = 30u32 }
-    let walking = f.input("moveY") != 0.0f32
-    let clip = if s.jump > 0u32 { "jump" } else if walking { "walk" } else { "idle" }
-    f.set_field("hero", "animation", Change { fade: if clip == "jump" { 0.1f32 } else { 0.2f32 } })
-    f.set_clip("hero", clip)
+    let speed = if f.input("moveY") != 0.0f32 { 1.2f32 } else { 0.0f32 }
+    let fire: Vec<str> = if f.pressed("jump") { ["jump"] } else { [] }
+    f.set_field("hero", "animation", Change { graph: Graph { id: "hero", set: Inputs { speed, grounded: true }, fire } })
+    // Where the graph stood after the last tick
+    if f.read<str, Seen>("hero", "Animation") is .Some(seen) && seen.graph is .Some(g) { s.state = g.state.clone() }
 }
 ```
+
+An entity can also name the graph that it starts with, in its `Visual`: `"animation":{"graph":"hero"}`, or an object with the fields of the [request](#the-request-and-the-cursor-of-a-graph). It then plays from the first tick without a script.
+
+A character that the engine moves (`components.Mover`) tells its graph each tick how it moves. If the graph has the parameters `speed` (metres a second), `grounded`, `crouch` or `mode`, they are set in the same tick in which the character moves.
 
 ### What a script hears of a clip
 
@@ -99,7 +110,7 @@ A marker on the end of a tick is told once, and one on the seam of a loop once p
 
 ### The request and the cursor of a graph
 
-This describes the request and the cursor of a graph. Both belong to a `Driver` or `Body` with a direct top-level model `Visual`.
+The request and the cursor belong to an actor with a `Driver` or `Body` and a direct top-level model `Visual`. The model has to know the length of its clips, as one does that was imported or prepared.
 
 | Request field | Meaning |
 |---|---|
@@ -110,9 +121,11 @@ This describes the request and the cursor of a graph. Both belong to a `Driver` 
 | `reset` | Start again at the entry state with default parameters. |
 | `enabled` | `false` releases the graph. The actor keeps its last clip and clock. |
 
+`animation.graphParams` beside the graph does the same as `set`. A graph starts in its entry state, and the first tick takes no transition.
+
 A graph and `animation.locomotion` both own the base pose, so one actor can use only one of them. Clear the other first. While a graph is bound, the actor's own `clip` and `seconds` follow the destination state every tick, and the Visual's `speed` and `looping` are ignored in favour of the state's. An unknown graph, parameter or state, a value of the wrong type, or a model without a named clip fails the tick with the actor's ID and commits nothing.
 
-Gameplay reads the cursor back as `f.actors.<id>.animation.graph` on the next tick.
+Gameplay reads the cursor back on the next tick, as `graph` in `f.read<str, T>(who, "Animation")`, and in a script that takes JSON as `actors.<id>.animation.graph`.
 
 | Reported field | Meaning |
 |---|---|
@@ -121,7 +134,7 @@ Gameplay reads the cursor back as `f.actors.<id>.animation.graph` on the next ti
 | `params` | Every declared parameter with its current value. |
 | `fades` | Source states that are still fading out, oldest first, with `elapsed` and `duration` in seconds. Empty during an `inertialize` transition. |
 | `inertialize` | Active single-pose inertialization cut record (`serial`, `elapsed`, `duration`, `from`, `to`, optional chained `prior`), when `mode:"inertialize"` is decaying. |
-| `samples` | The resolved clips: `clip`, `seconds`, `weight`, `looping`, the clip time covered this tick as `step`, and a stable `key`. Weights sum to 1. |
+| `samples` | The resolved clips: `clip`, `seconds`, `weight`, `looping`, the clip time covered this tick as `step`, and a `key` that stays the same as long as this clip plays on. Weights sum to 1. |
 | `events` | [Markers](#animation-events) passed during the last tick. |
 | `root` | Model-space root displacement of the last tick. |
 
@@ -169,7 +182,7 @@ animation("fighter", "walk", [state("walk", "walk"), state("attack", "attack", o
 
 A graph event must name a clip that some state plays. A time past the end of the clip is rejected when the graph first binds to a model. Each clip takes up to 512 graph events.
 
-Gameplay receives events on the next tick in two forms. `f.actors.<id>.markers` lists the names, exactly as for a plain clip, and SDK modules that read `Animation` get the same list. `f.actors.<id>.animation.graph.events` adds one row per event:
+Gameplay receives events on the next tick in two forms. `markers` lists the names, exactly as for [a plain clip](#what-a-script-hears-of-a-clip), and a behavior gets each in `on_marker`. `events` of the cursor adds one row per event:
 
 | Field | Meaning |
 |---|---|
@@ -196,7 +209,7 @@ Events are part of the saved cursor for one tick. A seek or a restored snapshot 
 
 ## Ragdoll blending
 
-A ragdoll is a physics pose blended over the animated one. This engine splits it in two. Physics simulates bodies and constraints and reports where each bone is. The animation side, described here, blends those bones in, holds them when the simulation lets go, and blends back out through a get-up state of the graph. The animation side is tested with synthetic poses. [The rules between the two](#what-physics-provides) are below, and [the physics guide](physics.md#switch-an-animated-character-into-its-ragdoll) describes the ragdolls under `game.play.physics.ragdolls`. The simulation does not start this blend yet, and a script that sets `animation.ragdoll` stops the tick. Until then link the bodies and switch them on with `f.set_enabled`, and the model follows them at once.
+A ragdoll is a physics pose blended over the animated one. This engine splits it in two. Physics simulates bodies and constraints and reports where each bone is. The animation side, described here, blends those bones in, holds them when the simulation lets go, and blends back out through a get-up state of the graph. [The rules between the two](#what-physics-provides) are below, and [the physics guide](physics.md#switch-an-animated-character-into-its-ragdoll) describes the ragdolls under `game.play.physics.ragdolls`. With such a link, `animation.ragdoll:{"active":true}` is all that a script sends. Without one it can supply the pose of the bones itself.
 
 A physics pose is a list of bones in world space.
 
@@ -210,7 +223,7 @@ A physics pose is a list of bones in world space.
 | `rotation` | World rotation of the node's frame as a unit XYZW quaternion. |
 | `translation` | Optional world position of the node's origin in metres. Without it the bone keeps its animated offset from its parent, which preserves bone lengths. Give it for the root bone at least. |
 
-A pose takes up to 128 bones and names each node once. Bones that are not listed keep their animated pose relative to their parent, so supplying one arm makes a partial ragdoll.
+A pose takes up to 1,024 bones and names each node once. Bones that are not listed keep their animated pose relative to their parent, so supplying one arm makes a partial ragdoll.
 
 Gameplay controls the blend under `animation.ragdoll`.
 
@@ -246,7 +259,7 @@ animation("faller", "idle", [
 ])
 ```
 
-Gameplay reads the blend in `f.actors.<id>.animation.ragdoll`. The bones themselves stay out of the frame.
+Gameplay reads the blend beside the graph, as `ragdoll` in `f.read<str, T>(who, "Animation")`. The bones themselves stay out of it.
 
 | Field | Meaning |
 |---|---|
@@ -269,17 +282,19 @@ The supplied pose is part of the actor's saved state. A seek, a restored snapsho
 
 ### What physics provides
 
-The simulation does not connect the two sides yet. The physics half is in `packages/world/src/physics/ragdoll.blood`, which builds the bodies and joints, and `packages/world/src/physics/ragdoll_link.blood`, which starts them from a pose, drives them and reads the bones back.
+The physics half is in `packages/world/src/physics/ragdoll.blood`, which builds the bodies and joints, and `packages/world/src/physics/ragdoll_link.blood`, which starts them from a pose, drives them and reads the bones back. `packages/world/src/ragdoll_drive.blood` joins them to the animation in every tick: it switches the bodies before the physics, and hands the bones over after it.
 
 The pose that physics hands over follows these rules.
 
-1. For each simulated bone it names the rig node, the world rotation of the node's frame and the world position of the node's origin. A body's frame is rarely the node's frame, so it is multiplied by the fixed body-to-node offset recorded when the bodies were created. The position is the node origin, not the centre of mass. The root bone has a position. The others may omit it to keep bone lengths exact under joint drift. Rotations must be unit quaternions within 1 percent, positions within ±100000, at most 128 bones, each node once.
+1. For each simulated bone it names the rig node, the world rotation of the node's frame and the world position of the node's origin. A body's frame is rarely the node's frame, so it is multiplied by the fixed body-to-node offset recorded when the bodies were created. The position is the node origin, not the centre of mass. The root bone has a position. The others may omit it to keep bone lengths exact under joint drift. Rotations must be unit quaternions within 1 percent, positions within ±100000, at most 1,024 bones, each node once. If the link has [skins](physics.md#switch-an-animated-character-into-its-ragdoll), every bone has a position, or a coat would not lie on the shoulders of its actor.
 2. It goes only to actors whose ragdoll is in the `simulated` phase and are not frozen.
 3. The bodies start from the animated pose when `animation.ragdoll.active` turns true. Two poses one tick apart give the starting velocities.
-4. The bodies go when the ragdoll's `phase` becomes `recovering` or the ragdoll is gone. The animation side holds the last pose by itself.
+4. The bodies go when the ragdoll's `phase` becomes `recovering` or the ragdoll is gone, also with an actor that is destroyed. The animation side holds the last pose by itself.
 5. The bones are a deterministic result of the physics step. They are stored in state and hashed with it.
 
-Model scale must be uniform, and bone scale is never driven. The component `Ragdoll` of an entity is stored for the defaults of a ragdoll and has no effect yet.
+The actor must have unit scale and its model a uniform one. Bone scale is never driven. The component `Ragdoll` of an entity holds the defaults of its ragdoll: `drive`, `weights`, `impactTrigger`, `blendIn` and `blendOut`, see [the physics guide](physics.md#active-powered-ragdolls-partial-body-blending-and-impact-triggers).
+
+Every skin of a link blends as its actor does, each with the bones of its own drivers. A script need not send them anything.
 
 ## Inertialization transitions
 
@@ -349,11 +364,12 @@ Each rule (`<= 4096` per rig/actor) combines `1..=32` inputs (`from`, `to`, `cur
 
 ## How a tick resolves
 
-1. Gameplay changes apply, including the graph request. Physics and controllers move the actor.
+1. Gameplay changes apply, including the graph request, and controllers say where their characters go.
 2. Every playing state advances by `animation.rate × speed` ticks. Integral rates keep exact tick boundaries: a 1 second loop wraps on tick 60, and a 0.5 second jump ends on tick 30.
 3. Fades advance by one tick and finished sources leave the blend.
 4. A pending `enter` applies. Otherwise the first qualifying transition is taken. The old state becomes a fading source and the destination starts at its offset with no weight until the next tick.
 5. Weights follow the order of entry. Each newer state covers the running mix of all older ones by the progress of its own fade. Up to 16 sources can fade at once. A further interruption drops the oldest. At most 128 samples reach the evaluator, and the smallest shares are dropped first.
+6. The bodies of linked ragdolls go on or off, and springs pull them toward the clips of this tick. Then the physics moves everything, a hard hit can start a ragdoll that waits for one, and the bones go back to the actors.
 
 The evaluator folds samples in order, each by its share of the running total. That is a weighted mean for translation and scale, and a sequence of shortest-arc interpolations for rotation. Between two ticks the renderer moves each clock back by the unused part of `step` and each weight toward its previous value, so a wrapped loop and a starting fade stay smooth at any display rate.
 
@@ -361,8 +377,8 @@ Freezing animation or one actor with `run.intervene` holds the cursor and report
 
 ## Checks
 
-`packages/engine/src/world_reads_tests.blood` tests that a graph is checked, shown and compared with the clips of a model. `packages/world/src/animation_tests.blood` tests fades, look targets and reach in a scripted run. `packages/world/src/world_parity_tests.blood` tests blending, inertialization, IK and the ragdoll blend, and `packages/world/src/physics_parity_tests.blood` tests how a physics ragdoll is built, entered, driven and left.
+`packages/engine/src/world_reads_tests.blood` tests that a graph is checked, shown and compared with the clips of a model. `packages/world/src/animation_tests.blood` tests fades, look targets and reach in a scripted run. `anim_graph_tests.blood`, `anim_graph_events_tests.blood` and `ragdoll_blend_tests.blood` beside it test the clocks, transitions, markers and eases tick by tick. `anim_graph_run_tests.blood` and `ragdoll_drive_tests.blood` play whole scripted runs, with seeks, restored snapshots and bodies. `packages/engine/src/script_reads_tests.blood` runs the graph and the script of this page. `packages/world/src/world_parity_tests.blood` tests blending, inertialization, IK and the ragdoll blend, and `packages/world/src/physics_parity_tests.blood` tests how a physics ragdoll is built, entered, driven and left.
 
 ```sh
-./scripts/with-env venom test --release packages/world/src/animation_tests.blood
+./scripts/with-env venom test --release packages/world/src/anim_graph_run_tests.blood packages/world/src/ragdoll_drive_tests.blood
 ```

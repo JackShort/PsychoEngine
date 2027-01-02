@@ -148,6 +148,14 @@ The scripts of a tick run one after another on one thread. The world script runs
 
 A batch has up to 128 owners. It saves work when the owners share a query or a table. Its step budget is for the whole batch, and a single call has the budget for itself. With a few hundred owners or more, measure both.
 
+A script with many units of its own, such as the fighters of a crowd, can share the work on them out with `f.each`:
+
+```venom
+f.each(mut me.state.units, |i, mut unit, mut f| march(mut unit, plan, mut f))
+```
+
+Each row can change only itself and sees everything else as it was before the call. So copy what the rows need to know of each other first. The work can read, cast rays, ask and give commands. These join the tick in the order of the rows, which makes the result the same on 1 thread and on 8. Draw random numbers, spawn and call another `each` before or after it: within the work they end the tick with an error. Questions to the engine, such as rays, wait for each other, so a step that does little else gets no faster. A tick with a counted step budget runs the rows one after another.
+
 ## Query a committed view
 
 A behavior declares each readable component. Spatial filters also require `Transform`. What `f.read`, `f.read_many` and `f.query` return is a copy. Editing it does not affect a later query in the same batch. Use `f.write` to stage a validated change. Spawned handles become readable in the next committed view.

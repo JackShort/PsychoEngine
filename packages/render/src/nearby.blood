@@ -179,6 +179,8 @@ pub struct Nearby {
     grid: Spheres
     lamps: Vec<(pe_math.Vec3, f32)>
     incoming: Vec<(pe_math.Vec3, f32)>
+    /// How many texels the map of each lamp can have to a metre that is a metre away
+    sharp: Vec<f32>
     /// For each square, all lamps that could touch a small box centred
     /// anywhere in it. The last comparison still uses the box in 3D.
     starts: Vec<u32>
@@ -186,16 +188,19 @@ pub struct Nearby {
 }
 
 pub fn Nearby.new() -> Nearby {
-    Nearby { grid: Spheres.new(), lamps: [], incoming: [], starts: [], candidates: [] }
+    Nearby { grid: Spheres.new(), lamps: [], incoming: [], sharp: [], starts: [], candidates: [] }
 }
 
 /// Forget the last staged lamps. `add` each new one, then `sort` to rebuild if changed.
 pub fn Nearby.clear(mut n: Nearby) {
     n.incoming.clear()
+    n.sharp.clear()
 }
 
-pub fn Nearby.add(mut n: Nearby, center: pe_math.Vec3, radius: f32) {
+/// `sharp` is how many texels its map can have to a metre that is a metre away, or zero where nobody asks.
+pub fn Nearby.add(mut n: Nearby, center: pe_math.Vec3, radius: f32, sharp: f32) {
     n.incoming.push((center, radius))
+    n.sharp.push(sharp)
 }
 
 priv fn same_lamp_spheres(a: [(pe_math.Vec3, f32)], b: [(pe_math.Vec3, f32)]) -> bool {
@@ -276,6 +281,31 @@ pub fn Nearby.reaches(n: Nearby, center: pe_math.Vec3, half: pe_math.Vec3) -> bo
         if box_apart(item.center.sub(center), half) <= item.radius * item.radius { return true }
     }
     false
+}
+
+/// The most texels that a metre of this box can take in the map of a lamp that touches it. `half` is half its size.
+pub fn Nearby.texels_per_m(n: Nearby, center: pe_math.Vec3, half: pe_math.Vec3) -> f32 {
+    let most = 0.0f32
+    if !n.grid.items.is_empty() {
+        let (x, z) = (half.x + n.grid.pad, half.z + n.grid.pad)
+        let (left, right) = (n.grid.along(0u64, center.x - x), n.grid.along(0u64, center.x + x))
+        for row in n.grid.along(1u64, center.z - z)..n.grid.along(1u64, center.z + z) + 1u64 {
+            let start = row * n.grid.size[0u64]
+            for i in n.grid.starts[start + left].to_u64()..n.grid.starts[start + right + 1u64].to_u64() {
+                most = pe_math.f32_max(most, n.texels_of(n.grid.items[i], center, half))
+            }
+        }
+    }
+    for item in n.grid.large { most = pe_math.f32_max(most, n.texels_of(item, center, half)) }
+    most
+}
+
+@inline
+priv fn Nearby.texels_of(n: Nearby, lamp: NearbySphere, center: pe_math.Vec3, half: pe_math.Vec3) -> f32 {
+    let gap = lamp.center.sub(center).abs().sub(half).max(pe_math.Vec3.zero())
+    if gap.length_squared() > lamp.radius * lamp.radius { return 0.0f32 }
+    // A face of a cube samples by the distance along its axis, which is the longest of the three.
+    n.sharp[lamp.index.to_u64()] / pe_math.f32_max(pe_math.f32_max(gap.x, pe_math.f32_max(gap.y, gap.z)), 0.05f32)
 }
 
 /// Put the numbers of those that touch this sphere into `out`, in no particular order.

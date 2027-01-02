@@ -45,6 +45,20 @@ pub fn Bounds.intersects(a: Bounds, b: Bounds) -> bool {
         && a.max.x >= b.min.x && a.max.y >= b.min.y && a.max.z >= b.min.z
 }
 
+/// Whether the other box lies in this one.
+@deterministic
+@inline(always)
+fn Bounds.holds(a: Bounds, b: Bounds) -> bool {
+    a.min.x <= b.min.x && a.min.y <= b.min.y && a.min.z <= b.min.z
+        && a.max.x >= b.max.x && a.max.y >= b.max.y && a.max.z >= b.max.z
+}
+
+/// How far two boxes are apart, 0 if they meet.
+@deterministic
+fn Bounds.apart(a: Bounds, b: Bounds) -> f64 {
+    a.min.sub(b.max).max(b.min.sub(a.max)).max(pe_math.DVec3.zero()).length()
+}
+
 @deterministic
 pub fn Bounds.transform(b: Bounds, q: pe_math.DQuat, position: pe_math.DVec3) -> Bounds {
     let center = position.add(q.mul_vec3(b.min.add(b.max).scale(0.5)))
@@ -125,6 +139,8 @@ pub struct Patch {
     pub data: [Contact; 4]
     pub features: [Feature; 4]
     pub count: u64
+    /// Without contacts: the two are at least this far apart. 0 if nobody measured it
+    pub apart: f64 = 0.0
 }
 
 @deterministic
@@ -523,7 +539,10 @@ priv fn gather_prim_pair(a: Prim, b: Prim, margin: f64, flip: bool, feat: Featur
         return
     }
     let c = prim_separation(a, b)
-    if c.gap > margin { return }
+    if c.gap > margin {
+        out.apart = c.gap
+        return
+    }
     out.add_feature(if flip { c.flipped() } else { c }, feat)
     if a is .Round { r: ra } {
         if !dvec3_eq(ra.a, ra.b) {

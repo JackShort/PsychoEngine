@@ -1,0 +1,482 @@
+/// Plays an animation graph for one actor, a tick at a time: it moves every clock, takes one transition at
+/// most, and then says which clips are seen and how much of each. Whoever draws only reads that list, so a
+/// picture needs no graph. All of it lies in the pose of the actor, and a run that goes back gets every
+/// clock and fade again.
+namespace world
+
+/// Transitions that were broken off go on fading. One more than this drops the oldest.
+pub const GRAPH_MAX_FADES: u64 = 16u64
+/// Clips in one pose, after the smallest shares were dropped
+pub const GRAPH_MAX_SAMPLES: u64 = 128u64
+/// Markers that an actor tells of in one tick, the earliest first
+pub const GRAPH_MAX_FIRED: u64 = 512u64
+
+@derive(Eq, Show)
+pub struct GraphParam {
+    pub name: str
+    pub value: GraphValue
+}
+
+/// A clip that is seen. The pose blends them in their order, each against all before it.
+@derive(Eq, Show)
+pub struct GraphSample {
+    pub clip: str
+    /// On the clip, at the end of the tick
+    pub seconds: f32
+    /// How far the clip went in the tick, for a picture between two ticks
+    pub step: f32
+    pub looping: bool
+    pub weight: f32
+    /// Which play of which state, and which clip of its blend. It stays the same while the state plays.
+    pub serial: u32
+    pub child: u32
+}
+
+/// A state that goes on playing while it fades out
+@derive(Eq, Show)
+pub struct GraphFade {
+    pub state: str
+    pub serial: u32
+    pub cycles: u32
+    pub clock: f32
+    pub elapsed: f32
+    pub duration: f32
+    pub curve: GraphCurve
+}
+
+/// A script sends the graph to a state, whatever its transitions say.
+@derive(Eq, Show)
+pub struct GraphEnter {
+    pub state: str
+    pub blend: f32 = 0.0f32
+    pub offset: f32 = 0.0f32
+    pub inertialize: bool = false
+}
+
+/// A marker that was passed in the tick
+@derive(Eq, Show)
+pub struct GraphEvent {
+    pub name: str
+    pub state: str
+    pub clip: str
+    /// Where the marker is on its clip, in seconds
+    pub time: f32
+    /// When in the tick, from above 0 to 1. A marker where a state starts says 1.
+    pub at: f32
+    /// How much of the clip is seen at the end of the tick
+    pub weight: f32
+}
+
+/// Where the graph of an actor stands
+@derive(Eq, Show)
+pub struct GraphMachine {
+    pub id: str
+    /// Sorted by name. Until the first step only those that a script has set.
+    pub params: Vec<GraphParam> = []
+    pub enter: Option<GraphEnter> = .None
+    /// Empty until the first step
+    pub state: str = ""
+    /// Counts how often a state was entered
+    pub serial: u32 = 0u32
+    /// The tick in which the state was entered
+    pub since: u32 = 0u32
+    /// How often a state that repeats has played to its end
+    pub cycles: u32 = 0u32
+    /// Seconds into the clip. A blend counts the share of one play, from 0 to 1.
+    pub clock: f32 = 0.0f32
+    /// A state that does not repeat holds its last frame.
+    pub ended: bool = false
+    /// The oldest first
+    pub fades: Vec<GraphFade> = []
+    pub inertialize: Vec<InertialCut> = []
+    pub samples: Vec<GraphSample> = []
+    pub events: Vec<GraphEvent> = []
+    /// How far the root went in the tick, in the room of the model
+    pub root: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+}
+
+/// The clip that an actor shows as its own while a graph plays
+@derive(Eq, Show)
+pub struct GraphLead {
+    pub clip: str
+    pub seconds: f32
+}
+
+/// A clip of a state
+@derive(Copy)
+priv struct GraphPart {
+    clip: u64
+    /// Seconds of the clip for one unit of the clock: its length if the clock counts plays, else one
+    seconds: f32
+    share: f32
+    child: u32
+    /// Whether it tells of its markers
+    fires: bool
+}
+
+/// What a state plays in this tick
+priv struct GraphSource {
+    parts: Vec<GraphPart>
+    /// Seconds for one play
+    period: f32
+    /// A blend counts its clock in plays, so clips of different length stay in step.
+    phased: bool
+    looping: bool
+    speed: f32
+}
+
+/// How far one clip went in the tick
+@derive(Copy)
+priv struct GraphTrack {
+    part: GraphPart
+    serial: u32
+    /// Its state was entered in this tick, so it has not moved yet.
+    entered: bool
+    looping: bool
+    from: f64
+    to: f64
+    seconds: f32
+    /// Seconds of the clip for each second of the game
+    rate: f32
+}
+
+@deterministic
+fn GraphCurve.weight(c: GraphCurve, elapsed: f32, duration: f32) -> f32 {
+    let t = pe_math.f32_clamp(elapsed / pe_math.f32_max(duration, 1.0e-8f32), 0.0f32, 1.0f32)
+    match c { .Linear => t, .Smooth => t * t * (3.0f32 - 2.0f32 * t) }
+}
+
+priv fn GraphMachine.number(m: GraphMachine, at: u64) -> f32 {
+    match m.params[at].value { .Number { value } => value, .Flag { .. } => 0.0f32 }
+}
+
+/// What the parameters make of a state. They stand in the order of the graph's own (`bind`).
+priv fn GraphMachine.source(m: GraphMachine, g: AnimGraph, at: u64, clips: pe_codec.SortedMap<MotionClip>) -> Result<GraphSource, str> {
+    let state: view GraphState = g.states[at]
+    let scale = match state.speed_parameter { .Some(p) => m.number(p), .None => 1.0f32 }
+    let out = GraphSource { parts: [], period: 0.0f32, phased: false, looping: state.looping, speed: pe_math.f32_clamp(state.speed * scale, 0.0f32, 32.0f32) }
+    let .Some(b) = state.blend else {
+        let .Some(clip) = clips.get_view(g.clips[state.clip]) else { return .Err("the model has no clip ${g.clips[state.clip]}") }
+        out.period = clip.seconds
+        out.parts.push(GraphPart { clip: state.clip, seconds: 1.0f32, share: 1.0f32, child: 0u32, fires: true })
+        return .Ok(out)
+    }
+    let blend: view GraphBlend = g.blends[b]
+    out.phased = true
+    let shares = blend.shares(m.number(blend.axes[0u64]), m.number(blend.axes[1u64]))
+    for i in 0u64..shares.len() {
+        if !(shares[i] > 0.0f32) { continue }
+        let name = g.clips[blend.children[i].clip]
+        let .Some(clip) = clips.get_view(name) else { return .Err("the model has no clip ${name}") }
+        out.period += shares[i] * clip.seconds
+        out.parts.push(GraphPart { clip: blend.children[i].clip, seconds: clip.seconds, share: shares[i], child: i.to_u32(), fires: blend.marks is .All })
+    }
+    if blend.marks is .Dominant {
+        let best = 0u64
+        for i in 1u64..out.parts.len() { if out.parts[i].share > out.parts[best].share { best = i } }
+        out.parts[best].fires = true
+    }
+    .Ok(out)
+}
+
+/// How long one play is on the clock
+priv fn GraphSource.span(s: GraphSource) -> f32 { if s.phased { 1.0f32 } else { pe_math.f32_max(s.period, 0.0f32) } }
+
+priv fn GraphSource.ended(s: GraphSource, clock: f32) -> bool { !s.looping && clock >= s.span() }
+
+/// How often it has played. A clip without length has played at once.
+priv fn GraphSource.progress(s: GraphSource, clock: f32, cycles: u32) -> f32 {
+    let span = s.span()
+    if span > 0.0f32 { cycles.to_f32() + clock / span } else { 1.0f32 }
+}
+
+/// Moves a clock one tick on. The answer is from where to where it went. The end is not wrapped, so that the
+/// markers on the way can be counted, and the next tick starts exactly there.
+@deterministic
+priv fn GraphSource.advance(s: GraphSource, mut clock: f32, mut cycles: u32, rate: f32) -> (f64, f64) {
+    let from = clock.to_f64()
+    let span = s.span().to_f64()
+    let next = if !s.phased { advance_seconds(clock, rate * s.speed).to_f64() }
+        else if s.period > 0.0f32 { from + (rate * s.speed).to_f64() / HZ.to_f64() / s.period.to_f64() }
+        else if s.looping { from }
+        else { 1.0 }
+    if !s.looping {
+        clock = std.f64.min(std.f64.max(next, 0.0), span).to_f32()
+        return (std.f64.min(from, clock.to_f64()), clock.to_f64())
+    }
+    if span <= 0.0 { clock = 0.0f32; return (0.0, 0.0) }
+    let wraps = std.f64.floor(next / span)
+    let rest = std.f64.max(next - wraps * span, 0.0).to_f32()
+    if rest.to_f64() >= span { rest = 0.0f32; wraps += 1.0 }
+    clock = rest
+    cycles = std.u32.saturating_add(cycles, wraps.to_u32())
+    (from, wraps * span + rest.to_f64())
+}
+
+/// Adds the way of each clip of a state to the others of this tick.
+priv fn GraphSource.track(s: GraphSource, mut tracks: Vec<GraphTrack>, serial: u32, from: f64, to: f64, clock: f32, rate: f32, entered: bool, fires: bool) {
+    for part in s.parts {
+        let scale = part.seconds.to_f64()
+        let speed = if !s.phased { rate * s.speed } else if s.period > 0.0f32 { rate * s.speed * part.seconds / s.period } else { 0.0f32 }
+        tracks.push(GraphTrack {
+            part: GraphPart { fires: part.fires && fires, ..part }
+            serial, entered, looping: s.looping, from: from * scale, to: to * scale
+            seconds: (clock.to_f64() * scale).to_f32(), rate: pe_math.f32_clamp(speed, 0.0f32, 64.0f32)
+        })
+    }
+}
+
+/// From here on it has just the parameters of the graph, in its order and each of its type.
+priv fn GraphMachine.bind(mut m: GraphMachine, g: AnimGraph) -> Result<(), str> {
+    for p in m.params {
+        let .Some(at) = g.parameter(p.name) else { return .Err("graph ${m.id} has no parameter ${p.name}") }
+        let wants_number = g.parameters[at].kind is .Float
+        if wants_number != (p.value is .Number { .. }) {
+            return .Err("parameter ${p.name} of graph ${m.id} takes ${if wants_number { "a finite number within ±1e6" } else { "true or false" }}")
+        }
+    }
+    if m.params.len() == g.parameters.len() { return .Ok(()) }
+    let told = std.mem.replace(mut m.params, Vec.with_capacity<GraphParam>(g.parameters.len()))
+    let next = 0u64
+    for p in g.parameters {
+        // Both lists are sorted by name.
+        let value = if next < told.len() && told[next].name == p.name { next += 1u64; told[next - 1u64].value } else { p.default }
+        m.params.push(GraphParam { name: p.name.clone(), value })
+    }
+    .Ok(())
+}
+
+priv fn GraphCondition.holds(c: GraphCondition, params: [GraphParam]) -> bool {
+    match (params[c.parameter].value, c.value) {
+        (.Flag { on }, .Flag { on: wanted }) => (on == wanted) != (c.op is .Unequal)
+        (.Number { value: x }, .Number { value: y }) => match c.op {
+            .Above => x > y, .AtLeast => x >= y, .Below => x < y, .AtMost => x <= y, .Equal => x == y, .Unequal => x != y
+        }
+        _ => false
+    }
+}
+
+/// How much is seen of each play. Every newer state covers all that came before it, as far as the fade that
+/// brought it has got.
+priv fn GraphMachine.shares(m: GraphMachine) -> Vec<(u32, f32)> {
+    let n = m.fades.len()
+    let progress = [f.curve.weight(f.elapsed, f.duration) for f in m.fades]
+    let out = Vec.filled<(u32, f32)>(n + 1u64, (m.serial, if n == 0u64 { 1.0f32 } else { progress[n - 1u64] }))
+    let tail = 1.0f32
+    for j in 0u64..n {
+        let k = n - 1u64 - j
+        tail *= 1.0f32 - progress[k]
+        out[k] = (m.fades[k].serial, (if k == 0u64 { 1.0f32 } else { progress[k - 1u64] }) * tail)
+    }
+    out
+}
+
+priv fn graph_share(shares: [(u32, f32)], serial: u32) -> f32 {
+    for s in shares { if s.0 == serial { return s.1 } }
+    0.0f32
+}
+
+priv fn GraphMachine.go_to(mut m: GraphMachine, g: AnimGraph, clips: pe_codec.SortedMap<MotionClip>, mut tracks: Vec<GraphTrack>, to: u64, offset: f32, tick: u32, rate: f32) -> Result<(), str> {
+    let source = m.source(g, to, clips)?
+    m.state = g.states[to].name.clone()
+    m.serial = m.serial.wrapping_add(1u32)
+    m.since = tick
+    m.cycles = 0u32
+    m.clock = pe_math.f32_clamp(offset * source.span(), 0.0f32, source.span())
+    m.ended = source.ended(m.clock)
+    let at = m.clock.to_f64()
+    source.track(mut tracks, m.serial, at, at, m.clock, rate, true, true)
+    .Ok(())
+}
+
+/// The clips as they stand, for a pose whose difference decays
+priv fn cut_samples(g: AnimGraph, tracks: [GraphTrack], share: |GraphTrack| -> f32) -> Vec<CutSample> {
+    let out: Vec<CutSample> = []
+    for t in tracks {
+        let weight = share(t)
+        if weight > 0.0f32 { out.push(CutSample { clip: .Some(g.clips[t.part.clip].clone()), seconds: t.seconds, rate: t.rate, looping: t.looping, weight }) }
+    }
+    out
+}
+
+/// The first transition of the state that may be taken. Its triggers are spent.
+priv fn GraphMachine.take_way(mut m: GraphMachine, g: AnimGraph, at: u64, progress: f32) -> Option<u64> {
+    for i in g.states[at].ways {
+        let way: view GraphTransition = g.transitions[i]
+        if way.exit is .Some(x) && progress < x { continue }
+        let holds = for c in way.when { if !c.holds(m.params.view_of()) { break false } } else { true }
+        if !holds { continue }
+        for c in way.when { if g.parameters[c.parameter].kind is .Trigger { m.params[c.parameter].value = .Flag { on: false } } }
+        return .Some(i)
+    }
+    .None
+}
+
+priv fn GraphMachine.jump(mut m: GraphMachine, g: AnimGraph, clips: pe_codec.SortedMap<MotionClip>, mut tracks: Vec<GraphTrack>, to: u64, way: GraphEnter, curve: GraphCurve, tick: u32, rate: f32) -> Result<(), str> {
+    if way.blend > 0.0f32 && way.inertialize {
+        // The old clips are not played on. What is left of them is the difference at this moment.
+        let shares = m.shares()
+        let source = cut_samples(g, tracks.view_of(), |t: GraphTrack| -> f32 { graph_share(shares.view_of(), t.serial) * t.part.share })
+        m.fades.clear()
+        let first = tracks.len()
+        m.go_to(g, clips, mut tracks, to, way.offset, tick, rate)?
+        let destination = cut_samples(g, tracks[first..tracks.len()], |t: GraphTrack| -> f32 { t.part.share })
+        chain_cut(mut m.inertialize, m.serial, way.blend, move source, move destination)
+        return .Ok(())
+    }
+    if way.blend > 0.0f32 {
+        if m.fades.len() == GRAPH_MAX_FADES { let _ = m.fades.try_remove(0u64) }
+        m.fades.push(GraphFade { state: m.state.clone(), serial: m.serial, cycles: m.cycles, clock: m.clock, elapsed: 0.0f32, duration: way.blend, curve })
+    } else {
+        m.fades.clear()
+        m.inertialize.clear()
+    }
+    m.go_to(g, clips, mut tracks, to, way.offset, tick, rate)
+}
+
+/// One tick. Gameplay has set its parameters, and the answer is the clip that counts as the actor's own. `walks`
+/// knows how far the steps of a model go whose clips have no way of their root.
+@deterministic
+fn GraphMachine.step(mut m: GraphMachine, g: AnimGraph, clips: pe_codec.SortedMap<MotionClip>, walks: Option<view MotionIndex>, tick: u32, rate: f32) -> Result<GraphLead, str> {
+    m.bind(g)?
+    m.root = [0.0f32, 0.0f32, 0.0f32]
+    m.events.clear()
+    step_cut(mut m.inertialize)
+    let tracks: Vec<GraphTrack> = []
+    let entered = m.state.is_empty()
+    let progress = 0.0f32
+    let now = g.entry
+    if entered {
+        g.fits(clips)?
+        m.go_to(g, clips, mut tracks, g.entry, 0.0f32, tick, rate)?
+    } else {
+        let done = 0u64
+        for i in 0u64..m.fades.len() {
+            let .Some(at) = g.state(m.fades[i].state) else { return .Err("graph ${m.id} has no state ${m.fades[i].state}") }
+            let source = m.source(g, at, clips)?
+            let (from, to) = source.advance(mut m.fades[i].clock, mut m.fades[i].cycles, rate)
+            m.fades[i].elapsed = advance_seconds(m.fades[i].elapsed, 1.0f32)
+            source.track(mut tracks, m.fades[i].serial, from, to, m.fades[i].clock, rate, false, false)
+            if m.fades[i].elapsed >= m.fades[i].duration { done = i + 1u64 }
+        }
+        // A fade that has ended covers all before it.
+        if done > 0u64 { m.fades = [m.fades[i].clone() for i in done..m.fades.len()] }
+        let .Some(at) = g.state(m.state) else { return .Err("graph ${m.id} has no state ${m.state}") }
+        now = at
+        let source = m.source(g, at, clips)?
+        let (from, to) = source.advance(mut m.clock, mut m.cycles, rate)
+        m.ended = source.ended(m.clock)
+        progress = source.progress(m.clock, m.cycles)
+        source.track(mut tracks, m.serial, from, to, m.clock, rate, false, true)
+    }
+    // The play that went through this tick, if another takes its place
+    let left = (m.serial, m.state.clone())
+    if m.enter.take() is .Some(way) {
+        let .Some(to) = g.state(way.state) else { return .Err("graph ${m.id} has no state ${way.state}") }
+        m.jump(g, clips, mut tracks, to, way, .Smooth, tick, rate)?
+    } else if !entered && m.take_way(g, now, progress) is .Some(i) {
+        let t: view GraphTransition = g.transitions[i]
+        m.jump(g, clips, mut tracks, t.to, GraphEnter { state: "", blend: t.blend, offset: t.offset, inertialize: t.inertialize }, t.curve, tick, rate)?
+    }
+    m.show(g, clips, walks, tracks.view_of(), left)
+}
+
+/// What the tracks of a tick come to: the clips that are seen, the way of the root and the markers.
+priv fn GraphMachine.show(mut m: GraphMachine, g: AnimGraph, clips: pe_codec.SortedMap<MotionClip>, walks: Option<view MotionIndex>, tracks: [GraphTrack], left: (u32, str)) -> Result<GraphLead, str> {
+    let shares = m.shares()
+    let root = pe_math.Vec3.zero()
+    let lead: Option<GraphTrack> = .None
+    m.samples.clear()
+    for t in tracks {
+        if t.serial == m.serial && (lead is .None || (lead is .Some(best) && t.part.share > best.part.share)) { lead = .Some(t) }
+        let weight = graph_share(shares.view_of(), t.serial) * t.part.share
+        if !(weight > 0.0f32) { continue }
+        let name = g.clips[t.part.clip]
+        if clips.get_view(name) is .Some(clip) {
+            let moved = clip.sample_root_delta(t.from.to_f32(), t.to.to_f32(), t.looping)
+            if moved.valid { root = root.add(pe_math.Vec3.from_array(moved.translation).scale(weight)) }
+            else if walks is .Some(steps) && steps.sample_root_delta(name, t.from.to_f32(), t.to.to_f32()) is .Some(way) && way.valid {
+                root = root.add(pe_math.Vec3.from_array(way.translation).scale(weight))
+            }
+        }
+        m.samples.push(GraphSample {
+            clip: name.clone(), seconds: t.seconds, step: (t.to - t.from).to_f32(), looping: t.looping, weight, serial: t.serial, child: t.part.child
+        })
+    }
+    while m.samples.len() > GRAPH_MAX_SAMPLES {
+        // The smallest goes, and the newest of equal ones.
+        let least = 0u64
+        for i in 0u64..m.samples.len() { if m.samples[i].weight <= m.samples[least].weight { least = i } }
+        let _ = m.samples.try_remove(least)
+    }
+    m.root = root.to_array()
+    m.fire(g, clips, tracks, shares.view_of(), left)
+    match lead {
+        .Some(t) => .Ok(GraphLead { clip: g.clips[t.part.clip].clone(), seconds: t.seconds })
+        .None => .Err("state ${m.state} of graph ${m.id} plays no clip")
+    }
+}
+
+/// The state that plays tells of its markers, never one that fades out. A state that was left in this tick
+/// still tells what it passed before, and the one that was entered tells of a marker at its start.
+priv fn GraphMachine.fire(mut m: GraphMachine, g: AnimGraph, clips: pe_codec.SortedMap<MotionClip>, tracks: [GraphTrack], shares: [(u32, f32)], left: (u32, str)) {
+    let fired: Vec<GraphEvent> = []
+    for t in tracks {
+        if !t.part.fires { continue }
+        let .Some(clip) = clips.get_view(g.clips[t.part.clip]) else { continue }
+        if clip.markers.is_empty() && g.events[t.part.clip].is_empty() { continue }
+        let state = if t.serial == left.0 { left.1 } else { m.state }
+        let weight = graph_share(shares, t.serial) * t.part.share
+        for list in [clip.markers.view_of(), g.events[t.part.clip].view_of()] {
+            for mark in list {
+                t.passes(mark.time.to_f64(), clip.seconds.to_f64(), |at: f32| -> () {
+                    fired.push(GraphEvent { name: mark.name.clone(), state: state.clone(), clip: g.clips[t.part.clip].clone(), time: mark.time, at, weight })
+                })
+            }
+        }
+    }
+    // Markers of one moment keep their order.
+    pe_codec.sort_by_indexed(mut fired, |a: GraphEvent, b: GraphEvent| -> Ordering { if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal } })
+    fired.truncate(GRAPH_MAX_FIRED)
+    m.events = move fired
+}
+
+/// Tells when in the tick the clip passed a place, each time that it did. The start of the way does not belong
+/// to it and its end does, so nothing is told twice.
+priv fn GraphTrack.passes(t: GraphTrack, time: f64, length: f64, hit: |f32| -> ()) {
+    if t.entered {
+        if time == t.from { hit(1.0f32) }
+        return
+    }
+    if t.to <= t.from { return }
+    if !t.looping || length <= 0.0 {
+        if t.from < time && time <= t.to { hit(((time - t.from) / (t.to - t.from)).to_f32()) }
+        return
+    }
+    let first = std.f64.max(std.f64.floor((t.from - time) / length) + 1.0, 0.0)
+    for k in 0u64..GRAPH_MAX_FIRED {
+        let moment = time + (first + k.to_f64()) * length
+        if moment > t.to { return }
+        hit(((moment - t.from) / (t.to - t.from)).to_f32())
+    }
+}
+
+/// The same `t` of the way from the tick before: the clocks go back from the end of the tick, and each share
+/// comes from where it was.
+fn GraphMachine.between(mut m: GraphMachine, before: Option<view GraphMachine>, t: f32) {
+    let old: Option<view GraphMachine> = match before { .Some(o) if o.id == m.id => .Some(o), _ => .None }
+    // A locked actor holds its graph, so there is no way to go.
+    if old is .Some(o) && o == m { return }
+    if old is .Some(o) { cuts_between(mut m.inertialize, o.inertialize.view_of(), t) }
+    let n = m.inertialize.len()
+    let cut = n > 0u64 && m.inertialize[n - 1u64].serial == m.serial && m.inertialize[n - 1u64].elapsed == 0.0f32
+    for i in 0u64..m.samples.len() {
+        m.samples[i].seconds -= m.samples[i].step * (1.0f32 - t)
+        if cut { continue }
+        let was = 0.0f32
+        if old is .Some(o) {
+            for s in o.samples { if s.serial == m.samples[i].serial && s.child == m.samples[i].child { was = s.weight; break } }
+        }
+        m.samples[i].weight = was + (m.samples[i].weight - was) * t
+    }
+}

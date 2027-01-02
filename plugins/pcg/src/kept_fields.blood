@@ -1,0 +1,151 @@
+/// Carries the fields of a scene that this plugin does not know through its own types and back.
+namespace pe_pcg
+
+// ============================================================================
+// Kept: what an object of a scene holds besides the fields that pcg reads
+// ============================================================================
+
+/// The types here name only the fields that pcg works with. The rest belongs to the core or to another plugin.
+/// A command reads an object, changes it and writes it, so the rest goes along and comes back untouched. A
+/// field that the core gains later needs no change here.
+pub struct Kept {
+    /// Whole fields that the type does not know. An object, or null if there are none
+    priv fields: std.json.Value
+    /// What the type does not know inside one of its own fields, by the name of that field
+    priv inside: std.json.Value
+}
+
+impl std.Eq for Kept {
+    fn eq(a: Kept, b: Kept) -> bool { jeq(a.fields, b.fields) && jeq(a.inside, b.inside) }
+}
+
+pub fn Kept.none() -> Kept { Kept { fields: jnull(), inside: jnull() } }
+
+/// The fields of `v` that are not among `known`.
+pub fn Kept.beside(v: std.json.Value, known: [str]) -> Kept {
+    Kept { fields: json_beside(v, known), inside: jnull() }
+}
+
+pub fn Kept.clone_kept(k: Kept) -> Kept { Kept { fields: jclone(k.fields), inside: jclone(k.inside) } }
+
+pub fn Kept.is_empty(k: Kept) -> bool { k.fields is .Null && k.inside is .Null }
+
+/// Keeps a whole field.
+pub fn Kept.put(mut k: Kept, name: str, move value: std.json.Value) { k.fields = jset(k.fields, name, move value) }
+
+/// Keeps what an own field of this name holds besides what the type writes. `rest` is an object, or null for nothing.
+pub fn Kept.put_inside(mut k: Kept, name: str, move rest: std.json.Value) {
+    if rest is .Null { k.inside = without_field(k.inside, name) } else { k.inside = jset(k.inside, name, move rest) }
+}
+
+/// Forgets a field and what is inside it.
+pub fn Kept.forget(mut k: Kept, name: str) {
+    k.fields = without_field(k.fields, name)
+    k.inside = without_field(k.inside, name)
+}
+
+/// The whole fields, as an object or null.
+pub fn Kept.fields_json(k: Kept) -> std.json.Value { jclone(k.fields) }
+
+/// Adds everything to an object that is about to be written. The fields that are there already win.
+pub fn Kept.write_into(k: Kept, mut o: JObj) {
+    if k.fields is .Object { keys, values } {
+        for i in 0u64..min_u64(keys.len(), values.len()) {
+            if o.position(keys[i]) is .None { o.push_unique(keys[i].clone(), jclone(values[i])) }
+        }
+    }
+    if k.inside is .Object { keys, values } {
+        for i in 0u64..min_u64(keys.len(), values.len()) {
+            if o.position(keys[i]) is .Some(at) { o.values[at] = json_filled(o.values[at], values[i]) }
+        }
+    }
+}
+
+/// Multiplies a length, or a list of lengths, in a field that is kept whole.
+pub fn Kept.scale(mut k: Kept, name: str, by: f32) {
+    if by == 1.0f32 { return }
+    let scaled: std.json.Value = match jget(k.fields, name) {
+        .Some(.List { items }) => {
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() {
+                out.push(match j_as_f32(items[i]) { .Some(x) => jf32(x * by), .None => jclone(items[i]) })
+            }
+            jlist(move out)
+        }
+        .Some(v) => match j_as_f32(v) { .Some(x) => jf32(x * by), .None => move v }
+        .None => return
+    }
+    k.put(name, move scaled)
+}
+
+priv fn JObj.position(o: JObj, key: str) -> Option<u64> {
+    for i in 0u64..o.keys.len() { if o.keys[i] == key { return .Some(i) } }
+    .None
+}
+
+/// The fields of an object that are not among `known`, or null if there are none.
+pub fn json_beside(v: std.json.Value, known: [str]) -> std.json.Value {
+    let .Object { keys, values } = v else { return jnull() }
+    let o = JObj.new()
+    for i in 0u64..min_u64(keys.len(), values.len()) {
+        let is_known = for k in 0u64..known.len() { if known[k] == keys[i] { break true } } else { false }
+        if !is_known { o.put(keys[i], jclone(values[i])) }
+    }
+    if o.keys.is_empty() { jnull() } else { o.build() }
+}
+
+/// An object without a field, or null if nothing is left.
+priv fn without_field(v: std.json.Value, name: str) -> std.json.Value {
+    let left = jremove(v, name)
+    if left is .Object { keys, .. } && keys.len() == 0u64 { return jnull() }
+    left
+}
+
+/// `own` with what only `rest` has: fields of an object, and those inside them. Lists of the same length go item by
+/// item. Two objects with a different `type` have nothing in common.
+priv fn json_filled(own: std.json.Value, rest: std.json.Value) -> std.json.Value {
+    match (own, rest) {
+        (.Object { keys, values }, .Object { keys: more, values: added }) => {
+            if jget_str(own, "type") is .Some(a) && jget_str(rest, "type") is .Some(b) && a != b { return jclone(own) }
+            let o = JObj.with_capacity(keys.len() + more.len())
+            for i in 0u64..min_u64(keys.len(), values.len()) { o.push_unique(keys[i].clone(), jclone(values[i])) }
+            for i in 0u64..min_u64(more.len(), added.len()) {
+                match o.position(more[i]) {
+                    .Some(at) => { o.values[at] = json_filled(o.values[at], added[i]) }
+                    .None => o.push_unique(more[i].clone(), jclone(added[i]))
+                }
+            }
+            o.build()
+        }
+        (.List { items }, .List { items: more }) => {
+            if items.len() != more.len() { return jclone(own) }
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() { out.push(json_filled(items[i], more[i])) }
+            jlist(move out)
+        }
+        _ => jclone(own)
+    }
+}
+
+priv const SHAPE_FIELDS: [str; 9] = [
+    "type", "halfExtents", "radius", "halfHeight", "center", "axis", "vertices", "triangles", "parts",
+]
+
+/// What a shape holds besides the fields of `Shape`, with its `type`, or null if there is nothing.
+pub fn shape_beside(v: std.json.Value) -> std.json.Value {
+    let rest = json_beside(v, SHAPE_FIELDS)
+    let inside: Option<std.json.Value> = .None
+    if jget(v, "parts") is .Some(.List { items }) {
+        let parts = Vec.with_capacity<std.json.Value>(items.len())
+        let any = false
+        for i in 0u64..items.len() {
+            let part = shape_beside(items[i])
+            if !(part is .Null) { any = true }
+            parts.push(move part)
+        }
+        if any { inside = .Some(jlist(move parts)) }
+    }
+    if rest is .Null && inside is .None { return rest }
+    if inside is .Some(parts) { rest = jset(rest, "parts", jclone(parts)) }
+    jset(rest, "type", jstr(jget_str(v, "type") ?? ""))
+}

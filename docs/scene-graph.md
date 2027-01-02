@@ -28,7 +28,7 @@ pub fn scene() needs { Scene } {
 }
 ```
 
-- A hierarchy has up to **8 levels**.
+- A `prefab` has up to **64 levels** and **65,536 things**. Nothing may hang on itself by way of others (`prefab.cycle`, `prefab.depth`).
 - A thing with others on it keeps the scale `[1, 1, 1]` (`transform.parent_scale`).
 - Change the function, and all copies change with the next build. What somebody moved by hand in Studio stays as it is there.
 - A function that several scenes need goes into a file of its own in `recipes`.

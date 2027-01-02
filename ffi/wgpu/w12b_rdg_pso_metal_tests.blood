@@ -16,6 +16,8 @@
 ///      - Measures real hardware GPU `(start_ns, end_ns)` overlap vs serialized queue barriers,
 ///      - Reports exact GPU ms saved, overlap ratio, and max hardware concurrency with `0`
 ///        validation errors & `0` leaked leases!
+///      - Asks for an overlap on Metal alone. Elsewhere it checks that the passes are timed and that
+///        the frame is done sooner when nothing holds them apart!
 ///   3. `W12B-METAL-3`: Real Apple M2 Max Metal `PsoPrewarmCache` Cold vs Pre-Warmed Manifest
 ///      Reload (`pso_manifest.json`):
 ///      - Compiles 12 distinct real render & compute pipeline permutations (including full
@@ -338,6 +340,11 @@ test "W12B-METAL-2: Real Apple M2 Max Metal Async Compute Queue Overlap (seriali
         if ctx == 0u64 { assert false; return }
         defer { WgpuRaw.context_destroy(ctx) }
         assert WgpuRaw.context_measure_gpu(ctx, 1u32) == 1u32
+        let info = PeWgpuAdapterInfo {
+            backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
+            features: 0u32, name_len: 0u32, name: [0u8; 96],
+        }
+        assert WgpuRaw.context_adapter_info(ctx, mut info) == 0i32
 
         let (w, h) = (1920u32, 1080u32)
         let k = pe_render.Keeper.new(w, h, 1u64 << 30u64)
@@ -519,10 +526,22 @@ test "W12B-METAL-2: Real Apple M2 Max Metal Async Compute Queue Overlap (seriali
         )
         assert ser_sum.serialized && !ov_sum.serialized
         assert ser_sum.max_concurrency == 1u32
-        assert cmp.has_hardware_overlap
-        assert cmp.overlapped_max_concurrency >= 2u32
-        assert cmp.overlap_ratio > 1.05f64
-        assert ov_med < ser_med
+        // Four compute passes, two that draw and the one that presents. The last is so small that it can
+        // begin and end within one step of the card's clock, which is about a microsecond long.
+        assert ser_sum.passes.len() == 7u64 && ov_sum.passes.len() == 7u64
+        for i in 0u64..6u64 { assert ser_sum.passes[i].inclusive_ns > 0u64 && ov_sum.passes[i].inclusive_ns > 0u64 }
+        if info.backend == BACKEND_METAL {
+            assert cmp.has_hardware_overlap
+            assert cmp.overlapped_max_concurrency >= 2u32
+            assert cmp.overlap_ratio > 1.05f64
+            assert ov_med < ser_med
+        } else {
+            // Direct3D 12 and Vulkan have one queue here, and a pass may well wait for the one before it.
+            // Then the report must not speak of an overlap. The frame is done sooner all the same, as the
+            // passes follow each other without a gap.
+            assert cmp.has_hardware_overlap == (cmp.overlapped_max_concurrency >= 2u32)
+            assert cmp.overlapped_span_ms < cmp.serialized_span_ms
+        }
     }
 }
 

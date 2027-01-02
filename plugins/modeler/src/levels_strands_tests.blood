@@ -1,0 +1,116 @@
+namespace pe_modeler
+
+/// A plate with a coat of thin curved strands that end in a point, and one shape that blows them over.
+priv fn furry_plate(across:u64)->MeshSet {
+    let p=MeshPiece{
+        name:"fur",node:.None,material_index:0u32,material_name:"fur",color:[1.0f32;4],roughness:0.8f32,metallic:0.0f32
+        positions:[],normals:[],uvs:[],colors:[],joints:[],weights:[],triangles:[]
+    }
+    let blown=MeshBlend{positions:[],normals:[]}
+    let put=|mut p:MeshPiece,mut blown:MeshBlend,at:DVec3,lift:f64| {
+        p.positions.push(at)
+        p.normals.push(DVec3.Z)
+        p.uvs.push([0.25f32,lift.to_f32()])
+        p.colors.push([90u8,60u8,40u8,255u8])
+        blown.positions.push([(0.2*lift).to_f32(),0.0f32,0.0f32])
+        blown.normals.push([0.0f32;3])
+    }
+    for y in 0..9 {for x in 0..9 {put(mut p,mut blown,DVec3{x:x.to_f64()/8.0-0.5,y:0.0,z:y.to_f64()/8.0-0.5},0.0)}}
+    for y in 0..8 {for x in 0..8 {
+        let a=(y*9+x).to_u32()
+        p.triangles.push([a,a+9u32,a+1u32])
+        p.triangles.push([a+1u32,a+9u32,a+10u32])
+    }}
+    for y in 0..across {for x in 0..across {
+        let base=p.positions.len().to_u32()
+        let root=DVec3{x:(x.to_f64()+0.5)/across.to_f64()-0.5,y:0.0,z:(y.to_f64()+0.5)/across.to_f64()-0.5}
+        for k in 0..4 {
+            let up=k.to_f64()/3.0*0.04
+            let wide=if k==3 {0.0} else {0.0001}
+            let sides=if k==3 {1u64} else {2u64}
+            for s in 0..sides {
+                let side=2.0*s.to_f64()-1.0
+                put(mut p,mut blown,root+DVec3{x:side*wide,y:up,z:3.0*up*up},up)
+            }
+        }
+        for k in 0..2 {
+            let a=base+2u32*k.to_u32()
+            p.triangles.push([a,a+1u32,a+3u32])
+            p.triangles.push([a,a+3u32,a+2u32])
+        }
+        p.triangles.push([base+4u32,base+5u32,base+6u32])
+    }}
+    p.morphs.push(move blown)
+    p.node=.Some(0)
+    let rig=world.Rig.none()
+    rig.nodes.push(world.RigNode{name:"fur",parent:.None,rest:world.BoneTrs.identity(),matrix:.None})
+    rig.morphs.push(world.MorphRow{node:0u64,targets:[world.MorphTarget{name:"blown",weight:0.0f32,wrinkle:[0.0f32;4]}]})
+    MeshSet{pieces:[move p],rig:move rig,keys:[],maps:[]}
+}
+
+/// The area of all triangles above the plate
+priv fn fur_area(file:art.ModelFile,first:u64,count:u64)->f64 {
+    let area=0.0
+    for t in 0..count/3 {
+        let at=|k:u64|->DVec3 {DVec3.from_array(shared_f64(pe_math.Vec3.from_array(file.stream.vertices[file.stream.indices[first+3*t+k].to_u64()].pos)))}
+        let (a,b,c)=(at(0),at(1),at(2))
+        if a.y<=0.0 && b.y<=0.0 && c.y<=0.0 {continue}
+        area+=DVec3.cross(b-a,c-a).length()*0.5
+    }
+    area
+}
+
+/// The same as `shared_cook`, but a refusal shows in the test.
+priv fn cook_fur(move cooked:CookedModel)->CookedModel needs {std.test.Asserts} fails {pe_plugin.PluginError} {
+    shared_cook(move cooked,[]) catch {e=>{std.test.assert_eq("refused","${e}","");fail e}}
+}
+
+test "strands thin out with distance and cover as much as before" {
+    let plain=cook_layers("fur",furry_plate(40),[],[]) catch {e=>{std.test.assert_eq("${e}",true,false);return}}
+    let before=plain.file.clone()
+    let cooked=cook_fur(move plain)?
+    let file: view art.ModelFile=cooked.file
+    let p: view art.Piece=file.model.pieces[0]
+    // The finest mesh is the one it was.
+    std.test.assert_eq("finest",p.count,before.model.pieces[0].count)
+    for j in 0..p.count.to_u64() {
+        let a=file.stream.vertices[file.stream.indices[p.first.to_u64()+j].to_u64()]
+        let b=before.stream.vertices[before.stream.indices[j].to_u64()]
+        assert a.pos==b.pos && a.normal==b.normal && a.uv==b.uv && a.color==b.color
+    }
+    let whole=fur_area(file,p.first.to_u64(),p.count.to_u64())
+    assert file.model.steps.len()>=4
+    let .Some(span)=p.morph else {assert false;return}
+    let last=p.count
+    for s in file.model.steps {
+        let (first,count)=(s.ranges[0][0],s.ranges[0][1])
+        assert count<last
+        last=count
+        let share=fur_area(file,first.to_u64(),count.to_u64())/whole
+        if share<0.85 || share>1.15 {std.test.assert_eq("cover below ${s.below}","$share","1")}
+        for j in first..first+count {
+            let v=file.stream.indices[j.to_u64()]
+            assert v>=span.vertex && v<span.vertex+span.vertices
+            // Blown over by as much as its height, which its uv keeps.
+            let vertex=file.stream.vertices[v.to_u64()]
+            let moved=span.delta_at(file.stream,0,v)
+            let far=moved.position[0].to_f64()/32767.0*span.scales[0].to_f64()
+            assert near(far,0.2*vertex.uv[1].to_f64(),1.0e-5)
+        }
+    }
+    // The coarser a level, the fewer vertices it needs, and these are the first of the piece.
+    let needs=span.vertices.to_u64()
+    for s in file.model.steps {
+        let most=0u64
+        for j in s.ranges[0][0]..s.ranges[0][0]+s.ranges[0][1] {most=std.num.max(most,(file.stream.indices[j.to_u64()]-span.vertex).to_u64()+1)}
+        assert most<needs
+        needs=most
+    }
+    // Far away next to nothing is left of 8,000 triangles.
+    assert last<3u32*400u32
+    // Once more gives the same and leaves nothing behind.
+    let n=file.stream.vertices.len()
+    let again=cook_fur(CookedModel{file:cooked.file.clone(),bytes:[],digest:"",levels:[],notices:[]})?
+    std.test.assert_eq("vertices",again.file.stream.vertices.len(),n)
+    std.test.assert_eq("steps",again.file.model.steps.len(),cooked.file.model.steps.len())
+}

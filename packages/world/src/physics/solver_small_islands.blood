@@ -13,73 +13,75 @@ struct JointAssembly {
     pub busy: bool
 }
 
+/// Ready for other joints, or for the same ones in the next substep. Then its plan is still good.
 @deterministic
-priv fn divide_assemblies(states: [JointState], moving: [SolverBody], most: u64) -> Option<Vec<JointAssembly>> {
-    if states.is_empty() { return .Some(Vec.new<JointAssembly>()) }
+priv fn JointAssembly.reuse(mut a: JointAssembly) {
+    a.states.clear()
+    a.places.clear()
+    a.busy = false
+    a.ws.clear()
+    a.ws.passed = 0u64
+    a.ws.exact = 0u64
+}
+
+/// Puts the joints that hang together into one of `out` each, which keep their memory from before. False if one
+/// of them gets `most` joints or more. Then there are none.
+@deterministic
+priv fn divide_assemblies(states: [JointState], moving: [SolverBody], most: u64, mut out: Vec<JointAssembly>) -> bool {
+    if states.is_empty() { out.clear(); return true }
     let nb = moving.len()
     let bonds = JointBonds.new(nb)
     for i in 0u64..states.len() {
         let _ = bonds.join(states[i].pair, moving)
     }
-    let owner = Vec.with_capacity<u32>(nb)
-    for _ in 0u64..nb { owner.push(NONE_U32) }
-    let assemblies = Vec.new<JointAssembly>()
+    let owner = Vec.filled<u32>(nb, NONE_U32)
+    let count = 0u64
     for i in 0u64..states.len() {
         let st = states[i]
         let key_b = if moving[st.pair.a.to_u64()].dynamic { st.pair.a } else { st.pair.b }
         let root_b = bonds.root(key_b).to_u64()
-        let own = owner[root_b]
-        if own == NONE_U32 {
-            let idx = assemblies.len().to_u32()
-            owner[root_b] = idx
-            assemblies.push(JointAssembly {
-                states: Vec.new<JointState>()
-                ws: JointWorkspace.new()
-                bodies: Vec.new<SolverBody>()
-                places: Vec.new<u32>()
-                busy: false
-            })
-            own = idx
+        if owner[root_b] == NONE_U32 {
+            owner[root_b] = count.to_u32()
+            if count < out.len() {
+                out[count].reuse()
+            } else {
+                out.push(JointAssembly {
+                    states: Vec.new<JointState>()
+                    ws: JointWorkspace.new()
+                    bodies: Vec.new<SolverBody>()
+                    places: Vec.new<u32>()
+                    busy: false
+                })
+            }
+            count += 1u64
         }
-        assemblies[own.to_u64()].states.push(st)
+        out[owner[root_b].to_u64()].states.push(st)
     }
-    for i in 0u64..assemblies.len() {
-        if assemblies[i].states.len() >= most { return .None }
+    out.truncate(count)
+    for i in 0u64..count {
+        if out[i].states.len() >= most { out.clear(); return false }
     }
-    let count = assemblies.len()
-    if count > 1u64 {
-        for ai in 0u64..count {
-            let pl = Vec.new<u32>()
-            for si in 0u64..assemblies[ai].states.len() {
-                pl.push(assemblies[ai].states[si].pair.a)
-                pl.push(assemblies[ai].states[si].pair.b)
-            }
-            // Insertion sort & dedup `pl`
-            for i in 1u64..pl.len() {
-                let k = pl[i]
-                let j = i
-                while j > 0u64 && pl[j - 1u64] > k { pl[j] = pl[j - 1u64]; j -= 1u64 }
-                pl[j] = k
-            }
-            let dedup = Vec.with_capacity<u32>(pl.len())
-            for i in 0u64..pl.len() {
-                if i == 0u64 || pl[i] != pl[i - 1u64] { dedup.push(pl[i]) }
-            }
-            for si in 0u64..assemblies[ai].states.len() {
-                let pa = assemblies[ai].states[si].pair.a
-                let pb = assemblies[ai].states[si].pair.b
-                let la: u32 = 0u32
-                let lb: u32 = 0u32
-                for k in 0u64..dedup.len() {
-                    if dedup[k] == pa { la = k.to_u32() }
-                    if dedup[k] == pb { lb = k.to_u32() }
-                }
-                assemblies[ai].states[si].pair = LocalPair { a: la, b: lb }
-            }
-            assemblies[ai].places = move dedup
+    if count == 1u64 { return true }
+    // The bodies of each in order, and the pairs by their places there
+    let place = Vec.filled<u32>(nb, 0u32)
+    for ai in 0u64..count {
+        let mine = Vec.with_capacity<u32>(out[ai].states.len() * 2u64)
+        for si in 0u64..out[ai].states.len() {
+            mine.push(out[ai].states[si].pair.a)
+            mine.push(out[ai].states[si].pair.b)
+        }
+        std.slice.sort_unstable(mut mine)
+        for i in 0u64..mine.len() {
+            if i > 0u64 && mine[i] == mine[i - 1u64] { continue }
+            place[mine[i].to_u64()] = out[ai].places.len().to_u32()
+            out[ai].places.push(mine[i])
+        }
+        for si in 0u64..out[ai].states.len() {
+            let pair = out[ai].states[si].pair
+            out[ai].states[si].pair = LocalPair { a: place[pair.a.to_u64()], b: place[pair.b.to_u64()] }
         }
     }
-    .Some(move assemblies)
+    true
 }
 
 @deterministic
@@ -107,6 +109,25 @@ priv fn assembly_push_bodies(a: view JointAssembly, mut moving: [SolverBody]) {
             moving[idx].w = ab.w
             moving[idx].woken = ab.woken
         }
+    }
+}
+
+/// Takes a step with every assembly of a group and hands its speeds on. No two of them move the same body, so they
+/// come to the same one by one and, with `spread`, on several threads.
+@deterministic
+priv fn each_assembly(
+    mut all: Vec<JointAssembly>, mut moving: Vec<SolverBody>, spread: bool, step: |mut JointAssembly, [SolverBody]| -> () from {},
+) {
+    let na = all.len()
+    let nm = moving.len()
+    if spread {
+        let before = moving.view_of()
+        let every = all.slice_mut(0u64, na)
+        std.sync.SimPool.par_chunks_mut(mut every, 1u64, |_i, mut chunk| { step(mut chunk[0u64], before) })
+    }
+    for ai in 0u64..na {
+        if !spread { step(mut all[ai], moving.view_of()) }
+        assembly_push_bodies(all[ai], mut moving.slice_mut(0u64, nm))
     }
 }
 
@@ -162,6 +183,9 @@ struct SmallBatchOut {
     pub body_outs: Vec<SmallBodyOut>
     pub joint_outs: Vec<SmallJointOut>
     pub obs_outs: Vec<(u32, ObsRec)>
+    // #if pe-contact-witnesses
+    pub witnesses: Vec<ContactWitness> = []
+    // #endif pe-contact-witnesses
     pub mf_outs: Vec<(u32, std.Cow<CachedManifold>)>
     pub dyn_supports: Vec<SmallDynSupport>
     pub shared_supports: Vec<SupportMark>
@@ -336,15 +360,6 @@ fn prepare_small_island(
     }
 }
 
-@deterministic
-fn divide_small_joints(sc: SmallIslandScratch) -> Vec<JointAssembly> {
-    if sc.joint_states.is_empty() { return Vec.new<JointAssembly>() }
-    match divide_assemblies(sc.joint_states.view_of(), sc.moving.view_of(), 1000000000u64) {
-        .Some(a) => move a
-        .None => Vec.new<JointAssembly>()
-    }
-}
-
 /// Builds the rows of the joints for a substep. Joints and contacts begin with their last forces.
 @deterministic
 fn start_small_solve(
@@ -355,35 +370,17 @@ fn start_small_solve(
     h: f64,
     tick_dt: f64,
     first: bool,
+    spread: bool,
 ) {
     let nc = sc.contacts.len()
     let nm = sc.moving.len()
-    let na = assemblies.len()
-    if na == 1u64 {
-        assemblies[0u64].ws.begin(sc.moving.view_of())
-        for si in 0u64..assemblies[0u64].states.len() {
-            let pair = assemblies[0u64].states[si].pair
-            let a: view SolverBody = sc.moving[pair.a.to_u64()]
-            let b: view SolverBody = sc.moving[pair.b.to_u64()]
-            let j_idx = links[assemblies[0u64].states[si].joint_index.to_u64()].joint_idx
-            build_substep_rows(joints[j_idx], mut assemblies[0u64].states[si], a, b, h, tick_dt, first, mut assemblies[0u64].ws.rows)
-        }
+    if assemblies.len() == 1u64 {
+        build_single_assembly_rows(mut assemblies[0u64], sc.moving.view_of(), joints, links, h, tick_dt, first)
         warm_start_joint_rows(assemblies[0u64].ws.rows.view_of(), mut sc.moving.slice_mut(0u64, nm))
-    } else if na > 1u64 {
-        for ai in 0u64..na {
-            assembly_pull_bodies(mut assemblies[ai], sc.moving.view_of(), true)
-            let nb_a = assemblies[ai].bodies.len()
-            assemblies[ai].ws.begin(assemblies[ai].bodies.view_of())
-            for si in 0u64..assemblies[ai].states.len() {
-                let pair = assemblies[ai].states[si].pair
-                let a: view SolverBody = assemblies[ai].bodies[pair.a.to_u64()]
-                let b: view SolverBody = assemblies[ai].bodies[pair.b.to_u64()]
-                let j_idx = links[assemblies[ai].states[si].joint_index.to_u64()].joint_idx
-                build_substep_rows(joints[j_idx], mut assemblies[ai].states[si], a, b, h, tick_dt, first, mut assemblies[ai].ws.rows)
-            }
-            warm_start_joint_rows(assemblies[ai].ws.rows.view_of(), mut assemblies[ai].bodies.slice_mut(0u64, nb_a))
-            assembly_push_bodies(assemblies[ai], mut sc.moving.slice_mut(0u64, nm))
-        }
+    } else {
+        each_assembly(mut assemblies, mut sc.moving, spread, |mut a, moving| {
+            assembly_begin_substep(mut a, moving, joints, links, h, tick_dt, first)
+        })
     }
     for c in 0u64..nc {
         let p = sc.contacts[c].pair
@@ -391,9 +388,17 @@ fn start_small_solve(
     }
 }
 
+@deterministic
+priv fn any_unsettled(assemblies: Vec<JointAssembly>) -> bool {
+    for ai in 0u64..assemblies.len() { if !assemblies[ai].ws.settled { return true } }
+    false
+}
+
 /// The passes before the bodies of a small group move.
 @deterministic
-fn solve_small_bias(mut sc: SmallIslandScratch, mut assemblies: Vec<JointAssembly>, inv_h: f64, bias_iters: u64, joint_passes: JointPasses) {
+fn solve_small_bias(
+    mut sc: SmallIslandScratch, mut assemblies: Vec<JointAssembly>, inv_h: f64, bias_iters: u64, joint_passes: JointPasses, spread: bool,
+) {
     let nc = sc.contacts.len()
     let nm = sc.moving.len()
     let na = assemblies.len()
@@ -401,13 +406,8 @@ fn solve_small_bias(mut sc: SmallIslandScratch, mut assemblies: Vec<JointAssembl
     for pass in 0u64..bias_iters {
         if na == 1u64 {
             assemblies[0u64].ws.solve_there(mut sc.moving.slice_mut(0u64, nm), inv_h, free)
-        } else if na > 1u64 {
-            for ai in 0u64..na {
-                assembly_pull_bodies(mut assemblies[ai], sc.moving.view_of(), false)
-                let nb_a = assemblies[ai].bodies.len()
-                assemblies[ai].ws.solve_there(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, free)
-                assembly_push_bodies(assemblies[ai], mut sc.moving.slice_mut(0u64, nm))
-            }
+        } else if any_unsettled(assemblies) {
+            each_assembly(mut assemblies, mut sc.moving, spread, |mut a, moving| { assembly_solve_there_step(mut a, moving, inv_h, free) })
         }
         if nc > 0u64 {
             solve_contacts_symm_bias(mut sc.contacts.slice_mut(0u64, nc), mut sc.moving.slice_mut(0u64, nm), inv_h)
@@ -426,25 +426,10 @@ fn solve_small_bias(mut sc: SmallIslandScratch, mut assemblies: Vec<JointAssembl
                     assemblies[0u64].ws.gradient.interrupt()
                 }
             }
-        } else if na > 1u64 {
-            for ai in 0u64..na {
-                assembly_pull_bodies(mut assemblies[ai], sc.moving.view_of(), false)
-                let nb_a = assemblies[ai].bodies.len()
-                let ch = assemblies[ai].ws.solve_back(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, pass, joint_passes, free)
-                let settled = joint_passes.is_settled(ch)
-                assemblies[ai].busy = !settled && joint_passes.bias > bias_iters
-                if assemblies[ai].busy && pass + 1u64 == bias_iters {
-                    if !assemblies[ai].ws.settle(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, bias_iters, joint_passes) {
-                        assemblies[ai].ws.solve_there(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, free)
-                    } else if free {
-                        assemblies[ai].busy = false
-                    } else {
-                        assemblies[ai].ws.guided = false
-                        assemblies[ai].ws.gradient.interrupt()
-                    }
-                }
-                assembly_push_bodies(assemblies[ai], mut sc.moving.slice_mut(0u64, nm))
-            }
+        } else {
+            each_assembly(mut assemblies, mut sc.moving, spread, |mut a, moving| {
+                assembly_solve_back_step(mut a, moving, inv_h, pass, bias_iters, joint_passes, free)
+            })
         }
     }
     let any_busy = false
@@ -461,37 +446,26 @@ fn solve_small_bias(mut sc: SmallIslandScratch, mut assemblies: Vec<JointAssembl
                 let _ = solve_rows_dir(mut assemblies[0u64].ws.rows.slice_mut(0u64, nr), mut sc.moving.slice_mut(0u64, nm), inv_h, true, false, false)
             }
         } else {
-            for ai in 0u64..na {
-                assembly_pull_bodies(mut assemblies[ai], sc.moving.view_of(), false)
-                let nb_a = assemblies[ai].bodies.len()
-                if assemblies[ai].busy {
-                    let _ = assemblies[ai].ws.solve_back(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, joint_passes.bias - 1u64, joint_passes, free)
-                } else {
-                    let nr = assemblies[ai].ws.rows.len()
-                    let _ = solve_rows_dir(mut assemblies[ai].ws.rows.slice_mut(0u64, nr), mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, true, false, false)
-                }
-                assembly_push_bodies(assemblies[ai], mut sc.moving.slice_mut(0u64, nm))
-            }
+            each_assembly(mut assemblies, mut sc.moving, spread, |mut a, moving| {
+                assembly_solve_busy_step(mut a, moving, inv_h, joint_passes, free)
+            })
         }
     }
 }
 
 /// The passes after they have moved. Adds up the forces of the substep.
 @deterministic
-fn relax_small_island(mut sc: SmallIslandScratch, mut assemblies: Vec<JointAssembly>, inv_h: f64, joint_passes: JointPasses) {
+fn relax_small_island(
+    mut sc: SmallIslandScratch, mut assemblies: Vec<JointAssembly>, inv_h: f64, joint_passes: JointPasses, spread: bool,
+) {
     let nc = sc.contacts.len()
     let nm = sc.moving.len()
     let na = assemblies.len()
     // Bias-free velocity relaxation
     if na == 1u64 {
         assemblies[0u64].ws.relax(mut sc.moving.slice_mut(0u64, nm), inv_h, joint_passes, true)
-    } else if na > 1u64 {
-        for ai in 0u64..na {
-            assembly_pull_bodies(mut assemblies[ai], sc.moving.view_of(), true)
-            let nb_a = assemblies[ai].bodies.len()
-            assemblies[ai].ws.relax(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, joint_passes, true)
-            assembly_push_bodies(assemblies[ai], mut sc.moving.slice_mut(0u64, nm))
-        }
+    } else {
+        each_assembly(mut assemblies, mut sc.moving, spread, |mut a, moving| { assembly_relax_step(mut a, moving, inv_h, joint_passes) })
     }
     if nc > 0u64 {
         let mov_sl = sc.moving.slice_mut(0u64, nm)
@@ -559,6 +533,10 @@ priv fn prepare_and_solve_small_island(
     hertz: f64,
     damping_ratio: f64,
     contact_speed: f64,
+    // #if pe-contact-witnesses
+    witness_layers: u32,
+    mut witnesses: Vec<ContactWitness>,
+    // #endif pe-contact-witnesses
     substeps: u64,
     bias_iters: u64,
     joint_passes: JointPasses,
@@ -572,11 +550,17 @@ priv fn prepare_and_solve_small_island(
         mut sc, isl, bodies, links, patches, touches, cached_manifolds, slot, island_bodies, island_touches, island_links,
         impulses_push, impulses_twist, hertz, damping_ratio, contact_speed, h,
     )
+    // #if pe-contact-witnesses
+    if witness_layers != 0u32 {
+        capture_contact_witnesses(witness_layers, bodies, sc.moving.view_of(), mut sc.contacts, mut witnesses)
+    }
+    // #endif pe-contact-witnesses
     let dc = isl.b_hi - isl.b_lo
     let inv_h = 1.0 / h
     let nc = sc.contacts.len()
     let nm = sc.moving.len()
-    let assemblies = divide_small_joints(sc)
+    let assemblies = Vec.new<JointAssembly>()
+    let _ = divide_assemblies(sc.joint_states.view_of(), sc.moving.view_of(), 1000000000u64, mut assemblies)
 
     for s in 0u64..substeps {
         // 1. Velocity kick
@@ -594,8 +578,8 @@ priv fn prepare_and_solve_small_island(
             }
         }
         // 3 and 4. Joint rows, warm start and bias passes
-        start_small_solve(mut sc, mut assemblies, joints, links, h, tick_dt, s == 0u64)
-        solve_small_bias(mut sc, mut assemblies, inv_h, bias_iters, joint_passes)
+        start_small_solve(mut sc, mut assemblies, joints, links, h, tick_dt, s == 0u64, false)
+        solve_small_bias(mut sc, mut assemblies, inv_h, bias_iters, joint_passes, false)
 
         // 5. Integrate positions & orientations
         for i in dc..nm {
@@ -625,7 +609,7 @@ priv fn prepare_and_solve_small_island(
         }
 
         // 7 to 9. Bias-free relaxation, restitution and the forces of the substep
-        relax_small_island(mut sc, mut assemblies, inv_h, joint_passes)
+        relax_small_island(mut sc, mut assemblies, inv_h, joint_passes, false)
     }
 
     keep_small_joints(mut sc, assemblies)
@@ -692,10 +676,20 @@ fn export_small_contacts(
         let c_idx = touches[t_idx.to_u64()].cached_idx
         let ba: view SolverBody = sc.moving[c.pair.a.to_u64()]
         let bb: view SolverBody = sc.moving[c.pair.b.to_u64()]
-        if c.deepest_touched_detail(ba, bb) is .Some((contact, feat, cs, ts)) {
+        // #if pe-contact-witnesses
+        let witness = 0u32
+        // #endif pe-contact-witnesses
+        if c.deepest_contact(ba, bb,
+            // #if pe-contact-witnesses
+            mut witness,
+            // #endif pe-contact-witnesses
+        ) is .Some((contact, feat, cs, ts)) {
             out.obs_outs.push((t_idx, ObsRec {
                 pair: BodyPair { a: c.global_a, b: c.global_b }
                 contact, feature: feat, sensor: false,
+                // #if pe-contact-witnesses
+                witness,
+                // #endif pe-contact-witnesses
                 impulse: c.total_event_impulse(), tangent_impulse: c.total_tangent_impulse(),
                 closing_speed: cs, tangent_speed: ts,
             }))

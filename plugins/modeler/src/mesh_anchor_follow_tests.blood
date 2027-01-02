@@ -1,0 +1,109 @@
+namespace pe_modeler
+
+priv const APRON: u64 = 40
+
+/// Where a point of the apron is: two halves side by side, which hang in folds.
+priv fn apron_place(v:u64)->DVec3 {
+    let half=v/((APRON+1)*(APRON+1))
+    let k=v%((APRON+1)*(APRON+1))
+    let x=(k%(APRON+1)).to_f64()/APRON.to_f64()
+    let y=(k/(APRON+1)).to_f64()/APRON.to_f64()
+    DVec3.new(half.to_f64()*0.5+0.45*x,1.0-0.9*y,0.06*y*kernel.sin(9.0*x+2.0*y))
+}
+
+/// Everything that `model.mesh` needs for it. Each half is a panel that hangs from its upper edge, and a
+/// plain plate of the same material family lies beside them.
+priv fn apron_mesh(shared:bool)->str {
+    let (places,faces,joints,weights,pins):(Vec<str>,Vec<str>,Vec<str>,Vec<str>,Vec<str>)=([],[],[],[],[])
+    let side=APRON+1
+    for v in 0..2*side*side {
+        let p=apron_place(v)
+        places.push("${kernel.fixed(p.x,7)},${kernel.fixed(p.y,7)},${kernel.fixed(p.z,7)}")
+        joints.push("[0,0,0,0]")
+        weights.push("[1,0,0,0]")
+    }
+    for half in 0..2 {for y in 0..APRON {for x in 0..APRON {
+        let a=half*side*side+y*side+x
+        faces.push("$a,${a+side},${a+1},${a+1},${a+side},${a+side+1}")
+    }}}
+    for x in 0..side {pins.push("$x")}
+    let panel=|name:str,first:u64|->str {
+        "{\"id\":\"$name\",\"visualRanges\":[[$first,${side*side}]],\"pins\":[${std.text.join(pins,",")}]}"
+    }
+    let cloth="{\"material\":\"wool\",\"fitTargets\":[],\"params\":{\"thickness\":0.004},\"panels\":[${panel("left",0)},${panel("right",side*side)}]}"
+    let mesh="{\"positions\":[${std.text.join(places,",")}],\"triangles\":[${std.text.join(faces,",")}],\"joints\":[${std.text.join(joints,",")}],\"weights\":[${std.text.join(weights,",")}]}"
+    let way=if shared {"\"sharedVertices\":true"} else {"\"levels\":[]"}
+    "{\"id\":\"apron\",$way,\"joints\":[{\"name\":\"belt\",\"head\":[0,1,0]}],\"materials\":[{\"name\":\"wool\",\"color\":\"#806040\"}],\"pieces\":[{\"name\":\"cloth\",\"mesh\":$mesh,\"anchoredCloth\":$cloth}]}"
+}
+
+priv fn apron_call(mut lab:ModelerLab,op:str,args:str)->std.json.Value needs {std.test.Asserts} {
+    match lab.call_raw(op,args) {
+        .Ok(text)=>std.json.Value.parse(text) catch {e=>{std.test.assert_eq("$op: ${e}",true,false);std.json.Value.Null}}
+        .Err(e)=>{std.test.assert_eq("$op: ${e}",true,false);std.json.Value.Null}
+    }
+}
+
+/// The stored model and what its cloth counts on
+priv fn apron_read(mut lab:ModelerLab,answer:std.json.Value)->(art.ModelFile,AnchorRecord) needs {std.test.Asserts} fails {pe_plugin.PluginError} {
+    let digest=text_arg(answer,"digest") ?? ""
+    let told=apron_call(mut lab,"model.inspect","{\"id\":\"apron\",\"what\":\"anchoredCloth\"}")
+    let record=std.json.decode<AnchorRecord>(j_obj(told,"anchoredCloth").encode()) catch {_=>fail anchor_bad("record","unreadable")}
+    std.test.assert_eq("name",record.digest,digest)
+    let .Some(bytes)=lab.blobs.get_cloned("$digest.model") else {fail anchor_bad("model","missing")}
+    (art.ModelFile.read(bytes) catch {_=>fail anchor_bad("model","unreadable")},move record)
+}
+
+/// Whether each control is the point that it came from, and each panel has all points of its half and no other.
+priv fn apron_holds(file:art.ModelFile,record:AnchorRecord) needs {std.test.Asserts} {
+    let side=APRON+1
+    let surface: view AnchorSurface=record.surfaces[0]
+    std.test.assert_eq("points",surface.vertex_count,2*side*side)
+    let p: view art.Piece=file.model.pieces[0]
+    let lo=std.u32.MAX
+    for v in file.stream.indices.view_of()[p.first.to_u64()..p.first.to_u64()+p.count.to_u64()] {lo=std.num.min(lo,v)}
+    let place=|v:u32|->DVec3 {DVec3.from_array(shared_f64(pe_math.Vec3.from_array(file.stream.vertices[(lo+v).to_u64()].pos)))}
+    for half in 0..2 {
+        let panel: view AnchorPanel=surface.panels[half]
+        std.test.assert_eq("controls",panel.vertices.len(),side*side)
+        let worst=0.0
+        for i in 0..panel.vertices.len() {worst=kernel.max(worst,(place(panel.vertices[i])-apron_place(half*side*side+i)).length())}
+        assert worst<1.0e-4
+        let count=0u64
+        for r in panel.visual_ranges {
+            count+=r[1].to_u64()
+            for v in r[0]..r[0]+r[1] {assert (place(v).x>0.475)==(half==1)}
+        }
+        std.test.assert_eq("span",count,side*side)
+    }
+}
+
+test "fitted cloth counts on the same points when levels give them another order" {
+    let lab=ModelerLab.new()
+    let plain=apron_call(mut lab,"model.mesh",apron_mesh(false))
+    let (first,bound)=apron_read(mut lab,plain)?
+    apron_holds(first,bound)
+    // Levels made with the mesh, and later for one that is there already, end the same.
+    let after=apron_call(mut lab,"model.levels",r#"{"id":"apron","sharedVertices":true}"#)
+    let (late,moved)=apron_read(mut lab,after)?
+    apron_holds(late,moved)
+    let at_once=apron_call(mut lab,"model.mesh",apron_mesh(true))
+    let (file,record)=apron_read(mut lab,at_once)?
+    apron_holds(file,record)
+    std.test.assert_eq("same",record.digest,moved.digest)
+    // The corners of the finest triangles are where they were.
+    std.test.assert_eq("corners",file.model.pieces[0].count,first.model.pieces[0].count)
+    // The coarser a level, the fewer of the points it needs, and these come first.
+    assert file.model.steps.len()>1
+    let needs=file.stream.vertices.len().to_u32()
+    for s in file.model.steps {
+        let most=0u32
+        for v in file.stream.indices.view_of()[s.ranges[0][0].to_u64()..(s.ranges[0][0]+s.ranges[0][1]).to_u64()] {most=std.num.max(most,v+1u32)}
+        assert most<needs
+        needs=most
+    }
+    assert needs.to_u64()*8<file.stream.vertices.len()
+    // Once more changes nothing.
+    let again=apron_call(mut lab,"model.levels",r#"{"id":"apron","sharedVertices":true}"#)
+    let (still,kept)=apron_read(mut lab,again)?
+    apron_holds(still,kept)
+}

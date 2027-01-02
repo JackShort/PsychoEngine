@@ -12,11 +12,12 @@ build_dev="${PE_BUILD_DEV:-0}"
 build_release="${PE_RELEASE_BUILD:-0}"
 build_opt="${PE_BUILD_OPT:-}"
 build_lto="${PE_BUILD_LTO:-off}"
+build_symbols="${PE_CLI_SYMBOLS:-0}"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -h|--help)
       cat <<'EOF'
-Usage: ./scripts/build.sh [--dev] [--release] [--opt 0|1|2|3|s|z] [--lto off|thin|full] [--force] [--no-wasm] [--force-wasm]
+Usage: ./scripts/build.sh [--dev] [--release] [--opt 0|1|2|3|s|z] [--lto off|thin|full] [--symbols] [--force] [--no-wasm] [--force-wasm]
 
 Build the native Pure-Venom CLI (`targets/pe` -> `target/release/engine`)
 and freestanding 0-import Wasm32 WebGPU player (`targets/player-web` -> `target/client/`),
@@ -27,7 +28,8 @@ for fast local CLI iteration (`--dev` uses `--dev --lto off`; `--opt 2` / `PE_BU
 selects uniform `-O2`; `--release`, `PE_RELEASE_BUILD=1`, `--lto thin`, or `PE_BUILD_LTO=thin`
 builds full `--release --fp-strict --lto <mode>`). Both the CLI and `target/client/player_bg.wasm`
 are skipped when already up-to-date (`--force` / `PE_FORCE_CLI=1` and `--force-wasm` /
-`PE_FORCE_WASM=1` force fresh builds).
+`PE_FORCE_WASM=1` force fresh builds). `--symbols` (or `PE_CLI_SYMBOLS=1`) keeps the names of
+functions in the CLI, for profiles of long authoring commands.
 EOF
       exit 0
       ;;
@@ -45,6 +47,9 @@ EOF
       ;;
     --release)
       build_release=1
+      ;;
+    --symbols)
+      build_symbols=1
       ;;
     --opt=*)
       build_opt="${1#--opt=}"
@@ -101,6 +106,7 @@ if [ "${_PE_WITH_ENV:-0}" != "1" ]; then
     PE_RELEASE_BUILD="$build_release" \
     PE_BUILD_OPT="$build_opt" \
     PE_BUILD_LTO="$build_lto" \
+    PE_CLI_SYMBOLS="$build_symbols" \
     "$ROOT/scripts/with-env" "$0"
 fi
 
@@ -152,6 +158,10 @@ elif [ "$build_release" = "1" ] || [ "$build_lto" != "off" ]; then
 else
   opt_desc="--opt 1 --pkg-opt world=3,art=3,pe-math=3 --fp-strict --lto off"
   profile_key="local:opt=1:hot=world,art,pe-math:lto=off"
+fi
+if [ "$build_symbols" = "1" ]; then
+  opt_desc="$opt_desc --symbols"
+  profile_key="$profile_key:symbols"
 fi
 
 # The engine carries the digests of both players' sources, and each player its own, so the engine
@@ -238,6 +248,11 @@ build_cli_now() {
   rm -f "$raw_bin.publish.lock" "$tmp_bin.publish.lock" "$out_bin.publish.lock"
 }
 
+# A Windows program loads OpenSSL from its own folder.
+libraries_beside_cli() {
+  if [ "$is_win" -eq 1 ]; then python3 -B "$ROOT/scripts/native_libraries.py" --beside "$out_bin"; fi
+}
+
 # When BOTH CLI (`--slot pe`) and Wasm (`--slot wasm`) need rebuilding on POSIX with
 # isolated slots (no explicit VENOM_DB/PE_WASM_DB/PE_LINK_GAME), run them concurrently
 # via Blood's built-in jobserver (`BLOOD_JOBSERVER=1`).
@@ -267,6 +282,7 @@ else
   fi
 fi
 
+libraries_beside_cli
 echo "==> [build] Verifying ./pe --version and ./pe doctor..."
 "$ROOT/pe" --version
 doctor_json=$("$ROOT/pe" doctor)

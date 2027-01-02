@@ -23,6 +23,54 @@ test "each component is described with its fields" {
     assert asked_plainly(mut svc, "schema.describe", "{\"name\":\"Light\"}").contains("\"maximum\":4000000.0,\"description\":\"lm\"")
 }
 
+/// A world whose bodies together have every field that is written of a body.
+priv fn bodies_of_all_fields() -> Result<world.Physics, str> {
+    let level = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let w = world.Physics.default()
+    let wall = world.Body.default()
+    wall.kind = .Static
+    wall.add_solid(
+        0u16, [[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32]],
+        [[0u16, 2u16, 1u16], [0u16, 1u16, 3u16], [0u16, 3u16, 2u16], [1u16, 2u16, 3u16]],
+    )?
+    wall.surfaces = ["stone"]
+    wall.triangle_surfaces = [0u16, 0u16, 0u16, 0u16]
+    wall.uvs = [[0.0f32, 0.0f32], [1.0f32, 0.0f32], [0.0f32, 1.0f32], [1.0f32, 1.0f32]]
+    w.insert("wall", wall, [0.0f32, 0.0f32, 0.0f32], level)?;
+    let lift = world.Body.default()
+    lift.kind = .Kinematic
+    w.insert("lift", lift, [9.0f32, 9.0f32, 9.0f32], level)?;
+    let crate = world.Body.default()
+    crate.shape = .Compound { parts: [.Cylinder { radius: 0.5f32, half_height: 0.5f32, center: [0.0f32, 0.0f32, 0.0f32], axis: [0.0f32, 1.0f32, 0.0f32] }] }
+    crate.part_surfaces = [.Some("wood")]
+    crate.surface = .Some("wood")
+    crate.overlaps = 2u32
+    crate.group = 3u32
+    crate.inertia = .Some([1.0f32, 1.0f32, 1.0f32])
+    crate.inertia_orientation = .Some([0.6f32, 0.0f32, 0.0f32, 0.8f32])
+    crate.center_of_mass = [0.1f32, 0.0f32, 0.0f32]
+    crate.frame = .Some("lift")
+    w.insert("crate", crate, [5.0f32, 5.0f32, 5.0f32], level)?;
+    .Ok(w)
+}
+
+test "the description of a body has the fields that a body has, and no others" {
+    let svc = EngineService.local("none", Project.blank("none", "None"))
+    let told = object_value(asked_plainly(mut svc, "describe", "{\"name\":\"component.Body\"}"))
+    let .Some(schema) = told.get_view("inputSchema") else { assert false; return }
+    let .Some(.Object { keys: described, .. }) = schema.get_view("properties") else { assert false; return }
+    let w = match bodies_of_all_fields() { .Ok(w) => w, .Err(why) => { std.test.assert_eq("bodies: $why", false, true); return } }
+    let text = object_value(w.snapshot_json())
+    let .Some(.Object { values, .. }) = text.get_view("bodies") else { assert false; return }
+    let written = pe_codec.SortedMap.new<bool>()
+    for e in values.view_of() {
+        let .Some(.Object { keys, .. }) = e.get_view("body") else { assert false; return }
+        for key in keys.view_of() { let _ = written.insert(key.clone(), true) }
+    }
+    for key in described.view_of() { std.test.assert_eq(key, written.contains(key), true) }
+    std.test.assert_eq("fields", described.len(), written.len())
+}
+
 test "one field of the ground is described alone, and a wrong name gets the right ones" {
     let svc = EngineService.local("none", Project.blank("none", "None"))
     let turf = asked_plainly(mut svc, "schema.describe", "{\"name\":\"terrain.turf\"}")

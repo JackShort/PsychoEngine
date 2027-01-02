@@ -5,13 +5,14 @@
   native_libraries.py --platform linux-x64
   native_libraries.py --check            change nothing, say what is missing or different
 
-SDL comes from its own release for Windows. On a Mac and on Linux it is the one that is installed.
+SDL comes from its own release for Windows, and OpenSSL from the signed build that Python ships there. On a
+Mac and on Linux they are the ones that are installed.
 scripts/wgpu.sh makes the graphics library.
 
 An archive has a fixed version and a SHA-256, and a file from it is only used if the archive matches.
 It is taken from --from or PSYCHOENGINE_LIBRARIES (a folder that holds the archives, at any depth),
 else from PsychoEngine-tools beside the main checkout, else from ffi/.archives, and downloaded into
-that folder only if none has it. --offline never downloads.
+that folder only if none has it. --offline or PE_OFFLINE=1 never downloads.
 
 meshoptimizer is built from the sources in the tree with clang++ (or CXX), or on Windows with cl from a
 Visual Studio prompt. That needs a computer of the platform itself.
@@ -33,6 +34,7 @@ RECEIPT = "libraries.json"
 BROTLI_RECEIPT = "brotli.json"
 CODECS_VENDOR_RECEIPT = "lib/codecs-vendor.json"
 SDL = "https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/"
+OPENSSL = "https://github.com/python/cpython-bin-deps/archive/refs/tags/"
 BROTLI = dict(
     package="codecs",
     filename="brotli-v1.1.0.tar.gz",
@@ -52,8 +54,18 @@ ARCHIVES = {
                     "lib/SDL3.dll": ("SDL3-3.4.22/lib/x64/SDL3.dll", "6cffcf8abea2d0368ac7685e1e9bdf02a4f8d02bc33f623801f5898de70c9aa1"),
                     "LICENSE.txt": ("SDL3-3.4.22/LICENSE.txt", None)},
              trees={"include/SDL3": "SDL3-3.4.22/include/SDL3"}),
+        dict(package="net-tls", url=OPENSSL + "openssl-bin-3.5.10.zip", filename="cpython-bin-deps-openssl-bin-3.5.10.zip",
+             sha256="4ca5d23ea6b3f47f12b965bd4044276e46e6ef16396f46b98b1377265627e33c",
+             files={"lib/libssl.lib": ("cpython-bin-deps-openssl-bin-3.5.10/amd64/libssl.lib", "10ed36c875bf311bf525a516f8d855195d66ad9eb904bf284d3ce9e4190a8a18"),
+                    "lib/libcrypto.lib": ("cpython-bin-deps-openssl-bin-3.5.10/amd64/libcrypto.lib", "8cb9d4b7d286c1ac1707428266930a1ac8a707f9a9f45f243a00463425961a3b"),
+                    "lib/libssl-3.dll": ("cpython-bin-deps-openssl-bin-3.5.10/amd64/libssl-3.dll", "bb341d208efc9bd568ee39200c7fe590057a4ffc08f1553978e11cd740e0caa9"),
+                    "lib/libcrypto-3.dll": ("cpython-bin-deps-openssl-bin-3.5.10/amd64/libcrypto-3.dll", "2e9c9fc7863e9eeb8bc5a75b6e149425fe89e55bd6215928daeedba495baa01a"),
+                    "LICENSE.txt": ("cpython-bin-deps-openssl-bin-3.5.10/amd64/LICENSE.txt", None)},
+             trees={"include/openssl": "cpython-bin-deps-openssl-bin-3.5.10/amd64/include/openssl"}),
     ],
 }
+# What a Windows program finds beside it, and the package under ffi/ that links it.
+BESIDE = {"SDL3.dll": "sdl3", "libcrypto-3.dll": "net-tls", "libssl-3.dll": "net-tls"}
 MACHINES = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "x64", "amd64": "x64"}
 SYSTEMS = {"Darwin": "macos", "Linux": "linux", "Windows": "windows"}
 
@@ -127,6 +139,24 @@ def archive(entry, given, offline):
     if offline:
         raise ValueError(f"{name} is not on this computer, and --offline does not download it")
     return download(entry, kept, name)
+
+
+def put_beside(binary, folder, target="windows-x64"):
+    """Copy the libraries of BESIDE that a Windows program imports into its folder, and give their names."""
+    import shader_compiler
+    import vc_runtime
+
+    imports, put = vc_runtime.pe_imports(Path(binary)), []
+    for name, package in BESIDE.items():
+        source, goal = ROOT / "ffi" / package / "vendor" / target / "lib" / name, Path(folder) / name
+        if name.lower() not in imports or not source.is_file():
+            continue
+        if not goal.is_file() or digest(goal) != digest(source):
+            if os.name == "nt":
+                shader_compiler.make_way(goal)
+            shutil.copy2(source, goal)
+        put.append(name)
+    return put
 
 
 def current(target, wanted, receipt=RECEIPT):
@@ -412,9 +442,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--platform", choices=sorted(ARCHIVES), default=here())
     parser.add_argument("--from", dest="source", type=Path, default=os.environ.get("PSYCHOENGINE_LIBRARIES") or None)
-    parser.add_argument("--offline", action="store_true", help="never download")
+    parser.add_argument("--offline", action="store_true", default=os.environ.get("PE_OFFLINE") == "1", help="never download")
     parser.add_argument("--check", action="store_true", help="change nothing, only say what is missing or different")
+    parser.add_argument("--beside", type=Path, metavar="PROGRAM", help="only copy the libraries that this Windows program imports into its folder")
     args = parser.parse_args()
+    if args.beside:
+        put_beside(args.beside, args.beside.parent, args.platform)
+        return 0
     if args.platform not in ARCHIVES:
         parser.error(f"no libraries are fixed for {args.platform}")
     bad = False

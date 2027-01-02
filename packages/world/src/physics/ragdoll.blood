@@ -2,6 +2,11 @@
 /// `crates/world/src/physics/ragdoll.rs` bit-for-bit.
 namespace world
 
+/// Most bones of a skeleton, and most parts made from it.
+pub const MAX_RAGDOLL_SKELETON: u64 = 1024u64
+pub const MAX_RAGDOLL_PARTS: u64 = 64u64
+
+/// A bone's rest pose in model space. A parent comes before its children.
 pub struct Bone {
     pub name: str
     pub parent: Option<u64>
@@ -122,11 +127,19 @@ priv fn region_build(r: Region) -> (f64, f64, f64) {
 }
 
 pub struct RagdollOptions {
+    /// A body's ID is `<prefix>.<bone name>`, with `_` for what an ID cannot hold
     pub prefix: str
+    /// Kilograms of all parts together
     pub mass: f32
+    /// What a bone is, by its name. None leaves the bone out. The name decides for all others.
+    pub regions: pe_codec.SortedMap<Option<Region>>
+    /// The way the character faces in model space. Without it the first foot decides, and -Z
+    /// where no foot has a toe.
     pub forward: Option<[f32; 3]>
     pub layer: u32
     pub mask: u32
+    /// Layers that the parts pass through
+    pub overlaps: u32 = 0u32
     pub group: u32
     pub friction: f32
     pub damping: f32
@@ -136,13 +149,60 @@ pub fn RagdollOptions.default() -> RagdollOptions {
     RagdollOptions {
         prefix: "ragdoll"
         mass: 75.0f32
+        regions: pe_codec.SortedMap.new<Option<Region>>()
         forward: .None
         layer: 1u32
         mask: 0xffffffffu32
+        overlaps: 0u32
         group: 1u32
         friction: 0.8f32
         damping: 3.0f32
     }
+}
+
+priv fn RagdollOptions.check(o: RagdollOptions, bones: [Bone]) -> Result<(), str> {
+    if !valid_id(o.prefix) { return .Err("options.prefix needs 1–96 letters, digits, _, - or ., and starts with a letter or digit") }
+    if !physics_within(o.mass, 0.1f32, 100000.0f32) { return .Err("options.mass needs 0.1–100000 kg") }
+    if !physics_within(o.friction, 0.0f32, 8.0f32) { return .Err("options.friction needs 0–8") }
+    if !physics_within(o.damping, 0.0f32, 1000.0f32) { return .Err("options.damping needs 0–1000 per second") }
+    if o.layer == 0u32 { return .Err("options.layer needs at least one layer") }
+    for i in 0u64..o.regions.len() {
+        let .Some(name) = o.regions.key_at(i) else { continue }
+        let known = for bone in bones { if bone.name == name { break true } } else { false }
+        if !known { return .Err("options.regions names ${name}, which is no bone of this skeleton") }
+    }
+    .Ok(())
+}
+
+priv fn check_bones(bones: [Bone]) -> Result<(), str> {
+    if bones.is_empty() || bones.len() > MAX_RAGDOLL_SKELETON {
+        return .Err("A ragdoll needs 1–${MAX_RAGDOLL_SKELETON} bones")
+    }
+    for i in 0u64..bones.len() {
+        if check_transform(bones[i].translation, bones[i].rotation) is .Err(why) { return .Err("Bone ${bones[i].name}: ${why}") }
+        if bones[i].parent is .Some(p) && p >= i { return .Err("Bone ${bones[i].name} must follow its parent") }
+    }
+    .Ok(())
+}
+
+/// Model-space rest poses of bones that are given relative to their parents.
+pub fn Bone.in_model(bones: [Bone]) -> Result<Vec<Bone>, str> {
+    check_bones(bones)?
+    let at = Vec.with_capacity<pe_math.DVec3>(bones.len())
+    let turned = Vec.with_capacity<pe_math.DQuat>(bones.len())
+    let out = Vec.with_capacity<Bone>(bones.len())
+    for bone in bones {
+        let p = vec3_d(bone.translation)
+        let q = quat_d(bone.rotation)
+        if bone.parent is .Some(up) {
+            p = at[up].add(turned[up].mul_vec3(p))
+            q = turned[up].mul_quat(q).normalize()
+        }
+        at.push(p)
+        turned.push(q)
+        out.push(Bone { name: bone.name.clone(), parent: bone.parent, translation: arr_f32(p), rotation: ragdoll_turn(q) })
+    }
+    .Ok(move out)
 }
 
 pub struct RagdollPart {
@@ -283,17 +343,23 @@ priv fn rag_tilt_axis(ax: pe_math.DVec3, toward: pe_math.DVec3, ang: f64) -> pe_
 }
 
 pub fn Ragdoll.assemble(bones: [Bone], options: RagdollOptions) -> Result<Ragdoll, str> {
+    check_bones(bones)?
+    options.check(bones)?
     let nb = bones.len()
-    if nb == 0u64 { return .Err("empty skeleton") }
     let regions = Vec.with_capacity<Option<Region>>(nb)
     for i in 0u64..nb {
-        regions.push(Region.of_name(bones[i].name))
+        regions.push(match options.regions.get_cloned(bones[i].name) {
+            .Some(chosen) => chosen
+            .None => Region.of_name(bones[i].name)
+        })
     }
+    // One body for each kind of bone along a chain. Whoever names a bone in the options wants it.
     for i in 0u64..nb {
+        if options.regions.contains(bones[i].name) { continue }
         let up = bones[i].parent
         while up is .Some(p) {
             if regions[i] is .Some(ri) {
-                if !(ri is .Spine) {
+                if !(ri is .Spine) && !options.regions.contains(bones[p].name) {
                     if Region.of_name(bones[p].name) is .Some(rp) {
                         if rp == ri { regions[i] = .None }
                     }
@@ -320,7 +386,9 @@ pub fn Ragdoll.assemble(bones: [Bone], options: RagdollOptions) -> Result<Ragdol
         if regions[i] is .Some(_) { chosen.push(i) }
     }
     let nc = chosen.len()
-    if nc == 0u64 { return .Err("no ragdoll bones") }
+    if nc == 0u64 || nc > MAX_RAGDOLL_PARTS {
+        return .Err("Found ${nc} bones for a ragdoll, which needs 1–${MAX_RAGDOLL_PARTS}. Name them in options.regions")
+    }
 
     let parents = Vec.with_capacity<Option<u64>>(nc)
     for ci in 0u64..nc {
@@ -335,6 +403,10 @@ pub fn Ragdoll.assemble(bones: [Bone], options: RagdollOptions) -> Result<Ragdol
         }
         parents.push(found)
     }
+
+    let roots = 0u64
+    for p in parents { if p is .None { roots += 1u64 } }
+    if roots != 1u64 { return .Err("The bones of a ragdoll need to form one tree, and these form ${roots}. Check options.regions") }
 
     let root_bone = chosen[0u64]
     for ci in 0u64..nc {
@@ -364,6 +436,8 @@ pub fn Ragdoll.assemble(bones: [Bone], options: RagdollOptions) -> Result<Ragdol
         if dvec3_try_normalize(fv.sub(up.scale(fv.dot(up)))) is .Some(v) {
             forward = v
             got_fwd = true
+        } else {
+            return .Err("options.forward needs a direction across the line from the hips to the head")
         }
     }
     if !got_fwd {
@@ -500,6 +574,8 @@ pub fn Ragdoll.assemble(bones: [Bone], options: RagdollOptions) -> Result<Ragdol
         let mass = options.mass.to_f64() * shares[ci] / total_share
         let inertia = mass * (seg.length * seg.length / 3.0 + 0.5 * seg.radius * seg.radius)
         let id = ragdoll_name_id(options.prefix, bones[bone].name)
+        if !valid_id(id) { return .Err("Bone ${bones[bone].name} and the prefix make no valid body ID: ${id}") }
+        for earlier in parts { if earlier.id == id { return .Err("Two bones make the body ID ${id}") } }
         let body = Body.default()
         body.shape = .Capsule {
             radius: seg.radius.to_f32()
@@ -508,9 +584,11 @@ pub fn Ragdoll.assemble(bones: [Bone], options: RagdollOptions) -> Result<Ragdol
         body.mass = mass.to_f32()
         body.layer = options.layer
         body.mask = options.mask
+        body.overlaps = options.overlaps
         body.group = options.group
         body.friction = options.friction
         body.angular_damping = 0.05f32
+        if body.validate() is .Err(why) { return .Err("Bone ${bones[bone].name}: ${why}") }
 
         let joint_idx: Option<u64> = .None
         if parents[ci] is .Some(p) {
@@ -542,7 +620,7 @@ pub fn Ragdoll.assemble(bones: [Bone], options: RagdollOptions) -> Result<Ragdol
             let j_id = std.bytes.Bytes.with_capacity(id.len() + 6u64)
             j_id.push_str(id)
             j_id.push_str(".joint")
-            joints.push(Joint {
+            let joint = Joint {
                 id: .Some(j_id.into_str_lossy())
                 a: id.clone()
                 b: parent_id
@@ -553,7 +631,9 @@ pub fn Ragdoll.assemble(bones: [Bone], options: RagdollOptions) -> Result<Ragdol
                 enabled: true
                 break_force: .None
                 break_torque: .None
-            })
+            }
+            if joint.validate() is .Err(why) { return .Err("The joint of bone ${bones[bone].name}: ${why}") }
+            joints.push(move joint)
         }
 
         parts.push(RagdollPart {

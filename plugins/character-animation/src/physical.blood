@@ -175,27 +175,25 @@ priv fn drive_body_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi>(
 priv fn clearance_check_api<T, P: AnimPhysicsApi<T>>(
     mut puppet: PuppetComponent,
     root_body_id: str,
+    seen: world.CharacterFilter,
     physics: P,
     terrain: T,
 ) -> u32 {
     let .Some(body_pose) = physics.phys_body_pose(root_body_id) else { return 1u32 }
     let radius = puppet.clearance[0u64]; let half = puppet.clearance[1u64]; let raise = puppet.clearance[2u64]
-    let layer = puppet.world_mask
     let .Some(floor) = physics.phys_query_ray(
         terrain,
         add3(body_pose.translation, [0.0f32, 0.18f32, 0.0f32]),
         [0.0f32, -1.0f32, 0.0f32],
         raise + 1.55f32,
-        layer,
-        .Some(root_body_id.clone()),
-        true,
+        seen,
     ) else { return 1u32 }
     if floor.normal[1u64] < 0.67f32 { return 1u32 }
     let contact = add3(floor.point, [0.0f32, raise, 0.0f32])
     if physics.phys_query_overlap_capsule(
         terrain,
         radius, half, add3(floor.point, [0.0f32, radius + half + 0.025f32, 0.0f32]),
-        layer, .Some(root_body_id.clone()),
+        seen,
     ) {
         return 2u32
     }
@@ -310,7 +308,8 @@ pub fn physical_update_post_physics_api<T, P: AnimPhysicsApi<T>, S: AnimPosesApi
             let recovery: u32 = 0u32
             if mode == 3u32 {
                 let root_body = match opt_str_nonempty(puppet.bodies[puppet.root.to_u64()]) { .Some(s) => s, .None => "" }
-                recovery = clearance_check_api<T, P>(mut puppet, root_body, physics, terrain)
+                let seen = filter_of_puppet<T, P>(physics, puppet, puppet_id, root_body)
+                recovery = clearance_check_api<T, P>(mut puppet, root_body, seen, physics, terrain)
                 puppet.blocked = recovery
                 if recovery == 0u32 {
                     puppet.mode = 4u32

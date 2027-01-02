@@ -1,0 +1,125 @@
+/// Lasting paint: marks that no rule changes or takes away again, such as blood, soot and tyre
+/// tracks. They cost nothing per tick and nothing per picture once the renderer has painted them, so
+/// there may be any number. A rule that wants a mark to end, move or ride on an actor spawns a
+/// decal instead.
+namespace world
+
+/// Stains that one block holds. Ticks share every block but the one that grows.
+pub const STAIN_BLOCK: u64 = 256u64
+/// Different ways to paint that one game may use.
+pub const MAX_STAIN_LOOKS: u64 = 256u64
+
+/// How stains paint. Many stains share one. They always paint the side that faces the brush.
+@derive(Eq)
+pub struct StainLook {
+    pub texture: Option<str> = .None
+    pub disc: bool = false
+    pub edge: f32 = 0.1f32
+    pub roughness: Option<f32> = .None
+}
+
+/// One stain. 48 bytes.
+@derive(Copy, Eq)
+pub struct Stain {
+    pub position: [f32; 3]
+    pub size: [f32; 3]
+    pub rotation: [f32; 4]
+    /// Linear, 8 bits each for red, green, blue and opacity
+    pub paint: u32
+    /// Its place among the looks
+    pub look: u32
+}
+
+pub struct StainLog {
+    pub looks: Vec<StainLook> = []
+    /// Full but for the last
+    pub blocks: Vec<std.Cow<Vec<Stain>>> = []
+    pub count: u64 = 0u64
+    /// Goes up when all stains are wiped off
+    pub wiped: u32 = 0u32
+    /// How far the world has moved since the first one: where a stain lies now, less its position
+    pub shift: [f32; 3] = [0.0f32; 3]
+    /// Of everything ever put down, for the state's fingerprint
+    sum: u64 = 0u64
+}
+
+pub fn StainLog.at(l: view StainLog, i: u64) -> Stain { l.blocks[i / STAIN_BLOCK].view()[i % STAIN_BLOCK] }
+
+pub fn StainLog.wipe(mut l: StainLog) {
+    l.looks.clear()
+    l.blocks.clear()
+    l.count = 0u64
+    l.shift = [0.0f32; 3]
+    l.wiped = l.wiped.wrapping_add(1u32)
+}
+
+@deterministic
+priv fn stain_mix(h: u64, v: u32) -> u64 {
+    let x = (h ^ v.to_u64()).wrapping_mul(0x9e37_79b9_7f4a_7c15u64)
+    x ^ (x >> 29u64)
+}
+
+fn StainLog.add(mut l: StainLog, s: Stain) {
+    let full = l.count % STAIN_BLOCK == 0u64
+    if full { l.blocks.push(std.Cow.new(Vec.with_capacity<Stain>(STAIN_BLOCK))) }
+    let own = l.blocks[l.blocks.len() - 1u64].edit()
+    own[0u64].push(s)
+    l.count += 1u64
+    let h = l.sum
+    for k in 0u64..3u64 {
+        h = stain_mix(h, std.f32.to_bits(s.position[k]))
+        h = stain_mix(h, std.f32.to_bits(s.size[k]))
+    }
+    for k in 0u64..4u64 { h = stain_mix(h, std.f32.to_bits(s.rotation[k])) }
+    l.sum = stain_mix(stain_mix(h, s.paint), s.look)
+}
+
+@deterministic
+priv fn stain_byte(v: f32) -> u32 { std.f32.round(v * 255.0f32).to_u32() }
+
+/// Reads one entry of `decals.stain`. It takes the fields of a spawned decal that say how and where it paints.
+fn StainLog.put(mut l: StainLog, spec: std.json.Value, poses: Poses) -> Result<(), str> {
+    let .Object { keys, values: _ } = spec else { return .Err("expected an object") }
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        match key {
+            "translation" | "rotation" | "size" | "color" | "opacity" | "shape" | "edge" | "roughness" | "texture" => {}
+            "oneSided" => return .Err("a stain always paints the side that faces its local +Y")
+            "ttlTicks" | "fadeTicks" | "attach" | "bone" | "id" | "targetOnly" | "localSpace" =>
+                return .Err("a stain stays where it is for good; use spawn for a mark with ${key}")
+            _ => return .Err("a stain has no field ${key}")
+        }
+    }
+    let d = RuntimeDecal {
+        id: "", position: [0.0f32; 3], size: [1.0f32; 3], normal: [0.0f32, 1.0f32, 0.0f32]
+        material: "", opacity: 1.0f32, remaining_ticks: 0u32
+    }
+    d.change_decal(spec, true, poses)?
+    let look = StainLook { texture: d.texture.clone(), disc: d.shape == "disc", edge: d.edge, roughness: d.roughness }
+    let place = l.looks.len()
+    for i in 0u64..l.looks.len() { if l.looks[i] == look { place = i; break } }
+    if place == l.looks.len() {
+        if place == MAX_STAIN_LOOKS { return .Err("stains paint in at most ${MAX_STAIN_LOOKS} different ways") }
+        l.looks.push(move look)
+    }
+    let at = d.position
+    for k in 0u64..3u64 { at[k] -= l.shift[k] }
+    l.add(Stain {
+        position: at, size: d.size, rotation: d.rotation, look: place.to_u32()
+        paint: stain_byte(d.color[0u64]) | (stain_byte(d.color[1u64]) << 8u32) | (stain_byte(d.color[2u64]) << 16u32) | (stain_byte(d.opacity) << 24u32)
+    })
+    .Ok(())
+}
+
+/// What the state says of its stains: how many, and a sum over all of them.
+@cold
+fn StainLog.append_state(l: view StainLog, mut jb: JsonBuf) {
+    jb.push_raw(",\"stains\":{\"count\":")
+    jb.push_u64(l.count)
+    jb.push_raw(",\"sum\":\"")
+    jb.push_raw("${l.sum}")
+    jb.push_raw("\",\"wiped\":")
+    jb.push_u32(l.wiped)
+    if l.shift != [0.0f32; 3] { jb.push_raw(",\"shift\":"); jb.push_f32_3(l.shift) }
+    jb.push_byte(125u8)
+}

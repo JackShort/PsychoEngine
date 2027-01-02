@@ -160,7 +160,7 @@ The first runs `run.sweep` and `run.measure` on a small game. The second runs a 
 
 ## Intra-tick world parallelism
 
-In addition to multi-variant `run.sweep` parallelism in `engine`, the `world` package and some plugins parallelize independent read-only and disjoint-mutable work **within a single simulation tick** on native targets while preserving **100% bit-identical digests, physics states, NPC facts/stats/traces, animation poses, and replay recordings** across `1, 2, 4, 8, ...` native threads and WebAssembly (`wasm32`).
+In addition to multi-variant `run.sweep` parallelism in `engine`, the `world` package and some plugins parallelize independent read-only and disjoint-mutable work **within a single simulation tick** on native targets and in the browser player with threads while preserving **100% bit-identical digests, physics states, NPC facts/stats/traces, animation poses, and replay recordings** across `1, 2, 4, 8, ...` threads, native or WebAssembly (`wasm32`).
 
 ### Deterministic worker pool (`std.sync.SimPool`)
 
@@ -169,12 +169,12 @@ In addition to multi-variant `run.sweep` parallelism in `engine`, the `world` pa
 - **Re-entrancy:** a parallel call from inside a worker runs on that worker alone. This prevents self-deadlock and nested oversubscription.
 - **Configuration & WebAssembly parity:**
   - The number of threads is the scoped override `SimPool.with_threads(n, f)`, which the tests use, else the process-wide `SimPool.set_threads(n)`, else the number of cores, from 1 to 16.
-  - On `wasm32` the number is always 1, and the same code runs serially.
+  - In the ordinary browser player the number is always 1, and the same code runs serially. In the [browser player with threads](live.md#optional-threaded-browser-player) the simulation has a crew of workers, and the number is that of the crew and itself.
   - Work-item thresholds gate every subsystem so small scenes pay zero synchronization overhead.
 
 ### Parallelized subsystems vs. serial boundaries
 
-| Subsystem | Parallel phase (native above threshold) | Serial phase & bit-parity guarantee |
+| Subsystem | Parallel phase (above a threshold, native and in the browser player with threads) | Serial phase & bit-parity guarantee |
 | --- | --- | --- |
 | **Physics ([packages/world/src/physics](../packages/world/src/physics))** | Contact patches of the candidate pairs (`solver_pairs.blood`), the pair search from 256 bodies (`broad.blood`), CCD (`ccd.blood`), **island solving** (`solver.blood`: small islands side by side, large ones by a graph colouring in `solver_large_island.blood`), and batched `MoveAndSlide` and `Wheel` sweeps (`walk.blood`, `wheel.blood`). | Pairs are sorted into canonical order. Static and kinematic bodies never merge islands, so islands do not depend on each other. Contacts and contact events are written in canonical order. |
 | **NPC perception ([perception_sense.blood](../plugins/npc/src/perception_sense.blood))** | `NpcStorage.observe` checks range, cone, proximity, occlusion, exposure and atmosphere for each due agent. `NpcStorage.emit` evaluates sound attenuation and occlusion for each listener. | Views, probes, heard queues and `Stats` are committed in canonical group and agent order. |

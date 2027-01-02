@@ -24,8 +24,10 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True
+import crash_symbols
 import release_env
 import link_game
+import native_libraries
 import player_sources
 import shader_compiler
 
@@ -98,7 +100,7 @@ def source_digest(root=ROOT):
     """The digest the player is marked with, together with the game that is linked into it."""
     sources = player_sources.digest(root)
     link = link_game.configured()
-    return sha(f"linked:{link.digest}\n{sources}\n".encode()) if link else sources
+    return sha(f"linked:{link.player_key}\n{sources}\n".encode()) if link else sources
 
 
 def version(root=ROOT):
@@ -272,14 +274,17 @@ def native(binary, jobs=None, entry=ENTRY, *, dev=False, lto=None, symbols=None,
         cmd.append("--symbols")
     # A linked game is built from a staged copy. The mark names the checkout it was copied from.
     package = "author-worker" if is_authoring else player_sources.DESKTOP_ENTRY
-    digests = player_sources.digests(ROOT, [player_sources.PLAYER])
+    if isinstance(link, link_game.Link):
+        digests = link.player_sources(ROOT, player_sources.PLAYER)
+    else:
+        digests = player_sources.digests(ROOT, [player_sources.PLAYER])
     sym_note = " --symbols" if want_symbols else ""
     slot_name = "authoring" if is_authoring else "player"
     print(
         f"==> [native] Building Venom {package} ({entry} {' '.join(opt_flags)} --fp-strict --lto {eff_lto}{sym_note})...",
         file=sys.stderr,
     )
-    with link_game.native_workspace(ROOT, sources(ROOT, package), slot_name) as workspace:
+    with link_game.native_workspace(ROOT, sources(ROOT, package), slot_name, link=link) as workspace:
         if link:
             db_dir = workspace / "target/linked-player-db"
             db_dir.mkdir(parents=True, exist_ok=True)
@@ -310,6 +315,7 @@ def native(binary, jobs=None, entry=ENTRY, *, dev=False, lto=None, symbols=None,
         sym_file = binary.with_name(binary.name + ".symbols")
         if want_symbols:
             release_env.clone_file(built, sym_file)
+            crash_symbols.keep(sym_file)
         else:
             sym_file.unlink(missing_ok=True)
     if link:
@@ -456,6 +462,7 @@ def _authoring_up_to_date(
     return True
 
 
+@link_game.build_snapshot()
 def build(target, jobs=None, self_test=False, game_only=False, force=False, *, dev=False, lto=None, symbols=None, release=False):
     require(
         target in TARGETS,
@@ -525,12 +532,7 @@ def build(target, jobs=None, self_test=False, game_only=False, force=False, *, d
 
         if target.startswith("windows-"):
             arch = target.split("-")[1]
-            sdl_dll = ROOT / "ffi/sdl3/vendor" / target / "lib/SDL3.dll"
-            if sdl_dll.is_file():
-                dst_sdl = out / "SDL3.dll"
-                if os.name == "nt":
-                    shader_compiler.make_way(dst_sdl)
-                shutil.copy2(sdl_dll, dst_sdl)
+            native_libraries.put_beside(binary, out, target)
             vc_proc = subprocess.run(
                 [
                     sys.executable,
@@ -593,17 +595,11 @@ def build(target, jobs=None, self_test=False, game_only=False, force=False, *, d
             authoring_libraries = existing.get("authoringDylibs") or {}
             print("==> [native] Reusing up-to-date authoring/psychoengine-player (pass --force or PE_FORCE_NATIVE=1 to rebuild)", file=sys.stderr)
         else:
-            if target.startswith("windows-"):
-                sdl_dll = ROOT / "ffi/sdl3/vendor" / target / "lib/SDL3.dll"
-                if sdl_dll.is_file():
-                    dst_sdl = authoring_dir / "SDL3.dll"
-                    if os.name == "nt":
-                        shader_compiler.make_way(dst_sdl)
-                    shutil.copy2(sdl_dll, dst_sdl)
             authoring_extra = {k: v for k, v in native_extra.items() if k != "symbols"}
             authoring_libraries = native(authoring_binary, jobs, entry=AUTHORING_ENTRY, **authoring_extra)
             release_env.verify(authoring_binary)
             if target.startswith("windows-"):
+                native_libraries.put_beside(authoring_binary, authoring_dir, target)
                 subprocess.run(
                     [
                         sys.executable,
@@ -621,6 +617,7 @@ def build(target, jobs=None, self_test=False, game_only=False, force=False, *, d
                     stdout=sys.stderr,
                 )
 
+    link_game.recheck_sources()
     require(source_digest() == source, "The player's source changed during the build. Run it again")
     record = receipt(target, triple, binary.read_bytes(), (out / NOTICES).read_bytes(), source)
     record["compilerPinSha256"] = pin_sha
@@ -646,6 +643,8 @@ def build(target, jobs=None, self_test=False, game_only=False, force=False, *, d
     if link:
         link.verify_player(binary)
         record["linkedGame"] = link.digest
+        if link.features:
+            record["playerFeatures"] = link.features.split(",")
     if libraries:
         record["dylibs"] = libraries
     if runtime_dlls:

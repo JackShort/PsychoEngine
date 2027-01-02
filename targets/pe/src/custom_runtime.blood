@@ -20,6 +20,7 @@ priv fn runtime_span(text: str, from: str, until: str) -> Result<str, engine.Eng
 /// Package gates follow the plugin manifests. Only capabilities shared
 /// across providers have a name without a corresponding package.
 priv const RUNTIME_CAPABILITY_MESH_PATCHES: str = "pe-mesh-patches"
+priv const RUNTIME_CAPABILITY_CONTACT_WITNESSES: str = "pe-contact-witnesses"
 
 /// A directive occupies a comment line by itself. The spelling is exact:
 /// references in prose, longer package names and inline comments are inert.
@@ -42,6 +43,7 @@ struct RuntimeFeatures {
     cinema: bool = false
     network: bool = false
     voip: bool = false
+    contact_witnesses: bool = false
 }
 
 /// One pass over the original text, including nested gates. Copy spans of
@@ -50,7 +52,7 @@ struct RuntimeFeatures {
 fn PlayerFiles.runtime_sections(
     p: view PlayerFiles, source: str, path: str, live_cinema: bool = false,
 ) -> Result<str, engine.EngineFault> {
-    runtime_for_plugins(source, p.in_world.view_of(), RuntimeFeatures { cinema: live_cinema }, false, p.presentation.view_of(), path)
+    runtime_for_plugins(source, p.in_world.view_of(), RuntimeFeatures { cinema: live_cinema, contact_witnesses: p.contact_witnesses }, false, p.presentation.view_of(), path)
 }
 
 fn runtime_for_plugins(
@@ -79,10 +81,16 @@ fn runtime_for_plugins(
         if line > 0u64 && bytes[line-1u64] != 10u8 { continue }
         let .Some((close, name)) = runtime_directive(source[start..at].trim()) else { continue }
         if !close {
-            let active = runtime_slice_contains(in_world, name) || (features.cinema && name == "pe-cinema")
-                || (features.network && name == "pe-network") || (features.voip && name == "pe-voip")
-                || (name != "pe-cinema" && runtime_slice_contains(presenters, name))
-                || (name == RUNTIME_CAPABILITY_MESH_PATCHES && patches)
+            let active = if name == RUNTIME_CAPABILITY_CONTACT_WITNESSES {
+                // A physics setting alone controls this capability. A
+                // similarly named third-party package cannot select it.
+                features.contact_witnesses
+            } else {
+                runtime_slice_contains(in_world, name) || (features.cinema && name == "pe-cinema")
+                    || (features.network && name == "pe-network") || (features.voip && name == "pe-voip")
+                    || (name != "pe-cinema" && runtime_slice_contains(presenters, name))
+                    || (name == RUNTIME_CAPABILITY_MESH_PATCHES && patches)
+            }
             stack.push(move name)
             if !active && hidden == 0u64 {
                 out.push(source[keep..line])
@@ -194,7 +202,7 @@ fn PlayerFiles.add_runtime_sources(
         let dest = file.clone()
         // A Web sequence doesn't supply a camera simulation slot.
         let sequence = live_cinema && (file=="lib.blood" || file.starts_with("game_session") || file=="sequence_session.blood")
-        body = runtime_for_plugins(body, p.in_world.view_of(), RuntimeFeatures { web, cinema: sequence }, true,
+        body = runtime_for_plugins(body, p.in_world.view_of(), RuntimeFeatures { web, cinema: sequence, contact_witnesses: p.contact_witnesses }, true,
             p.presentation.view_of(), "${path}/src/${file}")?
         if web && file=="lib.blood" {
             body = runtime_web_exports(body,p.in_world.contains("pe-ocean"))?

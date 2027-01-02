@@ -77,6 +77,23 @@ pub struct Ribbon {
     pub stretch: f32 = 1.0f32
 }
 
+/// All particles together are one wet surface instead of sprites. What is near enough runs together
+/// into strands and sheets, which tear into drops as they fly. The emitter's `color` is that of a
+/// deep layer, its `radius` that of an average strand.
+@derive(Copy, Eq, Show)
+pub struct Liquid {
+    /// Of its surface (0.02 to 1)
+    pub roughness: f32 = 0.14f32
+    /// How far apart strands still run together, in their own radii (0.1 to 2)
+    pub join: f32 = 0.6f32
+    /// How much light a layer holds back: 0.2 is thin as wine, 1 as dense as blood (0 to 10)
+    pub thickness: f32 = 1.0f32
+    /// How soon strands tear: 0 never, 1 as blood does, 2 twice as soon (0 to 10)
+    pub tear: f32 = 1.0f32
+    /// Share of the emitter's own velocity that the liquid leaves with (0 to 1)
+    pub inherit: f32 = 0.5f32
+}
+
 /// The particles that come out where another one hits something.
 @derive(Eq, Show)
 pub struct SubEmitter {
@@ -190,6 +207,8 @@ pub struct EmitterConfig {
     pub scene_light: bool = false
     /// Play a film on every particle instead of the look of the emitter's kind
     pub sheet: Option<FilmSheet> = .None
+    /// Draw all particles as one wet surface, lit by the scene
+    pub liquid: Option<Liquid> = .None
     /// Move the particles step by step on the card, even if nothing below asks for it
     pub gpu_sim: bool = false
     pub turbulence: Option<Turbulence> = .None
@@ -242,7 +261,7 @@ priv fn FilmSheet.validate(s: FilmSheet) -> Result<(), str> {
 /// Whether the particles keep a state on the card that moves on from frame to frame. The place of
 /// all others follows from their birth and the time alone.
 pub fn EmitterConfig.uses_gpu_sim(c: EmitterConfig) -> bool {
-    if c.gpu_sim { return true }
+    if c.gpu_sim || c.liquid is .Some(_) { return true }
     if c.turbulence is .Some(t) && t.strength > 0.0f32 { return true }
     if c.collide_scene is .Some(s) && s.enabled { return true }
     if c.attractor is .Some(a) && std.f32.abs(a.strength) > 0.0f32 { return true }
@@ -302,6 +321,16 @@ pub fn EmitterConfig.validate_within(c: EmitterConfig, most: u32) -> Result<(), 
     if c.sheet is .Some(s) {
         if s.validate() is .Err(why) { return .Err(why.clone()) }
         if c.ribbon is .Some(r) && r.enabled { return .Err("An emitter draws a sheet or a ribbon, not both") }
+    }
+    if c.liquid is .Some(l) {
+        if !holds(l.roughness, 0.02f32, 1.0f32) || !holds(l.join, 0.1f32, 2.0f32) || !holds(l.thickness, 0.0f32, 10.0f32)
+            || !holds(l.tear, 0.0f32, 10.0f32) || !holds(l.inherit, 0.0f32, 1.0f32)
+        {
+            return .Err("liquid requires roughness 0.02..1, join 0.1..2, thickness 0..10, tear 0..10 and inherit 0..1")
+        }
+        if c.space != .World { return .Err("liquid requires space \"world\", so that it stays on its way when the emitter moves") }
+        let ribbon = if c.ribbon is .Some(r) { r.enabled } else { false }
+        if c.sheet is .Some(_) || ribbon { return .Err("An emitter draws a liquid, a sheet or a ribbon, not two of them") }
     }
     if c.ribbon is .Some(r) && (!holds(r.width, 0.0f32, 4.0f32) || r.segments < 1u32 || r.segments > 256u32 || !holds(r.stretch, 0.0f32, 10.0f32)) {
         return .Err("ribbon requires width 0..4, segments 1..256 and stretch 0..10")
@@ -365,6 +394,16 @@ pub fn read_emitter_config(move f: Fields, mut issues: Vec<Issue>) -> EmitterCon
     }
     if f.object("sheet") is .Some(s) {
         c.sheet = .Some(read_sheet(mut s))
+        s.end([], mut f.found)
+    }
+    if f.object("liquid") is .Some(s) {
+        let l = Liquid {}
+        l.roughness = s.number("roughness", l.roughness)
+        l.join = s.number("join", l.join)
+        l.thickness = s.number("thickness", l.thickness)
+        l.tear = s.number("tear", l.tear)
+        l.inherit = s.number("inherit", l.inherit)
+        c.liquid = .Some(l)
         s.end([], mut f.found)
     }
     if f.object("turbulence") is .Some(s) {
