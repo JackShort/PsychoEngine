@@ -138,75 +138,9 @@ pub fn tonemap_aces(x: pe_math.Vec3) -> pe_math.Vec3 {
     pe_math.Vec3.new(map1(x.x), map1(x.y), map1(x.z))
 }
 
-priv fn aces2_cam_fwd1(x: f32) -> f32 {
-    let p = std.f32.pow(pe_math.f32_max(x, 0.0f32), 0.42f32)
-    7.472f32 * p / (6.472f32 + p)
-}
-
-priv fn aces2_cam_inv1(y: f32) -> f32 {
-    let yc = pe_math.f32_clamp(y, 0.0f32, 7.472f32 * 0.9999f32)
-    let p = 6.472f32 * yc / pe_math.f32_max(7.472f32 - yc, 1.0e-5f32)
-    std.f32.pow(p, 1.0f32 / 0.42f32)
-}
-
-/// Deterministic Academy ACES 2.0 Output Transform (Hellwig 2022 JMh perceptual CAM +
-/// Michaelis-Menten tone scale + hue-preserving chroma & gamut compression) matching
-/// `screen.wgsl::aces2_tonemap` (curve `3.0`). Supports both SDR (`peak = 1.0`) and HDR (`peak > 1.0`).
+/// The `aces2` curve. The world holds it, so that a picture and its grade cannot differ.
 @deterministic
-pub fn tonemap_aces2(rgb: pe_math.Vec3, peak: f32) -> pe_math.Vec3 {
-    let pk = pe_math.f32_max(peak, 1.0f32)
-    let r = pe_math.f32_max(rgb.x, 0.0f32)
-    let g = pe_math.f32_max(rgb.y, 0.0f32)
-    let b = pe_math.f32_max(rgb.z, 0.0f32)
-    // 1. Rec.709 -> D65-adapted CAT16 LMS -> Hellwig 2022 cone compression
-    let la = aces2_cam_fwd1(0.3103371f32 * r + 0.6174493f32 * g + 0.0722136f32 * b)
-    let ma = aces2_cam_fwd1(0.1512899f32 * r + 0.7647279f32 * g + 0.0839823f32 * b)
-    let sa = aces2_cam_fwd1(0.0257851f32 * r + 0.1362905f32 * g + 0.8379245f32 * b)
-    // 2. Achromatic A and opponent chroma (a, b)
-    let ach = 0.6557377f32 * la + 0.3278689f32 * ma + 0.0163934f32 * sa
-    let opp_a = la - 1.0909091f32 * ma + 0.0909091f32 * sa
-    let opp_b = 0.1111111f32 * la + 0.1111111f32 * ma - 0.2222222f32 * sa
-    if ach <= 1.0e-6f32 { return pe_math.Vec3.zero() }
-    // 3. ACES 2.0 Michaelis-Menten + toe tone scale (g=1.15, t1=0.04, 0.18 -> 0.18)
-    let y_scene = aces2_cam_inv1(ach)
-    let t1 = 0.04f32
-    let m2 = 0.5f32 * (pk + std.f32.sqrt(pk * (pk + 4.0f32 * t1)))
-    let s2 = 0.18f32 * (std.f32.pow(m2 / 0.213646f32, 1.0f32 / 1.15f32) - 1.0f32)
-    let f_val = m2 * std.f32.pow(y_scene / pe_math.f32_max(y_scene + s2, 1.0e-6f32), 1.15f32)
-    let y_ts = (f_val * f_val) / (f_val + t1)
-    let a_ts = aces2_cam_fwd1(y_ts)
-    // 4. Hue-preserving chroma compression
-    let j_ratio = a_ts / pe_math.f32_max(ach, 1.0e-6f32)
-    let m_chroma = std.f32.sqrt(opp_a * opp_a + opp_b * opp_b)
-    let hi_t = pe_math.f32_clamp(y_ts / pk, 0.0f32, 1.0f32)
-    let hi_desat = 1.0f32 - 0.85f32 * std.f32.pow(hi_t, 2.4f32)
-    let m_comp = 1.0f32 / (1.0f32 + 0.12f32 * m_chroma * (1.0f32 + 2.0f32 * hi_t))
-    let ab_scale = j_ratio * hi_desat * m_comp
-    let oa = opp_a * ab_scale
-    let ob = opp_b * ab_scale
-    // 5. Invert (A_ts, oa, ob) -> LMS -> Rec.709 RGB
-    let l_out = aces2_cam_inv1(pe_math.f32_max(a_ts + 0.3214540f32 * oa + 0.2052744f32 * ob, 0.0f32))
-    let m_out = aces2_cam_inv1(pe_math.f32_max(a_ts - 0.6350677f32 * oa - 0.1860299f32 * ob, 0.0f32))
-    let s_out = aces2_cam_inv1(pe_math.f32_max(a_ts - 0.1568068f32 * oa - 4.4903778f32 * ob, 0.0f32))
-    let or_raw = 5.3137690f32 * l_out - 4.2853236f32 * m_out - 0.0284454f32 * s_out
-    let og_raw = -1.0520842f32 * l_out + 2.1798976f32 * m_out - 0.1278134f32 * s_out
-    let ob_raw = 0.0076059f32 * l_out - 0.2226954f32 * m_out + 1.2150895f32 * s_out
-    // 6. Constant-hue display gamut projection toward neutral (y_ts)
-    let mn = pe_math.f32_min(or_raw, pe_math.f32_min(og_raw, ob_raw))
-    let mx = pe_math.f32_max(or_raw, pe_math.f32_max(og_raw, ob_raw))
-    let t_scale = 1.0f32
-    if mn < 0.0f32 && y_ts > 0.0f32 {
-        t_scale = pe_math.f32_min(t_scale, y_ts / pe_math.f32_max(y_ts - mn, 1.0e-6f32))
-    }
-    if mx > pk && y_ts < pk {
-        t_scale = pe_math.f32_min(t_scale, (pk - y_ts) / pe_math.f32_max(mx - y_ts, 1.0e-6f32))
-    }
-    pe_math.Vec3.new(
-        pe_math.f32_clamp(y_ts + (or_raw - y_ts) * t_scale, 0.0f32, pk),
-        pe_math.f32_clamp(y_ts + (og_raw - y_ts) * t_scale, 0.0f32, pk),
-        pe_math.f32_clamp(y_ts + (ob_raw - y_ts) * t_scale, 0.0f32, pk),
-    )
-}
+pub fn tonemap_aces2(rgb: pe_math.Vec3, peak: f32) -> pe_math.Vec3 { world.grade_aces2(rgb, peak) }
 
 priv fn agx_contrast_1(x: f32) -> f32 {
     let x2 = x * x

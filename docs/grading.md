@@ -21,7 +21,7 @@ Read `rgb8` for expected sRGB code values and `linearDisplay` to inspect highlig
 
 | Field | Default | Range and effect |
 |---|---:|---|
-| `curve` | `film` | `film` retains the engine’s original toe, shoulder and split tone. `neutral` keeps midtones linear and rolls the brightest channel above 0.72 smoothly toward white. `linear` leaves values uncompressed for calibration. |
+| `curve` | `film` | `film` retains the engine’s original toe, shoulder and split tone. `neutral` keeps midtones linear and rolls the brightest channel above 0.72 smoothly toward white. `linear` leaves values uncompressed for calibration. `aces2` keeps a color’s hue while the display can show it; a brighter one turns to white past its neighbor, fire past orange and yellow. `agx` fades every color early and softly, and `agxPunchy` is the same with more contrast and color. |
 | `stops` | 0 | −10 to +10 EV. Each stop doubles the scene exposure multiplier. |
 | `whiteBalance` | [1,1,1] | 0.05–8 per channel before the curve. |
 | `contrast`, `saturation` | 1 | 0–3. Contrast pivots around 18% gray and is counted in stops, so shadows get darker and never cut off to black. Saturation blends from luminance toward the mapped color. |

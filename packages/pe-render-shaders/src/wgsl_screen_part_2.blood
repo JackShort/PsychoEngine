@@ -540,11 +540,17 @@ fn aces2_tonemap(rgb:vec3f,peak:f32)->vec3f{
     let out_raw=ACES2_LMS_TO_RGB*aces2_cam_inv3(max(lms_a_out,vec3f(0.)));
 
     let mn=min(out_raw.r,min(out_raw.g,out_raw.b));
-    let mx=max(out_raw.r,max(out_raw.g,out_raw.b));
     var t_scale=1.;
-    if mn<0.&&y_ts>0.{t_scale=min(t_scale,y_ts/max(y_ts-mn,1e-6));}
-    if mx>peak&&y_ts<peak{t_scale=min(t_scale,(peak-y_ts)/max(mx-y_ts,1e-6));}
-    return clamp(vec3f(y_ts)+(out_raw-vec3f(y_ts))*t_scale,vec3f(0.),vec3f(peak));
+    if mn<0.&&y_ts>0.{t_scale=y_ts/max(y_ts-mn,1e-6);}
+    let fit=max(vec3f(y_ts)+(out_raw-vec3f(y_ts))*t_scale,vec3f(0.));
+    let mx=max(fit.r,max(fit.g,fit.b));
+    if mx<=peak{return fit;}
+
+
+
+    let room=clamp((peak-y_ts)/max(mx-y_ts,1e-6),1e-5,1.);
+    let missing=max(vec3f(1.)-fit/mx,vec3f(0.));
+    return peak*(vec3f(1.)-pow(missing,vec3f(pow(room,-.6))));
 }
 
 
@@ -650,8 +656,8 @@ fn sample_lut_3d_tetrahedral(rgb:vec3f)->vec3f{
     let c2=textureLoad(color_lut,clamp(base+o2,vec3i(0),max_i),0).rgb;
     return c000*w0+c1*w1+c2*w2+c111*w3;
 }
-// Contrast round mid grey, in stops. In plain light it takes the same amount away from every shadow, and a contrast of
-// 1.06 already turns all that is darker than 26 of 255 into black.
+
+
 fn even_contrast(c:vec3f,contrast:f32)->vec3f{return .18*pow(max(c,vec3f(1e-7))*(1./.18),vec3f(contrast));}
 fn display_rgb(input_rgb:vec3f,r2:f32)->vec3f{
     let balance=f.display[0];
@@ -716,13 +722,4 @@ fn hdr_display_rgb(v:vec3f,headroom:f32)->vec3f{
     let tinted=clamp(mix(vec3f(luma(mapped)),mapped,gain.w)*gain.rgb+lift.rgb,vec3f(0.),vec3f(headroom));
     if lift.w==1.{return tinted;}
     return select(pow(tinted,vec3f(lift.w)),tinted,tinted>vec3f(1.));
-}
-fn axial_depth(uv:vec2f,ray_distance:f32)->f32{
-    let sensor=(uv*2.-1.)*f.optics.w*vec2f(f.screen.z/f.screen.w,1.);
-    return max(.001,ray_distance*inverseSqrt(1.+dot(sensor,sensor)));
-}
-fn confusion_radius(depth:f32)->f32{
-    return min(f.optics.z,abs(1.-f.optics.x/depth)*f.optics.y);
-}
-
 "#

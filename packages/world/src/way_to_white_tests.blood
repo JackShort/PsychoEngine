@@ -1,0 +1,59 @@
+/// How the curves of a grade take a light that is too bright for the display to white.
+namespace world
+
+/// Colours of fire, blood, lamps, shields and holograms, and grey.
+priv const WAYS: [[f32; 3]; 11] = [
+    [1.0f32, 0.0f32, 0.0f32], [0.8f32, 0.03f32, 0.02f32], [1.0f32, 0.25f32, 0.0f32], [1.0f32, 0.16f32, 0.02f32],
+    [1.0f32, 0.397f32, 0.13f32], [1.0f32, 0.55f32, 0.05f32], [0.05f32, 1.0f32, 0.15f32], [0.1f32, 0.6f32, 1.0f32],
+    [0.03f32, 0.12f32, 1.0f32], [0.4f32, 0.1f32, 1.0f32], [0.5f32, 0.5f32, 0.5f32],
+]
+
+/// Walks each colour from dark to far beyond white, a quarter of a doubling at a time. Gives the largest step
+/// on the display, in 255ths, and fails if a colour does not end white.
+priv fn largest_step(curve: |pe_math.Vec3| -> pe_math.Vec3) -> f32 {
+    let largest = 0.0f32
+    for w in WAYS {
+        let last: Option<pe_math.Vec3> = .None
+        for k in 0u32..76u32 {
+            let light = 0.03f32 * std.f32.exp2(0.25f32 * k.to_f32())
+            let c = curve(pe_math.Vec3.new(w[0u64] * light, w[1u64] * light, w[2u64] * light))
+            let now = pe_math.Vec3.new(255.0f32 * grade_srgb(c.x), 255.0f32 * grade_srgb(c.y), 255.0f32 * grade_srgb(c.z))
+            if last is .Some(was) {
+                let (x, y, z) = (now.x - was.x, now.y - was.y, now.z - was.z)
+                largest = pe_math.f32_max(largest, std.f32.sqrt(x * x + y * y + z * z))
+            }
+            last = .Some(now)
+        }
+        let .Some(end) = last else { assert false; continue }
+        assert pe_math.f32_min(end.x, pe_math.f32_min(end.y, end.z)) > 250.0f32
+    }
+    largest
+}
+
+test "aces2 takes every colour to white without a jump" {
+    let largest = largest_step({ c => grade_aces2(c, 1.0f32) })
+    assert largest < 23.0f32
+    // Fire passes orange, never pink: its green stays well above its blue until both are nearly full.
+    for light in [2.0f32, 4.0f32, 8.0f32, 16.0f32] {
+        let c = grade_aces2(pe_math.Vec3.new(light, 0.16f32 * light, 0.02f32 * light), 1.0f32)
+        assert c.x > 0.95f32 && c.y > 1.15f32 * c.z
+    }
+    // A display with headroom has the same way, further up.
+    let bright = grade_aces2(pe_math.Vec3.new(4000.0f32, 0.0f32, 0.0f32), 4.0f32)
+    assert pe_math.f32_min(bright.y, bright.z) > 3.5f32 && bright.x <= 4.0f32
+}
+
+test "aces2 leaves alone what the display can show" {
+    // Stone, skin, cloth, blood and snow in usual light, as they were before the way to white changed.
+    let seen: [([f32; 3], [f32; 3]); 5] = [
+        ([0.12f32, 0.11f32, 0.1f32], [0.11550f32, 0.10592f32, 0.09634f32]),
+        ([0.55f32, 0.33f32, 0.24f32], [0.48649f32, 0.30191f32, 0.22526f32]),
+        ([0.06f32, 0.05f32, 0.045f32], [0.04579f32, 0.03819f32, 0.03439f32]),
+        ([0.3f32, 0.012f32, 0.008f32], [0.26721f32, 0.01176f32, 0.00772f32]),
+        ([0.9f32, 0.92f32, 1.0f32], [0.56716f32, 0.57661f32, 0.61412f32]),
+    ]
+    for (light, want) in seen {
+        let c = grade_aces2(pe_math.Vec3.new(light[0u64], light[1u64], light[2u64]), 1.0f32)
+        assert std.f32.abs(c.x - want[0u64]) < 2e-4f32 && std.f32.abs(c.y - want[1u64]) < 2e-4f32 && std.f32.abs(c.z - want[2u64]) < 2e-4f32
+    }
+}

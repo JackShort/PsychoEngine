@@ -1974,13 +1974,19 @@ fn aces2_tonemap(rgb:vec3f,peak:f32)->vec3f{
     let ab_scale=j_ratio*hi_desat*m_comp;
     let lms_a_out=ACES2_AAB_TO_LMS*vec3f(a_ts,aab.y*ab_scale,aab.z*ab_scale);
     let out_raw=ACES2_LMS_TO_RGB*aces2_cam_inv3(max(lms_a_out,vec3f(0.)));
-    // Constant-hue analytical Rec.709 gamut boundary projection toward neutral (y_ts).
+    // Too strong for the display: toward neutral (y_ts) until no channel is below zero.
     let mn=min(out_raw.r,min(out_raw.g,out_raw.b));
-    let mx=max(out_raw.r,max(out_raw.g,out_raw.b));
     var t_scale=1.;
-    if mn<0.&&y_ts>0.{t_scale=min(t_scale,y_ts/max(y_ts-mn,1e-6));}
-    if mx>peak&&y_ts<peak{t_scale=min(t_scale,(peak-y_ts)/max(mx-y_ts,1e-6));}
-    return clamp(vec3f(y_ts)+(out_raw-vec3f(y_ts))*t_scale,vec3f(0.),vec3f(peak));
+    if mn<0.&&y_ts>0.{t_scale=y_ts/max(y_ts-mn,1e-6);}
+    let fit=max(vec3f(y_ts)+(out_raw-vec3f(y_ts))*t_scale,vec3f(0.));
+    let mx=max(fit.r,max(fit.g,fit.b));
+    if mx<=peak{return fit;}
+    // Too bright for the display: the strongest channel stays full and the others catch up with
+    // it, the stronger ones first. So fire runs through orange and yellow to white, and not
+    // through pink. `room` is 1 where the colour just fits and 0 where only white is left.
+    let room=clamp((peak-y_ts)/max(mx-y_ts,1e-6),1e-5,1.);
+    let missing=max(vec3f(1.)-fit/mx,vec3f(0.));
+    return peak*(vec3f(1.)-pow(missing,vec3f(pow(room,-.6))));
 }
 // Troy Sobotka / Blender 4.0 AgX tone mapper (column-major inset & outset matrices +
 // 6th-order polynomial contrast sigmoid + optional Punchy ASC-CDL look).
