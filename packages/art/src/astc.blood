@@ -2,8 +2,9 @@
 /// Venom v4 hardware SIMD (`std.simd.{f32x8, f32x4, i32x8, i32x4, u32x8}`), 0-ULP bit-exact
 /// parity with `crates/art/src/material/astc.rs` (`f51dca77f`).
 /// Emits void-extent, RGB direct (mode 8, 4-bit weights, 192-level endpoints),
-/// RGBA direct (mode 12, 3-bit weights, 192-level endpoints), and RGBA dual-plane
-/// alpha (mode 12, 2-bit weights, 48-level endpoints).
+/// RGBA direct (mode 12, 3-bit weights, 192-level endpoints), and RGBA with a second plane of
+/// weights for one channel (mode 12, 2-bit weights, 48-level endpoints). That channel is alpha,
+/// and a slope in the map that holds a surface's relief.
 namespace art
 
 priv const ASTC_WEIGHTS4: [i32; 16] = [
@@ -11,7 +12,7 @@ priv const ASTC_WEIGHTS4: [i32; 16] = [
     35i32, 39i32, 43i32, 47i32, 52i32, 56i32, 60i32, 64i32,
 ]
 priv const ASTC_WEIGHTS3: [i32; 8] = [0i32, 9i32, 18i32, 27i32, 37i32, 46i32, 55i32, 64i32]
-priv const ASTC_WEIGHTS2: [i32; 4] = [0i32, 21i32, 43i32, 64i32]
+const ASTC_WEIGHTS2: [i32; 4] = [0i32, 21i32, 43i32, 64i32]
 
 priv const ASTC_MODE_4BIT: u64 = 0x242u64
 priv const ASTC_MODE_3BIT: u64 = 0x53u64
@@ -213,13 +214,13 @@ pub fn astc_encode_block(pixels: [[u8; 4]; 16]) -> [u8; 16] {
 }
 
 @derive(Copy)
-priv struct AstcLine {
+struct AstcLine {
     ends: [[i32; 4]; 2]
     index: [u8; 16]
     err: i32
 }
 
-priv struct AstcSoa8 {
+struct AstcSoa8 {
     r0: simd<f32, 8>, r1: simd<f32, 8>
     g0: simd<f32, 8>, g1: simd<f32, 8>
     b0: simd<f32, 8>, b1: simd<f32, 8>
@@ -233,7 +234,7 @@ priv struct AstcSoa8 {
 @inline(always)
 @overflow(wrap)
 @deterministic
-priv fn AstcSoa8.from_pixels(p: [[u8; 4]; 16]) -> AstcSoa8 {
+fn AstcSoa8.from_pixels(p: [[u8; 4]; 16]) -> AstcSoa8 {
     let ri0 = std.simd.i32x8.from_array([p[0u64][0u64].to_i32(), p[1u64][0u64].to_i32(), p[2u64][0u64].to_i32(), p[3u64][0u64].to_i32(), p[4u64][0u64].to_i32(), p[5u64][0u64].to_i32(), p[6u64][0u64].to_i32(), p[7u64][0u64].to_i32()])
     let ri1 = std.simd.i32x8.from_array([p[8u64][0u64].to_i32(), p[9u64][0u64].to_i32(), p[10u64][0u64].to_i32(), p[11u64][0u64].to_i32(), p[12u64][0u64].to_i32(), p[13u64][0u64].to_i32(), p[14u64][0u64].to_i32(), p[15u64][0u64].to_i32()])
     let gi0 = std.simd.i32x8.from_array([p[0u64][1u64].to_i32(), p[1u64][1u64].to_i32(), p[2u64][1u64].to_i32(), p[3u64][1u64].to_i32(), p[4u64][1u64].to_i32(), p[5u64][1u64].to_i32(), p[6u64][1u64].to_i32(), p[7u64][1u64].to_i32()])
@@ -276,7 +277,7 @@ priv fn astc_argminmax_16(v0: simd<f32, 8>, v1: simd<f32, 8>) -> (u64, u64) {
 
 @overflow(wrap)
 @deterministic
-priv fn astc_fit_line(
+fn astc_fit_line(
     pixels: [[u8; 4]; 16],
     soa: AstcSoa8,
     lo: [u8; 4],
@@ -569,6 +570,37 @@ priv fn astc_weight_bits_dual(c_idx: [u8; 16], a_idx: [u8; 16]) -> Bits128 {
     stream.reverse_bits()
 }
 
+/// The bits of a block whose channel `lone` has weights of its own. Both lines hold it as alpha, with alpha in its place.
+@inline(always)
+@overflow(wrap)
+@deterministic
+fn astc_two_planes(line: AstcLine, own: AstcLine, lone: u64, tables: AstcTables) -> [u8; 16] {
+    let ends = line.ends
+    for e in 0u64..2u64 {
+        ends[e][3u64] = line.ends[e][lone]
+        ends[e][lone] = own.ends[e][3u64]
+    }
+    let (first, second) = (line.index, own.index)
+    // With the darker end second the card would read the block in another way.
+    let s0 = ends[0u64][0u64] + ends[0u64][1u64] + ends[0u64][2u64]
+    let s1 = ends[1u64][0u64] + ends[1u64][1u64] + ends[1u64][2u64]
+    if s1 < s0 {
+        let tmp = ends[0u64]
+        ends[0u64] = ends[1u64]
+        ends[1u64] = tmp
+        for k in 0u64..16u64 {
+            first[k] = 3u8 - first[k]
+            second[k] = 3u8 - second[k]
+        }
+    }
+    let packed_ep = astc_pack_ise(tables.range48, tables.trits, astc_interleaved(ends, 4u64), 8u64)
+    Bits128.from_u64(ASTC_MODE_DUAL_2BIT | (12u64 << 13u64))
+        .or(packed_ep.shl(17u32))
+        .or_shl_u64(lone, 62u32)
+        .or(astc_weight_bits_dual(first, second))
+        .to_le_bytes()
+}
+
 @inline(always)
 @overflow(wrap)
 @deterministic
@@ -615,28 +647,7 @@ pub fn astc_encode_block_with(pixels: [[u8; 4]; 16], tables: AstcTables) -> [u8;
     if hi_a - lo_a > 8u8 && rgb_span > 4u8 {
         let color = astc_fit_line(pixels, soa, lo, hi, mean_all, 0u64, 3u64, ASTC_WEIGHTS2, tables.range48)
         let alpha = astc_fit_line(pixels, soa, lo, hi, mean_all, 3u64, 1u64, ASTC_WEIGHTS2, tables.range48)
-        if color.err + alpha.err < single.err {
-            let ends = color.ends
-            ends[0u64][3u64] = alpha.ends[0u64][3u64]
-            ends[1u64][3u64] = alpha.ends[1u64][3u64]
-            let s0 = ends[0u64][0u64] + ends[0u64][1u64] + ends[0u64][2u64]
-            let s1 = ends[1u64][0u64] + ends[1u64][1u64] + ends[1u64][2u64]
-            if s1 < s0 {
-                let tmp = ends[0u64]
-                ends[0u64] = ends[1u64]
-                ends[1u64] = tmp
-                for k in 0u64..16u64 {
-                    color.index[k] = 3u8 - color.index[k]
-                    alpha.index[k] = 3u8 - alpha.index[k]
-                }
-            }
-            let packed_ep = astc_pack_ise(tables.range48, tables.trits, astc_interleaved(ends, 4u64), 8u64)
-            let bits = Bits128.from_u64(ASTC_MODE_DUAL_2BIT | (12u64 << 13u64))
-                .or(packed_ep.shl(17u32))
-                .or_shl_u64(3u64, 62u32)
-                .or(astc_weight_bits_dual(color.index, alpha.index))
-            return bits.to_le_bytes()
-        }
+        if color.err + alpha.err < single.err { return astc_two_planes(color, alpha, 3u64, tables) }
     }
     let s0 = single.ends[0u64][0u64] + single.ends[0u64][1u64] + single.ends[0u64][2u64]
     let s1 = single.ends[1u64][0u64] + single.ends[1u64][1u64] + single.ends[1u64][2u64]
@@ -672,6 +683,7 @@ pub fn astc_decode_block(bytes: [u8]) -> [[u8; 4]; 16] {
     let ep_mode = bits.extract_u32(13u32, 4u32)
     let rgba = ep_mode == 12u32
     let dual = mode == ASTC_MODE_DUAL_2BIT
+    let lone = bits.extract_u32(62u32, 2u32).to_u64()
     let count: u64 = if rgba { 8u64 } else { 6u64 }
     let low: u32 = if dual { 4u32 } else { 6u32 }
     let shifts: [u32; 5] = [0u32, 2u32, 4u32, 5u32, 7u32]
@@ -706,7 +718,7 @@ pub fn astc_decode_block(bytes: [u8]) -> [[u8; 4]; 16] {
     let stream = bits.reverse_bits()
     for k in 0u64..16u64 {
         for c in 0u64..4u64 {
-            let slot: u32 = if dual { 2u32 * k.to_u32() + (if c == 3u64 { 1u32 } else { 0u32 }) } else { k.to_u32() }
+            let slot: u32 = if dual { 2u32 * k.to_u32() + (if c == lone { 1u32 } else { 0u32 }) } else { k.to_u32() }
             let idx = stream.extract_u32(slot * per, per).to_u64()
             let w: u32 = if dual {
                 ASTC_WEIGHTS2[idx].to_u32()
