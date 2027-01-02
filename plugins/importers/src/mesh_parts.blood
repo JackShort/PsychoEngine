@@ -1,0 +1,75 @@
+/// A mesh whose triangles have several materials falls into one part for each of them.
+namespace pe_importers
+
+priv const NOT_TAKEN: u32 = 0xFFFF_FFFFu32
+
+/// The corners `taken` of an attribute, or nothing when the mesh has it for none.
+priv fn taken_of<T: Copy>(all: [T], taken: [u32]) -> Vec<T> {
+    let out = Vec.with_capacity<T>(if all.is_empty() { 0u64 } else { taken.len() })
+    if !all.is_empty() { for v in taken { out.push(all[v.to_u64()]) } }
+    move out
+}
+
+/// The parts of a mesh in the order in which their materials first appear. `of_triangle` has the material of each
+/// triangle. All of them keep the node, the skin and the blend shapes.
+fn ImportMesh.by_material(move whole: ImportMesh, of_triangle: [u32], materials: [PbrMaterial]) -> Vec<ImportMesh> {
+    let order = Vec.new<u32>()
+    for m in of_triangle { if !(for known in order { if known == m { break true } } else { false }) { order.push(m) } }
+    let named = |mut part: ImportMesh, m: u32| {
+        part.material_index = .Some(m)
+        part.material_name = if m.to_u64() < materials.len() { .Some(materials[m.to_u64()].name.clone()) } else { .None }
+    }
+    if order.len() <= 1u64 || of_triangle.len() * 3u64 != whole.indices.len() {
+        if !order.is_empty() { named(mut whole, order[0u64]) }
+        return [move whole]
+    }
+    let parts = Vec.with_capacity<ImportMesh>(order.len())
+    for m in order {
+        let place = Vec.filled<u32>(whole.positions.len(), NOT_TAKEN)
+        let (taken, indices) = (Vec.new<u32>(), Vec.new<u32>())
+        for t in 0u64..of_triangle.len() {
+            if of_triangle[t] != m { continue }
+            for k in 0u64..3u64 {
+                let v = whole.indices[3u64 * t + k]
+                if place[v.to_u64()] == NOT_TAKEN { place[v.to_u64()] = taken.len().to_u32(); taken.push(v) }
+                indices.push(place[v.to_u64()])
+            }
+        }
+        let of = taken.view_of()
+        let part = ImportMesh.new(whole.name)
+        part.node_index = whole.node_index
+        part.skin_index = whole.skin_index
+        part.positions = taken_of<[f32; 3]>(whole.positions.view_of(), of)
+        part.normals = taken_of<[f32; 3]>(whole.normals.view_of(), of)
+        part.tangents = taken_of<[f32; 4]>(whole.tangents.view_of(), of)
+        part.uv0 = taken_of<[f32; 2]>(whole.uv0.view_of(), of)
+        part.uv1 = taken_of<[f32; 2]>(whole.uv1.view_of(), of)
+        part.colors = taken_of<[u8; 4]>(whole.colors.view_of(), of)
+        part.joints = taken_of<[u16; 4]>(whole.joints.view_of(), of)
+        part.weights = taken_of<[u8; 4]>(whole.weights.view_of(), of)
+        part.spare_byte = taken_of<i8>(whole.spare_byte.view_of(), of)
+        part.wind_weights = taken_of<f32>(whole.wind_weights.view_of(), of)
+        for shape in whole.morph_targets {
+            part.morph_targets.push(MorphTargetData { name: shape.name.clone(), rest_weight: shape.rest_weight, deltas: taken_of<MorphDeltaRaw>(shape.deltas.view_of(), of) })
+        }
+        part.indices = move indices
+        named(mut part, m)
+        part.recompute_bounds()
+        parts.push(move part)
+    }
+    move parts
+}
+
+/// Moves the coordinates of the pictures that `material` shows, as the files of exchange formats say it: first the
+/// scale, then the turn, then the offset, with the origin at the lower left.
+fn lay_pictures(mut scene: ImportedScene, material: u32, lie: PictureLie) {
+    let (s, c) = std.f32.sin_cos(lie.turn)
+    for i in 0u64..scene.meshes.len() {
+        if scene.meshes[i].material_index != .Some(material) { continue }
+        for k in 0u64..scene.meshes[i].uv0.len() {
+            let uv = scene.meshes[i].uv0[k]
+            let (x, y) = (uv[0u64] * lie.scale[0u64], (1.0f32 - uv[1u64]) * lie.scale[1u64])
+            scene.meshes[i].uv0[k] = [c * x - s * y + lie.offset[0u64], 1.0f32 - (s * x + c * y + lie.offset[1u64])]
+        }
+    }
+}

@@ -42,6 +42,8 @@ pub enum ImportError {
     ValidationFailed { reason: str }
     FuelExhausted { consumed: u64, limit: u64 }
     CodecUnavailable { codec: str }
+    /// The geometry lies in files beside the one that was given
+    Beside { names: Vec<str> }
 }
 
 pub fn ImportError.message(e: ImportError) -> str {
@@ -54,6 +56,7 @@ pub fn ImportError.message(e: ImportError) -> str {
         .ValidationFailed { reason } => reason.clone()
         .FuelExhausted { consumed, limit } => "fuel budget exceeded (${consumed}/${limit})"
         .CodecUnavailable { codec } => "native codec unavailable: ${codec}"
+        .Beside { names } => "the model lies in files that are neither beside it nor in its archive: ${std.text.join(names, ", ")}"
     }
 }
 
@@ -407,6 +410,24 @@ pub fn parent_dir(path: str) -> str {
         .Some(pos) => str_slice(clean, 0u64, pos)
         .None => ""
     }
+}
+
+/// The name of a file that a document writes as an address, where `%20` is a space.
+fn plain_address(uri: str) -> str {
+    if !uri.contains("%") { return uri.clone() }
+    let raw: [u8] = uri
+    let digit = |c: u8| -> i32 {
+        if c >= 48u8 && c <= 57u8 { c.to_i32() - 48i32 } else if c >= 65u8 && c <= 70u8 { c.to_i32() - 55i32 } else if c >= 97u8 && c <= 102u8 { c.to_i32() - 87i32 } else { -1i32 }
+    }
+    let out = Vec.with_capacity<u8>(raw.len())
+    let i = 0u64
+    while i < raw.len() {
+        if raw[i] == 37u8 && i + 2u64 < raw.len() && digit(raw[i + 1u64]) >= 0i32 && digit(raw[i + 2u64]) >= 0i32 {
+            out.push((digit(raw[i + 1u64]) * 16i32 + digit(raw[i + 2u64])).to_u8())
+            i += 3u64
+        } else { out.push(raw[i]); i += 1u64 }
+    }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 pub fn file_basename(path: str) -> str {

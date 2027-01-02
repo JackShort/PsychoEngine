@@ -2,15 +2,18 @@
 namespace pe_importers
 
 /// Extracts an `ImportedScene` from a parsed `UsdStage` (whether USDA, USDC, or USDZ).
+/// `package` has the files beside the stage in its USDZ.
 pub fn extract_usd_scene(
     stage: UsdStage,
     format: AssetFormat,
     file: str,
     limits: ImportLimits,
+    package: Option<view ArchiveMap>,
 ) -> ImportedScene fails { ImportError } {
     let scene = ImportedScene.new(format, file)
     scene.up_axis = stage.up_axis
     scene.meters_per_unit = stage.meters_per_unit
+    let looks = Vec.new<UsdLook>()
 
     // Map prim_idx -> scene.nodes index
     let prim_to_node = Vec.filled<i64>(stage.prims.len(), -1i64)
@@ -225,42 +228,37 @@ pub fn extract_usd_scene(
             scene.add_warning("Subdivision surfaces import as their control mesh. Set subdivisionScheme to none or subdivide before export.")
         }
 
-        // Resolve inherited material:binding
-        let bound_mat_path: Option<str> = .None
+        // The material of the mesh, which may come from above it, and of each of its parts
+        let bound = |prim: u32| -> Option<u32> {
+            let p = stage.prims[prim.to_u64()]
+            for name in ["material:binding:preview", "material:binding"] { if p.find_rel_idx(name) is .Some(ri) && !p.rels[ri].targets.is_empty() { return stage.find_prim(p.rels[ri].targets[0u64]) } }
+            .None
+        }
+        let look: Option<u64> = .None
         let anc: Option<u32> = .Some(pi.to_u32())
         while anc is .Some(ap) {
-            let aprim = stage.prims[ap.to_u64()]
-            if aprim.find_rel_idx("material:binding:preview") is .Some(ri) {
-                if !aprim.rels[ri].targets.is_empty() { bound_mat_path = .Some(aprim.rels[ri].targets[0u64].clone()); break }
-            }
-            if aprim.find_rel_idx("material:binding") is .Some(ri) {
-                if !aprim.rels[ri].targets.is_empty() { bound_mat_path = .Some(aprim.rels[ri].targets[0u64].clone()); break }
-            }
-            anc = aprim.parent
+            if bound(ap) is .Some(mp) { look = .Some(usd_look(stage, mp, mut looks, package, file, mut scene)); break }
+            anc = stage.prims[ap.to_u64()].parent
         }
-        let mat_idx: Option<u32> = match bound_mat_path {
-            .Some(mp) => match stage.find_prim(mp) {
-                .Some(mpi) => .Some(extract_usd_material(stage, mpi, mut scene))
-                .None => .None
+        let mat_idx = match look {
+            .Some(l) => looks[l].material
+            .None => for i in 0u64..scene.materials.len() { if scene.materials[i].name == "default" { break i.to_u32() } } else {
+                let plain = PbrMaterial.default_named("default")
+                plain.metallic = 0.0f32
+                plain.roughness = 0.5f32
+                scene.materials.push(move plain)
+                (scene.materials.len() - 1u64).to_u32()
             }
-            .None => .None
         }
-        if mat_idx is .None {
-            let def_idx: Option<u32> = .None
-            for dmi in 0u64..scene.materials.len() {
-                if scene.materials[dmi].name == "default" {
-                    def_idx = .Some(dmi.to_u32())
-                    break
-                }
-            }
-            mat_idx = match def_idx {
-                .Some(di) => .Some(di)
-                .None => {
-                    let ni = scene.materials.len().to_u32()
-                    scene.materials.push(PbrMaterial.default_named("default"))
-                    .Some(ni)
-                }
-            }
+        let face_mats = Vec.filled<u32>(fcounts.len(), mat_idx)
+        for child in pr.children {
+            let part = stage.prims[child.to_u64()]
+            if part.type_name != "GeomSubset" { continue }
+            let .Some(mp) = bound(child) else { continue }
+            let .Some(fi) = part.find_attr_idx("indices") else { continue }
+            let l = usd_look(stage, mp, mut looks, package, file, mut scene)
+            if look is .None { look = .Some(l) }
+            if part.attrs[fi].value is .Some(.IntList { items }) { for f in items { if f >= 0i64 && f.to_u64() < face_mats.len() { face_mats[f.to_u64()] = looks[l].material } } }
         }
 
         // Optional authored normals (`primvars:normals` or `normals`)
@@ -269,7 +267,8 @@ pub fn extract_usd_scene(
             .None => pr.find_attr_idx("normals")
         }
         // Optional UVs (`primvars:st`, `primvars:UVMap`, `primvars:st0`, `primvars:uv`)
-        let uv_attr: Option<u64> = match pr.find_attr_idx("primvars:st") {
+        let asked: Option<u64> = match look { .Some(l) => if looks[l].reads.is_empty() { .None } else { pr.find_attr_idx("primvars:${looks[l].reads}") }, .None => .None }
+        let uv_attr: Option<u64> = if asked is .Some(_) { asked } else { match pr.find_attr_idx("primvars:st") {
             .Some(ai) => .Some(ai)
             .None => match pr.find_attr_idx("primvars:UVMap") {
                 .Some(ai) => .Some(ai)
@@ -278,7 +277,7 @@ pub fn extract_usd_scene(
                     .None => pr.find_attr_idx("primvars:uv")
                 }
             }
-        }
+        } }
         // Optional displayColor
         let col_attr = pr.find_attr_idx("primvars:displayColor")
 
@@ -341,9 +340,12 @@ pub fn extract_usd_scene(
         let im = ImportMesh.new(pr.name)
         im.node_index = .Some(node_idx)
         im.skin_index = skin_out_idx
-        im.material_index = mat_idx
-        if mat_idx is .Some(mi) {
-            im.material_name = .Some(scene.materials[mi.to_u64()].name.clone())
+        let tri_mats = Vec.new<u32>()
+        let nrm_index: Option<view Vec<i64>> = match nrm_attr { .Some(ai) => pr.primvar_index(ai), .None => .None }
+        let uv_index: Option<view Vec<i64>> = match uv_attr { .Some(ai) => pr.primvar_index(ai), .None => .None }
+        let col_index: Option<view Vec<i64>> = match col_attr { .Some(ai) => pr.primvar_index(ai), .None => .None }
+        let through = |index: Option<view Vec<i64>>, at: u64| -> u64 {
+            match index { .Some(all) => if at < all.len() && all[at] >= 0i64 { all[at].to_u64() } else { u64.MAX }, .None => at }
         }
         let vert_point_map = Vec.new<u64>() // maps emitted vertex -> original USD point index
 
@@ -366,6 +368,7 @@ pub fn extract_usd_scene(
                 let b = outline[tri[1u64]]
                 let c = outline[tri[2u64]]
                 let facet = art.vec3_normalize_or(b.sub(a).cross(c.sub(a)), pe_math.Vec3.unit_y())
+                tri_mats.push(face_mats[face_i])
                 for k in 0u64..3u64 {
                     let corner_idx = f0 + tri[k]
                     let pt_idx = findices[corner_idx].to_u64()
@@ -378,10 +381,10 @@ pub fn extract_usd_scene(
                     if nrm_attr is .Some(nai) {
                         if pr.attrs[nai].value is .Some(.Vec3List { items: nlist }) {
                             let mode = pr.attrs[nai].interpolation ?? "vertex"
-                            let idx_n = if mode == "faceVarying" { corner_idx }
+                            let idx_n = through(nrm_index, if mode == "faceVarying" { corner_idx }
                                 else if mode == "uniform" { face_i }
                                 else if mode == "constant" { 0u64 }
-                                else { pt_idx }
+                                else { pt_idx })
                             if idx_n < nlist.len() {
                                 let nv = pe_math.Vec3.from_array(nlist[idx_n])
                                 n_val = if left_handed { nv.neg() } else { nv }
@@ -395,10 +398,10 @@ pub fn extract_usd_scene(
                     if uv_attr is .Some(uai) {
                         if pr.attrs[uai].value is .Some(.Vec2List { items: ulist }) {
                             let mode = pr.attrs[uai].interpolation ?? "faceVarying"
-                            let idx_u = if mode == "vertex" || mode == "varying" { pt_idx }
+                            let idx_u = through(uv_index, if mode == "vertex" || mode == "varying" { pt_idx }
                                 else if mode == "uniform" { face_i }
                                 else if mode == "constant" { 0u64 }
-                                else { corner_idx }
+                                else { corner_idx })
                             if idx_u < ulist.len() {
                                 uv_val = [ulist[idx_u][0u64], 1.0f32 - ulist[idx_u][1u64]]
                             }
@@ -410,10 +413,10 @@ pub fn extract_usd_scene(
                     if col_attr is .Some(cai) {
                         if pr.attrs[cai].value is .Some(.Vec3List { items: clist }) {
                             let mode = pr.attrs[cai].interpolation ?? "constant"
-                            let idx_c = if mode == "faceVarying" { corner_idx }
+                            let idx_c = through(col_index, if mode == "faceVarying" { corner_idx }
                                 else if mode == "vertex" || mode == "varying" { pt_idx }
                                 else if mode == "uniform" { face_i }
-                                else { 0u64 }
+                                else { 0u64 })
                             if idx_c < clist.len() {
                                 let c3 = clist[idx_c]
                                 im.colors.push([
@@ -496,7 +499,8 @@ pub fn extract_usd_scene(
         }
 
         im.recompute_bounds()
-        scene.meshes.push(move im)
+        let parts = im.by_material(tri_mats.view_of(), scene.materials.view_of())
+        for part in move parts { scene.meshes.push(move part) }
     }
 
     // Pass 4: UsdSkel SkelAnimation clips
@@ -606,12 +610,12 @@ pub fn parse_usd_scene(file: str, bytes: [u8], limits: ImportLimits) -> Imported
         } else {
             parse_usda_stage(inner)?
         }
-        return extract_usd_scene(stage, .Usdz, root_name, limits)?
+        return extract_usd_scene(stage, .Usdz, root_name, limits, .Some(arch))?
     }
     if fmt == .Usdc || bytes_starts_with_str(bytes, "PXR-USDC") {
         let stage = parse_usdc_stage(bytes)?
-        return extract_usd_scene(stage, .Usdc, file, limits)?
+        return extract_usd_scene(stage, .Usdc, file, limits, .None)?
     }
     let stage = parse_usda_stage(bytes)?
-    extract_usd_scene(stage, .Usda, file, limits)?
+    extract_usd_scene(stage, .Usda, file, limits, .None)?
 }

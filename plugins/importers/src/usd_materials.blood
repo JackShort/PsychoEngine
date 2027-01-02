@@ -120,106 +120,57 @@ priv fn eval_usd_xform(prim: UsdPrim) -> (pe_math.Mat4, bool) {
     (total, reset)
 }
 
-priv fn extract_usd_material(stage: UsdStage, mat_prim_idx: u32, mut scene: ImportedScene) -> u32 {
-    let mp = stage.prims[mat_prim_idx.to_u64()]
-    // Check if already extracted
-    for i in 0u64..scene.materials.len() {
-        if scene.materials[i].name == mp.name { return i.to_u32() }
-    }
-    let mat = PbrMaterial.default_named(mp.name)
+/// A material of the stage that the scene has, and the coordinates that its pictures ask for.
+priv struct UsdLook {
+    prim: u32
+    material: u32
+    reads: str
+}
+
+/// The number of a material in `known`, which reads it the first time.
+fn usd_look(
+    stage: UsdStage, prim: u32, mut known: Vec<UsdLook>, package: Option<view ArchiveMap>, root: str, mut scene: ImportedScene,
+) -> u64 {
+    for i in 0u64..known.len() { if known[i].prim == prim { return i } }
+    let mp = stage.prims[prim.to_u64()]
+    let name = mp.name.clone()
+    let again = 2u64
+    while (for m in scene.materials { if m.name == name { break true } } else { false }) { name = "${mp.name}-$again"; again += 1u64 }
+    let mat = PbrMaterial.default_named(name)
     mat.base_color = [0.18f32, 0.18f32, 0.18f32, 1.0f32]
     mat.roughness = 0.5f32
     mat.metallic = 0.0f32
+    let at = scene.materials.len().to_u32()
+    let reads = ""
 
-    // Locate UsdPreviewSurface shader child or connected outputs:surface
-    let shader_idx: Option<u32> = .None
-    if mp.find_attr_idx("outputs:surface") is .Some(ai) {
-        if mp.attrs[ai].connection is .Some(conn) {
-            let owner = match str_find_byte(conn, 46u8) {
-                .Some(dot) => str_slice(conn, 0u64, dot)
-                .None => conn.clone()
-            }
-            shader_idx = stage.find_prim(owner)
-        }
+    // The shader that the surface is connected to, or else the first one below the material
+    let surface: Option<u32> = .None
+    if mp.find_attr_idx("outputs:surface") is .Some(ai) && mp.attrs[ai].connection is .Some(link) {
+        surface = stage.find_prim(match str_rfind_byte(link, 46u8) { .Some(dot) => str_slice(link, 0u64, dot), .None => link.clone() })
     }
-    if shader_idx is .None {
-        for ci in 0u64..mp.children.len() {
-            let cp = stage.prims[mp.children[ci].to_u64()]
-            if cp.type_name == "Shader" {
-                shader_idx = .Some(mp.children[ci])
-                break
-            }
-        }
-    }
+    if surface is .None { for child in mp.children { if stage.prims[child.to_u64()].type_name == "Shader" { surface = .Some(child); break } } }
 
-    if shader_idx is .Some(si) {
-        let sh = stage.prims[si.to_u64()]
-        if sh.find_attr_idx("inputs:diffuseColor") is .Some(ai) {
-            if sh.attrs[ai].value is .Some(v) {
-                if usd_val_as_vec3(v) is .Some(c) {
-                    mat.base_color[0u64] = pe_math.f32_clamp(c[0u64], 0.0f32, 1.0f32)
-                    mat.base_color[1u64] = pe_math.f32_clamp(c[1u64], 0.0f32, 1.0f32)
-                    mat.base_color[2u64] = pe_math.f32_clamp(c[2u64], 0.0f32, 1.0f32)
-                }
-            }
+    if surface is .Some(sh) {
+        let unit = |input: str, usual: f32| -> f32 { pe_math.f32_clamp(stage.number_of(sh, input) ?? usual, 0.0f32, 1.0f32) }
+        if stage.color_of(sh, "diffuseColor") is .Some(c) { for k in 0u64..3u64 { mat.base_color[k] = pe_math.f32_clamp(c[k], 0.0f32, 1.0f32) } }
+        if stage.color_of(sh, "emissiveColor") is .Some(c) { for k in 0u64..3u64 { mat.emissive[k] = pe_math.f32_clamp(c[k], 0.0f32, 128.0f32) } }
+        mat.roughness = unit("roughness", 0.5f32)
+        mat.metallic = unit("metallic", 0.0f32)
+        mat.ior = pe_math.f32_clamp(stage.number_of(sh, "ior") ?? 1.5f32, 1.0f32, 2.5f32)
+        mat.clearcoat = unit("clearcoat", 0.0f32)
+        if mat.clearcoat > 0.0f32 { mat.shading_family = .Clearcoat; mat.clearcoat_roughness = unit("clearcoatRoughness", 0.01f32) }
+        let cutoff = unit("opacityThreshold", 0.0f32)
+        mat.base_color[3u64] = unit("opacity", 1.0f32)
+        if mat.base_color[3u64] < 0.999f32 {
+            if cutoff > 0.0f32 { mat.alpha_mode = .Mask; mat.alpha_cutoff = cutoff } else { mat.alpha_mode = .Blend }
         }
-        if sh.find_attr_idx("inputs:emissiveColor") is .Some(ai) {
-            if sh.attrs[ai].value is .Some(v) {
-                if usd_val_as_vec3(v) is .Some(c) {
-                    mat.emissive = [
-                        pe_math.f32_clamp(c[0u64], 0.0f32, 128.0f32),
-                        pe_math.f32_clamp(c[1u64], 0.0f32, 128.0f32),
-                        pe_math.f32_clamp(c[2u64], 0.0f32, 128.0f32),
-                    ]
-                }
-            }
-        }
-        if sh.find_attr_idx("inputs:roughness") is .Some(ai) {
-            if sh.attrs[ai].value is .Some(v) {
-                if usd_val_as_f64(v) is .Some(f) { mat.roughness = pe_math.f32_clamp(f.to_f32(), 0.0f32, 1.0f32) }
-            }
-        }
-        if sh.find_attr_idx("inputs:metallic") is .Some(ai) {
-            if sh.attrs[ai].value is .Some(v) {
-                if usd_val_as_f64(v) is .Some(f) { mat.metallic = pe_math.f32_clamp(f.to_f32(), 0.0f32, 1.0f32) }
-            }
-        }
-        if sh.find_attr_idx("inputs:ior") is .Some(ai) {
-            if sh.attrs[ai].value is .Some(v) {
-                if usd_val_as_f64(v) is .Some(f) { mat.ior = pe_math.f32_clamp(f.to_f32(), 1.0f32, 2.5f32) }
-            }
-        }
-        if sh.find_attr_idx("inputs:clearcoat") is .Some(ai) {
-            if sh.attrs[ai].value is .Some(v) {
-                if usd_val_as_f64(v) is .Some(f) {
-                    mat.clearcoat = pe_math.f32_clamp(f.to_f32(), 0.0f32, 1.0f32)
-                    if mat.clearcoat > 0.0f32 { mat.shading_family = .Clearcoat }
-                }
-            }
-        }
-        if sh.find_attr_idx("inputs:clearcoatRoughness") is .Some(ai) {
-            if sh.attrs[ai].value is .Some(v) {
-                if usd_val_as_f64(v) is .Some(f) { mat.clearcoat_roughness = pe_math.f32_clamp(f.to_f32(), 0.0f32, 1.0f32) }
-            }
-        }
-        let opacity: f32 = 1.0f32
-        let cutoff: f32 = 0.0f32
-        if sh.find_attr_idx("inputs:opacity") is .Some(ai) {
-            if sh.attrs[ai].value is .Some(v) {
-                if usd_val_as_f64(v) is .Some(f) { opacity = pe_math.f32_clamp(f.to_f32(), 0.0f32, 1.0f32) }
-            }
-        }
-        if sh.find_attr_idx("inputs:opacityThreshold") is .Some(ai) {
-            if sh.attrs[ai].value is .Some(v) {
-                if usd_val_as_f64(v) is .Some(f) { cutoff = pe_math.f32_clamp(f.to_f32(), 0.0f32, 1.0f32) }
-            }
-        }
-        mat.base_color[3u64] = opacity
-        if opacity < 0.999f32 {
-            if cutoff > 0.0f32 { mat.alpha_mode = .Mask; mat.alpha_cutoff = cutoff }
-            else { mat.alpha_mode = .Blend }
+        for (input, slot) in [("diffuseColor", "color"), ("normal", "normal"), ("roughness", "roughness"), ("metallic", "metallic"), ("occlusion", "occlusion"), ("emissiveColor", "emissive"), ("opacity", "alpha")] {
+            let .Some(link) = stage.picture_of(sh, input, slot, at, name, package, root, mut reads, mut scene) else { continue }
+            if slot == "alpha" { link.level = cutoff }
+            scene.links.push(move link)
         }
     }
     scene.materials.push(move mat)
-    (scene.materials.len() - 1u64).to_u32()
+    known.push(UsdLook { prim, material: at, reads })
+    known.len() - 1u64
 }

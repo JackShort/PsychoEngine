@@ -1,0 +1,65 @@
+/// The pictures of a Wavefront material library, and the library itself when it lies beside its OBJ file.
+namespace pe_importers
+
+priv fn MtlTexLink.lie(l: MtlTexLink) -> PictureLie { PictureLie { scale: l.scale, offset: l.offset } }
+
+/// What a library says of a material that an OBJ file uses, for the `material` of the scene with that name.
+fn describe_by_mtl(mut scene: ImportedScene, mut into: PbrMaterial, material: u32, m: MtlMaterial, library: str) {
+    into = mtl_to_pbr(m.name, .Some(m))
+    let folder = parent_dir(library)
+    let link = |slot: str, l: MtlTexLink| -> PictureLink {
+        PictureLink {
+            material, slot: slot.clone(), names: if folder.is_empty() { [l.path.clone()] } else { ["$folder/${l.path}", l.path.clone()] }
+            channel: l.channel ?? 0u32, level: l.strength, lie: l.lie()
+        }
+    }
+    let unread = |path: str, what: str| -> str { "${m.name} names the picture ${path} for $what, which is not read" }
+    if m.map_color is .Some(l) { scene.links.push(link("color", l)) }
+    if m.map_normal is .Some(l) { scene.links.push(link(if m.bumped { "bump" } else { "normal" }, l)) }
+    if m.map_roughness is .Some(l) { scene.links.push(link("roughness", l)) }
+    if m.map_metallic is .Some(l) { scene.links.push(link("metallic", l)) }
+    if m.map_emissive is .Some(l) { scene.links.push(link("emissive", l)) }
+    if m.map_alpha is .Some(l) {
+        let one = link("alpha", l)
+        one.level = 0.5f32
+        scene.links.push(move one)
+    }
+    if m.map_gloss is .Some(l) && m.map_roughness is .None {
+        // The entry is a gloss by definition. Some tools write a roughness there, and say so in its name.
+        let one = link("roughness", l)
+        one.invert = !picture_is(l.path, "roughness rough")
+        scene.links.push(move one)
+    }
+    if m.map_ao is .Some(l) {
+        // The entry is an ambient color by definition. Only its name tells that a tool has put an occlusion there.
+        if picture_is(l.path, "ao occlusion ambientocclusion") { scene.links.push(link("occlusion", l)) }
+        else if !(m.map_color is .Some(c) && c.path == l.path) { scene.add_warning(unread(l.path, "its ambient color")) }
+    }
+    for (key, path) in m.unread { scene.add_warning(unread(path, key)) }
+}
+
+/// Reads the libraries that lie beside an OBJ file, and describes its materials with them.
+fn PictureShelf.read_libraries(
+    mut shelf: PictureShelf, mut materials: Vec<PbrMaterial>, mut scene: ImportedScene, file: str, brought: Option<view pe_codec.SortedMap<Vec<u8>>>,
+) fails { ImportError } {
+    let libraries = std.mem.replace(mut scene.libraries, Vec.new<str>())
+    for name in libraries {
+        let told = name.replace("\\", "/")
+        let found: Option<Vec<MtlMaterial>> = .None
+        let open = false
+        for place in [told.clone(), file_basename(told)] {
+            if companion_view(file, place, .None, brought) is .Some(raw) { found = .Some(parse_mtl_library(raw.view_of())?); break }
+            if !told.starts_with("/") && !place.contains(":") && shelf.unasked(place, brought) { want_companion(mut shelf.wants, place); open = true }
+        }
+        let .Some(all) = move found else {
+            if !open { scene.add_warning("Material library ${name} is neither beside the model nor in its archive") }
+            continue
+        }
+        let still = Vec.new<u32>()
+        for at in scene.guess_pictures {
+            let known: Option<u64> = for i in 0u64..all.len() { if all[i].name == materials[at.to_u64()].name { break .Some(i) } } else { .None }
+            if known is .Some(i) { describe_by_mtl(mut scene, mut materials[at.to_u64()], at, all[i], told) } else { still.push(at) }
+        }
+        scene.guess_pictures = move still
+    }
+}

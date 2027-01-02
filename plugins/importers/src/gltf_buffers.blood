@@ -15,6 +15,7 @@ priv fn gltf_read_buffers(
     let glb_bin_available = has_glb_bin
     let glb_buf_idx: i64 = -1i64
     let total_buf_bytes: u64 = 0u64
+    let missing = Vec.new<str>()
     if doc.get_view("buffers") is .Some(bv) {
         if bv is .List { items } {
             for i in 0u64..items.len() {
@@ -33,17 +34,16 @@ priv fn gltf_read_buffers(
                             let raw = if uri.starts_with("data:") {
                                 decode_data_uri(uri)?
                             } else {
-                                match archive {
-                                    .Some(arch) => match arch.lookup_view(file, uri) {
-                                        .Some(found) => {
-                                            let cp = Vec.with_capacity<u8>(found.len())
-                                            push_bytes(mut cp, found.view_of())
-                                            move cp
-                                        }
-                                        .None => fail .InvalidData { reason: "missing external glTF buffer ${uri}" }
-                                    }
-                                    .None => fail .InvalidData { reason: "external glTF buffer ${uri} not available without archive" }
+                                let found: Option<view Vec<u8>> = match archive { .Some(arch) => arch.lookup_view(file, plain_address(uri)), .None => .None }
+                                let .Some(there) = found else {
+                                    want_companion(mut missing, plain_address(uri))
+                                    buffers.push(Vec.new<u8>())
+                                    buffer_is_fallback.push(false)
+                                    continue
                                 }
+                                let cp = Vec.with_capacity<u8>(there.len())
+                                push_bytes(mut cp, there.view_of())
+                                move cp
                             }
                             if raw.len() < declared_len {
                                 fail .Truncated { reason: "glTF buffer ${i} shorter than declared byteLength" }
@@ -81,6 +81,7 @@ priv fn gltf_read_buffers(
             }
         }
     }
+    if !missing.is_empty() { fail .Beside { names: move missing } }
     glb_buf_idx
 }
 

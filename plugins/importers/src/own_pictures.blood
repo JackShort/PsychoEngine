@@ -15,17 +15,31 @@ priv struct PictureShelf {
     own: u64
     at: pe_codec.SortedMap<u32>
     wants: Vec<str>
+    /// Whether the host can still bring files
+    asks: bool
+}
+
+/// Keeps an image under a name.
+fn PictureShelf.put(mut shelf: PictureShelf, key: str, move image: EmbeddedImage) -> u32 {
+    let at = shelf.images.len().to_u32()
+    shelf.images.push(move image)
+    let _ = shelf.at.insert(key.clone(), at)
+    at
+}
+/// Whether the host may still have this file. It brings nothing for one that is not there.
+fn PictureShelf.unasked(shelf: PictureShelf, name: str, brought: Option<view pe_codec.SortedMap<Vec<u8>>>) -> bool {
+    shelf.asks && !(brought is .Some(all) && all.get_view(name) is .Some(_))
 }
 
 priv fn whole_picture(image: u32) -> TextureRef { TextureRef { image_index: image, tex_coord: 0u32, scale: 1.0f32, transform: .None } }
 
-/// The bytes of a file in the ZIP or among those that the host brought.
+/// The bytes of a file in the ZIP or among those that the host brought. An empty one is none.
 fn companion_view(file: str, name: str, archive: Option<view ArchiveMap>, brought: Option<view pe_codec.SortedMap<Vec<u8>>>) -> Option<view Vec<u8>> {
-    if archive is .Some(zip) { if zip.lookup_view(file, name) is .Some(found) { return .Some(found) } }
-    if brought is .Some(more) { return more.get_view(name) }
+    if archive is .Some(zip) { if zip.lookup_view(file, name) is .Some(found) && !found.is_empty() { return .Some(found) } }
+    if brought is .Some(more) { if more.get_view(name) is .Some(found) && !found.is_empty() { return .Some(found) } }
     .None
 }
-/// Notes a file for the host to bring. Once it has looked, a name that is still missing stays so.
+/// Notes a file for the host to bring.
 fn want_companion(mut wants: Vec<str>, name: str) {
     for known in wants { if known == name { return } }
     wants.push(name.clone())
@@ -43,14 +57,11 @@ priv fn PictureShelf.picture(
     }
     if shelf.at.get_cloned(name) is .Some(known) { return .Ok(.Some(whole_picture(known))) }
     let .Some(raw) = companion_view(file, name, archive, brought) else {
-        if brought is .None { want_companion(mut shelf.wants, name); return .Ok(.None) }
+        if shelf.unasked(name, brought) { want_companion(mut shelf.wants, name); return .Ok(.None) }
         for i in 0u64..shelf.own { if shelf.images[i].name == name { return .Ok(.Some(whole_picture(i.to_u32()))) } }
         return .Err(.ValidationFailed { reason: "settings.$what names ${name}, which is neither beside the model nor in it" })
     }
-    let id = shelf.images.len().to_u32()
-    shelf.images.push(EmbeddedImage.from_raw(name, "", raw.view_of()))
-    let _ = shelf.at.insert(name.clone(), id)
-    .Ok(.Some(whole_picture(id)))
+    .Ok(.Some(whole_picture(shelf.put(name, EmbeddedImage.from_raw(name, "", raw.view_of())))))
 }
 
 /// The three pictures of a stored surface: color, normal, and roughness with metal.
@@ -62,7 +73,7 @@ priv fn PictureShelf.surface(
         .Some(known) => known
         .None => {
             let .Some(raw) = companion_view("", key, .None, brought) else {
-                if brought is .None { want_companion(mut shelf.wants, key); return .Ok(.None) }
+                if shelf.unasked(key, brought) { want_companion(mut shelf.wants, key); return .Ok(.None) }
                 return .Err(.ValidationFailed { reason: "the project has no surface `$id`. Import its pictures with settings.kind surface first" })
             }
             let tile = match try surface_tile(raw.view_of(), id) { .Ok(t) => move t, .Err(e) => return .Err(move e) }
@@ -120,13 +131,15 @@ fn has_own_pictures(settings: std.json.Value) -> bool {
     false
 }
 
-/// Gives the materials of `scene` the pictures and layers of the settings. Before the host has `brought` anything,
-/// `scene.wants` names the files that are not in the ZIP.
-fn apply_own_pictures(
+/// Gives the materials of `scene` the pictures that its file names, and over them those and the layers of the
+/// settings. When the host `asks` which files to bring, `scene.wants` names what it has not brought so far.
+fn give_pictures(
     mut scene: ImportedScene, file: str, settings: std.json.Value,
-    archive: Option<view ArchiveMap>, brought: Option<view pe_codec.SortedMap<Vec<u8>>>,
+    archive: Option<view ArchiveMap>, brought: Option<view pe_codec.SortedMap<Vec<u8>>>, asks: bool,
 ) fails { ImportError } {
-    if !has_own_pictures(settings) { return }
+    let own = has_own_pictures(settings)
+    let hollow = for i in 0u64..scene.images.len() { if scene.images[i].encoded_bytes.is_empty() && scene.images[i].rgba_pixels.is_empty() { break true } } else { false }
+    if !own && !hollow && scene.links.is_empty() && scene.libraries.is_empty() && (archive is .None || scene.guess_pictures.is_empty()) { return }
     let every: Option<std.json.Value> = match settings.get_view("maps") { .Some(v) => if v is .Null { .None } else { .Some(v.to_owned()) }, .None => .None }
     if every is .Some(v) {
         let .Object { keys, .. } = v else { fail .ValidationFailed { reason: "settings.maps must be an object" } }
@@ -138,18 +151,31 @@ fn apply_own_pictures(
         }
     }
     let shelf = PictureShelf {
-        own: scene.images.len(), images: std.mem.replace(mut scene.images, Vec.new<EmbeddedImage>()), at: pe_codec.SortedMap.new<u32>(), wants: []
+        own: scene.images.len(), images: std.mem.replace(mut scene.images, Vec.new<EmbeddedImage>()), at: pe_codec.SortedMap.new<u32>(), wants: [], asks
     }
     let materials = std.mem.replace(mut scene.materials, Vec.new<PbrMaterial>())
-    for i in 0u64..materials.len() {
+    shelf.read_libraries(mut materials, mut scene, file, brought)?
+    if hollow { shelf.fill_hollow(mut materials, mut scene, file, archive, brought) }
+    shelf.follow_links(mut materials, mut scene, file, settings, archive, brought)?
+    if own { for i in 0u64..materials.len() {
         let own = given_in(settings, materials[i].name)
         own_pictures_of(mut materials[i], own, every, mut shelf, file, archive, brought)?
         let tile = uv_repeat(own, every, materials[i].name)?
         if tile != [1.0f32; 2] { repeat_coordinates(mut scene, i.to_u32(), tile) }
-    }
+    } }
     scene.materials = move materials
     scene.images = move shelf.images
     for name in shelf.wants { want_companion(mut scene.wants, name) }
+}
+
+/// Whether the settings say what the `slot` of a material shows. Then nobody asks the file.
+fn slot_is_given(settings: std.json.Value, name: str, slot: str) -> bool {
+    let own = given_in(settings, name)
+    let every: Option<std.json.Value> = match settings.get_view("maps") { .Some(v) => .Some(v.to_owned()), .None => .None }
+    for key in [slot.clone(), if slot == "roughness" || slot == "metallic" || slot == "occlusion" { "orm" } else { slot.clone() }] {
+        if chosen(own, every, name, key) is .Some((v, _)) && !(mo_json_f64_opt(v) is .Some(_)) { return true }
+    }
+    false
 }
 
 /// What the material itself or else every material gets under `key`, and where the settings say so.

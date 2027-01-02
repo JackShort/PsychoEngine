@@ -11,7 +11,7 @@ fn zip_model_rank(name: str) -> Option<u32> {
     .None
 }
 
-priv fn file_ending(name: str) -> str {
+fn file_ending(name: str) -> str {
     let raw: [u8] = name
     let from = raw.len()
     while from > 0u64 && raw[from - 1u64] != 46u8 { from -= 1u64 }
@@ -34,10 +34,10 @@ priv fn zip_models(archive: ArchiveMap) -> Vec<str> {
     move names
 }
 
-/// The scene of an import, of which `settings` may select a part. When it needs files beside its own that the host
-/// has not `brought`, `wants` of the scene names them.
+/// The scene of an import, of which `settings` may select a part. When the host `asks` and has not `brought` all the
+/// files that the model needs beside its own, `wants` of the scene names the rest.
 fn import_selected_scene(
-    file: str, bytes: [u8], settings_json: str, limits: ImportLimits, brought: Option<view pe_codec.SortedMap<Vec<u8>>>,
+    file: str, bytes: [u8], settings_json: str, limits: ImportLimits, brought: Option<view pe_codec.SortedMap<Vec<u8>>>, asks: bool,
 ) -> ImportedScene fails { ImportError } {
     let settings = std.json.Value.parse(if settings_json.is_empty() { "{}" } else { settings_json }) catch {
         _ => fail .InvalidData { reason: "settings must be an object" }
@@ -60,14 +60,34 @@ fn import_selected_scene(
         }
         if zip_model_rank(member) is .None { fail .InvalidData { reason: "settings.file ${chosen} is no model" } }
         let inside = selected_scene(member, data.view_of(), .Some(archive), settings, limits)?
-        apply_own_pictures(mut inside, member, settings, .Some(archive), brought)?
+        give_pictures(mut inside, member, settings, .Some(archive), brought, asks)?
         move inside
     } else {
         if !chosen.is_empty() && file_basename(chosen) != file_basename(file) {
             fail .InvalidData { reason: "settings.file ${chosen} selects a file in a ZIP, and ${file} is none" }
         }
-        let whole = selected_scene(file, bytes, .None, settings, limits)?
-        apply_own_pictures(mut whole, file, settings, .None, brought)?
+        let whole = match try selected_scene(file, bytes, .None, settings, limits) {
+            .Ok(ready) => move ready
+            .Err(.Beside { names }) => {
+                let near = ArchiveMap.new()
+                let wants = Vec.new<str>()
+                for name in names {
+                    let found: Option<view Vec<u8>> = match brought { .Some(all) => all.get_view(name), .None => .None }
+                    match found {
+                        .Some(there) => if !there.is_empty() { near.insert(name, there.view_of()) }
+                        .None => if asks { wants.push(name.clone()) }
+                    }
+                }
+                if !wants.is_empty() {
+                    let waiting = ImportedScene.new(.Gltf, file)
+                    waiting.wants = move wants
+                    return move waiting
+                }
+                selected_scene(file, bytes, .Some(near), settings, limits)?
+            }
+            .Err(e) => fail e
+        }
+        give_pictures(mut whole, file, settings, .None, brought, asks)?
         move whole
     }
     if !import_preparation(settings) { select_import_clips(mut scene, settings)? }
