@@ -26,6 +26,11 @@ priv fn three_numbers(v: std.json.Value, name: str) -> Option<[f32; 3]> {
 pub fn SkyLamp.of(a: Asset) -> Option<SkyLamp> {
     if a.format != "sky" || !a.settings.contains("\"lamp\"") { return .None }
     let .Ok(kept) = json_parse(a.settings) else { return .None }
+    SkyLamp.in_settings(kept)
+}
+
+/// The same from the settings of the asset.
+pub fn SkyLamp.in_settings(kept: std.json.Value) -> Option<SkyLamp> {
     let .Some(lamp) = kept.get_view("lamp") else { return .None }
     let (.Some(direction), .Some(light)) = (three_numbers(lamp, "direction"), three_numbers(lamp, "light")) else { return .None }
     if !valid_direction(direction) || light[0u64] < 0.0f32 || light[1u64] < 0.0f32 || light[2u64] < 0.0f32 { return .None }
@@ -54,7 +59,10 @@ pub fn SkyLamp.under(l: SkyLamp, sky: Sky) -> SkyLamp {
 /// Gives a scene the sun of the picture in its sky. One that says where its own sun or moon is, or lets
 /// it travel, keeps that. `sunStrength` alone makes the sun of the picture stronger or weaker.
 fn Environment.light_by_sky(mut e: Environment, assets: pe_codec.SortedMap<Asset>) {
-    let .Some(lamp) = e.lamp_of_sky(assets) else { return }
+    if e.lamp_of_sky(assets) is .Some(lamp) { e.light_by(lamp) }
+}
+
+priv fn Environment.light_by(mut e: Environment, lamp: SkyLamp) {
     if e.own_sun() { return }
     let most = pe_math.Vec3.from_array(lamp.light).max_element()
     e.sun = lamp.direction
@@ -91,4 +99,57 @@ pub fn Environment.of_text(text: str, path: str, assets: pe_codec.SortedMap<Asse
     let e = read_environment(move fields, mut issues)
     e.light_by_sky(assets)
     .Some(move e)
+}
+
+/// The asset in the sky of a `game.json`.
+pub fn sky_asset_of(game: std.json.Value) -> Option<str> {
+    let .Some(around) = game.get_view("environment") else { return .None }
+    let .Some(sky) = around.get_view("sky") else { return .None }
+    match sky.get_view("asset") { .Some(.Str { value }) => .Some(value.clone()), _ => .None }
+}
+
+/// A `game.json` for those who read the sun in its text. `record` is that of the asset in its sky, and if the sun of
+/// that picture shines in the game, `environment.sun` and `sunStrength` say so.
+pub fn game_lit_by_sky(game: std.json.Value, record: Option<str>) -> std.json.Value {
+    let .Some(text) = record else { return game.clone() }
+    let .Ok(asset) = json_parse(text) else { return game.clone() }
+    let .Some(settings) = asset.get_view("settings") else { return game.clone() }
+    let .Some(lamp) = SkyLamp.in_settings(settings) else { return game.clone() }
+    let .Some(around) = game.get_view("environment") else { return game.clone() }
+    let .Some(e) = Environment.of_text(around.encode(), "environment", pe_codec.SortedMap.new<Asset>(), mut Vec.new<Issue>()) else { return game.clone() }
+    let .Some(sky) = e.sky else { return game.clone() }
+    e.light_by(lamp.under(sky))
+    e.sun_into(game)
+}
+
+/// A `game.json` that says which sun `e` has.
+pub fn Environment.sun_into(e: Environment, game: std.json.Value) -> std.json.Value {
+    let sun = Vec.new<std.json.Value>()
+    for c in e.sun { sun.push(std.json.Value.from_f64(c.to_f64())) }
+    let around = match game.get_view("environment") { .Some(v) => v.to_owned(), .None => std.json.object().finish() }
+    let lit = with_member(with_member(around, "sun", .List { items: move sun.items }), "sunStrength", std.json.Value.from_f64(e.sun_strength.to_f64()))
+    with_member(game, "environment", lit)
+}
+
+priv fn with_member(v: std.json.Value, key: str, member: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if v is .Object { keys, values } { for i in 0u64..keys.len() { if keys[i] != key { out.push(keys[i], values[i]) } } }
+    out.push(key, member)
+    out.finish()
+}
+
+/// The scenes of the `game.json` in `game` that place their sun or moon themselves, so that none from the picture of
+/// a sky shines there.
+pub fn scenes_with_own_sun(game: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let .Ok(all) = json_parse(game) else { return out }
+    let add = |v: std.json.Value, name: str| {
+        let .Some(around) = v.get_view("environment") else { return }
+        if Environment.of_text(around.encode(), "environment", pe_codec.SortedMap.new<Asset>(), mut Vec.new<Issue>()) is .Some(e) && e.own_sun() { out.push(name.clone()) }
+    }
+    add(all, "game.json")
+    let .Some(play) = all.get_view("play") else { return out }
+    let .Some(levels) = play.get_view("levels") else { return out }
+    if levels.get_view("scenes") is .Some(.Object { keys, values }) { for i in 0u64..keys.len() { add(values[i], "level ${keys[i]}") } }
+    move out
 }

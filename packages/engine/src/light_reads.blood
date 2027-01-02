@@ -75,7 +75,16 @@ fn EngineService.dispatch_sky_inspect(svc: EngineService, rev: str, args: std.js
     let (p, env, ground) = light_scene(svc, rev, args)?
     let sky = match env.sky { .Some(s) => s.clone_sky(), .None => world.Sky.default() }
     if sky.asset is .Some(id) {
-        return .Ok(sky_answer(picture_light(svc.store.root_label, p, id, sky, ways.view_of(), roughness)?, rev, roughness))
+        let seen = picture_light(svc.store.root_label, p, id, sky, ways.view_of(), roughness)?
+        if p.assets.get_view(id) is .Some(a) && world.SkyLamp.in_settings(object_value(a.settings_json)) is .Some(lamp) {
+            let shown = lamp.under(sky)
+            let sun = empty_object()
+            set_member(mut sun, "direction", numbers_value(shown.direction))
+            set_member(mut sun, "light", numbers_value(shown.light))
+            set_member(mut sun, "shines", std.json.Value.Bool { value: !env.own_sun() })
+            set_member(mut seen, "sun", move sun)
+        }
+        return .Ok(sky_answer(move seen, rev, roughness))
     }
     let .Some(reader) = svc.plugins.sky_reader else {
         return .Err(EngineFault.new("unsupported", "This host works out only skies that are pictures. A sky without one needs the plugin pe-atmosphere"))
@@ -143,7 +152,7 @@ priv fn picture_light(root: str, p: Project, id: str, sky: world.Sky, ways: [pe_
     set_member(mut out, "levels", list_value(move levels))
     set_member(mut out, "rows", list_value(move rows))
     set_member(mut out, "units", text_value("Linear RGB, before exposure. Diffuse is irradiance divided by pi."))
-    let missing: Vec<str> = ["Shadows, direct light and clouds need a rendered frame."]
+    let missing: Vec<str> = ["Shadows, direct light and clouds need a rendered frame. `sun` is the light of the lamp that the import made."]
     set_member(mut out, "unavailable", texts_value(missing.view_of()))
     .Ok(move out)
 }
