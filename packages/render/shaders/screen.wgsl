@@ -1792,11 +1792,12 @@ fn bloom_gather_source(at:vec2f,step:vec2f)->vec4f{
     let at=(floor(v.pos.xy)+.5)*step;
     return bloom_gather_source(at,step);
 }
-// The same of the picture before this one, `image`, moved to where things are now, with
-// the particles that lay over it, unless there were none. See bloom.rs.
-fn bloom_over_layer(uv:vec2f)->hp3{
+// The same of the picture before this one, `image`, moved to where things are now, with the
+// particles of this picture over it, unless there are none. Those lie where they are drawn: the
+// motion of what is behind them says nothing about them.
+fn bloom_over_layer(uv:vec2f,moved:vec2f)->hp3{
     let light=max(source(uv),vec3f(0.));
-    let layer=textureSampleLevel(particle_layer,interpolate_color,uv,0.);
+    let layer=textureSampleLevel(particle_layer,interpolate_color,uv+moved,0.);
     return hp3(min(light*layer.w+layer.rgb,vec3f(1024.)));
 }
 @fragment fn bloom_before(v:Quad)->@location(0) vec4f{
@@ -1807,17 +1808,18 @@ fn bloom_over_layer(uv:vec2f)->hp3{
     if textureDimensions(particle_layer).x==1u{
         return bloom_gather_source(at,step);
     }
+    let moved=here-at;
     let hs=step*.5;
-    let q0=bloom_over_layer(at-hs)+bloom_over_layer(at+vec2f(hs.x,-hs.y))+bloom_over_layer(at+vec2f(-hs.x,hs.y))+bloom_over_layer(at+hs);
-    let c0=bloom_over_layer(at-step);
-    let c1=bloom_over_layer(at+vec2f(0.,-step.y));
-    let c2=bloom_over_layer(at+vec2f(step.x,-step.y));
-    let c3=bloom_over_layer(at+vec2f(-step.x,0.));
-    let c4=bloom_over_layer(at);
-    let c5=bloom_over_layer(at+vec2f(step.x,0.));
-    let c6=bloom_over_layer(at+vec2f(-step.x,step.y));
-    let c7=bloom_over_layer(at+vec2f(0.,step.y));
-    let c8=bloom_over_layer(at+step);
+    let q0=bloom_over_layer(at-hs,moved)+bloom_over_layer(at+vec2f(hs.x,-hs.y),moved)+bloom_over_layer(at+vec2f(-hs.x,hs.y),moved)+bloom_over_layer(at+hs,moved);
+    let c0=bloom_over_layer(at-step,moved);
+    let c1=bloom_over_layer(at+vec2f(0.,-step.y),moved);
+    let c2=bloom_over_layer(at+vec2f(step.x,-step.y),moved);
+    let c3=bloom_over_layer(at+vec2f(-step.x,0.),moved);
+    let c4=bloom_over_layer(at,moved);
+    let c5=bloom_over_layer(at+vec2f(step.x,0.),moved);
+    let c6=bloom_over_layer(at+vec2f(-step.x,step.y),moved);
+    let c7=bloom_over_layer(at+vec2f(0.,step.y),moved);
+    let c8=bloom_over_layer(at+step,moved);
     return bloom_combine(q0,c0+c1+c3+c4,c1+c2+c4+c5,c3+c4+c6+c7,c4+c5+c7+c8);
 }
 // A texel of the level that is an eighth as large as the picture, blurred: 0.5*tap +
