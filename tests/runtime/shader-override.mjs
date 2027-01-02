@@ -425,7 +425,8 @@ function wgslDeclarations(text) {
     const name = /\b(?:(?:fn|const|struct|override|alias)\s+|var\s*(?:<[^>]*>)?\s*)(\w+)/.exec(own)?.[1]
     if (name) {
       const start = from + own.search(/\S/)
-      const places = [...own.matchAll(/\w+|[^\s\w]/g)].map(m => [from + m.index, from + m.index + m[0].length])
+      // A number is one word, or an edit of its digits would part them from its point or exponent.
+      const places = [...own.matchAll(/(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?\w*|\w+|[^\s\w]/g)].map(m => [from + m.index, from + m.index + m[0].length])
       const words = places.map(([a, b]) => bare.slice(a, b))
       out.push({ name, start, end: i + 1, words, places, key: words.join(' ') })
     }
