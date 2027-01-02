@@ -2,7 +2,37 @@
 /// `scripts/cloud_text.py` writes this file. Change the `.wgsl` file, then run it.
 namespace pe_atmosphere
 
-priv const RAW_WGSL_CLOUDS_PART_1: str = r#"                }
+priv const RAW_WGSL_CLOUDS_PART_1: str = r#"                    clear_run = 0u;
+                    last = 0.0;
+                    t = clear_t + fine * jitter;
+                    continue;
+                }
+                clear_run = 0u;
+                let h = sat((alt - h0) * inv_thick);
+                // Stepped directional sun self-shadowing along f.sun.xyz.
+                var od = sigma * (0.02 * shadow_scale);
+                let sun_e = cloud_sun_energy_col(p, alt, r, sun_col);
+                if any(sun_e > vec3f(1e-4)) {
+                    // Behind the first third of a cloud nobody sees how its billows shade each other.
+                    let front = trans > 0.4;
+                    for (var s_i = select(1u, 0u, front); s_i < shadow_steps; s_i += select(2u, 1u, front)) {
+                        let sp = p + f.sun.xyz * (shadow_offsets[s_i] * shadow_scale);
+                        let salt = planet_altitude(sp);
+                        if salt > h1 { break; }
+                        if salt >= h0 {
+                            od += cloud_density_sample(sp, salt, t, high_detail && front && s_i < 2u) * (select(shadow_widths[s_i] + shadow_widths[max(s_i, 1u) - 1u], shadow_widths[s_i], front) * shadow_scale);
+                            if od > od_early_cut { break; }
+                        }
+                    }
+                    // Long cone tap for macro cloud-to-cloud casting.
+                    if od <= od_early_cut {
+                        let sp_far = p + f.sun.xyz * (2.8 * shadow_scale);
+                        let salt_far = planet_altitude(sp_far);
+                        if salt_far >= h0 && salt_far <= h1 {
+                            od += cloud_density_sample(sp_far, salt_far, t, false) * (1.2 * shadow_scale);
+                        }
+                    }
+                }
                 // Three octaves of scattering (Hillaire approximation).
                 // How far inside the body: light that turned often comes from there, and little of the sky gets in.
                 let inside = sat(sigma / (CLOUD_EXTINCTION * max(f.cloud_shape.z, 0.01)));
@@ -56,8 +86,7 @@ priv const RAW_WGSL_CLOUDS_PART_1: str = r#"                }
     // The clear air and the ground fog in front of the cloud, in the colour of the sky behind it.
     let cloud_pos = eye + ray * avg_dist;
     let air = air_between(eye, cloud_pos, avg_dist, 0.0);
-    let haze_col = select(f.zenith.rgb, integrated_sky(ray), f.sky.x < 0.5);
-    let final_rad = rad * air.through + haze_col * alpha * air.share;
+    let final_rad = rad * air.through + cloud_air_light(ray) * alpha * air.share;
     let seen = final_rad * (1.0 - veil) + veil_light * (veil * select(1.0, alpha, solid));
     return CloudResult(max(vec3f(0.0), seen), select(trans * (1.0 - veil), trans, solid), avg_dist);
 }

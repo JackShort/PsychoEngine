@@ -198,6 +198,20 @@ fn SceneAir.outlook(a: SceneAir) -> Outlook {
     }
 }
 
+/// What the clouds of a view read: the frame, and the sky that is shown without them. Of a picture that is the
+/// one with smaller sizes, as the air before a far cloud needs its colours and no detail.
+fn SceneAir.cloud_inputs(a: SceneAir) -> CloudInputs {
+    CloudInputs { frame: a.inputs.frame, clear: if a.own.is_empty() { a.clear } else { a.own[0u64].seen }, tile: a.inputs.tile }
+}
+
+/// Binds the clouds again, after the sky or the shadow was made anew.
+fn SceneAir.rebind_clouds(mut a: SceneAir, mut k: Keeper, smooth: pe_gpu_abi.Sampler) fails { KeepError, pe_gpu_abi.AbiError } {
+    if a.clouds.is_empty() { return }
+    let of = a.cloud_inputs()
+    a.store.rebind(mut k, a.clouds[0u64].programs, of)?
+    a.clouds[0u64].bind(mut k, a.store, of, a.depth, smooth)?
+}
+
 /// Puts up the sky of a picture in place of the one before.
 fn SceneAir.hang(mut a: SceneAir, mut k: Keeper, file: art.SkyPackage, compact: bool) fails { SkyPictureError, art.ArtError, KeepError, pe_gpu_abi.AbiError } {
     if a.own.is_empty() || !a.own[0u64].panorama {
@@ -228,7 +242,7 @@ fn SceneAir.enter(
         f.fill_clouds(c, p.lens.target, p.sky.sun.truncate(), count, false, a.store.side)
         shown = c.active
         if shown {
-            let of = CloudInputs { frame: a.inputs.frame, clear: a.clear, tile: a.inputs.tile }
+            let of = a.cloud_inputs()
             let first = a.clouds.is_empty()
             if first {
                 let cloud_progs = match a.cloud_programs.take() {
@@ -298,7 +312,7 @@ fn SceneAir.resize(mut a: SceneAir, mut k: Keeper, size: [u32; 2], depth: pe_gpu
     a.depth = depth
     if !a.clouds.is_empty() {
         let next_view = CloudView.new(mut k, size[0u64], size[1u64])?
-        let of = CloudInputs { frame: a.inputs.frame, clear: a.clear, tile: a.inputs.tile }
+        let of = a.cloud_inputs()
         next_view.bind(mut k, a.clouds[0u64].programs, a.store, of, depth, smooth)?
         let old_view = std.mem.replace(mut a.clouds[0u64].view, move next_view)
         old_view.leave(mut k)

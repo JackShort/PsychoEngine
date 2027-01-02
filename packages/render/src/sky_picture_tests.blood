@@ -116,3 +116,104 @@ test "page sky detail streams 64 rows at a time and publishes only its last comp
     s.install(mut k, base.view_of())?
     assert s.background_rows(mut k, rows, size, 64u32, 4096u32) is .Err(_)
 }
+
+/// A picture of the night with a light of `across` degrees from edge to edge at `place`, and a town
+/// on the horizon below `town`.
+priv fn night_picture(mut k: Keeper, place: pe_math.Vec3, across: f32, light: pe_math.Vec3, town: f32) -> (SkyPicture, f32) fails { KeepError, pe_gpu_abi.AbiError } {
+    let s = SkyPicture.new(mut k, true, true)?
+    let step = pe_math.TAU_F32 / 128.0f32
+    let (size, edge) = (0.0f32, std.f32.cos(across * 0.5f32 * pe_math.PI_F32 / 180.0f32))
+    for y in 0u64..64u64 {
+        let down = (y.to_f32() + 0.5f32) * step
+        for x in 0u64..128u64 {
+            let around = (x.to_f32() + 0.5f32) * step - pe_math.PI_F32
+            let at = pe_math.vec3(std.f32.sin(down) * std.f32.cos(around), std.f32.cos(down), std.f32.sin(down) * std.f32.sin(around))
+            let sky = if at.y > 0.0f32 && at.y < 0.07f32 && around > 0.6f32 && around < 1.8f32 { town } else { 0.1f32 }
+            let inside = at.dot(place) > edge
+            if inside { size += std.f32.sin(down) * step * step }
+            s.seen_light.push(if inside { light.add(pe_math.Vec3.splat(sky)) } else { pe_math.Vec3.splat(sky) })
+        }
+    }
+    s.ready = true
+    (move s, size)
+}
+
+/// What the frame holds for the clouds after this sun, moon and light of the scene.
+priv fn clouds_get(s: SkyPicture, own: OwnSky, sun: pe_math.Vec3, moon: pe_math.Vec3, primary: pe_math.Vec3, scene: pe_math.Vec3) -> pe_math.Vec3 {
+    let f = FrameBlock.new()
+    f.row(OFF_FRAME_SUN, primary.extend(0.3f32))
+    f.row(OFF_FRAME_SOLAR, sun.extend(1.0f32))
+    f.row(OFF_FRAME_LUNAR, moon.extend(1.0f32))
+    f.row(OFF_FRAME_DIRECT, scene.extend(0.0f32))
+    f.show_sky(s, own, 1.0f32)
+    pe_math.vec3(f.read_float(OFF_FRAME_SKY_DIFFUSE + 108u64), f.read_float(OFF_FRAME_SKY_DIFFUSE + 124u64), f.read_float(OFF_FRAME_SKY_DIFFUSE + 140u64))
+}
+
+priv fn plain_own(yaw: f32) -> OwnSky { OwnSky { tint: pe_math.Vec3.one(), brightness: 1.0f32, ambient: 3.76f32, yaw } }
+
+test "a sky picture lights its clouds with the moon that it shows, and a sun stays the one of the scene" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let level = light_fields(Vec.filled(1024u64 * 512u64 * 4u64, 100u8).view_of(), 1024u32)
+    let wanted = (std.f32.exp2(100.0f32 * 15.0f32 / 255.0f32) - 1.0f32) / 512.0f32
+    assert level.len() == 8192u64
+    for l in level { assert std.f32.abs(l.x - wanted) < 0.001f32 && std.f32.abs(l.z - wanted) < 0.001f32 }
+
+    let moon = pe_math.vec3(0.282138f32, 0.226991f32, 0.932134f32).normalize()
+    let (s, size) = night_picture(mut k, moon, 10.0f32, pe_math.vec3(1.0f32, 0.5f32, 0.2f32), 0.1f32)?
+    let own = OwnSky { tint: pe_math.vec3(1.0f32, 0.5f32, 1.0f32), brightness: 0.5f32, ambient: 3.76f32, yaw: 0.0f32 }
+    let shown = pe_math.vec3(1.0f32, 0.25f32, 0.2f32).scale(size * 0.5f32)
+    assert size > 0.015f32 && s.source_light(own, moon).distance(shown) < 0.0005f32
+    // A turned picture has its moon elsewhere.
+    let turned = OwnSky { yaw: 1.5f32, ..own }
+    assert s.source_light(turned, moon).length() < 0.0001f32
+    let (a, b) = (std.f32.cos(1.5f32), std.f32.sin(1.5f32))
+    assert s.source_light(turned, pe_math.vec3(moon.x * a + moon.z * b, moon.y, moon.z * a - moon.x * b)).distance(shown) < 0.003f32
+
+    let scene = pe_math.vec3(0.24f32, 0.31f32, 0.4f32)
+    assert clouds_get(s, own, moon.neg(), moon, moon, scene).distance(shown) < 0.0005f32
+    assert clouds_get(s, own, moon, moon.neg(), moon, scene) == scene
+    // A moon that the scene turned down gives no more than it has there.
+    let faint = clouds_get(s, own, moon.neg(), moon, moon, scene.scale(0.001f32))
+    assert faint.length() < 0.001f32 && faint.x > faint.y * 3.0f32
+}
+
+test "a picture of the night without a moon leaves its clouds to the light of the sky" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let scene = pe_math.vec3(0.24f32, 0.31f32, 0.4f32)
+    // A town twenty times as bright as the sky lies below the place of the moon, or a lamp beside it.
+    for (height, lamp) in [(0.07f32, 0.0f32), (0.12f32, 0.0f32), (0.226991f32, 0.0f32), (0.226991f32, 20.0f32), (0.6f32, 20.0f32)] {
+        let moon = pe_math.vec3(0.29f32, height, 0.95f32).normalize()
+        let beside = pe_math.vec3(0.29f32 + 0.17f32, height, 0.95f32).normalize()
+        let (s, _) = night_picture(mut k, beside, 3.0f32, pe_math.Vec3.splat(lamp), 2.0f32)?
+        let got = clouds_get(s, plain_own(0.0f32), moon.neg(), moon, moon, scene)
+        // Compared with what the whole sky sends down.
+        std.test.assert_eq("at ${height} with a lamp of ${lamp} the clouds get ${got.x}", got.length() < 0.02f32 * pe_math.PI_F32 * 0.1f32, true)
+    }
+}
+
+test "the clouds over a picture change without a jump from sun to moon" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let moon = pe_math.vec3(0.3f32, 0.5f32, 0.8f32).normalize()
+    let (s, size) = night_picture(mut k, moon, 10.0f32, pe_math.vec3(1.0f32, 0.5f32, 0.2f32), 0.5f32)?
+    let o = world.AtmosphereOptics { moon_lux: 0.655f32, moon_direction: .Some(moon.to_array()) }
+    let (last, last_scene, was_moon) = (pe_math.Vec3.zero(), pe_math.Vec3.zero(), false)
+    let (by_sun, by_moon) = (0u32, 0u32)
+    for i in 0u32..8000u32 {
+        // From six degrees above the horizon to seventeen below, 0.003 degrees at a time.
+        let up = 0.105f32 - i.to_f32() * 0.00005f32
+        let w = world.Weather { sun: [0.6f32, up / std.f32.sqrt(1.0f32 - up * up) * 0.6f32, 0.0f32], sun_strength: 3.6f32 }
+        let e = world.Ephemeris.evaluate(o, w, 2.0f32, 0.0f32, 0.0f32)
+        let now = clouds_get(s, plain_own(0.0f32), e.sun, e.moon, e.primary, e.direct)
+        if e.is_moon { by_moon += 1u32 } else { by_sun += 1u32 }
+        if i > 0u32 {
+            // No faster than the light of the scene, which has other colours.
+            assert now.distance(last) <= 3.0f32 * e.direct.distance(last_scene) + 0.00002f32
+            if e.is_moon != was_moon { std.test.assert_eq("from ${last.x} to ${now.x} where the moon takes over", last.length() + now.length() < 0.0002f32, true) }
+        }
+        last = now
+        last_scene = e.direct
+        was_moon = e.is_moon
+    }
+    assert by_sun > 1000u32 && by_moon > 1000u32
+    assert last.distance(pe_math.vec3(1.0f32, 0.5f32, 0.2f32).scale(size)) < 0.001f32
+}
