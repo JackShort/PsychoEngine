@@ -410,8 +410,13 @@ priv fn mo_build_relief_planes(
     aniso_strength: f32,
     aniso_rotation: f32,
     aniso_tex_opt: Option<view DecodedModelImage>,
+    mask_opt: Option<view DecodedModelImage>,
 ) -> (Vec<u8>, Vec<u8>) {
     let px = n.to_u64() * n.to_u64()
+    let mask_buf: Option<Vec<u8>> = match mask_opt {
+        .Some(m) => .Some(mo_resize_rgba(m.rgba.view_of(), m.width, m.height, n, n))
+        .None => .None
+    }
     let ao_buf: Option<Vec<u8>> = match ao_opt {
         .Some(am) => .Some(mo_resize_rgba(am.rgba.view_of(), am.width, am.height, n, n))
         .None => .None
@@ -446,7 +451,8 @@ priv fn mo_build_relief_planes(
             along = [dx * cos_r - dy * sin_r, dx * sin_r + dy * cos_r]
             strength = aniso_strength * s
         }
-        let (c4, r4) = art.relief_texel(occ, 0.0f32, h, along, strength)
+        let mask: f32 = match mask_buf { .Some(mb) => mb[o].to_f32() / 255.0f32, .None => 0.0f32 }
+        let (c4, r4) = art.relief_texel(occ, mask, h, along, strength)
         col.push(c4[0u64]); col.push(c4[1u64]); col.push(c4[2u64]); col.push(c4[3u64])
         resp.push(r4[0u64]); resp.push(r4[1u64]); resp.push(r4[2u64]); resp.push(r4[3u64])
     }
@@ -466,7 +472,7 @@ priv fn mo_encode_pbr_stream(
     flip_green: bool,
     gain: f32,
     emissive: bool,
-    usage: CutoutUsage, normal_scale: f32, occlusion_strength: f32,
+    usage: CutoutUsage, normal_scale: f32, occlusion_strength: f32, bare: Option<view BareSurface> = .None,
 ) -> (Vec<u8>, Option<u32>) fails { ImportError } {
     let has_alpha = (flags & art.MAT_FLAG_ALPHA) != 0u32
     let src_max: u32 = 1u32
@@ -489,6 +495,7 @@ priv fn mo_encode_pbr_stream(
     let ao_low: Option<view DecodedModelImage> = match ao_base { .Some(img) => .Some(img), .None => ao_opt }
     if has_alpha {
         let (col_512, resp_512) = mo_build_pbr_planes(512u32, color_low, normal_low, orm_low, ao_low, has_alpha, flip_green, gain, emissive)
+        if bare is .Some(b) { b.restore(512u32, false, has_alpha, flip_green, gain, mut col_512.items.slice_mut(0u64, col_512.len()), mut resp_512.items.slice_mut(0u64, resp_512.len())) }
         art.pad_tile(mut col_512.items.slice_mut(0u64, col_512.len()), mut resp_512.items.slice_mut(0u64, resp_512.len()), 512u64)
         let mips = art.tile_build_levels(art.MaterialTile {
             slot: 0u32, edge: 512u32, flags, color: move col_512, response: move resp_512
@@ -508,6 +515,7 @@ priv fn mo_encode_pbr_stream(
     } else {
         for n in art.EDGES {
             let (col, resp) = mo_build_pbr_planes(n, color_low, normal_low, orm_low, ao_low, has_alpha, flip_green, gain, emissive)
+            if bare is .Some(b) { b.restore(n, false, has_alpha, flip_green, gain, mut col.items.slice_mut(0u64, col.len()), mut resp.items.slice_mut(0u64, resp.len())) }
             let pkt = art.encode_mat1_from_rgba(0u32, n, flags, col.view_of(), resp.view_of()) catch {
                 e => fail .InvalidData { reason: "MAT1 ${n} encode failed: ${e}" }
             }
@@ -530,6 +538,7 @@ priv fn mo_encode_pbr_stream(
         if art.vt_route_edge(cap, limit, force_virtual, flags) is .Some(v_edge) {
             if has_alpha {
                 let (col_v, resp_v) = mo_build_pbr_planes(v_edge, color_high, normal_high, orm_high, ao_high, has_alpha, flip_green, gain, emissive)
+                if bare is .Some(b) { b.restore(v_edge, true, has_alpha, flip_green, gain, mut col_v.items.slice_mut(0u64, col_v.len()), mut resp_v.items.slice_mut(0u64, resp_v.len())) }
                 let pages = art.vt_encode_virtual_pages(v_edge, flags, false, v_edge, v_edge, col_v.view_of(), resp_v.view_of()) catch {
                     e => fail .InvalidData { reason: "virtual pages encode failed: ${e}" }
                 }
@@ -537,6 +546,7 @@ priv fn mo_encode_pbr_stream(
             } else {
                 for l in 0u32..art.vt_levels(v_edge) {
                     let (col, resp) = mo_build_pbr_planes(v_edge >> l, color_high, normal_high, orm_high, ao_high, has_alpha, flip_green, gain, emissive)
+                    if bare is .Some(b) { b.restore(v_edge >> l, true, has_alpha, flip_green, gain, mut col.items.slice_mut(0u64, col.len()), mut resp.items.slice_mut(0u64, resp.len())) }
                     let pages = art.vt_encode_level_pages(v_edge, l, flags, false, col.view_of(), resp.view_of()) catch {
                         e => fail .InvalidData { reason: "virtual pages encode failed: ${e}" }
                     }
@@ -546,6 +556,7 @@ priv fn mo_encode_pbr_stream(
             v_edge_out = .Some(v_edge)
         } else if art.vt_detail_edge(cap, limit, force_virtual, flags) is .Some(d_edge) {
             let (col_d, resp_d) = mo_build_pbr_planes(d_edge, color_high, normal_high, orm_high, ao_high, has_alpha, flip_green, gain, emissive)
+            if bare is .Some(b) { b.restore(d_edge, true, has_alpha, flip_green, gain, mut col_d.items.slice_mut(0u64, col_d.len()), mut resp_d.items.slice_mut(0u64, resp_d.len())) }
             if has_alpha {
                 art.pad_tile(mut col_d.items.slice_mut(0u64, col_d.len()), mut resp_d.items.slice_mut(0u64, resp_d.len()), d_edge.to_u64())
             }
@@ -568,6 +579,7 @@ priv fn mo_encode_relief_stream(
     aniso_tex_opt: Option<view DecodedModelImage>,
     colour_virtual_edge: Option<u32>,
     occlusion_strength: f32,
+    mask_opt: Option<view DecodedModelImage>,
 ) -> Vec<u8> fails { ImportError } {
     let out = Vec.new<u8>()
     let flags = art.MAT_FLAG_MODEL
@@ -578,7 +590,7 @@ priv fn mo_encode_relief_stream(
     let height_low: Option<view DecodedModelImage> = match height_base { .Some(img) => .Some(img), .None => height_opt }
     let aniso_tex_low: Option<view DecodedModelImage> = match aniso_tex_base { .Some(img) => .Some(img), .None => aniso_tex_opt }
     for n in art.EDGES {
-        let (col, resp) = mo_build_relief_planes(n, ao_low, height_low, aniso_strength, aniso_rotation, aniso_tex_low)
+        let (col, resp) = mo_build_relief_planes(n, ao_low, height_low, aniso_strength, aniso_rotation, aniso_tex_low, mask_opt)
         let pkt = art.encode_mat1_from_rgba(0u32, n, flags, col.view_of(), resp.view_of()) catch {
             e => fail .InvalidData { reason: "relief MAT1 ${n} encode failed: ${e}" }
         }
@@ -590,6 +602,7 @@ priv fn mo_encode_relief_stream(
         if ao_opt is .Some(am) { r_max = mo_max_u32(r_max, mo_max_u32(am.width, am.height)) }
         if height_opt is .Some(hm) { r_max = mo_max_u32(r_max, mo_max_u32(hm.width, hm.height)) }
         if aniso_tex_opt is .Some(anm) { r_max = mo_max_u32(r_max, mo_max_u32(anm.width, anm.height)) }
+        if mask_opt is .Some(m) { r_max = mo_max_u32(r_max, mo_max_u32(m.width, m.height)) }
         let lim = mo_min_u32(r_max, c_edge)
         let r_edge: Option<u32> = .None
         let vi: u64 = 4u64
@@ -605,7 +618,7 @@ priv fn mo_encode_relief_stream(
             let height_high: Option<view DecodedModelImage> = match height_sharp { .Some(img) => .Some(img), .None => height_opt }
             let aniso_tex_high: Option<view DecodedModelImage> = match aniso_tex_sharp { .Some(img) => .Some(img), .None => aniso_tex_opt }
             for l in 0u32..art.vt_levels(re) {
-                let (col, resp) = mo_build_relief_planes(re >> l, ao_high, height_high, aniso_strength, aniso_rotation, aniso_tex_high)
+                let (col, resp) = mo_build_relief_planes(re >> l, ao_high, height_high, aniso_strength, aniso_rotation, aniso_tex_high, mask_opt)
                 let pages = art.vt_encode_level_pages(re, l, flags, true, col.view_of(), resp.view_of()) catch {
                     e => fail .InvalidData { reason: "relief virtual pages encode failed: ${e}" }
                 }

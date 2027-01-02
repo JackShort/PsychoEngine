@@ -1,0 +1,256 @@
+/// Uneven patterns for pictures that are worked out: where paint has chipped, dust has settled and moss has grown.
+/// A wave that the picture cannot hold fades out instead of turning into sparkle.
+///
+/// Gradient noise after Perlin, "Improving Noise" (2002). The same place gives the same value on every computer.
+namespace art
+
+/// How far `wave_cloud` strays from its middle, for the share of a surface that it covers. The noise is close to a
+/// bell curve, and this is the width of its logistic twin.
+pub const WAVE_SPREAD: f32 = 0.0825
+
+@inline @deterministic
+fn wave_step(a: f32, b: f32, x: f32) -> f32 {
+    let t = wave_share((x - a) / (b - a))
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+@inline @deterministic
+fn wave_share(x: f32) -> f32 { if x < 0.0f32 { 0.0f32 } else if x > 1.0f32 { 1.0f32 } else { x } }
+
+/// How much of a wave of this length a picture with this texel size can show.
+@inline @deterministic
+fn wave_holds(length: f32, texel: f32) -> f32 { wave_step(1.6f32, 4.0f32, length / texel) }
+
+/// One place in the lattice: the corner before it, and how far it is from there.
+@derive(Copy)
+priv struct WaveCell {
+    x: u32
+    y: u32
+    z: u32
+    f: pe_math.Vec3
+    u: pe_math.Vec3
+}
+@inline @deterministic
+priv fn wave_cell(x: f64, y: f64, z: f64) -> WaveCell {
+    let base = pe_math.DVec3.new(std.f64.floor(x), std.f64.floor(y), std.f64.floor(z))
+    let f = pe_math.Vec3.new((x - base.x).to_f32(), (y - base.y).to_f32(), (z - base.z).to_f32())
+    WaveCell {
+        x: base.x.to_i32().to_u32(), y: base.y.to_i32().to_u32(), z: base.z.to_i32().to_u32()
+        f, u: pe_math.Vec3.new(wave_ease(f.x), wave_ease(f.y), wave_ease(f.z))
+    }
+}
+@inline @deterministic
+priv fn wave_ease(f: f32) -> f32 { f * f * f * (f * (f * 6.0f32 - 15.0f32) + 10.0f32) }
+
+/// About -1 to 1, one wave per unit.
+@deterministic
+priv fn wave(px: f64, py: f64, pz: f64, seed: u32) -> f32 {
+    let c = wave_cell(px, py, pz)
+    let (f, u) = (c.f, c.u)
+    let salt = seed.wrapping_mul(0x27d4_eb2fu32)
+    let x = c.x.wrapping_mul(0x9e37_79b1u32)
+    let y = c.y.wrapping_mul(0x85eb_ca77u32)
+    let z = c.z.wrapping_mul(0xc2b2_ae3du32)
+    let (z0, z1) = (z ^ salt, z.wrapping_add(0xc2b2_ae3du32) ^ salt)
+    let up = y.wrapping_add(0x85eb_ca77u32)
+    let near = wave_side(x, y ^ z0, f.x, f.y, f.z, u.x)
+    near = near + (wave_side(x, up ^ z0, f.x, f.y - 1.0f32, f.z, u.x) - near) * u.y
+    let far = wave_side(x, y ^ z1, f.x, f.y, f.z - 1.0f32, u.x)
+    far = far + (wave_side(x, up ^ z1, f.x, f.y - 1.0f32, f.z - 1.0f32, u.x) - far) * u.y
+    near + (far - near) * u.z
+}
+/// The two corners of the lattice along x.
+@inline @deterministic
+priv fn wave_side(x: u32, rest: u32, a: f32, b: f32, c: f32, t: f32) -> f32 {
+    let low = wave_slope(x ^ rest, a, b, c)
+    low + (wave_slope(x.wrapping_add(0x9e37_79b1u32) ^ rest, a - 1.0f32, b, c) - low) * t
+}
+/// How high a corner of the lattice pulls a point at this distance from it: towards one of the twelve edges of a cube.
+@inline @deterministic
+priv fn wave_slope(hash: u32, x: f32, y: f32, z: f32) -> f32 {
+    let h = (hash ^ (hash >> 15u32)).wrapping_mul(0x2c1b_3c6du32)
+    h = (h ^ (h >> 12u32)).wrapping_mul(0x297a_2d39u32)
+    h = h ^ (h >> 15u32)
+    let way = h >> 28u32 & 3u32
+    let a = if way == 1u32 { y } else if way == 2u32 { z } else { x }
+    let b = if way == 1u32 { z } else if way == 2u32 { x } else { y }
+    (if h & 1u32 == 0u32 { a } else { -a }) + (if h & 2u32 == 0u32 { b } else { -b })
+}
+
+/// Waves, each half as long and `keep` as strong as the one before. The first is `length` long. About -1 to 1.
+@deterministic
+pub fn wave_cloud(x: f64, y: f64, z: f64, length: f32, octaves: u64, keep: f32, seed: u64, texel: f32) -> f32 {
+    let (sum, total, strength, long) = (0.0f32, 0.0f32, 1.0f32, length)
+    // Boards and walls run along the axes. Hills in rows along them would show as dots at equal distances.
+    let ax = x * 0.601697826 - y * 0.305641976 + z * 0.737931371
+    let ay = x * 0.748106134 + y * 0.539320449 - z * 0.386614363
+    let az = y * 0.784676007 - x * 0.279815901 + z * 0.553160579
+    for k in 0..octaves {
+        let shown = wave_holds(long, texel)
+        if shown > 0.0f32 {
+            let (by, off) = (1.0 / long.to_f64(), k.to_f64() * 7.31)
+            sum += wave(ax * by + off, ay * by + off, az * by + off, (seed + k * 101).to_u32()) * strength * shown
+        }
+        total += strength
+        strength *= keep
+        long *= 0.5f32
+    }
+    sum / total * 1.55f32
+}
+@inline @deterministic
+pub fn wave_haze(x: f64, y: f64, z: f64, length: f32, octaves: u64, keep: f32, seed: u64, texel: f32) -> f32 {
+    wave_share(wave_cloud(x, y, z, length, octaves, keep, seed, texel) * 0.5f32 + 0.5f32)
+}
+
+/// The same for a picture that repeats: `u` and `v` are 0 to 1 across it, and the first wave fits into it `cells`
+/// times each way. `texel` is a share of the picture.
+@deterministic
+pub fn wave_cloud_tiled(u: f32, v: f32, cells: [u32; 2], octaves: u64, keep: f32, seed: u64, texel: f32) -> f32 {
+    let (sum, total, strength) = (0.0f32, 0.0f32, 1.0f32)
+    let (across, down) = (cells[0u64], cells[1u64])
+    for k in 0..octaves {
+        let most = if across > down { across } else { down }
+        let shown = wave_holds(1.0f32 / most.to_f32(), texel)
+        if shown > 0.0f32 {
+            sum += wave_tiled(u * across.to_f32(), v * down.to_f32(), across, down, (seed + k * 101).to_u32()) * strength * shown
+        }
+        total += strength
+        strength *= keep
+        across *= 2u32
+        down *= 2u32
+    }
+    sum / total * 1.55f32
+}
+@deterministic
+priv fn wave_tiled(px: f32, py: f32, across: u32, down: u32, seed: u32) -> f32 {
+    let (bx, by) = (std.f32.floor(px), std.f32.floor(py))
+    let (fx, fy) = (px - bx, py - by)
+    let (x0, y0) = (bx.to_i32().to_u32() % across, by.to_i32().to_u32() % down)
+    let (x1, y1) = ((x0 + 1u32) % across, (y0 + 1u32) % down)
+    let salt = seed.wrapping_mul(0x27d4_eb2fu32)
+    let at = |x: u32, y: u32| -> u32 { x.wrapping_mul(0x9e37_79b1u32) ^ y.wrapping_mul(0x85eb_ca77u32) ^ salt }
+    // A plane through the cubes, off their middle, where the pulls of a flat lattice would all vanish at once.
+    let z = 0.37f32
+    let (ux, uy) = (wave_ease(fx), wave_ease(fy))
+    let near = wave_slope(at(x0, y0), fx, fy, z)
+    near = near + (wave_slope(at(x1, y0), fx - 1.0f32, fy, z) - near) * ux
+    let far = wave_slope(at(x0, y1), fx, fy - 1.0f32, z)
+    far = far + (wave_slope(at(x1, y1), fx - 1.0f32, fy - 1.0f32, z) - far) * ux
+    near + (far - near) * uy
+}
+
+/// How much such waves typically change over one texel.
+@deterministic
+pub fn wave_change(length: f32, octaves: u64, keep: f32, texel: f32) -> f32 {
+    let (sum, total, strength, long) = (0.0f32, 0.0f32, 1.0f32, length)
+    for _ in 0..octaves {
+        let one = strength * wave_holds(long, texel) / long
+        sum += one * one
+        total += strength
+        strength *= keep
+        long *= 0.5f32
+    }
+    std.f32.sqrt(sum) / total * 1.6f32 * texel
+}
+/// A step from 0 to 1 between two values, no steeper than the picture can show.
+@inline @deterministic
+pub fn wave_rim(a: f32, b: f32, x: f32, change: f32) -> f32 {
+    let (middle, half) = ((a + b) * 0.5f32, (b - a) * 0.5f32)
+    let wide = std.f32.sqrt(half * half + change * change)
+    wave_step(middle - wide, middle + wide, x)
+}
+
+/// Round lumps side by side with sharp creases between them, as of moss, snow and foam: 0 in the creases to 1 on top.
+/// Each octave is half as wide and `keep` as strong as the one before. The points are scattered after Worley,
+/// "A Cellular Texture Basis Function" (1996).
+@deterministic
+pub fn wave_lumps(x: f64, y: f64, z: f64, length: f32, octaves: u64, keep: f32, seed: u64, texel: f32) -> f32 {
+    let (sum, total, strength, long) = (0.0f32, 0.0f32, 1.0f32, length)
+    for k in 0..octaves {
+        let shown = wave_holds(long, texel)
+        let (by, off) = (1.0 / long.to_f64(), k.to_f64() * 5.17)
+        let one = if shown > 0.0f32 { wave_dome(x * by + off, y * by + off, z * by + off, (seed + k * 101).to_u32()) } else { 0.0f32 }
+        sum += (LUMP_MEAN + (one - LUMP_MEAN) * shown) * strength
+        total += strength
+        strength *= keep
+        long *= 0.5f32
+    }
+    sum / total
+}
+/// The same for a picture that repeats, as `wave_cloud_tiled`.
+@deterministic
+pub fn wave_lumps_tiled(u: f32, v: f32, cells: [u32; 2], octaves: u64, keep: f32, seed: u64, texel: f32) -> f32 {
+    let (sum, total, strength) = (0.0f32, 0.0f32, 1.0f32)
+    let (across, down) = (cells[0u64], cells[1u64])
+    for k in 0..octaves {
+        let most = if across > down { across } else { down }
+        let shown = wave_holds(1.0f32 / most.to_f32(), texel)
+        let one = if shown > 0.0f32 { wave_dome_tiled(u * across.to_f32(), v * down.to_f32(), across, down, (seed + k * 101).to_u32()) } else { 0.0f32 }
+        sum += (LUMP_MEAN + (one - LUMP_MEAN) * shown) * strength
+        total += strength
+        strength *= keep
+        across *= 2u32
+        down *= 2u32
+    }
+    sum / total
+}
+/// What lumps come to on average, for those too small to show.
+priv const LUMP_MEAN: f32 = 0.62
+
+@inline @deterministic
+priv fn lump_hash(x: u32) -> u32 {
+    let h = (x ^ (x >> 15u32)).wrapping_mul(0x2c1b_3c6du32)
+    h = (h ^ (h >> 12u32)).wrapping_mul(0x297a_2d39u32)
+    h ^ (h >> 15u32)
+}
+/// Where the point of a cell lies along one axis, 0 to 1.
+@inline @deterministic
+priv fn lump_spot(h: u32) -> f32 { (h & 1023u32).to_f32() * (1.0f32 / 1023.0f32) }
+/// The height of a dome at the square of the distance from its middle.
+@inline @deterministic
+priv fn dome(near: f32) -> f32 { wave_share(1.0f32 - near * 1.15f32) }
+
+@deterministic
+priv fn wave_dome(px: f64, py: f64, pz: f64, seed: u32) -> f32 {
+    let (bx, by, bz) = (std.f64.floor(px), std.f64.floor(py), std.f64.floor(pz))
+    let (fx, fy, fz) = ((px - bx).to_f32(), (py - by).to_f32(), (pz - bz).to_f32())
+    let (ix, iy, iz) = (bx.to_i32(), by.to_i32(), bz.to_i32())
+    let salt = seed.wrapping_mul(0x27d4_eb2fu32)
+    let near = 9.0f32
+    // This cell first. Nothing in a cell that is farther away than the nearest point so far can matter.
+    let at = [0i32, -1i32, 1i32]
+    let far = |k: u64, f: f32| -> f32 { if k == 0u64 { 0.0f32 } else if k == 1u64 { f * f } else { (1.0f32 - f) * (1.0f32 - f) } }
+    for i in 0u64..3u64 {
+        let wx = far(i, fx)
+        if wx >= near { continue }
+        let hx = (ix + at[i]).to_u32().wrapping_mul(0x9e37_79b1u32) ^ salt
+        for j in 0u64..3u64 {
+            let wy = wx + far(j, fy)
+            if wy >= near { continue }
+            let hy = hx ^ (iy + at[j]).to_u32().wrapping_mul(0x85eb_ca77u32)
+            for k in 0u64..3u64 {
+                if wy + far(k, fz) >= near { continue }
+                let h = lump_hash(hy ^ (iz + at[k]).to_u32().wrapping_mul(0xc2b2_ae3du32))
+                let (dx, dy, dz) = (at[i].to_f32() + lump_spot(h) - fx, at[j].to_f32() + lump_spot(h >> 10u32) - fy, at[k].to_f32() + lump_spot(h >> 20u32) - fz)
+                let d = dx * dx + dy * dy + dz * dz
+                if d < near { near = d }
+            }
+        }
+    }
+    dome(near)
+}
+@deterministic
+priv fn wave_dome_tiled(px: f32, py: f32, across: u32, down: u32, seed: u32) -> f32 {
+    let (bx, by) = (std.f32.floor(px), std.f32.floor(py))
+    let (fx, fy) = (px - bx, py - by)
+    let (x, y) = (bx.to_i32().to_u32() % across, by.to_i32().to_u32() % down)
+    let salt = seed.wrapping_mul(0x27d4_eb2fu32)
+    let near = 9.0f32
+    for i in 0u32..3u32 { for j in 0u32..3u32 {
+        let (cx, cy) = ((x + across + i - 1u32) % across, (y + down + j - 1u32) % down)
+        let h = lump_hash(cx.wrapping_mul(0x9e37_79b1u32) ^ cy.wrapping_mul(0x85eb_ca77u32) ^ salt)
+        let (dx, dy) = (i.to_f32() - 1.0f32 + lump_spot(h) - fx, j.to_f32() - 1.0f32 + lump_spot(h >> 10u32) - fy)
+        let d = dx * dx + dy * dy
+        if d < near { near = d }
+    } }
+    dome(near)
+}

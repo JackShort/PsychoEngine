@@ -1,0 +1,130 @@
+/// The surface below painted layers, as the file has it. Layers are painted at the size that the settings ask for, and a
+/// picture that goes up to that size and down again gets softer. So wherever no layer lies, each size is made from the
+/// pictures of the file, exactly as in an import without layers.
+namespace pe_importers
+
+struct BareSurface {
+    /// For the three sizes that every material has, and for the sharper ones
+    low: SurfaceImages
+    high: SurfaceImages
+    /// Red is 255 where a layer has changed a texel
+    touched: DecodedModelImage
+    /// The factors of the material. Painted pictures hold them already.
+    color: [f32; 3]
+    roughness: f32
+    metallic: f32
+}
+
+/// `maps` are from before the painting, and so is `finish`.
+fn BareSurface.new(
+    maps: SurfaceImages, move touched: DecodedModelImage, finish: BareFactors, usage: CutoutUsage, normal_scale: f32, occlusion_strength: f32, edge: u32,
+) -> BareSurface {
+    BareSurface {
+        low: maps.ready(512u32, usage, normal_scale, occlusion_strength), high: maps.grown(edge).ready(edge, usage, normal_scale, occlusion_strength)
+        touched: move touched, color: finish.color, roughness: finish.roughness, metallic: finish.metallic
+    }
+}
+priv fn SurfaceImages.ready(maps: SurfaceImages, n: u32, usage: CutoutUsage, normal_scale: f32, occlusion_strength: f32) -> SurfaceImages {
+    SurfaceImages {
+        color: one_ready(maps.color, n, usage, 1.0f32, 1.0f32), orm: one_ready(maps.orm, n, usage, 1.0f32, 1.0f32)
+        normal: one_ready(maps.normal, n, usage, normal_scale, 1.0f32), occlusion: one_ready(maps.occlusion, n, usage, 1.0f32, occlusion_strength)
+        emissive: .None
+    }
+}
+priv fn one_ready(img: Option<DecodedModelImage>, n: u32, usage: CutoutUsage, lean: f32, shade: f32) -> Option<DecodedModelImage> {
+    let .Some(p) = img else { return .None }
+    .Some(mo_prepare_map(.Some(p), n, usage, lean, shade) ?? p.clone_img())
+}
+
+/// What a material multiplies its pictures with.
+@derive(Copy)
+struct BareFactors {
+    color: [f32; 3]
+    roughness: f32
+    metallic: f32
+}
+
+fn SurfaceImages.duplicate(maps: SurfaceImages) -> SurfaceImages {
+    SurfaceImages { color: copied(maps.color), orm: copied(maps.orm), normal: copied(maps.normal), occlusion: copied(maps.occlusion), emissive: .None }
+}
+priv fn copied(img: Option<DecodedModelImage>) -> Option<DecodedModelImage> { match img { .Some(p) => .Some(p.clone_img()), .None => .None } }
+
+/// Puts the surface of the file back into the planes of a painted one of `n` texels a side, wherever no layer lies.
+fn BareSurface.restore(
+    b: BareSurface, n: u32, sharp: bool, has_alpha: bool, flip_green: bool, gain: f32, mut color: [u8], mut response: [u8],
+) {
+    let own = if sharp { b.high } else { b.low }
+    let (base, answer) = mo_build_pbr_planes(n, as_view(own.color), as_view(own.normal), as_view(own.orm), as_view(own.occlusion), has_alpha, flip_green, gain, false)
+    let touched = mo_resize_rgba(b.touched.rgba.view_of(), b.touched.width, b.touched.height, n, n)
+    let (linear, table) = (linear_bytes(), stored_bytes())
+    for i in 0u64..(color.len() / 4u64) {
+        let o = 4u64 * i
+        let over = touched[o].to_u32()
+        if over == 255u32 { continue }
+        for k in 0u64..3u64 { if b.color[k] != 1.0f32 { base[o + k] = stored(table.view_of(), linear[base[o + k].to_u64()] * b.color[k]) } }
+        answer[o + 2u64] = std.f32.round(answer[o + 2u64].to_f32() * b.roughness).to_u8()
+        answer[o + 3u64] = std.f32.round(answer[o + 3u64].to_f32() * b.metallic).to_u8()
+        for k in 0u64..4u64 {
+            color[o + k] = ((base[o + k].to_u32() * (255u32 - over) + color[o + k].to_u32() * over + 127u32) / 255u32).to_u8()
+            response[o + k] = ((answer[o + k].to_u32() * (255u32 - over) + response[o + k].to_u32() * over + 127u32) / 255u32).to_u8()
+        }
+    }
+}
+
+/// Each picture that is smaller than `edge`, enlarged to it.
+fn SurfaceImages.grown(maps: SurfaceImages, edge: u32) -> SurfaceImages {
+    let grow = |img: Option<DecodedModelImage>| -> Option<DecodedModelImage> { match img { .Some(p) => .Some(grown(p, edge)), .None => .None } }
+    SurfaceImages { color: grow(maps.color), orm: grow(maps.orm), normal: grow(maps.normal), occlusion: grow(maps.occlusion), emissive: .None }
+}
+
+/// A picture enlarged so that the mean of each square of new texels is the texel it came from. The graphics card makes its
+/// smaller copies that way, so the surface stays as crisp from afar as with the picture of the file.
+fn grown(img: DecodedModelImage, edge: u32) -> DecodedModelImage {
+    let times = if img.width > 0u32 { edge / img.width } else { 0u32 }
+    if img.width != img.height || times < 2u32 || img.width * times != edge || (times & (times - 1u32)) != 0u32 { return if img.width < edge || img.height < edge { fitted(img, edge) } else { img.clone_img() } }
+    let plane = Vec.with_capacity<f32>(img.rgba.len())
+    for b in img.rgba { plane.push(b.to_f32()) }
+    let n = img.width.to_u64()
+    while n < edge.to_u64() {
+        plane = twice_as_wide(plane.view_of(), n, n)
+        plane = twice_as_high(plane.view_of(), 2u64 * n, n)
+        n *= 2u64
+    }
+    let rgba = Vec.with_capacity<u8>(plane.len())
+    for x in plane { rgba.push(std.f32.round(pe_math.f32_clamp(x, 0.0f32, 255.0f32)).to_u8()) }
+    DecodedModelImage { width: edge, height: edge, rgba: move rgba }
+}
+/// How far the two halves of a texel lie from its mean, by the two neighbours on each side. Neither half goes past the
+/// neighbour on its side, so no edge gets a brighter or darker rim than it had.
+@inline
+priv fn half_step(far: f32, before: f32, here: f32, after: f32, beyond: f32) -> f32 {
+    let (down, up) = (here - before, after - here)
+    if down * up <= 0.0f32 { return 0.0f32 }
+    let most = pe_math.f32_min(std.f32.abs(down), std.f32.abs(up))
+    pe_math.f32_clamp((22.0f32 * (after - before) - 3.0f32 * (beyond - far)) / 128.0f32, -most, most)
+}
+
+priv fn twice_as_wide(from: [f32], w: u64, h: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(from.len() * 2u64, 0.0f32)
+    for y in 0u64..h { for x in 0u64..w { for c in 0u64..4u64 {
+        let at = |d: u64| -> f32 { from[4u64 * (y * w + (x + d) % w) + c] }
+        let d = half_step(at(w - 2u64), at(w - 1u64), at(0u64), at(1u64), at(2u64))
+        let o = 4u64 * (y * 2u64 * w + 2u64 * x) + c
+        out[o] = at(0u64) - d
+        out[o + 4u64] = at(0u64) + d
+    } } }
+    move out
+}
+priv fn twice_as_high(from: [f32], w: u64, h: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(from.len() * 2u64, 0.0f32)
+    let row = 4u64 * w
+    for y in 0u64..h {
+        let (a, b, c, d) = ((y + h - 2u64) % h * row, (y + h - 1u64) % h * row, (y + 1u64) % h * row, (y + 2u64) % h * row)
+        for k in 0u64..row {
+            let step = half_step(from[a + k], from[b + k], from[y * row + k], from[c + k], from[d + k])
+            out[2u64 * y * row + k] = from[y * row + k] - step
+            out[(2u64 * y + 1u64) * row + k] = from[y * row + k] + step
+        }
+    }
+    move out
+}

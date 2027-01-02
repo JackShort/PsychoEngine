@@ -1,0 +1,69 @@
+/// Files that a model needs beside its own, such as the pictures that its settings name. The importer says which, and
+/// the engine brings them from the project's folder, so that no importer opens files.
+namespace engine
+
+/// The start of a name that asks for a stored surface of the project instead of a file.
+pub const WANTED_SURFACE: str = "surface:"
+priv const MOST_WANTED: u64 = 1024u64
+
+/// The place of a file by the name that a model in `folder` has for it. Nothing when it leads out of assets/.
+fn companion_path(folder: str, name: str) -> Option<str> {
+    let told = name.replace("\\", "/")
+    let parts: Vec<str> = []
+    if !told.starts_with("assets/") { for part in folder.split("/") { if !part.is_empty() { parts.push(part.clone()) } } }
+    for part in told.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if parts.is_empty() { return .None }
+            parts.truncate(parts.len() - 1u64)
+            continue
+        }
+        parts.push(part.clone())
+    }
+    let path = std.text.join(parts, "/")
+    if path.starts_with("assets/") && !path.starts_with("assets/data/") { .Some(path) } else { .None }
+}
+
+/// Cooks the model at `path`. When it wants files, they are brought and it is cooked with them. One that is not
+/// there is left out, and the importer decides whether that is an error.
+pub fn cook_model_with_files(
+    root: str, project: Project, path: str, raw: [u8], settings_json: str,
+    cook: |str, [u8], str, Option<view pe_codec.SortedMap<Vec<u8>>>| -> Result<CookedModelAsset, EngineFault>,
+) -> Result<CookedModelAsset, EngineFault> needs { Errands } {
+    let (folder, name) = match rsplit_once_byte(path, 47u8) { .Some((before, last)) => (before, last), .None => ("", path.clone()) }
+    let first = cook(name, raw, settings_json, .None)?
+    if first.wants.is_empty() { return .Ok(move first) }
+    if first.wants.len() > MOST_WANTED { return .Err(EngineFault.new("limit_exceeded", "$name names ${first.wants.len()} files. The limit is $MOST_WANTED")) }
+    let most = source_allowance(project).max_file_bytes
+    let brought = pe_codec.SortedMap.new<Vec<u8>>()
+    let used = empty_object()
+    for want in first.wants {
+        if want.starts_with(WANTED_SURFACE) {
+            let bytes: [u8] = want
+            let id = std.text.from_utf8_lossy(bytes[WANTED_SURFACE.len()..bytes.len()])
+            let .Some(asset) = project.assets.get_view(id) else { continue }
+            if asset.format != "surface" { return .Err(EngineFault.new("invalid_request", "$id is a ${asset.format}, and no surface")) }
+            match Errands.run(root, pe_plugin.Ask.Stored { digest: asset.digest.clone(), format: asset.format.clone() }) {
+                .Bytes { bytes: found } => { let _ = brought.insert(want.clone(), move found) }
+                .Refused { code, message, .. } => return .Err(EngineFault.new(code, message))
+                _ => return .Err(EngineFault.new("missing_file", "the picture of the surface $id is not in the project"))
+            }
+            set_member(mut used, want, text_value(asset.digest))
+            continue
+        }
+        let .Some(at) = companion_path(folder, want) else { continue }
+        match Errands.bring(root, at, most) {
+            .Ok(found) => {
+                set_member(mut used, want, text_value(pe_codec.digest(found.view_of())))
+                let _ = brought.insert(want.clone(), move found)
+            }
+            .Err(why) => if why.code != "missing_file" { return .Err(move why) }
+        }
+    }
+    let made = cook(name, raw, settings_json, .Some(brought))?
+    if !made.wants.is_empty() { return .Err(EngineFault.new("import_failed", "$name asks for more files than it named at first")) }
+    let report = object_value(made.report_json)
+    set_member(mut report, "files", move used)
+    made.report_json = std.json.encode<std.json.Value>(report)
+    .Ok(move made)
+}

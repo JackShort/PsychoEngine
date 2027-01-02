@@ -1,0 +1,571 @@
+/// Paints layers such as moss, soot, rust and damp into the pictures of a material, so that they cost nothing to draw,
+/// or prepares the one that stays a layer of its own in the game.
+namespace pe_importers
+
+/// A texel while layers are painted over it. Color is as a picture stores it.
+@derive(Copy)
+struct PaintTexel {
+    color: [u8; 4]
+    lean: [u8; 2]
+    rough: u8
+    metal: u8
+}
+
+/// What a layer looks like at one place. `tilt` leans along +U and up the image.
+@derive(Copy)
+struct LayerPoint {
+    color: pe_math.Vec3
+    tilt: [f32; 2]
+    rough: f32
+    metal: f32
+}
+
+priv enum LayerLie {
+    /// As the pictures of the material
+    Same
+    /// So many times in each of them
+    Often(f32)
+    /// Laid on from the front, the side and above, so many metres for one repeat
+    Around(f32)
+}
+
+/// What a layer is made of, with its pictures as sharp as those that they go into.
+struct LayerLook {
+    color: Option<DecodedModelImage>
+    normal: Option<DecodedModelImage>
+    orm: Option<DecodedModelImage>
+    lie: LayerLie
+    shades: Vec<[f32; 3]>
+    mottle: f32
+    tint: pe_math.Vec3
+    rough: Option<f32>
+    metal: Option<f32>
+    flip: bool
+    covers: bool
+    linear: Vec<f32>
+}
+
+/// The light that a picture means with a value of 0 to 1.
+fn linear_light(c: f32) -> f32 { if c <= 0.04045f32 { c / 12.92f32 } else { pe_math.libm_pow_f32((c + 0.055f32) / 1.055f32, 2.4f32) } }
+
+/// The linear value of each of the 256 that a picture stores.
+fn linear_bytes() -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(256u64)
+    for i in 0u64..256u64 { out.push(linear_light(i.to_f32() / 255.0f32)) }
+    out
+}
+/// The other way, for 65536 steps between 0 and 1.
+fn stored_bytes() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(65536u64)
+    for i in 0u64..65536u64 {
+        let c = i.to_f32() / 65535.0f32
+        let s = if c <= 0.0031308f32 { c * 12.92f32 } else { 1.055f32 * pe_math.libm_pow_f32(c, 1.0f32 / 2.4f32) - 0.055f32 }
+        out.push(std.f32.round(sure(s) * 255.0f32).to_u8())
+    }
+    out
+}
+@inline
+fn stored(table: [u8], x: f32) -> u8 { table[std.f32.round(sure(x) * 65535.0f32).to_u64()] }
+
+priv fn longest(img: Option<DecodedModelImage>) -> u32 { match img { .Some(p) => mo_max_u32(p.width, p.height), .None => 1u32 } }
+
+/// One picture from up to three: `orm` with its roughness or metal replaced. Each of them is read from red.
+fn with_channels(move orm: Option<DecodedModelImage>, rough: Option<DecodedModelImage>, metal: Option<DecodedModelImage>) -> Option<DecodedModelImage> {
+    if rough is .None && metal is .None { return move orm }
+    let edge = mo_max_u32(longest(orm), mo_max_u32(longest(rough), longest(metal)))
+    let out = match move orm { .Some(o) => fitted(o, edge), .None => DecodedModelImage { width: edge, height: edge, rgba: Vec.filled<u8>(edge.to_u64() * edge.to_u64() * 4u64, 255u8) } }
+    if rough is .Some(r) { let at = fitted(r, edge); for i in 0u64..(out.rgba.len() / 4u64) { out.rgba[4u64 * i + 1u64] = at.rgba[4u64 * i] } }
+    if metal is .Some(m) { let at = fitted(m, edge); for i in 0u64..(out.rgba.len() / 4u64) { out.rgba[4u64 * i + 2u64] = at.rgba[4u64 * i] } }
+    .Some(move out)
+}
+/// A picture with its alpha from the red of another one.
+fn with_alpha(move color: Option<DecodedModelImage>, alpha: Option<DecodedModelImage>) -> Option<DecodedModelImage> {
+    let .Some(a) = alpha else { return move color }
+    let edge = mo_max_u32(longest(alpha), longest(color))
+    let out = match move color { .Some(c) => fitted(c, edge), .None => DecodedModelImage { width: edge, height: edge, rgba: Vec.filled<u8>(edge.to_u64() * edge.to_u64() * 4u64, 255u8) } }
+    let at = fitted(a, edge)
+    for i in 0u64..(out.rgba.len() / 4u64) { out.rgba[4u64 * i + 3u64] = at.rgba[4u64 * i] }
+    .Some(move out)
+}
+
+fn LayerLook.new(l: LayerSource, images: [EmbeddedImage], mut cache: ModelImageCache, sites: LayerSites, flip: bool) -> LayerLook fails { ImportError } {
+    let orm = with_channels(cache.get_or_decode(images, l.orm)?, cache.get_or_decode(images, l.roughness_tex)?, cache.get_or_decode(images, l.metallic_tex)?)
+    let lie = match l.size {
+        .None => LayerLie.Same
+        .Some(size) => if sites.repeats { LayerLie.Often(pe_math.f32_max(std.f32.round(sites.metres / size), 1.0f32)) } else { LayerLie.Around(size) }
+    }
+    // As sharp as the picture that they go into, and no sharper
+    let edge = match lie {
+        .Same => sites.edge.to_u32()
+        .Often(n) => pe_math.f32_max(sites.edge.to_f32() / n, 1.0f32).to_u32()
+        .Around(size) => pe_math.f32_clamp(std.f32.ceil(size / sites.texel), 1.0f32, 8192.0f32).to_u32()
+    }
+    let fit = |img: Option<DecodedModelImage>| -> Option<DecodedModelImage> {
+        let .Some(p) = img else { return .None }
+        if lie is .Same || mo_max_u32(p.width, p.height) > edge { return .Some(fitted(p, edge)) }
+        .Some(fitted(p, mo_max_u32(p.width, p.height)))
+    }
+    LayerLook {
+        color: fit(cache.get_or_decode(images, l.color)?), normal: fit(cache.get_or_decode(images, l.normal)?), orm: fit(orm)
+        lie, shades: l.shades.clone(), mottle: l.mottle, tint: pe_math.Vec3.from_array(l.tint), rough: l.roughness, metal: l.metallic
+        // The pictures of a stored surface already point up
+        flip: flip && l.orm is .None, covers: l.covers(), linear: linear_bytes()
+    }
+}
+
+/// The values of a picture between four texels. It repeats.
+@inline
+priv fn between(img: DecodedModelImage, u: f32, v: f32, table: Option<view Vec<f32>>) -> [f32; 3] {
+    let (w, h) = (img.width.to_i64(), img.height.to_i64())
+    let px = (u - std.f32.floor(u)) * img.width.to_f32() - 0.5f32
+    let py = (v - std.f32.floor(v)) * img.height.to_f32() - 0.5f32
+    let (fx, fy) = (px - std.f32.floor(px), py - std.f32.floor(py))
+    let (x0, y0) = ((std.f32.floor(px).to_i64() + w) % w, (std.f32.floor(py).to_i64() + h) % h)
+    let (x1, y1) = ((x0 + 1i64) % w, (y0 + 1i64) % h)
+    let at = [(y0 * w + x0).to_u64() * 4u64, (y0 * w + x1).to_u64() * 4u64, (y1 * w + x0).to_u64() * 4u64, (y1 * w + x1).to_u64() * 4u64]
+    let part = [(1.0f32 - fx) * (1.0f32 - fy), fx * (1.0f32 - fy), (1.0f32 - fx) * fy, fx * fy]
+    let out = [0.0f32; 3]
+    for k in 0u64..4u64 { for c in 0u64..3u64 {
+        let byte = img.rgba[at[k] + c]
+        out[c] += part[k] * (match table { .Some(t) => t[byte.to_u64()], .None => byte.to_f32() })
+    } }
+    out
+}
+
+/// What the pictures show at `u`, `v`, each 0 to 1 across them.
+@inline
+priv fn LayerLook.read(k: LayerLook, u: f32, v: f32) -> LayerPoint {
+    let out = LayerPoint { color: pe_math.Vec3.one(), tilt: [0.0f32; 2], rough: 1.0f32, metal: 1.0f32 }
+    if k.color is .Some(img) { out.color = pe_math.Vec3.from_array(between(img, u, v, .Some(k.linear))) }
+    if k.normal is .Some(img) {
+        let n = between(img, u, v, .None)
+        let (a, b) = ((n[0u64] - 128.0f32) / 127.0f32, (n[1u64] - 128.0f32) / 127.0f32)
+        let up = std.f32.sqrt(pe_math.f32_max(1.0f32 - a * a - b * b, 0.035f32))
+        out.tilt = [a / up, (if k.flip { -b } else { b }) / up]
+    }
+    if k.orm is .Some(img) { let r = between(img, u, v, .None); out.rough = r[1u64] / 255.0f32; out.metal = r[2u64] / 255.0f32 }
+    out
+}
+
+/// The layer at a texel of the material.
+@inline
+fn LayerLook.at(k: LayerLook, sites: LayerSites, i: u64) -> LayerPoint {
+    let side = sites.edge.to_f32()
+    let (u, v) = (((i % sites.edge).to_f32() + 0.5f32) / side, ((i / sites.edge).to_f32() + 0.5f32) / side)
+    match k.lie {
+        .Same => k.read(u, v)
+        .Often(n) => k.read(u * n, v * n)
+        .Around(size) => {
+            let site = sites.at(i)
+            let (p, n) = (site.p.scale(1.0f32 / size), site.n.abs())
+            let sharp = |x: f32| -> f32 { let a = x * x; a * a * a }
+            let (x, y, z) = (sharp(n.x), sharp(n.y), sharp(n.z))
+            let all = pe_math.f32_max(x + y + z, 1.0e-6f32)
+            let out = LayerPoint { color: pe_math.Vec3.zero(), tilt: [0.0f32; 2], rough: 0.0f32, metal: 0.0f32 }
+            let (lean, total) = (pe_math.Vec3.zero(), 0.0f32)
+            for axis in 0u64..3u64 {
+                let w = (if axis == 0u64 { x } else if axis == 1u64 { y } else { z }) / all
+                if w < 0.03f32 { continue }
+                // Right and up of the picture in the world. Walls show it upright.
+                let (right, up) = if axis == 0u64 { (pe_math.Vec3.unit_z(), pe_math.Vec3.unit_y()) }
+                    else if axis == 1u64 { (pe_math.Vec3.unit_x(), pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32)) }
+                    else { (pe_math.Vec3.unit_x(), pe_math.Vec3.unit_y()) }
+                let one = k.read(p.dot(right) + axis.to_f32() * 0.37f32, -p.dot(up) + axis.to_f32() * 0.19f32)
+                out.color = out.color.add(one.color.scale(w))
+                out.rough += one.rough * w
+                out.metal += one.metal * w
+                lean = lean.add(right.scale(one.tilt[0u64] * w)).add(up.scale(one.tilt[1u64] * w))
+                total += w
+            }
+            out.color = out.color.scale(1.0f32 / total)
+            out.rough /= total
+            out.metal /= total
+            out.tilt = [lean.dot(site.right) / total, lean.dot(site.up) / total]
+            out
+        }
+    }
+}
+
+/// The one of these colors for a place, from its hollows at 0 to its tips at 1.
+@inline
+fn between_shades(shades: [[f32; 3]], tone: f32) -> pe_math.Vec3 {
+    let at = sure(tone) * (shades.len() - 1u64).to_f32()
+    let first = pe_math.f32_min(std.f32.floor(at), pe_math.f32_max(shades.len().to_f32() - 2.0f32, 0.0f32))
+    let low = pe_math.Vec3.from_array(shades[first.to_u64()])
+    if shades.len() == 1u64 { return low }
+    low.lerp(pe_math.Vec3.from_array(shades[first.to_u64() + 1u64]), at - first)
+}
+
+/// What the layer shows over a surface of this color and response. `tone` is 0 in its hollows and 1 on its tips.
+@inline
+fn LayerLook.over(k: LayerLook, p: LayerPoint, below: pe_math.Vec3, rough: f32, metal: f32, tone: f32) -> LayerPoint {
+    let out = p
+    out.color = (if !k.shades.is_empty() { between_shades(k.shades.view_of(), tone) } else if k.color is .Some(_) { p.color } else { below }).mul(k.tint)
+    if k.mottle > 0.0f32 { out.color = out.color.scale(1.0f32 + k.mottle * (tone - 0.5f32) * 1.8f32) }
+    // A tone over the surface keeps its shine unless it says otherwise. Anything else is dull and no metal.
+    out.rough = k.rough ?? (if k.orm is .Some(_) { p.rough } else if k.covers { 1.0f32 } else { rough })
+    out.metal = k.metal ?? (if k.orm is .Some(_) { p.metal } else if k.covers { 0.0f32 } else { metal })
+    out
+}
+
+/// Where a layer lies, once the relief has drawn its edge and its tufts have frayed it.
+struct LayerGround {
+    /// One half at the edge
+    reach: Vec<f32>
+    /// Empty for a layer without tufts
+    lumps: Vec<f32>
+    /// The same as `reach` before the tufts frayed it, for the shape of a cushion. Empty without tufts.
+    smooth: Vec<f32>
+}
+priv fn layer_pass<E: ImpExec + Copy>(exec: E, mask: view LayerMask, step: LayerStep, a: view Vec<f32>, b: view Vec<f32>, lumps: view Vec<f32>) -> Vec<f32> {
+    let side = mask.sites.edge
+    let out = Vec.filled<f32>(side * side, 0.0f32)
+    ImpExec.layer_rows(exec, mut out.items.slice_mut(0u64, side * side), side * 8u64, LayerPass { step, mask, a, b, lumps })
+    move out
+}
+priv fn LayerGround.of<E: ImpExec + Copy>(exec: E, mask: view LayerMask) -> LayerGround {
+    let none: Vec<f32> = []
+    let values = LayerGround.values<E>(exec, mask)
+    let reach = layer_pass<E>(exec, mask, .Reach, values, none, none)
+    if mask.grain == 0.0f32 { return LayerGround { reach: move reach, lumps: [], smooth: [] } }
+    let inside = layer_pass<E>(exec, mask, .Inside, reach, none, none)
+    let soft = surroundings<E>(exec, mask, inside, mask.body * 0.6f32)
+    let lumps = layer_pass<E>(exec, mask, .Lumps, soft, none, none)
+    let frayed = layer_pass<E>(exec, mask, .Fray, soft, none, lumps)
+    LayerGround { reach: move frayed, lumps: move lumps, smooth: move soft }
+}
+/// The mean of `values` over about `width` metres of surface.
+priv fn surroundings<E: ImpExec + Copy>(exec: E, mask: view LayerMask, values: view Vec<f32>, width: f32) -> Vec<f32> {
+    let sites = mask.sites
+    if sites.repeats { return spread_out(values.view_of(), sites.edge, steps_to(width, sites.texel, sites.edge)) }
+    let field = LayerField.of(sites, values.view_of(), width)
+    layer_pass<E>(exec, mask, .Near(field), values, values, values)
+}
+/// How full a cushion is at each place, 0 at its rim to 1 where it is deepest. It swells over several widths at once, as
+/// moss and snow do: a narrow thread stays low, and a wide one rises far into its middle.
+priv fn fullness<E: ImpExec + Copy>(exec: E, mask: view LayerMask, core: view Vec<f32>) -> Vec<f32> {
+    let out = Vec.filled<f32>(core.len(), 0.0f32)
+    for (width, part, low) in [(1.0f32, 0.4f32, 0.3f32), (2.5f32, 0.35f32, 0.3f32), (6.0f32, 0.25f32, 0.25f32)] {
+        let wide = surroundings<E>(exec, mask, core, mask.body * width)
+        for i in 0u64..out.len() { let t = sure((wide[i] - low) / (0.95f32 - low)); out[i] += part * t * (2.0f32 - t) }
+    }
+    move out
+}
+/// Where the layer is before the relief has a say, 0 to 1.
+priv fn LayerGround.values<E: ImpExec + Copy>(exec: E, mask: view LayerMask) -> Vec<f32> {
+    let none: Vec<f32> = []
+    let shares = layer_pass<E>(exec, mask, .Share, none, none, none)
+    let runs = mask.layer.runs > 0.0f32 && !mask.sites.repeats
+    if runs && mask.body > 0.0f32 {
+        let stream = LayerStream.of(mask.sites, shares.view_of(), mask.layer.runs)
+        shares = layer_pass<E>(exec, mask, .Hang(stream), shares, none, none)
+    }
+    if mask.body > 0.0f32 {
+        // What is thick closes over small gaps and does not follow every crack.
+        shares = surroundings<E>(exec, mask, shares, mask.body)
+        for i in 0u64..shares.len() { shares[i] = mask.layer.amount * rise(0.02f32, 0.55f32, shares[i] / pe_math.f32_max(mask.layer.amount, 0.001f32)) }
+    }
+    let values = layer_pass<E>(exec, mask, .Value, shares, none, none)
+    if !runs || mask.body > 0.0f32 { return values }
+    // A film runs down from where it lies, patches and all.
+    let drips = LayerDrips.of(mask, values.view_of())
+    layer_pass<E>(exec, mask, .Drip(drips), values, none, none)
+}
+
+/// How much each layer covers of the pictures, for the report.
+struct PaintedLayer {
+    name: str
+    share: f32
+}
+
+/// Paints `layers` into `maps`, from the bottom up. Color, normal, roughness and metal then have `edge` texels a side, and
+/// the factors of the material are in them. `height` is the height map, if there is one. Also returns which texels
+/// changed, for `BareSurface`.
+fn paint_layers<E: ImpExec + Copy>(
+    exec: E, mut maps: SurfaceImages, height: Option<view DecodedModelImage>, mut finish: art.Finish, normal_scale: f32, layers: [LayerSource],
+    images: [EmbeddedImage], mut cache: ModelImageCache, sites: LayerSites, flip: bool,
+) -> (Vec<PaintedLayer>, DecodedModelImage) fails { ImportError } {
+    let side = sites.edge
+    let edge = side.to_u32()
+    let many = side * side
+    let relief = LayerRelief.of(height, as_view(maps.normal), as_view(maps.color), as_view(maps.occlusion), flip, sites)
+    let (linear, table) = (linear_bytes(), stored_bytes())
+    let texels = Vec.with_capacity<PaintTexel>(many)
+    {
+        let color = sized(as_view(maps.color), edge, [255u8, 255u8, 255u8, 255u8])
+        let normal = sized(as_view(maps.normal), edge, [128u8, 128u8, 255u8, 255u8])
+        let orm = sized(as_view(maps.orm), edge, [255u8, 255u8, 255u8, 255u8])
+        let factor = finish.color
+        for i in 0u64..many {
+            let o = 4u64 * i
+            let c = [color.rgba[o], color.rgba[o + 1u64], color.rgba[o + 2u64], color.rgba[o + 3u64]]
+            for k in 0u64..3u64 { if factor[k] != 1.0f32 { c[k] = stored(table.view_of(), linear[c[k].to_u64()] * factor[k]) } }
+            let lean = [normal.rgba[o], normal.rgba[o + 1u64]]
+            if normal_scale != 1.0f32 {
+                for k in 0u64..2u64 { lean[k] = pe_math.f32_clamp(std.f32.round((lean[k].to_f32() - 128.0f32) * normal_scale + 128.0f32), 0.0f32, 255.0f32).to_u8() }
+            }
+            texels.push(PaintTexel {
+                color: c, lean
+                rough: std.f32.round(orm.rgba[o + 1u64].to_f32() * finish.roughness).to_u8()
+                metal: std.f32.round(orm.rgba[o + 2u64].to_f32() * finish.metallic).to_u8()
+            })
+        }
+    }
+    let before = texels.clone()
+    finish.color = [1.0f32, 1.0f32, 1.0f32, finish.color[3u64]]
+    finish.roughness = 1.0f32
+    finish.metallic = 1.0f32
+    let report: Vec<PaintedLayer> = []
+    for k in 0u64..layers.len() {
+        let l = layers[k]
+        let picture: Option<DecodedModelImage> = match cache.get_or_decode(images, l.mask)? { .Some(p) => .Some(fitted(p, edge)), .None => .None }
+        let mask = LayerMask.new(l, sites, relief, move picture, height is .Some(_), k)
+        let look = LayerLook.new(l, images, mut cache, sites, flip)?
+        let ground = LayerGround.of<E>(exec, mask)
+        // What stands off the surface is a small hill of its own, with a shadow at its foot.
+        let (raised, around): (Vec<f32>, Vec<f32>) = ([], [])
+        if l.thick > 0.0f32 {
+            let none: Vec<f32> = []
+            let core = if ground.smooth.is_empty() { layer_pass<E>(exec, mask, .Core, ground.reach, none, none) } else { layer_pass<E>(exec, mask, .Core, ground.smooth, none, none) }
+            let full = if mask.body > 0.0f32 { fullness<E>(exec, mask, core) } else { Vec.filled<f32>(many, 1.0f32) }
+            raised = layer_pass<E>(exec, mask, .Raise, core, full, ground.lumps)
+            if l.shade > 0.0f32 {
+                let inside = layer_pass<E>(exec, mask, .Inside, ground.reach, none, none)
+                around = surroundings<E>(exec, mask, inside, pe_math.f32_max(l.thick * 1.6f32, sites.texel * 4.0f32))
+            }
+        }
+        let covered = Vec.filled<f32>(many, 0.0f32)
+        {
+            let work = PaintWork { look, mask, sites, reach: ground.reach, raised, around, lumps: ground.lumps, linear, table, flip, side }
+            let pairs = Vec.with_capacity<PaintPair>(many)
+            for t in texels { pairs.push(PaintPair { texel: t, cover: 0.0f32 }) }
+            ImpExec.paint_rows(exec, mut pairs.items.slice_mut(0u64, many), side * 8u64, work)
+            for i in 0u64..many { texels[i] = pairs[i].texel; covered[i] = pairs[i].cover }
+        }
+        let (sum, count) = (0.0f64, 0u64)
+        for i in 0u64..many { if sites.repeats || sites.own(i) { sum += covered[i].to_f64(); count += 1u64 } }
+        report.push(PaintedLayer { name: l.name.clone(), share: if count > 0u64 { (sum / count.to_f64()).to_f32() } else { 0.0f32 } })
+        // A thick layer fills the small hollows that the shade of the material belongs to.
+        if l.thick > 0.0f32 && maps.occlusion is .Some(_) {
+            // At its own size, so that it stays as it is where the layer is not
+            let wide = longest(maps.occlusion)
+            let shade = sized(as_view(maps.occlusion), wide, [255u8; 4])
+            let under = fitted(bytes_of(side, |i: u64| -> f32 { covered[i] }), wide)
+            let fill = rise(0.0f32, 0.004f32, l.thick) * 0.7f32
+            for i in 0u64..(shade.rgba.len() / 4u64) {
+                let old = shade.rgba[4u64 * i].to_f32()
+                shade.rgba[4u64 * i] = std.f32.round(old + (255.0f32 - old) * under.rgba[4u64 * i].to_f32() / 255.0f32 * fill).to_u8()
+            }
+            maps.occlusion = .Some(move shade)
+        }
+    }
+    let blank = || -> DecodedModelImage { DecodedModelImage { width: edge, height: edge, rgba: Vec.filled<u8>(many * 4u64, 255u8) } }
+    let (color, normal, orm) = (blank(), blank(), blank())
+    for i in 0u64..many {
+        let o = 4u64 * i
+        for k in 0u64..4u64 { color.rgba[o + k] = texels[i].color[k] }
+        normal.rgba[o] = texels[i].lean[0u64]
+        normal.rgba[o + 1u64] = texels[i].lean[1u64]
+        orm.rgba[o + 1u64] = texels[i].rough
+        orm.rgba[o + 2u64] = texels[i].metal
+    }
+    maps.color = .Some(move color)
+    maps.normal = .Some(move normal)
+    maps.orm = .Some(move orm)
+    let touched = bytes_of(side, |i: u64| -> f32 {
+        let (a, b) = (before[i], texels[i])
+        if a.color == b.color && a.lean == b.lean && a.rough == b.rough && a.metal == b.metal { 0.0f32 } else { 1.0f32 }
+    })
+    (move report, move touched)
+}
+
+fn as_view(img: Option<DecodedModelImage>) -> Option<view DecodedModelImage> { match img { .Some(p) => .Some(p), .None => .None } }
+
+/// The picture at `edge`, or one color where there is none.
+priv fn sized(img: Option<view DecodedModelImage>, edge: u32, blank: [u8; 4]) -> DecodedModelImage {
+    if img is .Some(p) { return if p.width < edge { grown(p, edge) } else { fitted(p, edge) } }
+    let many = edge.to_u64() * edge.to_u64()
+    let rgba = Vec.with_capacity<u8>(many * 4u64)
+    for _ in 0u64..many { for k in 0u64..4u64 { rgba.push(blank[k]) } }
+    DecodedModelImage { width: edge, height: edge, rgba: move rgba }
+}
+
+@derive(Copy)
+struct PaintPair {
+    texel: PaintTexel
+    cover: f32
+}
+
+struct PaintWork {
+    look: view LayerLook
+    mask: view LayerMask
+    sites: view LayerSites
+    /// One half at the edge of the layer
+    reach: view Vec<f32>
+    raised: view Vec<f32>
+    around: view Vec<f32>
+    lumps: view Vec<f32>
+    linear: view Vec<f32>
+    table: view Vec<u8>
+    flip: bool
+    side: u64
+}
+
+fn PaintWork.fill(w: PaintWork, from: u64, mut row: [PaintPair]) { for j in 0u64..row.len() { w.paint(from + j, mut row[j]) } }
+
+/// How much the layer falls from `a` over `i` to `b`. Beside a seam the next texel lies somewhere else on the model and
+/// says nothing about this place.
+@inline
+priv fn PaintWork.fall(w: PaintWork, i: u64, a: u64, b: u64) -> f32 {
+    let (here, from, to) = (w.raised[i], w.raised[a], w.raised[b])
+    if from == here && to == here { return 0.0f32 }
+    let (before, after) = (a != i && w.sites.beside(i, a), b != i && w.sites.beside(i, b))
+    let steps = (if before { 1.0f32 } else { 0.0f32 }) + (if after { 1.0f32 } else { 0.0f32 })
+    if steps == 0.0f32 { return 0.0f32 }
+    ((if before { from } else { here }) - (if after { to } else { here })) / (steps * w.sites.texel)
+}
+/// How light the layer is at a texel, 0 in its hollows to 1 on its tips.
+fn PaintWork.tone(w: PaintWork, i: u64) -> f32 {
+    let tone = 0.5f32 + 0.4f32 * w.mask.drift(i)
+    // Light only reaches the tips of its tufts, and the middle of a cushion more than its rim.
+    if !w.lumps.is_empty() {
+        tone += 0.6f32 * (w.lumps[i] - 0.64f32) + 0.6f32 * w.mask.fibre(i)
+        if !w.raised.is_empty() { tone += 0.3f32 * (w.raised[i] / w.mask.layer.thick - 0.4f32) }
+    }
+    sure(tone)
+}
+
+priv fn PaintWork.paint(w: PaintWork, i: u64, mut out: PaintPair) {
+    let l = w.mask.layer
+    let m = w.reach[i]
+    let (x, y) = (i % w.side, i / w.side)
+    let right = if x + 1u64 < w.side { i + 1u64 } else { i }
+    let down = if y + 1u64 < w.side { i + w.side } else { i }
+    // No edge is steeper than one texel can show.
+    let change = 0.0f32
+    for j in [right, down] {
+        let by = std.f32.abs(w.reach[j] - m)
+        if by > change && w.sites.beside(i, j) { change = by }
+    }
+    // Single tufts have a rim of their own, however softly the cover as a whole runs out.
+    let soft = (1.0f32 - 0.98f32 * l.sharpness) * (if w.lumps.is_empty() { 1.0f32 } else { 0.4f32 })
+    let edge = pe_math.f32_max(soft, change * 1.5f32)
+    let cover = sure((m - 0.5f32) / edge + 0.5f32) * l.opacity
+    if m <= 0.0f32 { cover = 0.0f32 }
+    let t = out.texel
+    let below = pe_math.Vec3.new(w.linear[t.color[0u64].to_u64()], w.linear[t.color[1u64].to_u64()], w.linear[t.color[2u64].to_u64()])
+    let slope = slope_of(t.lean[0u64], t.lean[1u64], w.flip)
+    let moved = false
+    if !w.raised.is_empty() {
+        let left = if x > 0u64 { i - 1u64 } else { i }
+        let above = if y > 0u64 { i - w.side } else { i }
+        let (dx, dy) = (w.fall(i, left, right), w.fall(i, down, above))
+        // It lies on the surface and hides what is smaller than itself.
+        let hides = 1.0f32 - 0.8f32 * cover * rise(0.0f32, 0.005f32, l.thick)
+        slope = [slope[0u64] * hides + pe_math.f32_clamp(dx, -1.5f32, 1.5f32), slope[1u64] * hides + pe_math.f32_clamp(dy, -1.5f32, 1.5f32)]
+        // Little light gets in below its rim.
+        let foot = if w.around.is_empty() { 0.0f32 } else { sure(w.around[i] * 2.0f32) * (1.0f32 - cover) }
+        below = below.scale(1.0f32 - l.shade * foot)
+        moved = dx != 0.0f32 || dy != 0.0f32 || foot > 0.0f32
+    }
+    if cover <= 0.0f32 && !moved { return }
+    let (rough, metal) = (t.rough.to_f32() / 255.0f32, t.metal.to_f32() / 255.0f32)
+    if cover > 0.0f32 {
+        let tone = if w.look.shades.len() > 1u64 || w.look.mottle > 0.0f32 { w.tone(i) } else { 0.5f32 }
+        let top = w.look.over(w.look.at(w.sites, i), below, rough, metal, tone)
+        below = below.lerp(top.color, cover)
+        rough += (top.rough - rough) * cover
+        metal += (top.metal - metal) * cover
+        if w.look.normal is .Some(_) {
+            // A thin film keeps the relief below it. A layer with a relief of its own shows that one.
+            let keeps = if w.raised.is_empty() { 1.0f32 - cover } else { 1.0f32 }
+            slope = [slope[0u64] * keeps + top.tilt[0u64] * cover, slope[1u64] * keeps + top.tilt[1u64] * cover]
+        }
+    }
+    let long = std.f32.sqrt(1.0f32 + slope[0u64] * slope[0u64] + slope[1u64] * slope[1u64])
+    let byte = |s: f32| -> u8 { pe_math.f32_clamp(std.f32.round(s / long * 127.0f32 + 128.0f32), 0.0f32, 255.0f32).to_u8() }
+    out.cover = cover
+    out.texel = PaintTexel {
+        color: [stored(w.table.view_of(), below.x), stored(w.table.view_of(), below.y), stored(w.table.view_of(), below.z), t.color[3u64]]
+        lean: [byte(slope[0u64]), byte(if w.flip { -slope[1u64] } else { slope[1u64] })]
+        rough: std.f32.round(sure(rough) * 255.0f32).to_u8()
+        metal: std.f32.round(sure(metal) * 255.0f32).to_u8()
+    }
+}
+
+/// A layer that stays one of its own in the game: its pictures, where it lies, and the heights that it draws on when
+/// the material has no height map.
+struct SecondLayer {
+    maps: SurfaceImages
+    mask: DecodedModelImage
+    heights: Option<DecodedModelImage>
+}
+
+priv fn bytes_of(edge: u64, value: |u64| -> f32) -> DecodedModelImage {
+    let rgba = Vec.with_capacity<u8>(edge * edge * 4u64)
+    for i in 0u64..(edge * edge) {
+        let b = std.f32.round(sure(value(i)) * 255.0f32).to_u8()
+        rgba.push(b); rgba.push(b); rgba.push(b); rgba.push(255u8)
+    }
+    DecodedModelImage { width: edge.to_u32(), height: edge.to_u32(), rgba: move rgba }
+}
+
+fn second_layer<E: ImpExec + Copy>(
+    exec: E, maps: SurfaceImages, height: Option<view DecodedModelImage>, finish: art.Finish, normal_scale: f32, l: LayerSource,
+    images: [EmbeddedImage], mut cache: ModelImageCache, sites: LayerSites, flip: bool,
+) -> SecondLayer fails { ImportError } {
+    let (side, many) = (sites.edge, sites.edge * sites.edge)
+    let relief = LayerRelief.of(height, as_view(maps.normal), as_view(maps.color), as_view(maps.occlusion), flip, sites)
+    let picture: Option<DecodedModelImage> = match cache.get_or_decode(images, l.mask)? { .Some(p) => .Some(fitted(p, side.to_u32())), .None => .None }
+    let mask = LayerMask.new(l, sites, relief, move picture, height is .Some(_), 0u64)
+    // The game lets the relief draw the edge. Tufts have to fray it before.
+    let values = if mask.grain > 0.0f32 { LayerGround.of<E>(exec, mask).reach } else {
+        LayerGround.values<E>(exec, mask)
+    }
+    let heights: Option<DecodedModelImage> = if height is .Some(_) || l.height == 0.0f32 { .None } else { .Some(bytes_of(side, |i: u64| -> f32 { mask.height(i) })) }
+    // What the layer looks like is the material with nothing but the layer on it.
+    let whole = l.clone()
+    whole.mask = .None
+    whole.on = []
+    whole.except = []
+    whole.amount = 1.0f32
+    whole.uneven = 0.0f32
+    whole.opacity = 1.0f32
+    whole.height = 0.0f32
+    whole.sharpness = 1.0f32
+    let all: Vec<LayerSource> = [move whole]
+    let own = maps.duplicate()
+    own.occlusion = .None
+    let finish = mo_clone_finish(finish)
+    let _ = paint_layers<E>(exec, mut own, height, mut finish, normal_scale, all.view_of(), images, mut cache, sites, flip)?
+    SecondLayer { maps: move own, mask: bytes_of(side, |i: u64| -> f32 { values[i] }), heights: move heights }
+}
+fn text_json(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+/// What the report says of a layer that stays one of its own.
+fn LayerSource.report(l: LayerSource) -> std.json.Value {
+    let maps: Vec<std.json.Value> = []
+    for (name, map) in [("color", l.color), ("normal", l.normal), ("orm", l.orm), ("roughness", l.roughness_tex), ("metallic", l.metallic_tex), ("mask", l.mask)] {
+        if map is .Some(_) { maps.push(text_json(name)) }
+    }
+    let o = std.json.object()
+    o.push("name", text_json(l.name))
+    o.push("maps", j_list(move maps))
+    if l.roughness is .Some(x) { o.push("roughness", mo_f32_json(x)) }
+    if l.metallic is .Some(x) { o.push("metallic", mo_f32_json(x)) }
+    o.push("height", mo_f32_json(l.height))
+    o.push("sharpness", mo_f32_json(l.sharpness))
+    o.finish()
+}
+
+/// Pictures that repeat lie at many places at once, so they cannot follow one.
+fn check_layer_places(m: PbrMaterial, name: str, sites: LayerSites) fails { ImportError } {
+    if !sites.repeats { return }
+    for l in m.layers { l.check_repeats(name)? }
+    if m.layer is .Some(l) { l.check_repeats(name)? }
+}
+priv fn LayerSource.check_repeats(l: LayerSource, material: str) fails { ImportError } {
+    let placed = |terms: [LayerTerm]| -> bool { for t in terms { if t.place is .Height { .. } || t.place is .Slope { .. } { break true } } else { false } }
+    if !placed(l.on.view_of()) && !placed(l.except.view_of()) && l.runs == 0.0f32 { return }
+    fail .ValidationFailed { reason: "the layer ${l.name} of $material follows the height or the slope or runs down, but the pictures of $material repeat, so each of their texels lies at many places. Use edges, cavities, patches or a mask, or give the model coordinates that do not repeat" }
+}
