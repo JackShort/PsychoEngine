@@ -1,0 +1,279 @@
+/// Measures a film with the rules of live play: walls, portals, corners, the zones tied to an entity
+/// and the ray budget. The take runs once from its start, and each shot takes the ticks that it shows,
+/// in whatever order and at whatever speed.
+namespace sound
+
+priv const FILM_ROW: u64 = 4294967296u64
+
+/// What `packet` may hold of a sound of the schedule.
+priv const FILM_PACKET: [str; 14] = ["cue", "instance", "stop", "parameter", "value", "gain", "pitch",
+    "range", "priority", "bus", "at", "velocity", "spatial", "move"]
+
+/// A sound of the film and what was measured of it.
+priv struct FilmSound {
+    sample: u64
+    voice: str
+    packet: std.json.Value
+    paths: Vec<FilmPath> = []
+}
+
+/// Where the film listens from `sample` on, for 1/60 s.
+@derive(Copy)
+priv struct FilmEar {
+    lane: u64
+    tick: u32
+    sample: u64
+    /// The ticks of the take that pass until the next one.
+    pace: f32
+    at: Bv3
+    /// The shot begins here.
+    first: bool
+}
+
+/// One shot, with the sounds that go on when it begins.
+priv struct FilmLane {
+    probe: LiveProbe
+    opening: Vec<ProbeVoice>
+    first: u64
+    fed: u64
+    at: u64
+    end: u64
+}
+
+priv struct FilmPath {
+    sample: u64
+    obstruction: [f32; 4]
+    diffraction: Option<BankDiffractionPath>
+}
+
+pub struct FilmProbe {
+    bank: GraphBank
+    rooms: Option<RoomTracker>
+    sounds: Vec<FilmSound>
+    named: std.Map<str, u64>
+    lanes: Vec<FilmLane>
+    ears: Vec<FilmEar>
+    next: u64 = 0u64
+    places: Vec<(u64, str)>
+}
+
+/// Whether a film with the sounds of `audio` has anything to measure.
+pub fn film_hears(audio: str, provider: Option<pe_plugin.DspLibraryProvider>) -> Result<bool, str> {
+    let config = std.json.Value.parse(audio) catch { std.json.Bad { .. } => return .Ok(false) }
+    let mix = sound_part(config, "graphMix")
+    if sound_part(mix, "spatial") is .Null && sound_part(mix, "zones") is .Null { return .Ok(false) }
+    let bank = GraphBank.compile_with_provider(audio, provider)?
+    .Ok(LiveProbe.new(bank) is .Some(_))
+}
+
+/// `text` has the `audio` of the game, the `events` of the film in the order in which they sound, and
+/// its `shots` as `{"end":sample,"ears":[[tick,sample,pace,x,y,z],...]}`. The ears are in the frame
+/// in which the level opened. Nothing when the game has neither walls nor moving rooms to hear.
+pub fn FilmProbe.open(text: str, provider: Option<pe_plugin.DspLibraryProvider>) -> Result<Option<FilmProbe>, str> {
+    let film = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .Err("Invalid film to measure") }
+    let bank = GraphBank.compile_with_provider(sound_part(film, "audio").encode(), provider)?
+    let rooms = RoomTracker.new(bank.routing.zones.view_of())
+    let walls = bank.probe_settings.enabled && bank.routing.spatial is .Some(_)
+    if rooms is .None && !walls { return .Ok(.None) }
+    let p = FilmProbe {
+        bank: move bank, rooms: move rooms, sounds: [], named: std.Map.new<str, u64>()
+        lanes: [], ears: [], places: []
+    }
+    if walls && sound_part(film, "events") is .List { items } {
+        for i in 0u64..items.len() { p.add_sound(items[i]) }
+    }
+    let .List { items: shots } = sound_part(film, "shots") else { return .Err("Invalid film to measure") }
+    // Follows the sounds through the film, to know what goes on at the start of each shot.
+    let walker = LiveProbe { scene: .None, rooms: .None }
+    let fed = 0u64
+    for i in 0u64..shots.len() {
+        let .List { items: ears } = sound_part(shots[i], "ears") else { return .Err("Invalid film to measure") }
+        let first = p.ears.len()
+        for k in 0u64..ears.len() { p.ears.push(film_ear(ears[k], i, k == 0u64)?) }
+        if !walls || first == p.ears.len() { continue }
+        let from = p.ears[first].sample
+        while fed < p.sounds.len() && p.sounds[fed].sample < from {
+            walker.hear(p.bank, p.sounds[fed].packet, .Some(p.sounds[fed].voice.clone()), p.sounds[fed].sample)
+            fed += 1u64
+        }
+        walker.discard(from)
+        p.lanes.push(FilmLane {
+            probe: LiveProbe { scene: BankScene.new(p.bank.routing), rooms: .None, sources: walker.sources.clone() }
+            opening: walker.sources.clone(), first: fed, fed, at: from
+            end: sound_part(shots[i], "end").as_u64() ?? from
+        })
+    }
+    p.ears.sort_by_key(|e| e.tick.to_u64() * FILM_ROW + e.sample)
+    .Ok(.Some(move p))
+}
+
+priv fn film_ear(row: std.json.Value, lane: u64, first: bool) -> Result<FilmEar, str> {
+    let .List { items } = row else { return .Err("Invalid listener of a film") }
+    if items.len() != 6u64 { return .Err("Invalid listener of a film") }
+    let n = [0.0f64; 6]
+    for i in 0u64..6u64 {
+        let .Some(v) = items[i].as_f64() else { return .Err("Invalid listener of a film") }
+        n[i] = v
+    }
+    .Ok(FilmEar {
+        lane, tick: n[0u64].to_u32(), sample: n[1u64].to_u64(), pace: n[2u64].to_f32()
+        at: bv3(n[3u64].to_f32(), n[4u64].to_f32(), n[5u64].to_f32()), first
+    })
+}
+
+priv fn FilmProbe.add_sound(mut p: FilmProbe, e: std.json.Value) {
+    let .Some(sample) = sound_part(e, "sample").as_u64() else { return }
+    if !(sound_part(e, "cursor") is .Null) { return }
+    let packet = std.json.object()
+    for key in FILM_PACKET {
+        let v = sound_part(e, key)
+        if !(v is .Null) { packet.push(key, v) }
+    }
+    let voice = (sound_text(e, "id") ?? "").clone()
+    let _ = p.named.insert(voice.clone(), p.sounds.len())
+    p.sounds.push(FilmSound { sample, voice: move voice, packet: packet.finish() })
+}
+
+/// Brings the sounds of the shot to `sample`. A shot that runs backwards starts again from its
+/// beginning and keeps who was measured when.
+priv fn FilmLane.follow(mut l: FilmLane, bank: GraphBank, sounds: [FilmSound], sample: u64) {
+    if sample < l.at {
+        let before = l.probe.restart(l.opening)
+        l.fed = l.first
+        l.feed(bank, sounds, sample)
+        l.probe.remember(move before)
+    } else { l.feed(bank, sounds, sample) }
+    l.at = sample
+}
+
+priv fn FilmLane.feed(mut l: FilmLane, bank: GraphBank, sounds: [FilmSound], sample: u64) {
+    let until = std.num.min(sample + SAMPLES_PER_TICK, l.end)
+    while l.fed < sounds.len() && sounds[l.fed].sample < until {
+        let s = sounds[l.fed]
+        l.probe.hear(bank, s.packet, .Some(s.voice.clone()), s.sample)
+        l.fed += 1u64
+    }
+}
+
+/// The last tick of the take that the film shows.
+pub fn FilmProbe.last_tick(p: FilmProbe) -> u32 {
+    if p.ears.is_empty() { 0u32 } else { p.ears[p.ears.len() - 1u64].tick }
+}
+
+/// Measures what the film shows of `tick`. The take calls it for each of its ticks, from 0 on.
+pub fn FilmProbe.visit(mut p: FilmProbe, game: world.Arcade, tick: u32) -> Result<(), str> {
+    if p.rooms is .Some(_) {
+        let .Some(rooms) = p.rooms.take() else { return .Ok(()) }
+        rooms.tick(game, tick)
+        p.rooms = .Some(move rooms)
+    }
+    let shift = acoustic_shift(game)
+    while p.next < p.ears.len() && p.ears[p.next].tick == tick {
+        let ear = p.ears[p.next]
+        p.next += 1u64
+        if p.rooms is .Some(rooms) {
+            let out = world.JsonBuf.with_capacity(256u64)
+            rooms.write_fields(mut out, ear.at, ear.pace, rooms.shifted || ear.first)
+            p.places.push((ear.sample, out.into_str()))
+        }
+        if p.lanes.is_empty() { continue }
+        let rows = p.measure(ear, game, shift)?
+        for r in rows {
+            let .Some(i) = p.named.lookup(r.voice) else { continue }
+            p.sounds[i].paths.push(FilmPath { sample: r.sample, obstruction: r.obstruction, diffraction: r.diffraction })
+        }
+    }
+    .Ok(())
+}
+
+priv fn FilmProbe.measure(mut p: FilmProbe, ear: FilmEar, game: world.Arcade, shift: Bv3) -> Result<Vec<ProbeRow>, str> {
+    let lane = ear.lane
+    p.lanes[lane].follow(p.bank, p.sounds.view_of(), ear.sample)
+    if p.rooms is .Some(rooms) { p.lanes[lane].probe.place(rooms.rooms()) }
+    let rows = p.lanes[lane].probe.trace_ordered(p.bank, game, ear.sample, ear.at, shift, true)?
+    p.lanes[lane].probe.discard(ear.sample)
+    .Ok(move rows)
+}
+
+/// What the player of the film takes, and a report, as JSON:
+/// `{"acoustics":[...],"rooms":[...],"occlusion":{...}}`.
+pub fn FilmProbe.finish(move p: FilmProbe) -> str {
+    let out = world.JsonBuf.with_capacity(4096u64)
+    out.push_raw("{\"rooms\":")
+    if p.rooms is .Some(_) { film_places(mut out, p.places.view_of()) } else { out.push_raw("null") }
+    out.push_raw(",\"acoustics\":")
+    if p.lanes.is_empty() {
+        out.push_raw("null}")
+        return out.into_str()
+    }
+    let measured = 0u64
+    let rays = 0u64
+    let deferred = 0u64
+    let peak = 0u32
+    for l in p.lanes {
+        measured += l.probe.measured
+        rays += l.probe.rays
+        deferred += l.probe.deferred
+        peak = std.num.max(peak, l.probe.peak)
+    }
+    let rows = 0u64
+    let voices = 0u64
+    out.push_byte(91u8)
+    for s in p.sounds {
+        if s.paths.is_empty() { continue }
+        voices += 1u64
+        film_paths(mut out, s, mut rows)
+    }
+    out.push_raw("],\"occlusion\":{\"voices\":${voices},\"rows\":${rows},\"measured\":${measured},\"rays\":${rays},\"peakRaysPerTick\":${peak},\"deferred\":${deferred},\"budget\":${p.bank.probe_settings.budget},\"cornerBudget\":${if p.bank.probe_settings.diffraction { p.bank.probe_settings.corner_share() } else { 0u32 }}}}")
+    out.into_str()
+}
+
+/// The indices of `n` rows in the order of their samples.
+priv fn film_order(n: u64, sample: |u64| -> u64) -> Vec<u64> {
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { order.push(sample(i) * FILM_ROW + i) }
+    order.sort()
+    for i in 0u64..n { order[i] = order[i] % FILM_ROW }
+    order
+}
+
+/// Where the rooms are, each time that it changes.
+priv fn film_places(mut out: world.JsonBuf, places: [(u64, str)]) {
+    out.push_byte(91u8)
+    let last: Option<u64> = .None
+    for i in film_order(places.len(), |i: u64| -> u64 { places[i].0 }) {
+        if last is .Some(j) && places[j].1 == places[i].1 { continue }
+        if last is .Some(_) { out.push_byte(44u8) }
+        last = .Some(i)
+        out.push_raw("{\"sample\":")
+        out.push_u64(places[i].0)
+        out.push_byte(44u8)
+        out.push_raw(places[i].1)
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+}
+
+/// The measurements of a voice in time order. A voice begins with its first one. The player goes
+/// evenly from one to the next, so one between two equal ones says nothing.
+priv fn film_paths(mut out: world.JsonBuf, s: FilmSound, mut rows: u64) {
+    let list = s.paths.view_of()
+    let order = film_order(list.len(), |i: u64| -> u64 { list[i].sample })
+    let same = |a: u64, b: u64| -> bool {
+        list[a].obstruction == list[b].obstruction && list[a].diffraction == list[b].diffraction
+    }
+    for k in 0u64..order.len() {
+        let i = order[k]
+        if k > 0u64 && k + 1u64 < order.len() && same(order[k - 1u64], i) && same(i, order[k + 1u64]) { continue }
+        if rows > 0u64 { out.push_byte(44u8) }
+        rows += 1u64
+        out.push_raw("{\"voice\":")
+        out.push_str(s.voice)
+        out.push_raw(",\"sample\":")
+        out.push_u64(if k == 0u64 { s.sample } else { list[i].sample })
+        out.push_raw(",\"obstruction\":")
+        probe_numbers(mut out, list[i].obstruction)
+        write_diffraction(mut out, list[i].diffraction)
+        out.push_byte(125u8)
+    }
+}

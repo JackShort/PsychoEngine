@@ -7,7 +7,7 @@ A project can assign a grade to `environment.grade`. A `Camera` component, a scr
 ```sh
 pe --session "$SID" grade.inspect --fov 38 --height 1080 \
   --grade '{"curve":"neutral","stops":0.35,"whiteBalance":[1.03,1,0.95],
-            "saturation":0.92,"contrast":1.03,"bloom":0.08,"vignette":0.65}' \
+            "saturation":0.92,"contrast":1.04,"bloom":0.08,"vignette":0.65}' \
   --optics '{"focusMeters":4,"aperture":2.8,"sensorHeightMm":24}' \
   --samples '[{"rgb":[0.18,0.18,0.18],"depthMeters":4},
               {"rgb":[2.1,1.8,0.5],"uv":[0.1,0.9],"depthMeters":1.2}]'
@@ -21,16 +21,34 @@ Read `rgb8` for expected sRGB code values and `linearDisplay` to inspect highlig
 
 | Field | Default | Range and effect |
 |---|---:|---|
-| `curve` | `film` | `film` retains the engine’s original toe, shoulder and split tone. `neutral` keeps midtones linear and rolls the brightest channel above 0.72 smoothly toward white. `linear` leaves values uncompressed for calibration. |
+| `curve` | `film` | `film` retains the engine’s original toe, shoulder and split tone. A color beyond its limit passes its light on to the others, so a bright pure red reaches white too. `neutral` keeps midtones linear and rolls the brightest channel above 0.72 smoothly toward white. `linear` leaves values uncompressed for calibration. `aces2` keeps a color’s hue while the display can show it; a brighter one turns to white past its neighbor, fire past orange and yellow. `agx` fades every color early and softly, and `agxPunchy` is the same with more contrast and color. |
 | `stops` | 0 | −10 to +10 EV. Each stop doubles the scene exposure multiplier. |
 | `whiteBalance` | [1,1,1] | 0.05–8 per channel before the curve. |
-| `contrast`, `saturation` | 1 | 0–3. Contrast pivots around 18% gray. Saturation blends from luminance toward the mapped color. |
+| `contrast`, `saturation` | 1 | 0–3. Contrast pivots around 18% gray. Shadows get darker and highlights brighter, and neither end is cut off. See [contrast of an older project](#contrast-of-an-older-project). Saturation blends from luminance toward the mapped color. |
 | `gain`, `lift` | [1,1,1], [0,0,0] | Per-channel multipliers 0–8 and offsets −1 to 1 in display-linear space. |
 | `gamma` | 1 | 0.2–5. A value above 1 lightens intermediate values. |
 | `vignette` | 1 | 0–4. Zero disables edge falloff. |
 | `bloom`, `bloomThreshold` | 0.129, 0.884 | Amount 0–4 and scene-linear brightness threshold 0–256. |
 | `sharpen` | 0.234 | 0–1. Limits the local contrast enhancement per channel. |
 | `grain` | 1 | 0–16 code values, peak to peak. Zero disables the dither. |
+
+### Contrast of an older project
+
+Contrast used to take the same amount of light away from every shadow. A value of 1.06 already turned all that was darker than 26 of 255 into black, and 1.137 all below 40. Now the same number does less in the shadows. There are two ways to adjust a grade with a contrast of `k`:
+
+- **The same picture as before, exactly.** Set `contrast` to 1, multiply each `gain` by `k`, and take `0.18 * (k - 1)` times the old `gain` away from each `lift`. This is the right way for a grade that lifts its blacks again, because the old contrast and the lift cancelled each other out.
+- **The new contrast at the same strength.** Take 1.4 times the distance from 1. Shadows then keep their detail, and below 80 of 255 the picture is brighter than before.
+
+| Before | Now | Largest difference between 80 and 220 of 255 |
+|---:|---:|---:|
+| 1.02 | 1.03 | 1 |
+| 1.05 | 1.07 | 1 |
+| 1.1 | 1.14 | 2 |
+| 1.137 | 1.19 | 3 |
+| 1.15 | 1.21 | 4 |
+| 1.2 | 1.28 | 5 |
+
+The numbers are for the grade of a scene, a camera or a shot.
 
 For calibration use `curve:"linear", bloom:0, sharpen:0, vignette:0, grain:0` with an exposure of 1. The `film` curve retains its own slight color adjustment at the default values. Use `neutral` or `linear` for an achromatic ramp.
 

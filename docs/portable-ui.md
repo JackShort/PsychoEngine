@@ -284,6 +284,8 @@ A game opens in a window unless `presentation` in `ui/config.json` asks for anot
 { "version": 1, "presentation": { "window": { "mode": "borderless" } } }
 ```
 
+The level behind the start screen lives although its game has not begun: plants and water move in the wind, clouds pass, and fires burn. A game that is paused stands still. With `"openingMotion": false` in `presentation`, the level behind the start screen stands still as well. Either way the game begins at its first tick, without a trace of the time before.
+
 The [desktop player](native-player.md#moving-the-window-and-switching-modes) remembers successful changes per game. Browsers offer only windowed and fullscreen when the page has permission. Issue the command from a click, tap or key press. A delayed command can lose user activation. Escape or a browser control can exit fullscreen, and reloading the page starts windowed.
 
 ### Scene resolution, render scale, graphics settings and anti-aliasing
@@ -593,7 +595,7 @@ What one frame shows has to fit into 16 pages, and a glyph with its border into 
 
 `unfit` gives the largest glyph that found no room on that screen and the largest free space that was left, as width and height in texels with the one-pixel border. Use fewer and smaller sizes on one screen, or show less at once. `ui.test` reports the same values in `draw.unfit`, and leaves the field out when every glyph has a place. To repeat one screen, call `ui.test` with the listed `phase` in `model`, `viewport:{pixelRatio:3}` and an `activate` input for each control in `opened`, then read `draw.dropCount`.
 
-The check starts from each player phase with the project's opening state at 1280 × 720 and presses up to 64 controls per phase, at most four deep. It does not play the game. Use `ui.test` with a `run` or your own `model` for screens that need progress, world-anchored text, other window sizes, themes, languages or larger text. The web player draws at a ratio of at most 2. The desktop player uses the display's own ratio.
+The check starts from each player phase at 1280 × 720 and presses up to 64 controls per phase, at most four deep. All phases get the project's opening state. Only `qa.check` plays a second first and gives what the rules show then to `playing`, `paused` and `result`. It opens a compiled menu as well, which `build.create` and `pe export` do not. Use `ui.test` with a `run` or your own `model` for screens that need more progress, world-anchored text, other window sizes, themes, languages or larger text. The web player draws at a ratio of at most 2. The desktop player uses the display's own ratio.
 
 ## Browser verification
 

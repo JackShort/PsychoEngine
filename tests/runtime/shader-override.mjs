@@ -247,7 +247,7 @@ function patienceDiffHunks(origLines, overLines) {
     while (a0 < a1 && b0 < b1 && origLines[a1 - 1] === overLines[b1 - 1]) { a1--; b1-- }
     if (a0 === a1 && b0 === b1) return
     if (a0 === a1 || b0 === b1) {
-      hunks.push({ origStart: a0, origEnd: a1, newLines: overLines.slice(b0, b1) })
+      hunks.push({ origStart: a0, origEnd: a1, newStart: b0, newEnd: b1, newLines: overLines.slice(b0, b1) })
       return
     }
     const countA = new Map(), idxA = new Map()
@@ -273,7 +273,7 @@ function patienceDiffHunks(origLines, overLines) {
     }
     const anchors = lisPairs(uniquePairs)
     if (!anchors.length) {
-      hunks.push({ origStart: a0, origEnd: a1, newLines: overLines.slice(b0, b1) })
+      hunks.push({ origStart: a0, origEnd: a1, newStart: b0, newEnd: b1, newLines: overLines.slice(b0, b1) })
       return
     }
     let curA = a0, curB = b0
@@ -425,12 +425,40 @@ function wgslDeclarations(text) {
     const name = /\b(?:(?:fn|const|struct|override|alias)\s+|var\s*(?:<[^>]*>)?\s*)(\w+)/.exec(own)?.[1]
     if (name) {
       const start = from + own.search(/\S/)
-      const words = own.match(/\w+|[^\s\w]/g)
-      out.push({ name, start, end: i + 1, words, key: words.join(' ') })
+      const places = [...own.matchAll(/\w+|[^\s\w]/g)].map(m => [from + m.index, from + m.index + m[0].length])
+      const words = places.map(([a, b]) => bare.slice(a, b))
+      out.push({ name, start, end: i + 1, words, places, key: words.join(' ') })
     }
     from = i + 1
   }
   return out
+}
+
+// Where a pass has left out what it does not need inside of a declaration, such as a test for lamps in a scene that has
+// some, only the words around a change are the same. Each change goes where its surroundings are found exactly once.
+function wordEdits(own, before, after, over) {
+  const edits = []
+  for (const h of patienceDiffHunks(before.words, after.words)) {
+    const gone = before.words.slice(h.origStart, h.origEnd)
+    let at = -1, kept = 0
+    for (const [left, right] of [[24, 24], [12, 12], [6, 6], [3, 3], [12, 0], [0, 12], [6, 0], [0, 6]]) {
+      const head = before.words.slice(Math.max(0, h.origStart - left), h.origStart)
+      const tail = before.words.slice(h.origEnd, h.origEnd + right)
+      const needle = [...head, ...gone, ...tail]
+      if (needle.length < 6) continue
+      const found = findUniqueSequence(own.words, needle, 0)
+      if (found >= 0) { at = found; kept = head.length; break }
+    }
+    if (at < 0) return null
+    const first = at + kept, last = first + gone.length
+    const start = first < own.places.length ? own.places[first][0] : own.end
+    edits.push({
+      start, end: gone.length ? own.places[last - 1][1] : start,
+      text: h.newEnd > h.newStart ? ` ${over.slice(after.places[h.newStart][0], after.places[h.newEnd - 1][1])} ` : ' ',
+      words: after.words.slice(h.newStart, h.newEnd),
+    })
+  }
+  return edits
 }
 
 // A released player holds its shaders without line breaks and without the functions that a pass does not need, so no
@@ -446,11 +474,16 @@ export function declarationSpliceWgsl(moduleCode, originalCode, overrideCode) {
   for (const [name, d] of after) {
     const old = before.get(name), own = there.get(name)
     if (!old || !own || old.key === d.key) continue
-    if (own.key !== old.key) return { matched: false }
-    swaps.push({ own, d })
+    if (own.key === old.key) {
+      swaps.push({ start: own.start, end: own.end, text: over.slice(d.start, d.end), words: d.words })
+      continue
+    }
+    const edits = wordEdits(own, old, d, over)
+    if (!edits) return { matched: false }
+    swaps.push(...edits)
   }
   if (!swaps.length) return { matched: false }
-  const needed = swaps.map(s => s.d), added = []
+  const needed = [...swaps], added = []
   for (let i = 0; i < needed.length; i++) {
     for (const word of needed[i].words) {
       const d = after.get(word)
@@ -460,8 +493,8 @@ export function declarationSpliceWgsl(moduleCode, originalCode, overrideCode) {
     }
   }
   let code = mod
-  for (const { own, d } of swaps.sort((a, b) => b.own.start - a.own.start)) {
-    code = code.slice(0, own.start) + over.slice(d.start, d.end) + code.slice(own.end)
+  for (const { start, end, text } of swaps.sort((a, b) => b.start - a.start)) {
+    code = code.slice(0, start) + text + code.slice(end)
   }
   for (const d of added) code += '\n' + over.slice(d.start, d.end)
   return { matched: true, code, mode: 'declaration-splice' }
@@ -619,6 +652,7 @@ function buildWorkerPatchModuleSource(overrides, channelName) {
     hunkSpliceLines,
     hunkSpliceWgsl,
     wgslDeclarations,
+    wordEdits,
     declarationSpliceWgsl,
     applyShaderOverrides,
   ].map(fn => fn.toString()).join('\n\n')
@@ -741,6 +775,7 @@ export async function installShaderOverrides(page, overrides) {
     hunkSpliceLines,
     hunkSpliceWgsl,
     wgslDeclarations,
+    wordEdits,
     declarationSpliceWgsl,
     applyShaderOverrides,
   ].map(fn => fn.toString()).join('\n\n')

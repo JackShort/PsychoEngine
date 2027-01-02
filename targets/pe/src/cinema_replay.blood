@@ -144,7 +144,7 @@ priv fn cinema_row_frame(play: world.Arcade) -> [f32; 3] {
     [(0.0 - by[0u64]).to_f32(), (0.0 - by[1u64]).to_f32(), (0.0 - by[2u64]).to_f32()]
 }
 
-priv fn cinema_route_number(route: std.json.Value, field: str, max: u64) -> Result<Option<u32>, engine.EngineFault> {
+fn cinema_route_number(route: std.json.Value, field: str, max: u64) -> Result<Option<u32>, engine.EngineFault> {
     let .Some(value) = route.get_view(field) else { return .Ok(.None) }
     if value.is_null() { return .Ok(.None) }
     if value.as_u64() is .Some(n) && n <= max { return .Ok(.Some(n.to_u32())) }
@@ -156,11 +156,15 @@ priv fn cinema_replay_op(op: str) -> bool {
         || op == "sequence.sample" || op == "sequence.validate"
 }
 
+/// The parts of a film command that play the game: the take for its plan, and once more to measure what stands
+/// between its sounds and the camera.
+fn cinema_game_op(op: str) -> bool { op == "__cinema_replay" || op == "__cinema_hearing" }
+
 /// Keep native code loading inside the CLI's compiled program callback. The
 /// compiler only sees the source from the project revision pinned by the take.
-fn cinema_replay_live(svc: engine.EngineService, revision: str, payload: str) -> Result<str, engine.EngineFault>
+fn cinema_game_live(svc: engine.EngineService, op: str, revision: str, payload: str) -> Result<str, engine.EngineFault>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
-    enrich_cinema_recording_payload(svc, revision, payload,
+    cinema_game(svc, op, revision, payload,
         |project: world.Project, seed: u32, hooks: Option<engine.WorldPluginHooks>| -> Result<engine.EngineCompiledSession, str> {
             engine.EngineCompiledSession.open(project, seed, hooks, svc.program_place())
         })
@@ -169,13 +173,20 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
 fn source_plugin_replay(
     mut svc: engine.EngineService, source: str, op: str, payload: str,
 ) -> Result<str, engine.EngineFault> {
-    if op == "__cinema_replay" {
-        return enrich_cinema_recording_payload(svc, source, payload,
+    if cinema_game_op(op) {
+        return cinema_game(svc, op, source, payload,
             |_project: world.Project, _seed: u32, _hooks: Option<engine.WorldPluginHooks>| -> Result<engine.EngineCompiledSession, str> {
                 .Err("This take needs a host that can run compiled game scripts.")
             })
     }
     network_legacy_author(mut svc, source, op, payload)
+}
+
+priv fn cinema_game(svc: engine.EngineService, op: str, revision: str, payload: str,
+    open_game: |world.Project, u32, Option<engine.WorldPluginHooks>| -> Result<engine.EngineCompiledSession, str>,
+) -> Result<str, engine.EngineFault> {
+    if op == "__cinema_hearing" { return hear_cinema_take(svc, revision, payload, open_game) }
+    enrich_cinema_recording_payload(svc, revision, payload, open_game)
 }
 
 /// Replays `args.recording`, `args.recordingText`, or a named `args.take` route (`routes/<id>.json`)
@@ -199,11 +210,7 @@ priv fn enrich_cinema_recording_payload(
     if src_cnt > 1u32 { return .Ok(payload.clone()) }
 
     let base_rec_text: Option<str> = .None
-    let pinned: Option<world.SavedRecording> = .None
-    let seed_opt: Option<u32> = .None
-    let seat_opt: Option<u32> = .None
-    let ticks: u32 = 0u32
-    let saved_inputs = Vec.new<world.Command>()
+    let inputs = CinemaInputs {}
 
     let source_proj = svc.store.read_revision(at_rev)?
     let target_rev = resolve_cinema_build_revision(svc, at_rev, args)?
@@ -254,112 +261,33 @@ priv fn enrich_cinema_recording_payload(
                 if route_end is .Some(available) && available < t {
                     return .Err(engine.EngineFault.new("invalid_request", "named take ends before the sequence"))
                 }
-                ticks = t
+                inputs.ticks = t
             } else if route_end is .Some(t) {
-                ticks = t
+                inputs.ticks = t
             } else {
                 // The authoring command will report the bad or absent timeline.
                 return .Ok(payload.clone())
             }
-            seed_opt = cinema_route_number(route_v, "seed", std.u32.MAX.to_u64())?
-            seat_opt = .Some(engine.j_seat(route_v, world.PLAYER_NONE)?)
+            inputs.seed = cinema_route_number(route_v, "seed", std.u32.MAX.to_u64())?
+            inputs.seat = .Some(engine.j_seat(route_v, world.PLAYER_NONE)?)
             if engine.j_field_json(route_v, "commands") is .Some(raw) {
-                saved_inputs = match world.read_recording_commands(raw) {
+                inputs.commands = match world.read_recording_commands(raw) {
                     .Ok(commands) => move commands
                     .Err(why) => return .Err(engine.EngineFault.new("invalid_request", "invalid take.commands: ${why}"))
                 }
             }
         }
     } else if end is .Some(t) {
-        ticks = t
-        seat_opt = .Some(world.PLAYER_NONE)
+        inputs.ticks = t
+        inputs.seat = .Some(world.PLAYER_NONE)
     } else {
         return .Ok(payload.clone())
     }
 
-    if base_rec_text is .Some(raw) {
-        let saved = match world.read_recording(raw) {
-            .Ok(record) => record.as_written()
-            .Err(why) => {
-                let field = if has_rec_txt { "recordingText" } else { "recording" }
-                return .Err(engine.EngineFault.new("invalid_request", "invalid ${field}: ${why}"))
-            }
-        }
-        if saved.version != world.ENGINE_API || !saved.epochs.is_empty() {
-            return .Err(engine.EngineFault.new("invalid_request", "incompatible take and build"))
-        }
-        seed_opt = .Some(saved.seed)
-        seat_opt = .Some(saved.seat)
-        ticks = saved.ticks
-        pinned = .Some(move saved)
-    }
-
-    let played = engine.PlayedProject.of_playable(proj)
-    let run = match played.start(seed_opt) {
-        .Ok(r) => move r
-        .Err(issues) => {
-            let why = if !issues.is_empty() { "${issues[0u64].path}: ${issues[0u64].message}" } else { "cannot start the take" }
-            return .Err(engine.EngineFault.new("sim_error", why))
-        }
-    }
-    if ticks > run.state.limit || (end is .Some(t) && ticks < t) {
-        return .Err(engine.EngineFault.new("invalid_request", "take does not cover the cut or exceeds the world limit"))
-    }
-    if seat_opt is .Some(st) {
-        run.state.player = st
-        run.initial.player = st
-    }
-    let plugin_handle = 0u64
-    defer {
-        if plugin_handle != 0u64 {
-            if svc.plugins.world_hooks is .Some(h) { h.call_close_session(plugin_handle) }
-        }
-    }
-    if svc.plugins.world_hooks is .Some(h) {
-        if run.template() is .Some(full_proj) && h.has_active(full_proj) {
-            match h.call_open_session(full_proj, run.state.seed, run.state.play) {
-                .Ok((opened, init_states)) => {
-                    plugin_handle = opened
-                    if plugin_handle == 0u64 && init_states.is_empty() {
-                        if h.call_start_project(full_proj, run.state.seed, run.state.play) is .Ok(fb) && !fb.is_empty() {
-                            run.state.play.external_native_states_json = fb.clone()
-                            run.initial.play.external_native_states_json = move fb
-                        }
-                    } else if !init_states.is_empty() {
-                        run.state.play.external_native_states_json = init_states.clone()
-                        run.initial.play.external_native_states_json = move init_states
-                    }
-                }
-                .Err(why) => return .Err(engine.EngineFault.new("sim_error", why))
-            }
-        }
-    }
-    // Replays enqueue the commands as written. Bypassing the queue would also
-    // bypass input, deadline and idempotency checks before the replay digest.
-    if pinned is .Some(expected) {
-        for ci in 0u64..expected.inputs.len() {
-            if run.enqueue(expected.inputs[ci].clone_cmd()) is .Err(why) {
-                return .Err(engine.EngineFault.new("invalid_request", why))
-            }
-        }
-    } else {
-        for ci in 0u64..saved_inputs.len() {
-            if saved_inputs[ci].tick > ticks { continue }
-            if run.enqueue(saved_inputs[ci].clone_cmd()) is .Err(why) {
-                return .Err(engine.EngineFault.new("invalid_request", why))
-            }
-        }
-    }
-    let compiled = Vec.new<engine.EngineCompiledSession>()
-    defer { if !compiled.is_empty() { compiled[0u64].close() } }
-    if run.template() is .Some(full_proj) && engine.project_uses_compiled_pe_frame(full_proj) {
-        let session = match open_game(full_proj, run.state.seed, svc.plugins.world_hooks) {
-            .Ok(s) => move s
-            .Err(why) => return .Err(engine.EngineFault.new("sim_error", "Could not open the game for the take: ${why}"))
-        }
-        engine.svc_sync_compiled_initial_state(mut run, mut session)
-        compiled.push(move session)
-    }
+    if base_rec_text is .Some(raw) { inputs = CinemaInputs.recorded(raw, if has_rec_txt { "recordingText" } else { "recording" })? }
+    let ticks = inputs.ticks
+    let take = CinemaTake.open(svc, proj, move inputs, end, open_game)?
+    defer { take.close(svc) }
 
     let events_jb = engine.JsonOut.with_capacity(256u64)
     let events_count: u64 = 0u64
@@ -376,7 +304,7 @@ priv fn enrich_cinema_recording_payload(
     let prev_frame = [0.0f32; 3]
     let prev_origin = [0.0f32; 3]
     let prev_poses = pe_codec.SortedMap.new<world.Presentation>()
-    let cur_level: str = match run.state.play.runtime.levels {
+    let cur_level: str = match take.run.state.play.runtime.levels {
         .Some(lv) => lv.active_level.clone()
         .None => ""
     }
@@ -389,13 +317,13 @@ priv fn enrich_cinema_recording_payload(
     let prev_ev_len: u64 = 0u64
 
     // Record tick 0 state
-    hashes_jb.push_str(run.digest())
-    for ei in prev_ev_len..run.events.len() {
-        if run.events[ei].kind == "audio" {
-            let det_raw = if engine.parse_json_obj(run.events[ei].detail) is .Ok(_) { run.events[ei].detail.clone() } else { "{}" }
+    hashes_jb.push_str(take.run.digest())
+    for ei in prev_ev_len..take.run.events.len() {
+        if take.run.events[ei].kind == "audio" {
+            let det_raw = if engine.parse_json_obj(take.run.events[ei].detail) is .Ok(_) { take.run.events[ei].detail.clone() } else { "{}" }
             if events_count > 0u64 { events_jb.push_byte(44u8) }
             events_jb.push_raw("{\"tick\":")
-            events_jb.push_u64(run.events[ei].tick.to_u64())
+            events_jb.push_u64(take.run.events[ei].tick.to_u64())
             events_jb.push_raw(",\"id\":\"snd-0-")
             events_jb.push_u64(ei)
             events_jb.push_raw("\",\"data\":")
@@ -404,25 +332,23 @@ priv fn enrich_cinema_recording_payload(
             events_count += 1u64
         }
     }
-    prev_ev_len = run.events.len()
+    prev_ev_len = take.run.events.len()
     append_cinema_replay_tick_row(
-        0u32, run, mut has_prev_cam, mut prev_cam, mut prev_ui_json, mut prev_tension,
+        0u32, take.run, mut has_prev_cam, mut prev_cam, mut prev_ui_json, mut prev_tension,
         mut prev_frame, mut prev_origin, mut prev_poses, mut rows_jb, mut row_count,
     )
 
     // Replay ticks 1..=ticks deterministically via the exact game runner
     for t in 1u32..=ticks {
-        if engine.step_project_run_n_live(mut run, 1u32, svc.plugins.world_hooks, mut plugin_handle, mut compiled) is .Err(why) {
-            return .Err(engine.EngineFault.new("sim_error", why))
-        }
+        take.step(svc)?
         hashes_jb.push_byte(44u8)
-        hashes_jb.push_str(run.digest())
-        for ei in prev_ev_len..run.events.len() {
-            if run.events[ei].kind == "audio" {
-                let det_raw = if engine.parse_json_obj(run.events[ei].detail) is .Ok(_) { run.events[ei].detail.clone() } else { "{}" }
+        hashes_jb.push_str(take.run.digest())
+        for ei in prev_ev_len..take.run.events.len() {
+            if take.run.events[ei].kind == "audio" {
+                let det_raw = if engine.parse_json_obj(take.run.events[ei].detail) is .Ok(_) { take.run.events[ei].detail.clone() } else { "{}" }
                 if events_count > 0u64 { events_jb.push_byte(44u8) }
                 events_jb.push_raw("{\"tick\":")
-                events_jb.push_u64(run.events[ei].tick.to_u64())
+                events_jb.push_u64(take.run.events[ei].tick.to_u64())
                 events_jb.push_raw(",\"id\":\"snd-")
                 events_jb.push_u64(t.to_u64())
                 events_jb.push_byte(45u8)
@@ -433,8 +359,8 @@ priv fn enrich_cinema_recording_payload(
                 events_count += 1u64
             }
         }
-        prev_ev_len = run.events.len()
-        if run.state.play.runtime.levels is .Some(lv) {
+        prev_ev_len = take.run.events.len()
+        if take.run.state.play.runtime.levels is .Some(lv) {
             if !lv.active_level.is_empty() && lv.active_level != cur_level {
                 if !cur_level.is_empty() {
                     if level_count > 0u64 { levels_jb.push_byte(44u8) }
@@ -449,23 +375,14 @@ priv fn enrich_cinema_recording_payload(
             }
         }
         append_cinema_replay_tick_row(
-            t, run, mut has_prev_cam, mut prev_cam, mut prev_ui_json, mut prev_tension,
+            t, take.run, mut has_prev_cam, mut prev_cam, mut prev_ui_json, mut prev_tension,
             mut prev_frame, mut prev_origin, mut prev_poses, mut rows_jb, mut row_count,
         )
     }
 
     // Seal the exact input ledger replayed above. Named routes may omit a seed
     // or spell commands differently from the recording wire format.
-    let actual = run.saved_recording()
-    if pinned is .Some(expected) {
-        if expected.simulation != actual.simulation {
-            if expected.digest != actual.digest && (expected.seen.is_empty() || expected.seen != actual.seen) {
-                return .Err(engine.EngineFault.new("invalid_request", "incompatible take and build: the recording was made with other scripts, another world or another version of the engine, and its inputs do not lead to the same state here. Record it again on the build that you film"))
-            }
-        } else if !run.recorded(expected) {
-            return .Err(engine.EngineFault.new("invalid_request", "recording integrity or state mismatch"))
-        }
-    }
+    let actual = take.recording()?
     let rec_enr = actual.text()
     rec_enr = inject_json_field(rec_enr, "events", "[${events_jb.into_str()}]")
     rec_enr = inject_json_field(rec_enr, "rows", "[${rows_jb.into_str()}]")

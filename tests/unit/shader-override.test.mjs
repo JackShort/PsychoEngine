@@ -258,6 +258,7 @@ test('passOverlapSummary, summarizeGpuPassTimings, and startReport expose per-pa
   assert.equal(summary.totalMs.p50, 4.5)
   assert.equal(summary.totalMs.p95, 5.0)
   assert.equal(summary.passes[0].name, 'forward')
+  assert.equal(summary.passes[0].minMs, 1.6)
   assert.equal(summary.passes[0].p50Ms, 1.8)
   assert.equal(summary.passes[0].p95Ms, 2.0)
   assert.equal(summary.stages[0].name, 'forward')
@@ -372,4 +373,33 @@ test('a changed function finds its place in a shader without line breaks, and br
   assert.equal(applyShaderOverrides('sky', without, [override]).changed, false)
   const other = shipped.replace('p.x+.5', 'p.x+.25')
   assert.equal(applyShaderOverrides('sky', other, [override]).changed, false)
+})
+
+test('a change finds its place in a function that a scene has slimmed down, by the words around it', () => {
+  const source = [
+    'fn shade(p: vec3f, s: Flesh) -> vec3f {',
+    '    if !oe_has(oe_lamps) || f.counts.z == 0u { return vec3f(0.); }',
+    '    let list = lamp_list(p);',
+    '    let looks = select(1u, 2u, glows(s.depth, s.round));',
+    '    return walk(list, looks * 2u);',
+    '}',
+  ].join('\n')
+  // The pass knows that the scene has lamps.
+  const shipped = 'fn shade(p:vec3f,s:Flesh)->vec3f{if f.counts.z==0u{return vec3f(0.);}let list=lamp_list(p);let looks=select(1u,2u,glows(s.depth,s.round));return walk(list,looks*2u);}'
+  const swap = (from, to, code = shipped) => {
+    const override = { name: 'main', targets: ['main'], originalCode: source, code: source.replace(from, to) }
+    return applyShaderOverrides('visual and forward', code, [override])
+  }
+  const flat = s => s.replace(/\s+/g, '')
+
+  const one = swap('select(1u, 2u, glows(s.depth, s.round))', '1u')
+  assert.equal(one.changed, true)
+  assert.equal(flat(one.code), flat(shipped.replace('select(1u,2u,glows(s.depth,s.round))', '1u')))
+  assert.equal(flat(swap('looks * 2u', 'looks * 2u + 1u').code), flat(shipped.replace('looks*2u', 'looks*2u+1u')))
+  assert.equal(flat(swap('    let list', '    if p.x < 0. { return p; }\n    let list').code), flat(shipped.replace('let list', 'if p.x<0.{return p;}let list')))
+
+  // What the pass has left out cannot be changed. The same words elsewhere stay as they are.
+  assert.equal(swap('oe_has(oe_lamps)', 'oe_has(oe_fires)').changed, false)
+  const twice = shipped.replace('return walk(list,looks*2u);', 'let other=walk(list,looks*2u);return walk(list,looks*2u);')
+  assert.equal(flat(swap('walk(list, looks * 2u)', 'walk(list, looks * 3u)', twice).code), flat(twice.replace('return walk(list,looks*2u)', 'return walk(list,looks*3u)')))
 })

@@ -181,6 +181,7 @@ pub fn read_vmd1_model(raw: [u8], move settings: std.json.Value) -> Result<Asset
     let mf = art.ModelFile.read(raw) catch { e => return .Err(art_fault(e)) }
     let digest = pe_codec.digest(raw)
     let report = build_vmd1_report(mf, digest)
+    record_clip_times(mut settings, mf)
     set_member(mut settings, "sourceDigest", text_value(digest))
     set_member(mut settings, "report", report.clone())
     set_member(mut settings, "importer", std.json.Value.from_u64(2u64))
@@ -191,6 +192,24 @@ pub fn read_vmd1_model(raw: [u8], move settings: std.json.Value) -> Result<Asset
         cooked: .None
         importer: 2u64
     })
+}
+
+/// Writes into a model's record how long each clip of its file lasts. The rules of the game know a clip from there.
+/// What the record already tells about one of them stays, such as its markers, and clips that the file lacks go.
+fn record_clip_times(mut settings: std.json.Value, mf: art.ModelFile) {
+    let told = take_member(mut settings, "motion") ?? empty_object()
+    let _ = drop_member(mut settings, "motion")
+    let clips = mf.model.rig.clips.view_of()
+    if clips.is_empty() { return }
+    let out = empty_object()
+    for i in 0u64..clips.len() {
+        let one = object_value("{\"seconds\":${pe_codec.fmt_f32_shortest(clips[i].length)}}")
+        if take_member(mut told, clips[i].name) is .Some(.Object { keys, values }) {
+            for k in 0u64..keys.len() { if keys[k] != "seconds" { set_member(mut one, keys[k], values[k].clone()) } }
+        }
+        set_member(mut out, clips[i].name, move one)
+    }
+    set_member(mut settings, "motion", move out)
 }
 
 /// Builds a canonical JSON report for a validated `art.ModelFile` (`VMD1`).

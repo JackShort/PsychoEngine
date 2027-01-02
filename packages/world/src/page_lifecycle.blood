@@ -206,8 +206,11 @@ pub fn page_lifecycle(q: std.json.Value) -> std.json.Value {
             out.push("interface",tv_bool(load && local))
         }
         "transition" => {
+            let phase = tracked_string(q,"phase")
             let next = tracked_string(q,"next")
-            out.push("apply",tv_bool(tracked_string(q,"phase") != next))
+            out.push("apply",tv_bool(phase != next))
+            // A pause shows the same view. Without what the last pictures gathered it would be full of noise at first.
+            out.push("cut",tv_bool(shows_opening(phase) != shows_opening(next)))
             out.push("release",tv_bool(next != "playing"))
             out.push("remember",tv_bool(next == "paused"))
         }
@@ -215,6 +218,20 @@ pub fn page_lifecycle(q: std.json.Value) -> std.json.Value {
         _ => return .Null
     }
     out.finish()
+}
+
+test "only a change between the opening camera and the game starts the picture afresh" {
+    for (phase, next, cut) in [
+        ("playing", "paused", false), ("paused", "playing", false), ("replay", "paused", false), ("playing", "result", false)
+        ("menu", "playing", true), ("menu", "replay", true), ("paused", "menu", true), ("result", "menu", true)
+    ] {
+        let q = std.json.object()
+        q.push("mode",tv_str("transition"))
+        q.push("phase",tv_str(phase))
+        q.push("next",tv_str(next))
+        let plan = page_lifecycle(q.finish())
+        assert tracked_flag(plan,"apply") && tracked_flag(plan,"cut") == cut
+    }
 }
 
 test "page launch requests preserve explicit seats seeds and restored views" {

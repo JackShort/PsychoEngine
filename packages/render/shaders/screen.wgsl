@@ -1323,6 +1323,14 @@ fn slip(at:vec2f,d:f32,old:vec2f)->f32{
 }
 // How much of a difference in tone-mapped colour the display shows at this luma.
 fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
+// For how many pictures behind a menu the history of a place is checked after something moved there.
+// The last two bits of the distance that lies beside the history count them down. They change it by a
+// third of a percent at most, less than any reader of that distance asks for.
+const MOVED_WAIT:u32=3u;
+fn waits_after_move(d:f32)->u32{return pack2x16float(vec2f(d,0.))&MOVED_WAIT;}
+fn with_wait(d:f32,left:u32)->f32{
+    return unpack2x16float((pack2x16float(vec2f(clamp(d,-65000.,65000.),0.))&0xfffcu)|left).x;
+}
 // Whether `temporal` makes a finer picture or one as fine as its input, and whether
 // something is held before the eye. Compile-time specialization strips upscaling &
 // viewmodel code in native mode to keep VGPR occupancy high on Apple Silicon/WebGPU.
@@ -1503,15 +1511,23 @@ override holding:bool=true;
         corr_rgb=cur_rgb;
     }
     let old=uv-velocity-f.aux.zw*vec2f(.5,-.5);
+    // Behind a menu the level stands still: a plain average over all places the picture moves to,
+    // which no single one of them may cut down. Where something moves all the same, such as a plant in
+    // the wind, and for a few pictures after it has left, the history is checked as in play. The average
+    // would go on showing it there.
+    if f.motion_ctrl.w<0.{
+        let was=textureLoad(history,vec2i(v.pos.xy),0);
+        let waits=waits_after_move(was.w);
+        let by=max(length((old-v.uv)*f.screen.xy),length((old+velocity-movement_center.xy-v.uv)*f.screen.xy));
+        let rests=reactive<.01&&by<.02;
+        out_w=with_wait(out_w,select(MOVED_WAIT,max(waits,1u)-1u,rests));
+        if rests&&waits==0u&&f.motion_ctrl.w>-1.{
+            let sum=mix(taa_tonemap_g(was.rgb,gain),taa_tonemap_g(corr_rgb,gain),-f.motion_ctrl.w);
+            return vec4f(clamp(taa_untonemap_g(sum,inv_gain),vec3f(0.),vec3f(65504.)),out_w);
+        }
+    }
     if any(abs(old-.5)>vec2f(.5))||cut_history{
         return vec4f(cur_rgb,out_w);
-    }
-    // Behind a menu the level stands still: a plain average over all places the picture moves to,
-    // which no single one of them may cut down.
-    if f.motion_ctrl.w<0.&&reactive<.01&&length((old-v.uv)*f.screen.xy)<.02{
-        let was=textureLoad(history,vec2i(v.pos.xy),0).rgb;
-        let sum=mix(taa_tonemap_g(was,gain),taa_tonemap_g(corr_rgb,gain),-f.motion_ctrl.w);
-        return vec4f(clamp(taa_untonemap_g(sum,inv_gain),vec3f(0.),vec3f(65504.)),out_w);
     }
     let dim=f.screen.zw;
     let inv=1./dim;
@@ -1776,11 +1792,12 @@ fn bloom_gather_source(at:vec2f,step:vec2f)->vec4f{
     let at=(floor(v.pos.xy)+.5)*step;
     return bloom_gather_source(at,step);
 }
-// The same of the picture before this one, `image`, moved to where things are now, with
-// the particles that lay over it, unless there were none. See bloom.rs.
-fn bloom_over_layer(uv:vec2f)->hp3{
+// The same of the picture before this one, `image`, moved to where things are now, with the
+// particles of this picture over it, unless there are none. Those lie where they are drawn: the
+// motion of what is behind them says nothing about them.
+fn bloom_over_layer(uv:vec2f,moved:vec2f)->hp3{
     let light=max(source(uv),vec3f(0.));
-    let layer=textureSampleLevel(particle_layer,interpolate_color,uv,0.);
+    let layer=textureSampleLevel(particle_layer,interpolate_color,uv+moved,0.);
     return hp3(min(light*layer.w+layer.rgb,vec3f(1024.)));
 }
 @fragment fn bloom_before(v:Quad)->@location(0) vec4f{
@@ -1791,17 +1808,18 @@ fn bloom_over_layer(uv:vec2f)->hp3{
     if textureDimensions(particle_layer).x==1u{
         return bloom_gather_source(at,step);
     }
+    let moved=here-at;
     let hs=step*.5;
-    let q0=bloom_over_layer(at-hs)+bloom_over_layer(at+vec2f(hs.x,-hs.y))+bloom_over_layer(at+vec2f(-hs.x,hs.y))+bloom_over_layer(at+hs);
-    let c0=bloom_over_layer(at-step);
-    let c1=bloom_over_layer(at+vec2f(0.,-step.y));
-    let c2=bloom_over_layer(at+vec2f(step.x,-step.y));
-    let c3=bloom_over_layer(at+vec2f(-step.x,0.));
-    let c4=bloom_over_layer(at);
-    let c5=bloom_over_layer(at+vec2f(step.x,0.));
-    let c6=bloom_over_layer(at+vec2f(-step.x,step.y));
-    let c7=bloom_over_layer(at+vec2f(0.,step.y));
-    let c8=bloom_over_layer(at+step);
+    let q0=bloom_over_layer(at-hs,moved)+bloom_over_layer(at+vec2f(hs.x,-hs.y),moved)+bloom_over_layer(at+vec2f(-hs.x,hs.y),moved)+bloom_over_layer(at+hs,moved);
+    let c0=bloom_over_layer(at-step,moved);
+    let c1=bloom_over_layer(at+vec2f(0.,-step.y),moved);
+    let c2=bloom_over_layer(at+vec2f(step.x,-step.y),moved);
+    let c3=bloom_over_layer(at+vec2f(-step.x,0.),moved);
+    let c4=bloom_over_layer(at,moved);
+    let c5=bloom_over_layer(at+vec2f(step.x,0.),moved);
+    let c6=bloom_over_layer(at+vec2f(-step.x,step.y),moved);
+    let c7=bloom_over_layer(at+vec2f(0.,step.y),moved);
+    let c8=bloom_over_layer(at+step,moved);
     return bloom_combine(q0,c0+c1+c3+c4,c1+c2+c4+c5,c3+c4+c6+c7,c4+c5+c7+c8);
 }
 // A texel of the level that is an eighth as large as the picture, blurred: 0.5*tap +
@@ -1934,13 +1952,19 @@ fn aces2_tonemap(rgb:vec3f,peak:f32)->vec3f{
     let ab_scale=j_ratio*hi_desat*m_comp;
     let lms_a_out=ACES2_AAB_TO_LMS*vec3f(a_ts,aab.y*ab_scale,aab.z*ab_scale);
     let out_raw=ACES2_LMS_TO_RGB*aces2_cam_inv3(max(lms_a_out,vec3f(0.)));
-    // Constant-hue analytical Rec.709 gamut boundary projection toward neutral (y_ts).
+    // Too strong for the display: toward neutral (y_ts) until no channel is below zero.
     let mn=min(out_raw.r,min(out_raw.g,out_raw.b));
-    let mx=max(out_raw.r,max(out_raw.g,out_raw.b));
     var t_scale=1.;
-    if mn<0.&&y_ts>0.{t_scale=min(t_scale,y_ts/max(y_ts-mn,1e-6));}
-    if mx>peak&&y_ts<peak{t_scale=min(t_scale,(peak-y_ts)/max(mx-y_ts,1e-6));}
-    return clamp(vec3f(y_ts)+(out_raw-vec3f(y_ts))*t_scale,vec3f(0.),vec3f(peak));
+    if mn<0.&&y_ts>0.{t_scale=y_ts/max(y_ts-mn,1e-6);}
+    let fit=max(vec3f(y_ts)+(out_raw-vec3f(y_ts))*t_scale,vec3f(0.));
+    let mx=max(fit.r,max(fit.g,fit.b));
+    if mx<=peak{return fit;}
+    // Too bright for the display: the strongest channel stays full and the others catch up with
+    // it, the stronger ones first. So fire runs through orange and yellow to white, and not
+    // through pink. `room` is 1 where the colour just fits and 0 where only white is left.
+    let room=clamp((peak-y_ts)/max(mx-y_ts,1e-6),1e-5,1.);
+    let missing=max(vec3f(1.)-fit/mx,vec3f(0.));
+    return peak*(vec3f(1.)-pow(missing,vec3f(pow(room,-.6))));
 }
 // Troy Sobotka / Blender 4.0 AgX tone mapper (column-major inset & outset matrices +
 // 6th-order polynomial contrast sigmoid + optional Punchy ASC-CDL look).
@@ -2046,6 +2070,22 @@ fn sample_lut_3d_tetrahedral(rgb:vec3f)->vec3f{
     let c2=textureLoad(color_lut,clamp(base+o2,vec3i(0),max_i),0).rgb;
     return c000*w0+c1*w1+c2*w2+c111*w3;
 }
+// Contrast round mid grey. Shadows are counted in stops from there, and highlights the same way from white downward,
+// so neither end is cut off. In plain light it takes the same amount away from every shadow: a contrast of 1.06 then
+// turns all that is darker than 26 of 255 into black, and one of 1.25 all above 235 into white. `white` is the brightest the
+// display goes.
+fn even_contrast(c:vec3f,contrast:f32,white:f32)->vec3f{
+    let dark=.18*pow(max(c,vec3f(1e-7))*(1./.18),vec3f(contrast));
+    let room=white-.18;
+    let light=white-room*pow(max(vec3f(white)-c,vec3f(1e-7))*(1./room),vec3f(contrast));
+    return select(select(light,c,c>=vec3f(white)),dark,c<=vec3f(.18));
+}
+// Film has a layer for each colour. One that has all the light it can take passes the rest on to
+// the others, so that a bright pure colour becomes white too. `white` is the brightest the display goes.
+fn film_spill(v:vec3f,white:f32)->vec3f{
+    let over=.02*max(v-vec3f(2.*white),vec3f(0.));
+    return v+vec3f(.5*over.g+.3*over.b,over.r+over.b,.6*over.r+.5*over.g);
+}
 fn display_rgb(input_rgb:vec3f,r2:f32)->vec3f{
     let balance=f.display[0];
     let gain=f.display[1];
@@ -2058,7 +2098,8 @@ fn display_rgb(input_rgb:vec3f,r2:f32)->vec3f{
     if headroom>1.{return hdr_display_rgb(v,headroom);}
     var mapped=v;
     if balance.w==0.{
-        mapped=sat3((v*(2.51*v+.03))/(v*(2.43*v+.59)+.14));
+        let w=film_spill(v,1.);
+        mapped=sat3((w*(2.51*w+.03))/(w*(2.43*w+.59)+.14));
     }else if balance.w==1.{
         let peak=max(v.r,max(v.g,v.b));
         if peak>.72{
@@ -2074,7 +2115,7 @@ fn display_rgb(input_rgb:vec3f,r2:f32)->vec3f{
         mapped=agx_tonemap(v,true);
     }
     let contrast=f.display[4].y;
-    if contrast!=1.{mapped=(mapped-.18)*contrast+.18;}
+    if contrast!=1.{mapped=even_contrast(mapped,contrast,1.);}
     let tinted=max(vec3f(0.),mix(vec3f(luma(mapped)),mapped,gain.w)*gain.rgb+lift.rgb);
     if lift.w==1.{return sat3(tinted);}
     return pow(sat3(tinted),vec3f(lift.w));
@@ -2085,9 +2126,10 @@ fn hdr_display_rgb(v:vec3f,headroom:f32)->vec3f{
     var mapped=v;
     if f.display[0].w==0.{
         // Film below 0.48 as in SDR, then a highlight share toward the peak.
-        let e=max(v-vec3f(.48),vec3f(0.));
+        let w=film_spill(v,headroom);
+        let e=max(w-vec3f(.48),vec3f(0.));
         let t=e/(e+.5*headroom);
-        mapped=min((v*(2.51*v+.03))/(v*(2.43*v+.59)+.14),vec3f(1.))+(headroom-1.)*t*t;
+        mapped=min((w*(2.51*w+.03))/(w*(2.43*w+.59)+.14),vec3f(1.))+(headroom-1.)*t*t;
     }else if f.display[0].w==1.{
         let peak=max(v.r,max(v.g,v.b));
         if peak>.72{
@@ -2105,7 +2147,7 @@ fn hdr_display_rgb(v:vec3f,headroom:f32)->vec3f{
         mapped=sdr+(headroom-1.)*t*t;
     }
     let contrast=f.display[4].y;
-    if contrast!=1.{mapped=(mapped-.18)*contrast+.18;}
+    if contrast!=1.{mapped=even_contrast(mapped,contrast,headroom);}
     let tinted=clamp(mix(vec3f(luma(mapped)),mapped,gain.w)*gain.rgb+lift.rgb,vec3f(0.),vec3f(headroom));
     if lift.w==1.{return tinted;}
     return select(pow(tinted,vec3f(lift.w)),tinted,tinted>vec3f(1.));
