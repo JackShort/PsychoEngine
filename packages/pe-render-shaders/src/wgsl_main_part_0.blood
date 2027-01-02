@@ -505,6 +505,29 @@ fn piece_fields(o:ptr<function,Varying>,instance:ModelInstance){
     let wetness_scale=1.-f32(instance.refs.x>>24u)/255.;
     (*o).data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,select(0.,instance.tint.a,(instance.custom_mat.z&SOLID_FADE)!=0u));
 }
+
+
+
+const ROW_MOVED:u32=8u;
+
+struct MovedVertex{p:vec3f,back:u32,back_scale:u32,n:u32,tangent:u32,flow:u32}
+@group(0) @binding(64) var<storage,read> moved_vertices:array<MovedVertex>;
+
+fn row_moved(instance:ModelInstance)->bool{return (instance.custom_mat.z&ROW_MOVED)!=0u&&instance.custom_mat.x==0u;}
+fn moved_at(instance:ModelInstance,corner:u32)->u32{return instance.custom_mat.w+model_vertex_number(corner);}
+
+fn moved_axis(v:vec3f)->u32{
+    if dot(v,v)<1e-24{return 0u;}
+    let q=vec2u(vec2i(round(oct_encode(v)*16383.))+vec2i(16384));
+    return q.x|(q.y<<15u)|0x40000000u;
+}
+fn moved_axis_read(bits:u32)->vec3f{
+    if (bits&0x40000000u)==0u{return vec3f(0.);}
+    return vis_oct_decode(vec2f(vec2i(vec2u(bits,bits>>15u)&vec2u(32767u))-vec2i(16384))/16383.);
+}
+
+var<private> moved_from:vec3f;
+var<private> moved_scale:f32;
 @vertex fn visual(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->Varying{return visual_point(inst,corner);}
 
 @vertex fn visual_pane(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->Varying{
@@ -512,55 +535,84 @@ fn piece_fields(o:ptr<function,Varying>,instance:ModelInstance){
     v.pos=f.sun_near*vec4f(v.p,1.);
     return v;
 }
+
+
+fn skin_flow(v:ModelVertex,shape:ShapeSample,scale:f32)->vec3f{
+    return vec3f(skin_depth(v.norm.w)*scale,f32(shape.wrinkle&65535u),f32(shape.wrinkle>>16u));
+}
 fn visual_point(inst:u32,corner:u32)->Varying{
+    return visual_vertex(inst,corner,row_moved(model_instances[inst]));
+}
+
+fn visual_vertex(inst:u32,corner:u32,moved:bool)->Varying{
     let instance=model_instances[inst];
-    let v=model_decode(corner,true,true,true,(instance.refs.y&JOINT_MASK)!=0u);
+    let v=model_decode(corner,true,true,!moved,!moved&&(instance.refs.y&JOINT_MASK)!=0u);
     let index=model_effect_index(corner,instance.refs,instance.custom_mat.z);
     var o:Varying;
-    let m=deform(v,instance,false);
-    let old=deform(v,instance,true);
     var shape=morph_vertex(v,instance.refs.w,index);
 
 
     o.local_p=/*OE_COORD_POSITION*/shape.point;
     o.local_n=/*OE_COORD_NORMAL*/shape.normal;
-    var tangent=v.tangent;
-    var disp_base_n=v.norm.xyz;
-    /*OE_STREAM_SKIN_VERTEX*/
     let slab=slab_for(instance.refs.w);
-    var disp_n:vec3f;
-    var old_disp_n:vec3f;
-    if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{
-        disp_n=transform_normal(m,disp_base_n);
-        old_disp_n=transform_normal(old,disp_base_n);
-    }
-    let rest_p=(m*vec4f(shape.point,1.)).xyz+slab_displacement(shape.point,disp_n,slab);
-    let rest_old=(old*vec4f(shape.previous,1.)).xyz+slab_displacement(shape.previous,old_disp_n,slab);
-    o.p=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,false);
-    o.pos=f.clip*vec4f(o.p,1.);
-    var old_p=model_foliage(rest_old,old[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,true);
-    o.old=f.previous*vec4f(old_p,1.);
-    o.n=transform_normal(m,shape.normal);
-    if (instance.custom_mat.z&32512u)!=0u&&v.norm.w>0.{
-        o.n=plant_normal(o.n,o.p-rest_p,rest_p.y-m[3].y);
-    }
-
-
-
-    let mirrored=dot(m[0].xyz,cross(m[1].xyz,m[2].xyz))<0.;
-    o.tangent=vec4f((m*vec4f(tangent.xyz,0.)).xyz,select(tangent.w,-tangent.w,mirrored));
-
-
-
-    let family=(instance.refs.z>>8u)&7u;
-    if family==3u{
-        o.flow=vec3f(skin_depth(v.norm.w)*length(m[0].xyz),f32(shape.wrinkle&65535u),f32(shape.wrinkle>>16u));
-    }else if family==4u||instance.glow.w<0.||instance.custom_mat.x!=0u{
-        o.flow=(m*vec4f(fibre_flow(v.norm),0.)).xyz;
-    }
-    /*OE_STREAM_VISUAL*/
     o.uv=v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw;
-    /*OE_CUSTOM_MATERIAL_VERTEX_VISUAL*/
+    let family=(instance.refs.z>>8u)&7u;
+
+
+    var travel:vec3f;
+    var scale:f32;
+    if moved{
+        let at=moved_vertices[moved_at(instance,corner)];
+        let back=unpack2x16float(at.back_scale);
+        travel=vec3f(unpack2x16float(at.back),back.x);
+        scale=back.y;
+        o.p=at.p;
+        o.pos=f.clip*vec4f(o.p,1.);
+        o.old=f.previous*vec4f(o.p-travel,1.);
+        o.n=vis_oct_decode(unpack2x16snorm(at.n));
+        let turned=(at.tangent&0x40000000u)!=0u;
+        o.tangent=vec4f(moved_axis_read(at.tangent)*scale,select(0.,select(1.,-1.,(at.tangent>>31u)!=0u),turned));
+        if family==3u{o.flow=skin_flow(v,shape,scale);}
+        else if family==4u||instance.glow.w<0.{o.flow=moved_axis_read(at.flow)*scale;}
+    }else{
+        let m=deform(v,instance,false);
+        let old=deform(v,instance,true);
+        var tangent=v.tangent;
+        var disp_base_n=v.norm.xyz;
+        /*OE_STREAM_SKIN_VERTEX*/
+        var disp_n:vec3f;
+        var old_disp_n:vec3f;
+        if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{
+            disp_n=transform_normal(m,disp_base_n);
+            old_disp_n=transform_normal(old,disp_base_n);
+        }
+        let rest_p=(m*vec4f(shape.point,1.)).xyz+slab_displacement(shape.point,disp_n,slab);
+        let rest_old=(old*vec4f(shape.previous,1.)).xyz+slab_displacement(shape.previous,old_disp_n,slab);
+        o.p=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,false);
+        o.pos=f.clip*vec4f(o.p,1.);
+        var old_p=model_foliage(rest_old,old[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,true);
+        o.old=f.previous*vec4f(old_p,1.);
+        o.n=transform_normal(m,shape.normal);
+        if (instance.custom_mat.z&32512u)!=0u&&v.norm.w>0.{
+            o.n=plant_normal(o.n,o.p-rest_p,rest_p.y-m[3].y);
+        }
+        travel=rest_p-rest_old;
+        scale=length(m[0].xyz);
+
+
+
+        let mirrored=dot(m[0].xyz,cross(m[1].xyz,m[2].xyz))<0.;
+        o.tangent=vec4f((m*vec4f(tangent.xyz,0.)).xyz,select(tangent.w,-tangent.w,mirrored));
+        if family==3u{
+            o.flow=skin_flow(v,shape,scale);
+        }else if family==4u||instance.glow.w<0.||instance.custom_mat.x!=0u{
+            o.flow=(m*vec4f(fibre_flow(v.norm),0.)).xyz;
+        }
+        /*OE_STREAM_VISUAL*/
+        /*OE_CUSTOM_MATERIAL_VERTEX_VISUAL*/
+        moved_from=old_p;
+        moved_scale=scale;
+    }
     let mask=instance.glow.w>0.&&instance.response.w<.5;
     o.slab=slab;
     o.blend_v=v.color.r;
@@ -568,9 +620,6 @@ fn visual_point(inst:u32,corner:u32)->Varying{
     let vertex_blend_r=((slab.z&SLAB_FLAG)!=0u)&&((slab.z&7u)==4u);
     let v_rgb=select(rgb(v.color.rgb),vec3f(1.),vertex_blend_r);
     o.albedo=instance.tint*vec4f(v_rgb,select(v.color.a,1.,mask));
-
-
-    let travel=rest_p-rest_old;
     o.props.y|=select(0u,RECEIVER_MOTION,dot(travel,travel)>sq(4.*f.soft.w));
     if glass_pane(instance.response.w){
 
@@ -582,7 +631,7 @@ fn visual_point(inst:u32,corner:u32)->Varying{
     o.vertex_mask=oe_mask_lane(select(1.,v.color.a,mask),v.pos);
 
     if instance.glow.w<0.{
-        let strand=strand_face(o.p,o.n,o.flow,v.uv.x*length(m[0].xyz));
+        let strand=strand_face(o.p,o.n,o.flow,v.uv.x*scale);
         o.p+=strand.shift;
         o.pos=f.clip*vec4f(o.p,1.);
         o.old+=f.previous*vec4f(strand.shift,0.);
@@ -670,56 +719,7 @@ struct DepthPoint{
 
 @vertex fn visual_depth(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->DepthPoint{
     let instance=model_instances[inst];
-    let slab=slab_for(instance.refs.w);
-    let v=projected_vertex(corner,instance.refs,instance.custom_mat.z,false,slab.w);
-    let index=model_effect_index(corner,instance.refs,instance.custom_mat.z);
-    let m=deform(v,instance,false);
-    var point=morph_point(v,instance.refs.w,index);
-    var disp_base_n=v.norm.xyz;
-    /*OE_STREAM_SKIN_POINT*/
-    var disp_n:vec3f;
-    if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{disp_n=transform_normal(m,disp_base_n);}
-    let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
-    var p=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,false);
-    /*OE_STREAM_DEPTH*/
-    /*OE_CUSTOM_MATERIAL_VERTEX_DEPTH*/
     let rtt_tag=instance.refs.x&0x00ffffffu;
     if f.rtt.x!=0u&&rtt_tag!=0u&&(rtt_tag==f.rtt.z||rtt_tag==f.rtt.w){return DepthPoint(vec4f(0.,0.,2.,1.));}
-    return DepthPoint(f.clip*vec4f(p,1.));
-}
-
-
-struct MaskShape{point:vec3f,local_p:vec3f}
-fn fitted_mask_shape(v:ModelVertex,refs:u32,index:u32)->MaskShape{
-    let shape=morph_vertex(v,refs,index);
-    return MaskShape(shape.point,/*OE_COORD_POSITION*/shape.point);
-}
-fn bind_mask_shape(v:ModelVertex,refs:u32,index:u32)->MaskShape{
-    return MaskShape(morph_point(v,refs,index),v.pos);
-}
-fn mask_shape(v:ModelVertex,refs:u32,index:u32)->MaskShape{
-    return /*OE_MASK_SHAPE*/bind_mask_shape(v,refs,index);
-}
-struct ModelShadow {
-    @builtin(position) pos:vec4f,
-    @location(0) uv:vec2f,
-    @location(1) @interpolate(flat) kind:u32,
-    @location(2) opacity:vec4f,
-    @location(3) @interpolate(flat) custom_mat:vec4u,
-    @location(4) p:vec3f,
-    /*OE_MASK_SHADOW_FIELD*/
-}
-
-
-struct CasterPoint{projected:vec4f,swayed:vec3f,local_p:vec3f}
-fn caster_point(corner:u32,v:ModelVertex,instance:ModelInstance,light:mat4x4f,slab:vec4u)->CasterPoint{
-    let index=model_effect_index(corner,instance.refs,instance.custom_mat.z);
-    let m=deform(v,instance,false);
-    let shape=mask_shape(v,instance.refs.w,index);
-    var point=shape.point;
-    var disp_base_n=v.norm.xyz;
-    /*OE_STREAM_SKIN_POINT*/
-    var disp_n:vec3f;
-    if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{disp_n=transform_normal(m,disp_base_n);}
-    let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
+    if row_moved(instance){return DepthPoint(f.clip*vec4f(moved_vertices[moved_at(instance,corner)].p,1.));}
 "#

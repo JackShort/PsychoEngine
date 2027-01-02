@@ -2,7 +2,80 @@
 /// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
 namespace pe_render_shaders
 
-priv const WGSL_MAIN_PART_4: str = r#"           }
+priv const WGSL_MAIN_PART_4: str = r#"           spec_weight*=reflection_k;
+       }
+       if hair{
+
+
+           let lit=fibre(strand,V,f.sun.xyz,base,layer.reflectance,layer.rough,thin);
+           let through=mix(vec3f(shades.x),fade.xyz,fade.w)*s.shadow_factor;
+           let sunlit=sun*through;
+
+           direct+=diffuse*sun*(through-shade)*lambert*.31831;
+           spec+=sunlit_gloss*sun*(through-shade)*spec_scale;
+           let body_lit=base*.31831*(sunlit*lit.body*sat((ndl+.35)/1.35)+tress.body);
+
+
+           let across=sqrt(max(0.,1.-sq(dot(V,strand))));
+           let grazing=layer.reflectance+(1.-layer.reflectance)*pow5(1.-across);
+           let inner=.065*pow(max(base,vec3f(.0001)),vec3f(.8));
+           let around_weight=ao*(vec3f(grazing)+inner);
+           let around=env_ref*around_weight;
+           direct=mix(direct,body_lit,layer.weight);
+           spec=mix(spec,sunlit*(lit.front*fibre_side(ndl)+lit.through)+tress.gloss+around,layer.weight);
+           ambient_spec=mix(ambient_spec,around,layer.weight);
+           spec_weight=mix(spec_weight,around_weight,layer.weight);
+       }else if layer.family==5u{
+
+           let om=1.-nv;
+           let sheen=sqrt(max(vec3f(0.),base))*(om*om*om)*(.12+.31*layer.rough);
+           spec=spec*(1.-.5*layer.weight)+layer.weight*sheen*(bounce+sun*shade*sat(ndl)+local.diffuse);
+           ambient_spec=ambient_spec*(1.-.5*layer.weight)+layer.weight*sheen*bounce;
+           spec_weight=spec_weight*(1.-.5*layer.weight);
+           direct+=layer.weight*diffuse*sun*shade*.31831*(sat((ndl+.19)/1.19)-sat(ndl));
+       }
+
+       let sheen_w=s.sheen_w;
+       let sheen_r=s.sheen_r;
+       let sheen_col=s.sheen_col;
+       if sheen_w>0.{
+           let e_sheen=sheen_albedo(nv,sheen_r);
+           let max_sc=max(sheen_col.r,max(sheen_col.g,sheen_col.b));
+           let sheen_t=sat(1.-sheen_w*max_sc*e_sheen);
+           direct*=sheen_t;
+           gi*=sheen_t;
+           diffuse_tint*=sheen_t;
+           spec*=sheen_t;
+           ambient_spec*=sheen_t;
+           spec_weight*=sheen_t;
+           let charlie_sun=charlie_brdf(n,V,f.sun.xyz,sheen_r)*sun*shade;
+           let local_sheen=local.diffuse*(e_sheen*.31831);
+           let sheen_gi_w=sheen_col*(sheen_w*e_sheen*ao);
+           spec+=sheen_col*(sheen_w*(charlie_sun+local_sheen));
+           gi+=sheen_gi_w*bounce;
+           diffuse_tint+=sheen_gi_w;
+       }
+
+
+       if cornea{
+           spec*=1.-s.detail_iris;
+           ambient_spec*=1.-s.detail_iris;
+           spec_weight*=1.-s.detail_iris;
+       }
+       if has_coat{
+           lobe_axis.w=0.;
+           irid_slab.x=0.;
+           let beneath=(1.-coat_w*coat_f)*mix(vec3f(1.),coat_tint,coat_w);
+           var sky_coat=far_env;
+           if f.sky.x>.5{sky_coat=environment_lobe(coat_mirror,coat_r);}
+           sky_coat=sky_coat*(1.-coat_env.a)+coat_env.rgb;
+           var coat_weight=lobe_albedo(coat_nv,coat_r,vec3f(coat_f0));
+           var coat_ess=ggx_ess(coat_nv,coat_r);
+           if f.sky.w>.5{
+               let cab=environment_brdf_ab(coat_nv,coat_r);
+               coat_weight=vec3f(coat_f0)*cab.x+cab.y;
+               coat_ess=clamp(cab.x+cab.y,.05,1.);
+           }
            coat_weight=min(vec3f(1.),coat_weight*multiscatter_gain(vec3f(coat_f0),coat_ess));
            var highlight=vec3f(0.);
            if shade>0.&&sun_active&&dot(coat_n,f.sun.xyz)>0.{
@@ -649,77 +722,4 @@ fn refraction(v:Varying,layer:Coating,extent:f32,curved:f32,tint:vec3f,bump:vec3
    return Through(select(straight,sum.rgb/max(sum.a,.01),sum.a>.01)*kept-straight*share,share,smoothstep(.4,3.,middle),1./max(.002,1.-beyond));
 }
 
-
-
-
-
-
-fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f,scale:f32)->vec4f{
-    let film=f.aux.x<0.;
-    let steps=select(select(24,12,oe_compact()),40,film);
-
-
-    let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
-    let jitter=select(.5,fract(52.9829189*fract(dot(px_pos,vec2f(.06711056,.00583715)))+phase),film);
-    var prev_off=0.;
-    var offset=select(.10,.05,film)*(.45+.55*jitter);
-    let near_z=camera_near();let far_z=camera_far();
-    for(var i=0;i<steps;i++){
-        let pos=origin+dir*offset*scale;
-        let u=f.clip*vec4f(pos,1.);
-        let v=uv_for(u);
-        if u.w<=max(.12,near_z)||u.w>far_z||any(abs(v-.5)>vec2f(.498)){break;}
-        let z=scene_z(v);
-        if z>0.{
-            let gap=u.w-camera_axial(z);
-            let thick=(.14+offset*.22)*scale;
-            if gap>=.0&&gap<thick{
-
-
-                var lo=prev_off;var hi=offset;var hit_uv=v;var best_gap=gap;
-                for(var b=0;b<4;b++){
-                    let mid=.5*(lo+hi);
-                    let mu=f.clip*vec4f(origin+dir*mid*scale,1.);
-                    if mu.w<=max(.12,near_z){lo=mid;continue;}
-                    let mv=uv_for(mu);
-                    let mz=scene_z(mv);
-                    let mg=mu.w-camera_axial(mz);
-                    if mz>0.&&mg>=.0{hi=mid;hit_uv=mv;best_gap=mg;}else{lo=mid;}
-                }
-                let fade=sat((.5-max(abs(hit_uv.x-.5),abs(hit_uv.y-.5)))*10.);
-                let solid=1.-smoothstep(.4,1.,best_gap/((.04+offset*.05)*scale));
-                if solid>0.{return vec4f(textureSampleLevel(scene_color,scene_filter,hit_uv,0.).rgb,fade*solid*.92);}
-            }
-        }
-        prev_off=offset;
-        offset=select(offset*1.16+.045,offset*1.09+.03,film);
-    }
-    return vec4f(0.);
-}
-
-struct Veiled{
-   @location(0) color:vec4f,
-   @location(1) motion:vec4f,
-
-
-
-   @location(2) veil:vec4f,
-}
-
-struct Held{
-   @location(0) color:vec4f,
-   @location(1) motion:vec4f,
-}
-@fragment fn transparent(v:Varying)->Veiled{return see_through(v,true);}
-
-
-@fragment fn transparent_plain(v:Varying)->Veiled{return see_through(v,false);}
-@fragment fn transparent_held(v:Varying)->Held{let o=see_through(v,true);return Held(o.color,o.motion);}
-
-
-
-
-@fragment fn transparent_fade(v:Varying)->Veiled{
-   let ux=dpdx(v.uv);let uy=dpdy(v.uv);
-   let facing=normalize(v.n+vec3f(1e-15));
 "#

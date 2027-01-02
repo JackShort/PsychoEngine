@@ -69,6 +69,8 @@ pub struct SceneModels {
     /// The materials that the game writes itself. At most one, and `Painter.take_materials` makes it.
     pub books: Vec<MaterialBook> = []
     pub wear: Vec<SceneMaterials>
+    /// What figures look like once their joints, shapes and cloth have moved them
+    moved: MovedVertices = MovedVertices {}
 }
 
 /// Makes the painter draw `lists` from now on, in place of the models that it was made with. `rows` is how
@@ -326,11 +328,13 @@ fn SceneModels.unbind(mut m: SceneModels, mut k: Keeper) {
     m.unbind_panes(mut k, false)
     for i in 0u64..m.cuts.len() { m.cuts[i].cut.unbind(mut k) }
     for i in 0u64..m.wear.len() { m.wear[i].unbind() }
+    m.moved.unbind(mut k)
 }
 
 /// A resize can reuse these programs. Changing their shader or removing the scene cannot.
 fn SceneModels.release_forward(mut m: SceneModels, mut k: Keeper) {
     m.unbind(mut k)
+    m.moved.release_program(mut k)
     k.let_go([m.pierced.lease])
     for one in m.lit { k.let_go([one.pipeline.lease]) }
     m.lit.clear()
@@ -349,6 +353,7 @@ priv fn SceneModels.give_back(mut m: SceneModels, mut k: Keeper) {
     for i in 0u64..m.refine.len() { m.refine[i].give_back(mut k) }
     m.behind.give_back(mut k)
     m.rows.give_back(mut k)
+    m.moved.give_back(mut k)
 }
 
 /// Chooses the cut that the casters of the next picture draw from, before the lamps plan their maps. `look`
@@ -467,7 +472,8 @@ fn SceneModels.send(mut m: SceneModels, mut k: Keeper, light: Light, state: SunS
     m.lists.commit(light.sun.actions, plan.updates, plan.compositions, [light.sun.maps[0u64].tiles, light.sun.maps[1u64].tiles], plan.pane_draws, !light.sun.glass.due.is_empty())
     let (rows_grown, ids_grown) = m.rows.send_indexed(mut k, m.lists.instances, m.lists.dirty_blocks.view_of(), m.lists.pool_full_dirty, m.lists.draw_ids)?
     m.lists.clear_dirty()
-    if rows_grown { m.unbind(mut k) }
+    let moved_grown = m.moved.send(mut k, m.lists)?
+    if rows_grown || moved_grown { m.unbind(mut k) }
     if ids_grown { m.behind.unbind(mut k) }
     if !m.cuts.is_empty() { m.cuts[0u64].cut.cast(mut k, m.lists.cut_casts)? }
     m.behind.prepare_solid(mut k, m.lists.solid.draws.view_of(), m.lists.boxes.view_of(), .Some(m.rows.draw_ids.buffer), true)?
@@ -517,6 +523,7 @@ fn SceneModels.entries(m: SceneModels, mut to: Vec<pe_gpu_abi.BindGroupEntry>) {
     to.push(whole(15u32, m.rows.rows.buffer))
     to.push(whole(26u32, m.geometry.deltas))
     to.push(whole(60u32, m.geometry.vertices))
+    to.push(m.moved.entry(m.geometry.vertices))
 }
 
 /// Makes the programs and groups that the draws of this picture need and that are not there.

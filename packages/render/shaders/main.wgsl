@@ -501,6 +501,29 @@ fn piece_fields(o:ptr<function,Varying>,instance:ModelInstance){
     let wetness_scale=1.-f32(instance.refs.x>>24u)/255.;
     (*o).data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,select(0.,instance.tint.a,(instance.custom_mat.z&SOLID_FADE)!=0u));
 }
+// A piece that joints, shapes or cloth move and that several passes draw is moved once, before all of them,
+// by `move_vertices`. Its row then has ROW_MOVED, and custom_mat.w says where its vertices lie, counted from
+// the number that each has among all vertices. See moved_vertices.blood.
+const ROW_MOVED:u32=8u;
+// `back` leads from where the vertex was in the last picture, `scale` is how much its piece is enlarged.
+struct MovedVertex{p:vec3f,back:u32,back_scale:u32,n:u32,tangent:u32,flow:u32}
+@group(0) @binding(64) var<storage,read> moved_vertices:array<MovedVertex>;
+// The code of a game's own material has bits of its own in this word.
+fn row_moved(instance:ModelInstance)->bool{return (instance.custom_mat.z&ROW_MOVED)!=0u&&instance.custom_mat.x==0u;}
+fn moved_at(instance:ModelInstance,corner:u32)->u32{return instance.custom_mat.w+model_vertex_number(corner);}
+// A direction in 30 bits, a bit that says that there is one, and one that is free.
+fn moved_axis(v:vec3f)->u32{
+    if dot(v,v)<1e-24{return 0u;}
+    let q=vec2u(vec2i(round(oct_encode(v)*16383.))+vec2i(16384));
+    return q.x|(q.y<<15u)|0x40000000u;
+}
+fn moved_axis_read(bits:u32)->vec3f{
+    if (bits&0x40000000u)==0u{return vec3f(0.);}
+    return vis_oct_decode(vec2f(vec2i(vec2u(bits,bits>>15u)&vec2u(32767u))-vec2i(16384))/16383.);
+}
+// What only `move_vertices` asks `visual_point` for: where the vertex was, and the scale of its piece.
+var<private> moved_from:vec3f;
+var<private> moved_scale:f32;
 @vertex fn visual(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->Varying{return visual_point(inst,corner);}
 // The same in the view of a lamp, for what it shines through. See pane_tint.
 @vertex fn visual_pane(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->Varying{
@@ -508,55 +531,84 @@ fn piece_fields(o:ptr<function,Varying>,instance:ModelInstance){
     v.pos=f.sun_near*vec4f(v.p,1.);
     return v;
 }
+// Skin stores thickness in the byte of the direction and needs none. Its wrinkle weights ride in the rest,
+// two bytes to a whole number, which every pixel of the piece reads back exactly.
+fn skin_flow(v:ModelVertex,shape:ShapeSample,scale:f32)->vec3f{
+    return vec3f(skin_depth(v.norm.w)*scale,f32(shape.wrinkle&65535u),f32(shape.wrinkle>>16u));
+}
 fn visual_point(inst:u32,corner:u32)->Varying{
+    return visual_vertex(inst,corner,row_moved(model_instances[inst]));
+}
+// `moved` if the vertex is read from where `move_vertices` has put it.
+fn visual_vertex(inst:u32,corner:u32,moved:bool)->Varying{
     let instance=model_instances[inst];
-    let v=model_decode(corner,true,true,true,(instance.refs.y&JOINT_MASK)!=0u);
+    let v=model_decode(corner,true,true,!moved,!moved&&(instance.refs.y&JOINT_MASK)!=0u);
     let index=model_effect_index(corner,instance.refs,instance.custom_mat.z);
     var o:Varying;
-    let m=deform(v,instance,false);
-    let old=deform(v,instance,true);
     var shape=morph_vertex(v,instance.refs.w,index);
     // Material charts and caster masks follow the same pre-skin fit.
     // The streamed surface supplies only the moving geometry below.
     o.local_p=/*OE_COORD_POSITION*/shape.point;
     o.local_n=/*OE_COORD_NORMAL*/shape.normal;
-    var tangent=v.tangent;
-    var disp_base_n=v.norm.xyz;
-    /*OE_STREAM_SKIN_VERTEX*/
     let slab=slab_for(instance.refs.w);
-    var disp_n:vec3f;
-    var old_disp_n:vec3f;
-    if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{
-        disp_n=transform_normal(m,disp_base_n);
-        old_disp_n=transform_normal(old,disp_base_n);
-    }
-    let rest_p=(m*vec4f(shape.point,1.)).xyz+slab_displacement(shape.point,disp_n,slab);
-    let rest_old=(old*vec4f(shape.previous,1.)).xyz+slab_displacement(shape.previous,old_disp_n,slab);
-    o.p=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,false);
-    o.pos=f.clip*vec4f(o.p,1.);
-    var old_p=model_foliage(rest_old,old[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,true);
-    o.old=f.previous*vec4f(old_p,1.);
-    o.n=transform_normal(m,shape.normal);
-    if (instance.custom_mat.z&32512u)!=0u&&v.norm.w>0.{
-        o.n=plant_normal(o.n,o.p-rest_p,rest_p.y-m[3].y);
-    }
-    // The tangent turns with the surface; a mirroring transform turns its
-    // handedness over. Shading keeps it in the plane of the final normal,
-    // which morphs and deformation may have moved.
-    let mirrored=dot(m[0].xyz,cross(m[1].xyz,m[2].xyz))<0.;
-    o.tangent=vec4f((m*vec4f(tangent.xyz,0.)).xyz,select(tangent.w,-tangent.w,mirrored));
-    // Skin stores thickness in the same byte and needs no direction. Its
-    // wrinkle weights ride in the rest, two bytes to a whole number, which
-    // every pixel of the piece reads back exactly.
-    let family=(instance.refs.z>>8u)&7u;
-    if family==3u{
-        o.flow=vec3f(skin_depth(v.norm.w)*length(m[0].xyz),f32(shape.wrinkle&65535u),f32(shape.wrinkle>>16u));
-    }else if family==4u||instance.glow.w<0.||instance.custom_mat.x!=0u{
-        o.flow=(m*vec4f(fibre_flow(v.norm),0.)).xyz;
-    }
-    /*OE_STREAM_VISUAL*/
     o.uv=v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw;
-    /*OE_CUSTOM_MATERIAL_VERTEX_VISUAL*/
+    let family=(instance.refs.z>>8u)&7u;
+    // Motion relative to the shadow map, independent of camera travel
+    // and procedural wind. Current and previous poses already include skin.
+    var travel:vec3f;
+    var scale:f32;
+    if moved{
+        let at=moved_vertices[moved_at(instance,corner)];
+        let back=unpack2x16float(at.back_scale);
+        travel=vec3f(unpack2x16float(at.back),back.x);
+        scale=back.y;
+        o.p=at.p;
+        o.pos=f.clip*vec4f(o.p,1.);
+        o.old=f.previous*vec4f(o.p-travel,1.);
+        o.n=vis_oct_decode(unpack2x16snorm(at.n));
+        let turned=(at.tangent&0x40000000u)!=0u;
+        o.tangent=vec4f(moved_axis_read(at.tangent)*scale,select(0.,select(1.,-1.,(at.tangent>>31u)!=0u),turned));
+        if family==3u{o.flow=skin_flow(v,shape,scale);}
+        else if family==4u||instance.glow.w<0.{o.flow=moved_axis_read(at.flow)*scale;}
+    }else{
+        let m=deform(v,instance,false);
+        let old=deform(v,instance,true);
+        var tangent=v.tangent;
+        var disp_base_n=v.norm.xyz;
+        /*OE_STREAM_SKIN_VERTEX*/
+        var disp_n:vec3f;
+        var old_disp_n:vec3f;
+        if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{
+            disp_n=transform_normal(m,disp_base_n);
+            old_disp_n=transform_normal(old,disp_base_n);
+        }
+        let rest_p=(m*vec4f(shape.point,1.)).xyz+slab_displacement(shape.point,disp_n,slab);
+        let rest_old=(old*vec4f(shape.previous,1.)).xyz+slab_displacement(shape.previous,old_disp_n,slab);
+        o.p=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,false);
+        o.pos=f.clip*vec4f(o.p,1.);
+        var old_p=model_foliage(rest_old,old[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,true);
+        o.old=f.previous*vec4f(old_p,1.);
+        o.n=transform_normal(m,shape.normal);
+        if (instance.custom_mat.z&32512u)!=0u&&v.norm.w>0.{
+            o.n=plant_normal(o.n,o.p-rest_p,rest_p.y-m[3].y);
+        }
+        travel=rest_p-rest_old;
+        scale=length(m[0].xyz);
+        // The tangent turns with the surface; a mirroring transform turns its
+        // handedness over. Shading keeps it in the plane of the final normal,
+        // which morphs and deformation may have moved.
+        let mirrored=dot(m[0].xyz,cross(m[1].xyz,m[2].xyz))<0.;
+        o.tangent=vec4f((m*vec4f(tangent.xyz,0.)).xyz,select(tangent.w,-tangent.w,mirrored));
+        if family==3u{
+            o.flow=skin_flow(v,shape,scale);
+        }else if family==4u||instance.glow.w<0.||instance.custom_mat.x!=0u{
+            o.flow=(m*vec4f(fibre_flow(v.norm),0.)).xyz;
+        }
+        /*OE_STREAM_VISUAL*/
+        /*OE_CUSTOM_MATERIAL_VERTEX_VISUAL*/
+        moved_from=old_p;
+        moved_scale=scale;
+    }
     let mask=instance.glow.w>0.&&instance.response.w<.5;
     o.slab=slab;
     o.blend_v=v.color.r;
@@ -564,9 +616,6 @@ fn visual_point(inst:u32,corner:u32)->Varying{
     let vertex_blend_r=((slab.z&SLAB_FLAG)!=0u)&&((slab.z&7u)==4u);
     let v_rgb=select(rgb(v.color.rgb),vec3f(1.),vertex_blend_r);
     o.albedo=instance.tint*vec4f(v_rgb,select(v.color.a,1.,mask));
-    // Motion relative to the shadow map, independent of camera travel
-    // and procedural wind. Current and previous poses already include skin.
-    let travel=rest_p-rest_old;
     o.props.y|=select(0u,RECEIVER_MOTION,dot(travel,travel)>sq(4.*f.soft.w));
     if glass_pane(instance.response.w){
         // Where on the pane this is, from -1 to 1. The rim is plain glass.
@@ -578,7 +627,7 @@ fn visual_point(inst:u32,corner:u32)->Varying{
     o.vertex_mask=oe_mask_lane(select(1.,v.color.a,mask),v.pos);
     // A negative test level marks a strand and holds how far it has faded in.
     if instance.glow.w<0.{
-        let strand=strand_face(o.p,o.n,o.flow,v.uv.x*length(m[0].xyz));
+        let strand=strand_face(o.p,o.n,o.flow,v.uv.x*scale);
         o.p+=strand.shift;
         o.pos=f.clip*vec4f(o.p,1.);
         o.old+=f.previous*vec4f(strand.shift,0.);
@@ -666,6 +715,9 @@ struct DepthPoint{
 // without computing or exporting shading varyings.
 @vertex fn visual_depth(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->DepthPoint{
     let instance=model_instances[inst];
+    let rtt_tag=instance.refs.x&0x00ffffffu;
+    if f.rtt.x!=0u&&rtt_tag!=0u&&(rtt_tag==f.rtt.z||rtt_tag==f.rtt.w){return DepthPoint(vec4f(0.,0.,2.,1.));}
+    if row_moved(instance){return DepthPoint(f.clip*vec4f(moved_vertices[moved_at(instance,corner)].p,1.));}
     let slab=slab_for(instance.refs.w);
     let v=projected_vertex(corner,instance.refs,instance.custom_mat.z,false,slab.w);
     let index=model_effect_index(corner,instance.refs,instance.custom_mat.z);
@@ -679,8 +731,6 @@ struct DepthPoint{
     var p=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,false);
     /*OE_STREAM_DEPTH*/
     /*OE_CUSTOM_MATERIAL_VERTEX_DEPTH*/
-    let rtt_tag=instance.refs.x&0x00ffffffu;
-    if f.rtt.x!=0u&&rtt_tag!=0u&&(rtt_tag==f.rtt.z||rtt_tag==f.rtt.w){return DepthPoint(vec4f(0.,0.,2.,1.));}
     return DepthPoint(f.clip*vec4f(p,1.));
 }
 // The fitted variant uses exactly the camera's morph sample, once. With
@@ -710,8 +760,12 @@ struct ModelShadow {
 struct CasterPoint{projected:vec4f,swayed:vec3f,local_p:vec3f}
 fn caster_point(corner:u32,v:ModelVertex,instance:ModelInstance,light:mat4x4f,slab:vec4u)->CasterPoint{
     let index=model_effect_index(corner,instance.refs,instance.custom_mat.z);
-    let m=deform(v,instance,false);
     let shape=mask_shape(v,instance.refs.w,index);
+    if row_moved(instance){
+        let p=moved_vertices[moved_at(instance,corner)].p;
+        return CasterPoint(light*vec4f(p,1.),p,shape.local_p);
+    }
+    let m=deform(v,instance,false);
     var point=shape.point;
     var disp_base_n=v.norm.xyz;
     /*OE_STREAM_SKIN_POINT*/
@@ -726,6 +780,7 @@ fn caster_point(corner:u32,v:ModelVertex,instance:ModelInstance,light:mat4x4f,sl
     return CasterPoint(projected,swayed,shape.local_p);
 }
 fn solid_caster(corner:u32,instance:ModelInstance,light:mat4x4f)->vec4f{
+    if row_moved(instance){return light*vec4f(moved_vertices[moved_at(instance,corner)].p,1.);}
     let slab=slab_for(instance.refs.w);
     let v=projected_vertex(corner,instance.refs,instance.custom_mat.z,false,slab.w);
     return caster_point(corner,v,instance,light,slab).projected;
@@ -738,7 +793,9 @@ fn solid_caster(corner:u32,instance:ModelInstance,light:mat4x4f)->vec4f{
 }
 fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
     let slab=slab_for(instance.refs.w);
-    let v=projected_vertex(corner,instance.refs,instance.custom_mat.z,true,slab.w);
+    var v:ModelVertex;
+    if row_moved(instance){v=model_decode(corner,true,false,false,false);}
+    else{v=projected_vertex(corner,instance.refs,instance.custom_mat.z,true,slab.w);}
     let clip=caster_point(corner,v,instance,light,slab);
     let mask=instance.glow.w>0.&&instance.response.w<.5;
     // The planner has put the share of light that glass blocks into its
@@ -755,6 +812,22 @@ fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
 }
 @vertex fn visual_near(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->ModelShadow{return model_shadow(corner,model_instances[inst],f.sun_near);}
 @vertex fn visual_far(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->ModelShadow{return model_shadow(corner,model_instances[inst],f.sun_far);}
+// For each 64 vertices the row of their piece, and the first of them as a triangle would name it. No 64 lie
+// in two groups of the packed vertices. What they give lies at the same place in moved_out.
+@group(0) @binding(65) var<storage,read_write> moved_out:array<MovedVertex>;
+@group(0) @binding(66) var<storage,read> moved_runs:array<vec2u>;
+@compute @workgroup_size(64) fn move_vertices(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32){
+    let run=moved_runs[group.x];
+    let corner=run.y+lane;
+    // How many there are in the group
+    if (corner&1023u)>=(model_words[(corner>>10u)*64u+15u]&65535u){return;}
+    let o=visual_vertex(run.x,corner,false);
+    let back=o.p-moved_from;
+    var axis=moved_axis(o.tangent.xyz);
+    if o.tangent.w==0.{axis=0u;}else if o.tangent.w<0.{axis|=0x80000000u;}
+    moved_out[group.x*64u+lane]=MovedVertex(o.p,pack2x16float(back.xy),pack2x16float(vec2f(back.z,moved_scale)),
+        pack2x16snorm(oct_encode(o.n)),axis,moved_axis(o.flow));
+}
 // A card seen edge on stretches one screen axis across many texels. One
 // sample at the mip that axis asks for blurs the mask across the whole card
 // and thin shapes fail the test together. Up to four samples along the long

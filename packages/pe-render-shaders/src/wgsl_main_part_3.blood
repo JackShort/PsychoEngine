@@ -2,7 +2,80 @@
 /// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
 namespace pe_render_shaders
 
-priv const WGSL_MAIN_PART_3: str = r#"       base=mix(base,trail.base*vec3f(.69,.734,.61),low*.83);
+priv const WGSL_MAIN_PART_3: str = r#"       base=heraldry(v.uv,v.dye.xyz,badge,flag);
+   }else if built==13u{
+       base*=fur(v.data.y);
+   }else if built==11u{
+       base*=vec3f(1.,.969,.904)*(.55+.51*hash1(v.data.y*63.));
+   }else if built==12u{
+       base*=.46+1.08*hash1(v.data.y*18.553);
+   }
+   if tiled_ground{
+       let layer=f.ground_layers[0];let scale=f.ground_rates[0];
+       let p=v.p.xz;
+       let broad=detail_tex((p+vec2f(11.,9.))*.013,0.);
+       let medium=detail_tex(p*.074,lod);
+       let footprint=max(length(dx.xz),length(dy.xz));
+       let warp=(broad.xy-.5)*.171;
+       var ground=baked(layer.x-1u,p*scale.x+warp,footprint*scale.x);
+       if layer.z>0u{
+           let amount=smoothstep(.23,.82,broad.a*.68+medium.b*.36);
+           if amount>0.{
+               var variant_tile=baked(layer.z-1u,vec2f(p.y,-p.x)*scale.z+warp.yx,footprint*scale.z);
+
+
+               variant_tile.detail=vec2f(variant_tile.detail.y,-variant_tile.detail.x);
+               ground=mix_ground(ground,variant_tile,amount);
+           }
+       }
+       if layer.y>0u{
+           let path=select(v.uv.x*.79,paths(p+(broad.rg-.5)*.61),f.land.w>.5);
+           let weight=1.-smoothstep(.05,1.08,path+(broad.r-.5)*.65+(medium.a-.5)*.47);
+           if weight>0.{
+               let trail=baked(layer.y-1u,p*scale.y+warp*.56,footprint*scale.y);
+               ground=mix_ground(ground,trail,weight);
+           }
+       }
+       if f.ground_layers[1].x>0u&&v.uv.y>0.{
+           let rate=f.ground_rates[1].x;
+           let coast=baked(f.ground_layers[1].x-1u,p*rate+warp.yx,footprint*rate);
+           ground=mix_ground(ground,coast,smoothstep(.0,1.,v.uv.y));
+       }
+
+       var detail=vec3f(ground.detail.x,0.,-ground.detail.y);
+       if layer.w>0u&&v.n.y<.92{
+           let steep=1.-smoothstep(.54,.92,v.n.y+(medium.r-.5)*.19);
+           if steep>0.{
+               let projection=select(v.p.xy,v.p.zy,abs(v.n.x)>abs(v.n.z));
+               let cliff=baked(layer.w-1u,projection*scale.w,max(length(dx),length(dy))*scale.w);
+
+               let projected=select(vec3f(cliff.detail.x,-cliff.detail.y,0.),vec3f(0.,-cliff.detail.y,cliff.detail.x),abs(v.n.x)>abs(v.n.z));
+               detail=mix(detail,projected,steep);
+               ground=mix_ground(ground,cliff,steep);
+           }
+       }
+       base=ground.base*(.74+broad.b*.38+medium.b*.14);
+       n=normalize(v.n+detail*.89);rough=max(.04,ground.roughness);metal=ground.metal;
+       ao*=.91+broad.b*.15;
+   }else if built==1u&&loaded(0u)&&loaded(1u){
+       let p=v.p.xz;
+       let broad_noise=detail_tex((p+vec2f(11.,9.))*.013,0.);
+       let path=select(v.uv.x*.79,paths(p+(broad_noise.rg-.5)*.61),f.land.w>.5);
+       let ring=1.-smoothstep(1.45,6.1,length(p)+1.1*(broad_noise.g-.5));
+       let footprint=max(length(dx.xz),length(dy.xz));
+       let warp=(detail_tex(p*.009,0.).xy-.5)*.147;
+       let meadow=baked(0u,p*.34+warp,footprint*.34);
+       let trail=baked(1u,p*.274+warp,footprint*.274);
+       let dry=baked(select(0u,7u,loaded(7u)),vec2f(p.y,-p.x)*.201+warp*.71,footprint*.201);
+       let coverage_mix=smoothstep(.19,.815,broad_noise.a*.68+broad_noise.b*.32+dry.base.r*.48);
+       let soil=max(1.-smoothstep(.06,1.13,path+(broad_noise.r-.5)*.8+(meadow.base.g-.14)*1.312),ring*.53*f.land.w);
+       let broad=mix(vec3f(.71,.68,.54),vec3f(1.37,1.24,1.02),broad_noise.b);
+       let blend=mix(meadow.base,dry.base,coverage_mix*.68);
+       let turf=blend*mix(vec3f(1.024,1.037,1.05),base*2.92,vec3f(.203));
+       let trodden=trail.base*vec3f(1.09,1.034,.982);
+       base=mix(turf,trodden,soil)*broad*1.19;
+       let low=1.-smoothstep(f.weather.w+.12,f.weather.w+.66,v.p.y);
+       base=mix(base,trail.base*vec3f(.69,.734,.61),low*.83);
        let perturb=mix(mix(meadow.detail,vec2f(dry.detail.y,-dry.detail.x),coverage_mix*.61),trail.detail,soil);
        n=normalize(v.n+vec3f(perturb.x,.0,-perturb.y)*.895);
        rough=max(.66,mix(meadow.roughness,trail.roughness,soil));
@@ -649,77 +722,4 @@ fn shade_lit_surface(s:LitInput,of_model:bool,of_strands:bool,of_deep:bool,coate
            let reflection_k=s.cavity*layer.rough;
            spec*=reflection_k;
            ambient_spec*=reflection_k;
-           spec_weight*=reflection_k;
-       }
-       if hair{
-
-
-           let lit=fibre(strand,V,f.sun.xyz,base,layer.reflectance,layer.rough,thin);
-           let through=mix(vec3f(shades.x),fade.xyz,fade.w)*s.shadow_factor;
-           let sunlit=sun*through;
-
-           direct+=diffuse*sun*(through-shade)*lambert*.31831;
-           spec+=sunlit_gloss*sun*(through-shade)*spec_scale;
-           let body_lit=base*.31831*(sunlit*lit.body*sat((ndl+.35)/1.35)+tress.body);
-
-
-           let across=sqrt(max(0.,1.-sq(dot(V,strand))));
-           let grazing=layer.reflectance+(1.-layer.reflectance)*pow5(1.-across);
-           let inner=.065*pow(max(base,vec3f(.0001)),vec3f(.8));
-           let around_weight=ao*(vec3f(grazing)+inner);
-           let around=env_ref*around_weight;
-           direct=mix(direct,body_lit,layer.weight);
-           spec=mix(spec,sunlit*(lit.front*fibre_side(ndl)+lit.through)+tress.gloss+around,layer.weight);
-           ambient_spec=mix(ambient_spec,around,layer.weight);
-           spec_weight=mix(spec_weight,around_weight,layer.weight);
-       }else if layer.family==5u{
-
-           let om=1.-nv;
-           let sheen=sqrt(max(vec3f(0.),base))*(om*om*om)*(.12+.31*layer.rough);
-           spec=spec*(1.-.5*layer.weight)+layer.weight*sheen*(bounce+sun*shade*sat(ndl)+local.diffuse);
-           ambient_spec=ambient_spec*(1.-.5*layer.weight)+layer.weight*sheen*bounce;
-           spec_weight=spec_weight*(1.-.5*layer.weight);
-           direct+=layer.weight*diffuse*sun*shade*.31831*(sat((ndl+.19)/1.19)-sat(ndl));
-       }
-
-       let sheen_w=s.sheen_w;
-       let sheen_r=s.sheen_r;
-       let sheen_col=s.sheen_col;
-       if sheen_w>0.{
-           let e_sheen=sheen_albedo(nv,sheen_r);
-           let max_sc=max(sheen_col.r,max(sheen_col.g,sheen_col.b));
-           let sheen_t=sat(1.-sheen_w*max_sc*e_sheen);
-           direct*=sheen_t;
-           gi*=sheen_t;
-           diffuse_tint*=sheen_t;
-           spec*=sheen_t;
-           ambient_spec*=sheen_t;
-           spec_weight*=sheen_t;
-           let charlie_sun=charlie_brdf(n,V,f.sun.xyz,sheen_r)*sun*shade;
-           let local_sheen=local.diffuse*(e_sheen*.31831);
-           let sheen_gi_w=sheen_col*(sheen_w*e_sheen*ao);
-           spec+=sheen_col*(sheen_w*(charlie_sun+local_sheen));
-           gi+=sheen_gi_w*bounce;
-           diffuse_tint+=sheen_gi_w;
-       }
-
-
-       if cornea{
-           spec*=1.-s.detail_iris;
-           ambient_spec*=1.-s.detail_iris;
-           spec_weight*=1.-s.detail_iris;
-       }
-       if has_coat{
-           lobe_axis.w=0.;
-           irid_slab.x=0.;
-           let beneath=(1.-coat_w*coat_f)*mix(vec3f(1.),coat_tint,coat_w);
-           var sky_coat=far_env;
-           if f.sky.x>.5{sky_coat=environment_lobe(coat_mirror,coat_r);}
-           sky_coat=sky_coat*(1.-coat_env.a)+coat_env.rgb;
-           var coat_weight=lobe_albedo(coat_nv,coat_r,vec3f(coat_f0));
-           var coat_ess=ggx_ess(coat_nv,coat_r);
-           if f.sky.w>.5{
-               let cab=environment_brdf_ab(coat_nv,coat_r);
-               coat_weight=vec3f(coat_f0)*cab.x+cab.y;
-               coat_ess=clamp(cab.x+cab.y,.05,1.);
 "#

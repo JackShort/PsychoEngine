@@ -2,7 +2,80 @@
 /// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
 namespace pe_render_shaders
 
-priv const WGSL_MAIN_PART_5: str = r#"   let nx=dpdx(facing);let ny=dpdy(facing);let px=dpdx(v.p);let py=dpdy(v.p);
+priv const WGSL_MAIN_PART_5: str = r#"
+
+
+
+
+fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f,scale:f32)->vec4f{
+    let film=f.aux.x<0.;
+    let steps=select(select(24,12,oe_compact()),40,film);
+
+
+    let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
+    let jitter=select(.5,fract(52.9829189*fract(dot(px_pos,vec2f(.06711056,.00583715)))+phase),film);
+    var prev_off=0.;
+    var offset=select(.10,.05,film)*(.45+.55*jitter);
+    let near_z=camera_near();let far_z=camera_far();
+    for(var i=0;i<steps;i++){
+        let pos=origin+dir*offset*scale;
+        let u=f.clip*vec4f(pos,1.);
+        let v=uv_for(u);
+        if u.w<=max(.12,near_z)||u.w>far_z||any(abs(v-.5)>vec2f(.498)){break;}
+        let z=scene_z(v);
+        if z>0.{
+            let gap=u.w-camera_axial(z);
+            let thick=(.14+offset*.22)*scale;
+            if gap>=.0&&gap<thick{
+
+
+                var lo=prev_off;var hi=offset;var hit_uv=v;var best_gap=gap;
+                for(var b=0;b<4;b++){
+                    let mid=.5*(lo+hi);
+                    let mu=f.clip*vec4f(origin+dir*mid*scale,1.);
+                    if mu.w<=max(.12,near_z){lo=mid;continue;}
+                    let mv=uv_for(mu);
+                    let mz=scene_z(mv);
+                    let mg=mu.w-camera_axial(mz);
+                    if mz>0.&&mg>=.0{hi=mid;hit_uv=mv;best_gap=mg;}else{lo=mid;}
+                }
+                let fade=sat((.5-max(abs(hit_uv.x-.5),abs(hit_uv.y-.5)))*10.);
+                let solid=1.-smoothstep(.4,1.,best_gap/((.04+offset*.05)*scale));
+                if solid>0.{return vec4f(textureSampleLevel(scene_color,scene_filter,hit_uv,0.).rgb,fade*solid*.92);}
+            }
+        }
+        prev_off=offset;
+        offset=select(offset*1.16+.045,offset*1.09+.03,film);
+    }
+    return vec4f(0.);
+}
+
+struct Veiled{
+   @location(0) color:vec4f,
+   @location(1) motion:vec4f,
+
+
+
+   @location(2) veil:vec4f,
+}
+
+struct Held{
+   @location(0) color:vec4f,
+   @location(1) motion:vec4f,
+}
+@fragment fn transparent(v:Varying)->Veiled{return see_through(v,true);}
+
+
+@fragment fn transparent_plain(v:Varying)->Veiled{return see_through(v,false);}
+@fragment fn transparent_held(v:Varying)->Held{let o=see_through(v,true);return Held(o.color,o.motion);}
+
+
+
+
+@fragment fn transparent_fade(v:Varying)->Veiled{
+   let ux=dpdx(v.uv);let uy=dpdy(v.uv);
+   let facing=normalize(v.n+vec3f(1e-15));
+   let nx=dpdx(facing);let ny=dpdy(facing);let px=dpdx(v.p);let py=dpdy(v.p);
    let lpx=dpdx(v.local_p);let lpy=dpdy(v.local_p);
 
 

@@ -2,7 +2,61 @@
 /// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
 namespace pe_render_shaders
 
-priv const WGSL_MAIN_PART_1: str = r#"    var swayed=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,false);
+priv const WGSL_MAIN_PART_1: str = r#"    let slab=slab_for(instance.refs.w);
+    let v=projected_vertex(corner,instance.refs,instance.custom_mat.z,false,slab.w);
+    let index=model_effect_index(corner,instance.refs,instance.custom_mat.z);
+    let m=deform(v,instance,false);
+    var point=morph_point(v,instance.refs.w,index);
+    var disp_base_n=v.norm.xyz;
+    /*OE_STREAM_SKIN_POINT*/
+    var disp_n:vec3f;
+    if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{disp_n=transform_normal(m,disp_base_n);}
+    let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
+    var p=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,false);
+    /*OE_STREAM_DEPTH*/
+    /*OE_CUSTOM_MATERIAL_VERTEX_DEPTH*/
+    return DepthPoint(f.clip*vec4f(p,1.));
+}
+
+
+struct MaskShape{point:vec3f,local_p:vec3f}
+fn fitted_mask_shape(v:ModelVertex,refs:u32,index:u32)->MaskShape{
+    let shape=morph_vertex(v,refs,index);
+    return MaskShape(shape.point,/*OE_COORD_POSITION*/shape.point);
+}
+fn bind_mask_shape(v:ModelVertex,refs:u32,index:u32)->MaskShape{
+    return MaskShape(morph_point(v,refs,index),v.pos);
+}
+fn mask_shape(v:ModelVertex,refs:u32,index:u32)->MaskShape{
+    return /*OE_MASK_SHAPE*/bind_mask_shape(v,refs,index);
+}
+struct ModelShadow {
+    @builtin(position) pos:vec4f,
+    @location(0) uv:vec2f,
+    @location(1) @interpolate(flat) kind:u32,
+    @location(2) opacity:vec4f,
+    @location(3) @interpolate(flat) custom_mat:vec4u,
+    @location(4) p:vec3f,
+    /*OE_MASK_SHADOW_FIELD*/
+}
+
+
+struct CasterPoint{projected:vec4f,swayed:vec3f,local_p:vec3f}
+fn caster_point(corner:u32,v:ModelVertex,instance:ModelInstance,light:mat4x4f,slab:vec4u)->CasterPoint{
+    let index=model_effect_index(corner,instance.refs,instance.custom_mat.z);
+    let shape=mask_shape(v,instance.refs.w,index);
+    if row_moved(instance){
+        let p=moved_vertices[moved_at(instance,corner)].p;
+        return CasterPoint(light*vec4f(p,1.),p,shape.local_p);
+    }
+    let m=deform(v,instance,false);
+    var point=shape.point;
+    var disp_base_n=v.norm.xyz;
+    /*OE_STREAM_SKIN_POINT*/
+    var disp_n:vec3f;
+    if (slab.w&2047u)!=0u||(instance.custom_mat.z&16u)!=0u{disp_n=transform_normal(m,disp_base_n);}
+    let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
+    var swayed=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,instance.custom_mat.z,false);
     /*OE_STREAM_SHADOW_ANCHOR*/
     /*OE_CUSTOM_MATERIAL_VERTEX_SHADOW*/
     var projected=light*vec4f(swayed,1.);
@@ -10,6 +64,7 @@ priv const WGSL_MAIN_PART_1: str = r#"    var swayed=model_foliage(rest_p,m[3].x
     return CasterPoint(projected,swayed,shape.local_p);
 }
 fn solid_caster(corner:u32,instance:ModelInstance,light:mat4x4f)->vec4f{
+    if row_moved(instance){return light*vec4f(moved_vertices[moved_at(instance,corner)].p,1.);}
     let slab=slab_for(instance.refs.w);
     let v=projected_vertex(corner,instance.refs,instance.custom_mat.z,false,slab.w);
     return caster_point(corner,v,instance,light,slab).projected;
@@ -22,7 +77,9 @@ fn solid_caster(corner:u32,instance:ModelInstance,light:mat4x4f)->vec4f{
 }
 fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
     let slab=slab_for(instance.refs.w);
-    let v=projected_vertex(corner,instance.refs,instance.custom_mat.z,true,slab.w);
+    var v:ModelVertex;
+    if row_moved(instance){v=model_decode(corner,true,false,false,false);}
+    else{v=projected_vertex(corner,instance.refs,instance.custom_mat.z,true,slab.w);}
     let clip=caster_point(corner,v,instance,light,slab);
     let mask=instance.glow.w>0.&&instance.response.w<.5;
 
@@ -39,6 +96,22 @@ fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
 }
 @vertex fn visual_near(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->ModelShadow{return model_shadow(corner,model_instances[inst],f.sun_near);}
 @vertex fn visual_far(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->ModelShadow{return model_shadow(corner,model_instances[inst],f.sun_far);}
+
+
+@group(0) @binding(65) var<storage,read_write> moved_out:array<MovedVertex>;
+@group(0) @binding(66) var<storage,read> moved_runs:array<vec2u>;
+@compute @workgroup_size(64) fn move_vertices(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32){
+    let run=moved_runs[group.x];
+    let corner=run.y+lane;
+
+    if (corner&1023u)>=(model_words[(corner>>10u)*64u+15u]&65535u){return;}
+    let o=visual_vertex(run.x,corner,false);
+    let back=o.p-moved_from;
+    var axis=moved_axis(o.tangent.xyz);
+    if o.tangent.w==0.{axis=0u;}else if o.tangent.w<0.{axis|=0x80000000u;}
+    moved_out[group.x*64u+lane]=MovedVertex(o.p,pack2x16float(back.xy),pack2x16float(vec2f(back.z,moved_scale)),
+        pack2x16snorm(oct_encode(o.n)),axis,moved_axis(o.flow));
+}
 
 
 
@@ -649,77 +722,4 @@ fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:F
 }
 fn encode_id(i:u32)->vec3f{
     return vec3f(f32(i&255u),f32((i>>8u)&255u),f32((i>>16u)&255u))/255.;
-}
-
-
-
-fn coverage_test(v:Varying){
-   let kind=v.props.z;
-   let ux=dpdx(v.uv);let uy=dpdy(v.uv);
-   let span=max(length(ux),length(uy));
-   if kind>=64u{
-       let coverage=model_alpha(kind,v.uv,ux,uy)*oe_mask_alpha(v.vertex_mask);
-       if v.dye.w<0.{
-
-           if coverage<=strand_dither(v.pos.xy,v.data.w)*.9999{discard;}
-       } else if coverage<v.dye.w||v.albedo.a*select(1.,coverage,v.data.y>.5)<.005{discard;}
-
-       if (v.custom_mat.z&SOLID_FADE)!=0u&&v.data.w<=strand_dither(v.pos.xy,0.)*.9999{discard;}
-       /*OE_CUSTOM_MATERIAL_MASK*/
-   }
-   if kind>=29u&&kind<64u{
-       let slot=fixed_layer(kind);
-       let config=surfaces.layer[slot];
-       if (u32(config.z)&1u)!=0u{
-           let lod=max(config.y,log2(max(.001,span*config.w))-.36);
-           let alpha=surface_color(slot,v.uv,lod).a;
-           let coverage=card_alpha(alpha,v.uv,vec2f(oe_mask_alpha(v.vertex_mask),v.albedo.a));
-           if coverage<threshold(slot,span){discard;}
-       }
-   }
-}
-
-
-
-fn id_wanted(v:Varying)->bool{
-   if f.settings.z!=4u||f.mask.x==0u{return true;}
-   let tag=u32(v.data.x);
-   return tag>=f.mask.x&&tag<=f.mask.y&&(f.mask.z!=1u||v.props.z==9u||v.props.z==25u);
-}
-
-
-
-
-@fragment fn pane_tint(v:Varying)->@location(0) vec4f{
-    let ds=dpdx(v.uv);let dt=dpdy(v.uv);
-    let bent=pane_round(v.p,v.n);
-    let coverage=model_alpha(v.props.z,v.uv,ds,dt)*oe_mask_alpha(v.vertex_mask);
-    var tone=v.albedo.rgb;
-    let slot=v.props.z-64u;
-    if v.props.z>=64u&&v.props.z<MODEL_LAYER_END&&loaded(slot)&&!glass_pane(v.data.y){
-        let config=surfaces.layer[slot];
-        tone*=rgb(surface_color(slot,v.uv,max(config.y,log2(max(.001,max(length(ds),length(dt))*config.w))-.36)).rgb);
-    }
-    let opacity=sat(v.albedo.a*select(1.,coverage,v.data.y>.5));
-    let layer=coating(v.props.w);
-    var passed=vec3f(1.-opacity);
-    if layer.family==2u{passed=pane_passes(v.p,v.n,bent,tone,opacity,layer.weight,layer.reflectance,(v.custom_mat.z&CLOSED_PIECE)!=0u);}
-    if coverage<v.dye.w{discard;}
-    return vec4f(passed,pane_reach(v.p));
-}
-
-
-@fragment fn id_coverage(v:Varying)->Pixel{
-   coverage_test(v);
-   if !id_wanted(v){discard;}
-   let id=select(u32(v.data.x),v.props.z+1u,f.settings.z==12u);
-   var o:Pixel;
-   o.color=vec4f(encode_id(id),1.);
-   return o;
-}
-@fragment fn coverage(v:Varying)->Pixel{
-   coverage_test(v);
-   var o:Pixel;
-   /*OE_COVERAGE_ID*/
-   return o;
 "#
