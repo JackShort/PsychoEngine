@@ -2,7 +2,15 @@
 /// `scripts/shader_texts.py` writes this file. Change the `.wgsl` file, then run it.
 namespace pe_render_shaders
 
-priv const WGSL_SCREEN_PART_2: str = r#"        let bx=exp(along_x*along_x*(-2.29/(bh_sigma*bh_sigma)));
+priv const WGSL_SCREEN_PART_2: str = r#"        if holding&&cur_vm{has_vm=true;held_d=-exact_center.w;}
+        let bh_sigma=mix(.85,.62,upscale_t);
+        let l2_tight=mix(1.,1.35,upscale_t);
+        let c_din=(vec2f(cur_px)+.5)-in_pos;
+        let low_in=max(c_din-1.,.5-in_pos);
+        let high_in=min(c_din+1.,vec2f(img_max)+.5-in_pos);
+        let along_x=vec3f(low_in.x,c_din.x,high_in.x);
+        let along_y=vec3f(low_in.y,c_din.y,high_in.y);
+        let bx=exp(along_x*along_x*(-2.29/(bh_sigma*bh_sigma)));
         let by=exp(along_y*along_y*(-2.29/(bh_sigma*bh_sigma)));
         let lx=tsr_lanczos2(along_x*l2_tight);
         let ly=tsr_lanczos2(along_y*l2_tight);
@@ -67,15 +75,23 @@ priv const WGSL_SCREEN_PART_2: str = r#"        let bx=exp(along_x*along_x*(-2.2
         corr_rgb=cur_rgb;
     }
     let old=uv-velocity-f.aux.zw*vec2f(.5,-.5);
+
+
+
+
+    if f.motion_ctrl.w<0.{
+        let was=textureLoad(history,vec2i(v.pos.xy),0);
+        let waits=waits_after_move(was.w);
+        let by=max(length((old-v.uv)*f.screen.xy),length((old+velocity-movement_center.xy-v.uv)*f.screen.xy));
+        let rests=reactive<.01&&by<.02;
+        out_w=with_wait(out_w,select(MOVED_WAIT,max(waits,1u)-1u,rests));
+        if rests&&waits==0u&&f.motion_ctrl.w>-1.{
+            let sum=mix(taa_tonemap_g(was.rgb,gain),taa_tonemap_g(corr_rgb,gain),-f.motion_ctrl.w);
+            return vec4f(clamp(taa_untonemap_g(sum,inv_gain),vec3f(0.),vec3f(65504.)),out_w);
+        }
+    }
     if any(abs(old-.5)>vec2f(.5))||cut_history{
         return vec4f(cur_rgb,out_w);
-    }
-
-
-    if f.motion_ctrl.w<0.&&reactive<.01&&length((old-v.uv)*f.screen.xy)<.02{
-        let was=textureLoad(history,vec2i(v.pos.xy),0).rgb;
-        let sum=mix(taa_tonemap_g(was,gain),taa_tonemap_g(corr_rgb,gain),-f.motion_ctrl.w);
-        return vec4f(clamp(taa_untonemap_g(sum,inv_gain),vec3f(0.),vec3f(65504.)),out_w);
     }
     let dim=f.screen.zw;
     let inv=1./dim;
@@ -706,20 +722,4 @@ fn vel_tile_max(@builtin(global_invocation_id) gid:vec3u,@builtin(workgroup_id) 
     }
     tile_vel[lid]=entry;
     workgroupBarrier();
-    for(var stride=128u;stride>0u;stride>>=1u){
-        if lid<stride{
-            let a=tile_vel[lid];
-            let b=tile_vel[lid+stride];
-            let best=select(a,b,b.z>a.z);
-            tile_vel[lid]=vec4f(best.xyz,min(a.w,b.w));
-        }
-        workgroupBarrier();
-    }
-    if lid==0u{
-        let td=textureDimensions(vel_out);
-        if wid.x<td.x&&wid.y<td.y{
-            textureStore(vel_out,vec2i(wid.xy),tile_vel[0]);
-        }
-    }
-}
 "#

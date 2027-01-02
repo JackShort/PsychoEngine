@@ -1,0 +1,36 @@
+/// The level behind the start screen, and the one of a game that is paused.
+namespace pe_player_desktop
+
+test "the level lives behind the start screen and stands still in a paused game" {
+    provide {
+        pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc,
+        card_turn.Shared,
+    } {
+        let root = fixture_root("first-uses")
+        let .Ok(run) = pe_project.start_game_venom(read_folder(root), .None) else { assert false; return }
+        let .Ok((pack, files, _)) = cooked_scene(root, read_folder(root), art.BlockFormat.Bc7) else { assert false; return }
+        defer { art.PackFiles.close(files) }
+        let keeper = pe_render.Keeper.new(256u32, 144u32, 1u64 << 30u64)
+        let opts = pe_stage.SceneOptions { drawn: [256u32, 144u32], shown: [256u32, 144u32], traces: false }
+        let .Ok(scene) = ShownScene.open_stage(mut keeper, move pack, run.state.play, move opts) else { assert false; return }
+        // The start screen: the simulation waits, and wind, water and sky follow the clock of the program.
+        for at in [2.0f32, 2.5f32, 3.0f32] {
+            scene.behind_menu(true, at)
+            assert scene.draw(mut keeper, run.state.play, 1.0f32) is .Ok(())
+            std.test.assert_eq("seconds behind the start screen", scene.stage[0u64].picture.lens.seconds, at)
+            assert scene.stage[0u64].picture.lens.still && !scene.fresh
+        }
+        // The game begins with a picture of its own, by its own clock.
+        scene.behind_menu(false, 3.5f32)
+        assert scene.fresh
+        assert run.step_n(90u32).is_ok()
+        scene.tick(run.state.play, 90u32)
+        // Paused, the program's clock goes on and the picture's does not.
+        for at in [4.0f32, 5.0f32, 6.0f32] {
+            scene.behind_menu(false, at)
+            assert scene.draw(mut keeper, run.state.play, 1.0f32) is .Ok(())
+            std.test.assert_eq("seconds in the paused game", scene.stage[0u64].picture.lens.seconds, run.state.tick.to_f32() / 60.0f32)
+            assert !scene.stage[0u64].picture.lens.still
+        }
+    }
+}
