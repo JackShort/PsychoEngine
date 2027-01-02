@@ -130,7 +130,7 @@ The engine does not acquire MetaHumans, so there is no acceptance step like [Fab
 ## What is verified
 
 ```sh
-./scripts/with-env venom test --release plugins/importers/src/fbx_simplify_audio_tests.blood
+./scripts/with-env venom test --release ffi/codecs/fbx_import_tests.blood
 ./scripts/with-env venom test --release plugins/importers/src/locomotion_tests.blood
 ./scripts/with-env venom test --release plugins/importers/src/hair_import_tests.blood
 ./scripts/with-env venom test --release plugins/character-animation/src/facial_bridge_tests.blood
