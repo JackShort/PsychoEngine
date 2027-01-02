@@ -86,14 +86,14 @@ priv fn fab_node_mask(scene: view ImportedScene, remap: [i64], settings: std.jso
     mask
 }
 
-priv fn fab_model_scene(file: str,bytes: [u8],archive: Option<view ArchiveMap>,settings: std.json.Value)
+priv fn fab_model_scene(file: str,bytes: [u8],archive: Option<view ArchiveMap>,settings: std.json.Value,brought: Option<view pe_codec.SortedMap<Vec<u8>>>)
     -> ImportedScene fails { ImportError } {
     let limits=ImportLimits.verified_model(bytes.len())
-    let scene=fab_bare_scene(file,bytes,archive,settings,limits)?
+    let scene=fab_bare_scene(file,bytes,archive,settings,limits,brought)?
     give_pictures(mut scene,file,settings,archive,.None,false)?
     move scene
 }
-priv fn fab_bare_scene(file: str,bytes: [u8],archive: Option<view ArchiveMap>,settings: std.json.Value,limits: ImportLimits)
+priv fn fab_bare_scene(file: str,bytes: [u8],archive: Option<view ArchiveMap>,settings: std.json.Value,limits: ImportLimits,brought: Option<view pe_codec.SortedMap<Vec<u8>>>)
     -> ImportedScene fails { ImportError } {
     if !fab_model_name(file) || bytes_starts_with_str(bytes,"PK") {
         fail .InvalidFormat { reason:"Expected a GLB, glTF, FBX or OBJ member" }
@@ -101,7 +101,7 @@ priv fn fab_bare_scene(file: str,bytes: [u8],archive: Option<view ArchiveMap>,se
     match detect_format(file,bytes) {
         .Glb | .Gltf => parse_gltf_scene(file,bytes,archive,limits,PureFallbackCodecSeam {},.None,.Some(settings))?
         .FbxBinary | .FbxAscii => {
-            let scene=parse_fbx_scene(file,bytes,limits)?
+            let scene=read_fbx_scene(file,bytes,limits,brought)?
             let ids=Vec.new<i64>()
             let visible=fab_node_mask(scene,ids.view_of(),settings)?
             keep_visible_meshes(mut scene,visible.view_of())
@@ -112,7 +112,7 @@ priv fn fab_bare_scene(file: str,bytes: [u8],archive: Option<view ArchiveMap>,se
     }
 }
 
-priv fn fab_choose_model(file: str,bytes: [u8],settings: std.json.Value)
+priv fn fab_choose_model(file: str,bytes: [u8],settings: std.json.Value,brought: Option<view pe_codec.SortedMap<Vec<u8>>> = .None)
     -> (str,ImportedScene) fails { ImportError } {
     let chosen=mo_json_str(settings,"file","")
     if !chosen.is_empty() && !pe_codec.safe_archive_name(chosen) {
@@ -120,7 +120,7 @@ priv fn fab_choose_model(file: str,bytes: [u8],settings: std.json.Value)
     }
     if !bytes_starts_with_str(bytes,"PK") {
         if !chosen.is_empty() && chosen!=file { fail .InvalidData { reason:"Source model name does not match" } }
-        return (file.clone(),fab_model_scene(file,bytes,.None,settings)?)
+        return (file.clone(),fab_model_scene(file,bytes,.None,settings,brought)?)
     }
     let archive=fab_model_archive(bytes)?
     if chosen.is_empty() {
@@ -133,7 +133,7 @@ priv fn fab_choose_model(file: str,bytes: [u8],settings: std.json.Value)
     let .Some(member)=archive.files.get_view(chosen) else {
         fail .InvalidData { reason:"Missing model member in archive" }
     }
-    let scene=fab_model_scene(chosen,member.view_of(),.Some(archive),settings)?
+    let scene=fab_model_scene(chosen,member.view_of(),.Some(archive),settings,brought)?
     (move chosen,move scene)
 }
 
@@ -150,8 +150,9 @@ priv fn stage_fab_model(
     let filename=mo_json_str(source,"file","")
     let file=if !catalogued && filename.is_empty() {fallback} else {filename}
     let _=mo_json_opt_str(settings,"file")?
-    let (member,scene)=fab_choose_model(file,raw,settings) catch {
-        e => fail pe_plugin.refused("import_failed",e.message(),"{}")
+    let (member,scene)=match with_fbx_scenes(mut ctx,|read| try fab_choose_model(file,raw,settings,read))? {
+        .Ok(found) => move found
+        .Err(e) => fail pe_plugin.refused("import_failed",e.message(),"{}")
     }
     let packed=std.json.object()
     if settings is .Object {keys,values} {

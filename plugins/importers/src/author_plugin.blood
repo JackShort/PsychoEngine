@@ -134,7 +134,7 @@ impl pe_plugin.AuthorPlugin for ImportersAuthorPlugin {
             }
             let seam = PureFallbackCodecSeam {}
             let o = std.json.object()
-            match try import_scene_auto(file, raw.view_of(), .None, limits, seam) {
+            match with_fbx_scenes(mut ctx, |read| try import_scene_auto(file, raw.view_of(), .None, limits, seam, read))? {
                 .Ok(sc) => {
                     let rep = validate_scene(sc, limits)
                     let iss = Vec.with_capacity<std.json.Value>(rep.issues.len())
@@ -217,8 +217,9 @@ impl pe_plugin.AuthorPlugin for ImportersAuthorPlugin {
             let asset_id = mo_json_str(args, "id", "")
             if !asset_id.is_empty() {
                 let settings_str = std.json.encode<std.json.Value>(settings_val)
-                let cooked = import_selected_model(file, raw.view_of(), settings_str, limits) catch {
-                    e => fail pe_plugin.refused("import_failed", e.message(), "{}")
+                let cooked = match with_fbx_scenes(mut ctx, |read| try import_selected_model(file, raw.view_of(), settings_str, limits, read))? {
+                    .Ok(made) => move made
+                    .Err(e) => fail pe_plugin.refused("import_failed", e.message(), "{}")
                 }
                 let byte_len = cooked.vmd1_bytes.len()
                 let digest = ctx.keep("model", move cooked.vmd1_bytes)
@@ -238,8 +239,9 @@ impl pe_plugin.AuthorPlugin for ImportersAuthorPlugin {
             if args.get_view("mergeStatic") is .Some(v) { cfg.merge_static = v.as_bool() ?? true }
             if args.get_view("weldVertices") is .Some(v) { cfg.weld_vertices = v.as_bool() ?? true }
             if args.get_view("generateTangents") is .Some(v) { cfg.generate_tangents = v.as_bool() ?? true }
-            let outcome = import_and_cook_metered(file, raw.view_of(), cfg, limits, PureFallbackCodecSeam {}) catch {
-                e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message() }
+            let outcome = match with_fbx_scenes(mut ctx, |read| try import_and_cook_metered(file, raw.view_of(), cfg, limits, PureFallbackCodecSeam {}, read))? {
+                .Ok(made) => move made
+                .Err(e) => fail pe_plugin.PluginError.InvalidCommand { reason: e.message() }
             }
             let pkg = outcome.package
             let ws = Vec.with_capacity<std.json.Value>(pkg.warnings.len())
@@ -272,7 +274,16 @@ impl pe_plugin.AuthorPlugin for ImportersAuthorPlugin {
             }
             let cfg = CookSettings.default()
             if args.get_view("mergeStatic") is .Some(v) { cfg.merge_static = v.as_bool() ?? true }
-            let results = cook_batch_parallel(items.view_of(), cfg, ImportLimits.default())
+            // First what the host has to read, so that nothing is cooked twice
+            let brought = pe_codec.SortedMap.new<Vec<u8>>()
+            for item in items {
+                match detect_format(item.file, item.bytes.view_of()) { .FbxBinary | .FbxAscii | .Zip => {}, _ => continue }
+                loop {
+                    let .Err(why) = (try import_scene_auto(item.file, item.bytes.view_of(), .None, ImportLimits.default(), PureFallbackCodecSeam {}, .Some(brought))) else { break }
+                    if !bring_fbx_scene(mut ctx, why, mut brought)? { break }
+                }
+            }
+            let results = cook_batch_parallel(items.view_of(), cfg, ImportLimits.default(), .Some(brought))
             let succeeded: u64 = 0u64
             let failed: u64 = 0u64
             let rows = Vec.with_capacity<std.json.Value>(results.len())

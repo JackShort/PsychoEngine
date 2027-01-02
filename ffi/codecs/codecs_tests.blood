@@ -2,7 +2,7 @@
 /// - `@derive(abi.C)` + C `_Static_assert` + live C `pe_codec_layout_report` lockstep
 /// - Live RFC 7932 Brotli compress/decompress roundtrip
 /// - Live vendored `meshoptimizer v0.22` vertex-cache optimization, FIFO, meshlet bounds, & simplification
-/// - Live vendored `ufbx v0.16.0` real FBX 7.4 scene parsing & cleanup
+/// - Live vendored `ufbx 0.25.0`: an FBX scene as a block, and the sentences for files that it refuses
 /// - Live vendored `miniaudio 0.11.21` real RIFF/WAVE -> `f32` PCM decoding & sample verification
 namespace pe.ffi.codecs
 
@@ -13,8 +13,8 @@ test "C struct layout lockstep via @derive(abi.C) and live C sizeof/alignof repo
             brotli_res_size: 0u32, brotli_res_align: 0u32,
             simp_spec_size: 0u32, simp_spec_align: 0u32,
             simp_res_size: 0u32, simp_res_align: 0u32,
-            ufbx_opts_size: 0u32, ufbx_opts_align: 0u32,
-            ufbx_info_size: 0u32, ufbx_info_align: 0u32,
+            fbx_spec_size: 0u32, fbx_spec_align: 0u32,
+            fbx_res_size: 0u32, fbx_res_align: 0u32,
             ma_res_size: 0u32, ma_res_align: 0u32,
         }
         CodecsRaw.layout_report(mut rep)
@@ -26,17 +26,17 @@ test "C struct layout lockstep via @derive(abi.C) and live C sizeof/alignof repo
         assert rep.simp_spec_align.to_u64()  == std.mem.align_of<PeMeshoptSimplifySpec>()
         assert rep.simp_res_size.to_u64()    == std.mem.size_of<PeMeshoptSimplifyResult>()
         assert rep.simp_res_align.to_u64()   == std.mem.align_of<PeMeshoptSimplifyResult>()
-        assert rep.ufbx_opts_size.to_u64()   == std.mem.size_of<PeUfbxLoadOpts>()
-        assert rep.ufbx_opts_align.to_u64()  == std.mem.align_of<PeUfbxLoadOpts>()
-        assert rep.ufbx_info_size.to_u64()   == std.mem.size_of<PeUfbxSceneInfo>()
-        assert rep.ufbx_info_align.to_u64()  == std.mem.align_of<PeUfbxSceneInfo>()
+        assert rep.fbx_spec_size.to_u64()   == std.mem.size_of<PeFbxSpec>()
+        assert rep.fbx_spec_align.to_u64()  == std.mem.align_of<PeFbxSpec>()
+        assert rep.fbx_res_size.to_u64()   == std.mem.size_of<PeFbxResult>()
+        assert rep.fbx_res_align.to_u64()  == std.mem.align_of<PeFbxResult>()
         assert rep.ma_res_size.to_u64()      == std.mem.size_of<PeMiniaudioDecodeResult>()
         assert rep.ma_res_align.to_u64()     == std.mem.align_of<PeMiniaudioDecodeResult>()
 
         let hdr = codecs_abi_header()
         assert hdr.contains("PeCodecCaps")
         assert hdr.contains("PeMeshoptSimplifySpec")
-        assert hdr.contains("PeUfbxSceneInfo")
+        assert hdr.contains("PeFbxSpec") && hdr.contains("PeFbxResult")
         assert hdr.contains("PeMiniaudioDecodeResult")
     }
 }
@@ -235,38 +235,6 @@ test "live vendored meshoptimizer v0.22 vertex-cache, FIFO, meshlets bound, and 
     }
 }
 
-test "live vendored ufbx v0.16.0 parses real FBX 7.4 scene in memory" {
-    provide { CodecsRaw } {
-        let fbx = b"; FBX 7.4.0 project file\nFBXHeaderExtension:  {\n\tFBXHeaderVersion: 1003\n\tFBXVersion: 7400\n}\nGlobalSettings:  {\n\tVersion: 1000\n\tProperties70:  {\n\t\tP: \"UnitScaleFactor\", \"double\", \"Number\", \"\",100\n\t}\n}\nObjects:  {\n\tGeometry: 1001, \"Geometry::TriMesh\", \"Mesh\" {\n\t\tVertices: *9 {\n\t\t\ta: 0,0,0, 1,0,0, 0,1,0\n\t\t}\n\t\tPolygonVertexIndex: *3 {\n\t\t\ta: 0,1,-3\n\t\t}\n\t}\n\tModel: 2001, \"Model::TriNode\", \"Mesh\" {\n\t\tVersion: 232\n\t}\n\tMaterial: 3001, \"Material::StoneMat\", \"\" {\n\t\tVersion: 102\n\t}\n}\nConnections:  {\n\tC: \"OO\",1001,2001\n\tC: \"OO\",3001,2001\n\tC: \"OO\",2001,0\n}\n"
-        let opts = PeUfbxLoadOpts {
-            generate_missing_normals: 1u32
-            triangulate: 1u32
-            load_external_files: 0u32
-            target_unit_cm: 0u32
-        }
-        let info = PeUfbxSceneInfo {
-            scene_handle: 0u64, node_count: 0u32, mesh_count: 0u32,
-            material_count: 0u32, anim_stack_count: 0u32, unit_meters: 0.0f32, status: -99i32,
-        }
-        CodecsRaw.ufbx_load_memory(fbx, opts, mut info)
-        assert info.status == CODEC_OK
-        assert info.scene_handle != 0u64
-        assert info.mesh_count == 1u32
-        assert info.material_count == 1u32
-        assert info.node_count >= 2u32
-        CodecsRaw.ufbx_free_scene(info.scene_handle)
-
-        // Corrupt input returns CODEC_ERR_CORRUPT_DATA (never UNAVAILABLE)
-        let bad_info = PeUfbxSceneInfo {
-            scene_handle: 0u64, node_count: 0u32, mesh_count: 0u32,
-            material_count: 0u32, anim_stack_count: 0u32, unit_meters: 0.0f32, status: 0i32,
-        }
-        CodecsRaw.ufbx_load_memory(b"NOT_AN_FBX_FILE", opts, mut bad_info)
-        assert bad_info.status == CODEC_ERR_CORRUPT_DATA
-        assert bad_info.scene_handle == 0u64
-    }
-}
-
 priv fn wav_put_u16_le(mut buf: [u8], off: u64, v: u16) {
     buf[off + 0u64] = (v & 255u16).to_u8()
     buf[off + 1u64] = ((v >> 8u16) & 255u16).to_u8()
@@ -333,39 +301,28 @@ test "live vendored miniaudio 0.11.21 decodes real 48kHz stereo WAV to f32 PCM" 
     }
 }
 
-priv fn ufbx_read_u32_le(b: [u8], at: u64) -> u32 {
-    b[at].to_u32() | (b[at + 1u64].to_u32() << 8u32) | (b[at + 2u64].to_u32() << 16u32) | (b[at + 3u64].to_u32() << 24u32)
-}
+priv const CODEC_FBX: [u8] = b"; FBX 7.4.0 project file\nFBXHeaderExtension:  {\n\tFBXHeaderVersion: 1003\n\tFBXVersion: 7400\n}\nGlobalSettings:  {\n\tVersion: 1000\n\tProperties70:  {\n\t\tP: \"UnitScaleFactor\", \"double\", \"Number\", \"\",1\n\t}\n}\nObjects:  {\n\tGeometry: 100, \"Geometry::Panel\", \"Mesh\" {\n\t\tVertices: *12 {\n\t\t\ta: 0,0,0, 100,0,0, 100,100,0, 0,100,0\n\t\t}\n\t\tPolygonVertexIndex: *4 {\n\t\t\ta: 0,1,2,-4\n\t\t}\n\t}\n\tModel: 200, \"Model::PanelNode\", \"Mesh\" {\n\t\tVersion: 232\n\t}\n\tMaterial: 250, \"Material::Metal\", \"\" {\n\t\tVersion: 102\n\t\tProperties70:  {\n\t\t\tP: \"DiffuseColor\", \"Color\", \"\", \"A\",0.8,0.4,0.2\n\t\t}\n\t}\n\tDeformer: 420, \"Deformer::Expressions\", \"BlendShape\" {\n\t\tVersion: 100\n\t}\n\tDeformer: 421, \"SubDeformer::Lift\", \"BlendShapeChannel\" {\n\t\tVersion: 100\n\t\tProperties70:  {\n\t\t\tP: \"DeformPercent\", \"Number\", \"\", \"A\",25\n\t\t}\n\t\tDeformPercent: 25\n\t\tFullWeights: *1 { a: 100 }\n\t}\n\tGeometry: 422, \"Geometry::Lift\", \"Shape\" {\n\t\tVersion: 100\n\t\tIndexes: *2 { a: 2,3 }\n\t\tVertices: *6 { a: 0,0,100, 0,0,100 }\n\t}\n\tAnimationStack: 300, \"AnimStack::Take1\", \"\" {\n\t\tProperties70:  {\n\t\t\tP: \"LocalStop\", \"KTime\", \"Time\", \"\",46186158000\n\t\t}\n\t}\n\tAnimationLayer: 301, \"AnimLayer::BaseLayer\", \"\" {}\n\tAnimationCurveNode: 430, \"AnimCurveNode::DeformPercent\", \"\" {\n\t\tProperties70:  {\n\t\t\tP: \"d|DeformPercent\", \"Number\", \"\", \"A\",0\n\t\t}\n\t}\n\tAnimationCurve: 431, \"AnimCurve::DeformPercent\", \"\" {\n\t\tDefault: 0\n\t\tKeyVer: 4008\n\t\tKeyTime: *2 { a: 0,46186158000 }\n\t\tKeyValueFloat: *2 { a: 0,100 }\n\t\tKeyAttrFlags: *2 { a: 4,4 }\n\t\tKeyAttrDataFloat: *8 { a: 0,0,0,0,0,0,0,0 }\n\t\tKeyAttrRefCount: *2 { a: 1,1 }\n\t}\n}\nConnections:  {\n\tC: \"OO\",100,200\n\tC: \"OO\",250,200\n\tC: \"OO\",200,0\n\tC: \"OO\",420,100\n\tC: \"OO\",421,420\n\tC: \"OO\",422,421\n\tC: \"OO\",301,300\n\tC: \"OO\",430,301\n\tC: \"OP\",430,421,\"DeformPercent\"\n\tC: \"OP\",431,430,\"d|DeformPercent\"\n}\n"
 
-test "live vendored ufbx v0.16.0 extracts full scene with mesh, material, morph target and animation" {
+test "ufbx reads a scene with a mesh, a shape and a clip, and says what is wrong with a file" {
     provide { CodecsRaw } {
-        assert std.mem.size_of<PeUfbxExtractResult>() == 24u64
-        assert std.mem.align_of<PeUfbxExtractResult>() == 8u64
+        let block = read_fbx(CODEC_FBX)
+        // The form of the block, 2, which `plugins/importers/src/fbx_block.blood` reads
+        assert block.len() > 600u64 && block[0u64..8u64] == b"PFBX\x02\0\0\0"
+        let text = std.text.from_utf8_lossy(block.view_of())
+        for name in ["PanelNode", "Metal", "Lift", "Take1"] { assert text.contains(name) }
+        // The same again, byte for byte
+        assert read_fbx(CODEC_FBX) == block
 
-        let fbx = b"; FBX 7.4.0 project file\nFBXHeaderExtension:  {\n\tFBXHeaderVersion: 1003\n\tFBXVersion: 7400\n}\nGlobalSettings:  {\n\tVersion: 1000\n\tProperties70:  {\n\t\tP: \"UnitScaleFactor\", \"double\", \"Number\", \"\",1\n\t}\n}\nObjects:  {\n\tGeometry: 100, \"Geometry::Panel\", \"Mesh\" {\n\t\tVertices: *12 {\n\t\t\ta: 0,0,0, 100,0,0, 100,100,0, 0,100,0\n\t\t}\n\t\tPolygonVertexIndex: *4 {\n\t\t\ta: 0,1,2,-4\n\t\t}\n\t}\n\tModel: 200, \"Model::PanelNode\", \"Mesh\" {\n\t\tVersion: 232\n\t}\n\tMaterial: 250, \"Material::Metal\", \"\" {\n\t\tVersion: 102\n\t\tProperties70:  {\n\t\t\tP: \"DiffuseColor\", \"Color\", \"\", \"A\",0.8,0.4,0.2\n\t\t}\n\t}\n\tDeformer: 420, \"Deformer::Expressions\", \"BlendShape\" {\n\t\tVersion: 100\n\t}\n\tDeformer: 421, \"SubDeformer::Lift\", \"BlendShapeChannel\" {\n\t\tVersion: 100\n\t\tProperties70:  {\n\t\t\tP: \"DeformPercent\", \"Number\", \"\", \"A\",25\n\t\t}\n\t\tDeformPercent: 25\n\t\tFullWeights: *1 { a: 100 }\n\t}\n\tGeometry: 422, \"Geometry::Lift\", \"Shape\" {\n\t\tVersion: 100\n\t\tIndexes: *2 { a: 2,3 }\n\t\tVertices: *6 { a: 0,0,100, 0,0,100 }\n\t}\n\tAnimationStack: 300, \"AnimStack::Take1\", \"\" {\n\t\tProperties70:  {\n\t\t\tP: \"LocalStop\", \"KTime\", \"Time\", \"\",46186158000\n\t\t}\n\t}\n\tAnimationLayer: 301, \"AnimLayer::BaseLayer\", \"\" {}\n\tAnimationCurveNode: 430, \"AnimCurveNode::DeformPercent\", \"\" {\n\t\tProperties70:  {\n\t\t\tP: \"d|DeformPercent\", \"Number\", \"\", \"A\",0\n\t\t}\n\t}\n\tAnimationCurve: 431, \"AnimCurve::DeformPercent\", \"\" {\n\t\tDefault: 0\n\t\tKeyVer: 4008\n\t\tKeyTime: *2 { a: 0,46186158000 }\n\t\tKeyValueFloat: *2 { a: 0,100 }\n\t\tKeyAttrFlags: *2 { a: 4,4 }\n\t\tKeyAttrDataFloat: *8 { a: 0,0,0,0,0,0,0,0 }\n\t\tKeyAttrRefCount: *2 { a: 1,1 }\n\t}\n}\nConnections:  {\n\tC: \"OO\",100,200\n\tC: \"OO\",250,200\n\tC: \"OO\",200,0\n\tC: \"OO\",420,100\n\tC: \"OO\",421,420\n\tC: \"OO\",422,421\n\tC: \"OO\",301,300\n\tC: \"OO\",430,301\n\tC: \"OP\",430,421,\"DeformPercent\"\n\tC: \"OP\",431,430,\"d|DeformPercent\"\n}\n"
-
-        let res = PeUfbxExtractResult { buf_ptr: 0u64, byte_len: 0u64, status: -99i32, _pad: 0u32 }
-        CodecsRaw.ufbx_extract_scene(fbx, 20u32, mut res)
-        assert res.status == CODEC_OK
-        assert res.buf_ptr != 0u64
-        assert res.byte_len >= 28u64
-
-        let buf = Vec.filled<u8>(res.byte_len, 0u8)
-        assert CodecsRaw.ufbx_copy_buf(res.buf_ptr, res.byte_len, mut buf.items.slice_mut(0u64, res.byte_len)) == CODEC_OK
-        CodecsRaw.ufbx_free_buf(res.buf_ptr)
-
-        let bv = buf.view_of()
-        // Magic "UFBX", version 1
-        assert bv[0u64] == 85u8 && bv[1u64] == 70u8 && bv[2u64] == 66u8 && bv[3u64] == 88u8
-        assert ufbx_read_u32_le(bv, 4u64) == 1u32
-        let node_cnt = ufbx_read_u32_le(bv, 8u64)
-        let mat_cnt  = ufbx_read_u32_le(bv, 12u64)
-        let mesh_cnt = ufbx_read_u32_le(bv, 16u64)
-        let anim_cnt = ufbx_read_u32_le(bv, 24u64)
-        assert node_cnt >= 2u32
-        assert mat_cnt == 1u32
-        assert mesh_cnt == 1u32
-        assert anim_cnt == 1u32
+        let whole: [u8] = CODEC_FBX
+        let wrong: Vec<(Vec<u8>, str)> = [
+            (std.bytes.of_str("no FBX file at all, but some text"), "ends too early"), (Vec.new<u8>(), "ends too early"),
+            (whole[0u64..whole.len() / 2u64].to_vec(), "is damaged"), (b"Kaydara FBX Binary  \0\x1a\0\xe8\x1c\0\0\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff".to_vec(), ""),
+        ]
+        for (file, why) in wrong {
+            let said = std.text.from_utf8_lossy(read_fbx(file.view_of()).view_of())
+            if !said.contains(why) { std.test.assert_eq("a file of ${file.len()} bytes $said", "", why) }
+            assert !said.is_empty() && !said.starts_with("PFBX")
+        }
     }
 }
 

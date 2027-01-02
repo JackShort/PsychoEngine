@@ -39,15 +39,28 @@ pub fn cook_model_with_files(
     let used = empty_object()
     // What was looked for and is not there. It tells one round from the next as much as what was found.
     let missing: Vec<str> = []
-    for round in 0u64..MOST_ROUNDS {
-        let key = kept_import_name(raw_digest, name, settings_json, if round == 0u64 { "" } else { "${std.json.encode<std.json.Value>(used)} ${std.text.join(missing, "\n")}" })
+    // An FBX file that the host read adds nothing that the file did not say. So only files beside it tell rounds apart.
+    let looked = false
+    for _round in 0u64..MOST_ROUNDS {
+        let key = kept_import_name(raw_digest, name, settings_json, if !looked { "" } else { "${std.json.encode<std.json.Value>(used)} ${std.text.join(missing, "\n")}" })
         let (made, fresh) = match kept_import(root, key) {
             .Some(before) => (move before, false)
-            .None => (if round == 0u64 { cook(name, raw, settings_json, .None)? } else { cook(name, raw, settings_json, .Some(brought))? }, true)
+            .None => (cook(name, raw, settings_json, if brought.is_empty() { .None } else { .Some(brought) })?, true)
+        }
+        if made.fbx is .Some(file) {
+            let entry = pe_plugin.fbx_scene_name(file.view_of())
+            if brought.contains(entry) { return .Err(EngineFault.new("import_failed", "$name asks for the same FBX file again")) }
+            let read = match Errands.run(root, pe_plugin.Ask.Fbx { bytes: file.clone() }) {
+                .Bytes { bytes } => move bytes
+                .Refused { code, message, .. } => return .Err(EngineFault.new(code, "$name: $message"))
+                _ => return .Err(EngineFault.new("import_failed", "$name: this host reads no FBX files"))
+            }
+            let _ = brought.insert(entry, move read)
+            continue
         }
         if made.wants.is_empty() {
             if !fresh { return .Ok(move made) }
-            if round > 0u64 {
+            if looked {
                 let report = object_value(made.report_json)
                 set_member(mut report, "files", used.clone())
                 made.report_json = std.json.encode<std.json.Value>(report)
@@ -57,6 +70,7 @@ pub fn cook_model_with_files(
         }
         if fresh { keep_import(root, key, made) }
         if made.wants.len() > MOST_WANTED { return .Err(EngineFault.new("limit_exceeded", "$name names ${made.wants.len()} files. The limit is $MOST_WANTED")) }
+        looked = true
         for want in made.wants {
             if brought.contains(want) { return .Err(EngineFault.new("import_failed", "$name asks for $want again")) }
             bring_companion(root, project, folder, want, mut brought, mut used)?

@@ -1,0 +1,115 @@
+/// Libraries in C that read files from anywhere run in a short-lived copy of `pe`. Only bytes that the caller has
+/// opened already cross the pipe. A file that stops its decoder ends in an answer, and never ends a live session.
+namespace engine
+
+priv const DECODER_SECONDS: u64 = 1_000_000_000u64
+/// The largest FBX block is 2 GB. See `ffi/codecs/fbx.blood`, whose own limit of time is shorter than this one.
+priv const FBX_REPLY_LIMIT: u64 = (2u64 << 30u64) + 4096u64
+priv const FBX_SECONDS: u64 = 300u64
+
+/// How a decoder ended: with its whole answer, or before it.
+enum DecoderEnd {
+    Whole(Vec<u8>)
+    Died { status: std.sys.Exit, stderr: str }
+}
+
+/// A copy of this program that does `work` and may take so many `seconds`.
+fn decoder_command(work: str, seconds: u64) -> Result<std.sys.Command, EngineFault> needs { std.sys.Process } {
+    let program = std.sys.Process.self_path() catch { _ => return .Err(EngineFault.new("worker_start", "the program that decodes this file was not found")) }
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, work)
+    std.sys.timeout(mut cmd, seconds * DECODER_SECONDS)
+    .Ok(move cmd)
+}
+
+/// Gives `cmd` the bytes of `header` and `bytes`, and takes its answer of no more than `most` bytes.
+fn decoder_reply(cmd: std.sys.Command, header: [u8], bytes: [u8], most: u64) -> Result<DecoderEnd, EngineFault> needs { std.sys.Process } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture,
+        own_group: true, reset_sigpipe: true, detached: false
+    }) catch { _ => return .Err(EngineFault.new("worker_start", "the program that decodes this file could not start")) }
+    // A child that stops while we write may close its pipe early. Reap it
+    // before interpreting a partial frame so its exit and stderr survive.
+    if (try child.write_all(header)).is_ok() { let _ = try child.write_all(bytes) }
+    child.close_stdin()
+    let reply = Vec.new<u8>()
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    loop {
+        buf.clear()
+        let got = child.read_stdout_some(mut buf) catch { _ => break }
+        if got == 0u64 { break }
+        if got > most - reply.len() {
+            child.abort()
+            return .Err(EngineFault.new("oversized_response", "the decoder answered with more than ${most >> 20u64} MB"))
+        }
+        reply.push_bytes(buf.view_of())
+    }
+    let result = child.close() catch { _ => return .Err(EngineFault.new("worker_stopped", "the decoder could not finish")) }
+    if result.status is .Code { code: 0u8 } { .Ok(.Whole(move reply)) } else { .Ok(.Died { status: result.status, stderr: result.stderr }) }
+}
+
+/// In the copy: all that it was given, if that is no more than `most` bytes.
+fn decoder_work(most: u64) -> Result<Vec<u8>, EngineFault> needs { std.sys.Stdio } {
+    let raw = Vec.new<u8>()
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    loop {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk) catch { _ => return .Err(EngineFault.new("invalid_request", "the decoder could not read its file")) }
+        if n == 0u64 { return .Ok(move raw) }
+        if raw.len() + n > most { return .Err(EngineFault.new("invalid_request", "the decoder was given more than ${most >> 20u64} MB")) }
+        raw.push_bytes(chunk.view_of())
+    }
+}
+
+/// What is in an FBX file, for the importers: a block that begins with `PFBX`, or the rest of a sentence that says what
+/// is wrong with the file.
+fn isolated_fbx(file: [u8]) -> Result<Vec<u8>, EngineFault> needs { std.sys.Process, std.sys.Env } {
+    match decoder_reply(decoder_command("__fbx", FBX_SECONDS)?, [], file, FBX_REPLY_LIMIT)? {
+        .Whole(read) => .Ok(move read)
+        .Died { status, stderr } => .Ok(std.bytes.of_str(fbx_death(status, stderr, worker_hidden())))
+    }
+}
+
+priv fn fbx_death(status: std.sys.Exit, stderr: str, hidden: world.Hidden) -> str {
+    "stopped the program that read it, so it is damaged. Save it again as FBX 2014 or newer, or as GLB.${quote_worker(stderr, .Some(status), hidden)}"
+}
+
+/// In the copy: reads the FBX file that it is given.
+pub fn serve_fbx() -> u8 needs { std.sys.Stdio, pe.ffi.codecs.CodecsRaw } {
+    let .Ok(file) = decoder_work(FBX_REPLY_LIMIT) else { return 2u8 }
+    if (try std.sys.Stdio.write_out(pe.ffi.codecs.read_fbx(file.view_of()).view_of())).is_ok() { 0u8 } else { 2u8 }
+}
+
+test "a decoder that exits during a request is reaped and its error kept" {
+    provide { std.sys.SystemProcess, std.sys.Env.Snapshot } {
+        let cmd = if std.os.target() is .Windows {
+            let c = std.sys.command("powershell.exe")
+            for word in ["-NoProfile", "-NonInteractive", "-Command"] { std.sys.arg(mut c, word) }
+            std.sys.arg(mut c, "[Console]::Error.WriteLine('codec failed'); exit 23")
+            move c
+        } else {
+            let c = std.sys.command("/bin/sh")
+            std.sys.arg(mut c, "-c")
+            std.sys.arg(mut c, "printf 'codec failed\\n' >&2; exit 23")
+            move c
+        }
+        std.sys.timeout(mut cmd, 10u64 * DECODER_SECONDS)
+        let data = Vec.filled<u8>(65536u64, 0u8)
+        let .Ok(.Died { status, stderr }) = decoder_reply(cmd, b"header", data.view_of(), 65536u64) else { assert false; return }
+        let said = fbx_death(status, stderr, worker_hidden())
+        assert said.contains("exit status: 23") && said.contains("codec failed")
+    }
+}
+
+test "a decoder gets all that it is given and may not answer with more than is allowed" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemProcess } {
+        let cmd = std.sys.command("/bin/cat")
+        std.sys.timeout(mut cmd, 10u64 * DECODER_SECONDS)
+        let data = Vec.filled<u8>(300_000u64, 7u8)
+        let .Ok(.Whole(back)) = decoder_reply(cmd, b"header", data.view_of(), 300_006u64) else { assert false; return }
+        assert back.len() == 300_006u64 && back[0u64..6u64] == b"header" && back[300_005u64] == 7u8
+        let .Err(e) = decoder_reply(cmd, b"header", data.view_of(), 200_000u64) else { assert false; return }
+        assert e.code == "oversized_response"
+    }
+}

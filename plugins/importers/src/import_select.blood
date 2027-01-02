@@ -36,7 +36,7 @@ priv fn zip_models(archive: ArchiveMap) -> Vec<str> {
 
 /// The scene of an import, of which `settings` may select a part. When the host `asks` and has not `brought` all the
 /// files that the model needs beside its own, `wants` of the scene names the rest.
-fn import_selected_scene(
+pub fn import_selected_scene(
     file: str, bytes: [u8], settings_json: str, limits: ImportLimits, brought: Option<view pe_codec.SortedMap<Vec<u8>>>, asks: bool,
 ) -> ImportedScene fails { ImportError } {
     let settings = std.json.Value.parse(if settings_json.is_empty() { "{}" } else { settings_json }) catch {
@@ -59,7 +59,7 @@ fn import_selected_scene(
             fail .InvalidData { reason: "settings.file ${chosen} is not in the ZIP. It holds ${std.text.join(models, ", ")}" }
         }
         if zip_model_rank(member) is .None { fail .InvalidData { reason: "settings.file ${chosen} is no model" } }
-        let inside = selected_scene(member, data.view_of(), .Some(archive), settings, limits)?
+        let inside = selected_scene(member, data.view_of(), .Some(archive), settings, limits, brought)?
         give_pictures(mut inside, member, settings, .Some(archive), brought, asks)?
         move inside
     } else {
@@ -72,7 +72,7 @@ fn import_selected_scene(
         let first = true
         let whole = ImportedScene.new(.Gltf, file)
         while true {
-            let missing = match try selected_scene(file, bytes, if first { .None } else { .Some(near) }, settings, limits) {
+            let missing = match try selected_scene(file, bytes, if first { .None } else { .Some(near) }, settings, limits, brought) {
                 .Ok(ready) => { whole = move ready; break }
                 .Err(.Beside { names }) => { if near.whole { fail .Beside { names: move names } }; move names }
                 .Err(e) => fail e
@@ -98,6 +98,7 @@ fn import_selected_scene(
 
 priv fn selected_scene(
     file: str, bytes: [u8], archive: Option<view ArchiveMap>, settings: std.json.Value, limits: ImportLimits,
+    brought: Option<view pe_codec.SortedMap<Vec<u8>>>,
 ) -> ImportedScene fails { ImportError } {
     let picks = false
     for key in ["nodes", "excludeNodes", "allNodes"] { if setting_given(settings, key) { picks = true } }
@@ -112,7 +113,7 @@ priv fn selected_scene(
     } else if gltf {
         parse_gltf_scene(file, bytes, archive, limits, PureFallbackCodecSeam {}, .None, .Some(settings))?
     } else {
-        let whole = import_scene_auto(file, bytes, archive, limits, PureFallbackCodecSeam {})?
+        let whole = import_scene_auto(file, bytes, archive, limits, PureFallbackCodecSeam {}, brought)?
         if format is .FbxBinary || format is .FbxAscii {
             let ids = Vec.new<i64>()
             let visible = fab_node_mask(whole, ids.view_of(), settings)?

@@ -71,35 +71,26 @@ typedef struct PeMeshoptSimplifyResult {
 _Static_assert(sizeof(PeMeshoptSimplifyResult) == 16, "PeMeshoptSimplifyResult size mismatch");
 _Static_assert(_Alignof(PeMeshoptSimplifyResult) == 4, "PeMeshoptSimplifyResult align mismatch");
 
-typedef struct PeUfbxLoadOpts {
-    uint32_t generate_missing_normals;
-    uint32_t triangulate;
-    uint32_t load_external_files;
-    uint32_t target_unit_cm;
-} PeUfbxLoadOpts;
-_Static_assert(sizeof(PeUfbxLoadOpts) == 16, "PeUfbxLoadOpts size mismatch");
-_Static_assert(_Alignof(PeUfbxLoadOpts) == 4, "PeUfbxLoadOpts align mismatch");
+typedef struct PeFbxSpec {
+    uint64_t memory_bytes; /* the most that the library may take */
+    uint64_t most_bytes;   /* the largest block */
+    uint32_t most_keys;
+    uint32_t seconds;
+} PeFbxSpec;
+_Static_assert(sizeof(PeFbxSpec) == 24, "PeFbxSpec size mismatch");
+_Static_assert(_Alignof(PeFbxSpec) == 8, "PeFbxSpec align mismatch");
 
-typedef struct PeUfbxSceneInfo {
-    uint64_t scene_handle;
-    uint32_t node_count;
-    uint32_t mesh_count;
-    uint32_t material_count;
-    uint32_t anim_stack_count;
-    float    unit_meters;
-    int32_t  status;
-} PeUfbxSceneInfo;
-_Static_assert(sizeof(PeUfbxSceneInfo) == 32, "PeUfbxSceneInfo size mismatch");
-_Static_assert(_Alignof(PeUfbxSceneInfo) == 8, "PeUfbxSceneInfo align mismatch");
-
-typedef struct PeUfbxExtractResult {
-    uint64_t buf_ptr;
-    uint64_t byte_len;
+typedef struct PeFbxResult {
+    uint64_t block;
+    uint64_t block_len;
     int32_t  status;
     uint32_t _pad;
-} PeUfbxExtractResult;
-_Static_assert(sizeof(PeUfbxExtractResult) == 24, "PeUfbxExtractResult size mismatch");
-_Static_assert(_Alignof(PeUfbxExtractResult) == 8, "PeUfbxExtractResult align mismatch");
+} PeFbxResult;
+_Static_assert(sizeof(PeFbxResult) == 24, "PeFbxResult size mismatch");
+_Static_assert(_Alignof(PeFbxResult) == 8, "PeFbxResult align mismatch");
+
+/* The form of the block. `plugins/importers/src/fbx_block.blood` reads this one. */
+#define PE_FBX_BLOCK 2u
 
 typedef struct PeMiniaudioDecodeResult {
     uint64_t pcm_ptr;
@@ -121,10 +112,10 @@ typedef struct PeCodecLayoutReport {
     uint32_t simp_spec_align;
     uint32_t simp_res_size;
     uint32_t simp_res_align;
-    uint32_t ufbx_opts_size;
-    uint32_t ufbx_opts_align;
-    uint32_t ufbx_info_size;
-    uint32_t ufbx_info_align;
+    uint32_t fbx_spec_size;
+    uint32_t fbx_spec_align;
+    uint32_t fbx_res_size;
+    uint32_t fbx_res_align;
     uint32_t ma_res_size;
     uint32_t ma_res_align;
 } PeCodecLayoutReport;
@@ -221,25 +212,9 @@ void pe_codec_meshopt_simplify_with_attributes(
     PeMeshoptSimplifyResult *out
 );
 
-/* ufbx (FBX scene loader + full UFBX_BIN1 scene extractor) */
-void pe_codec_ufbx_load_memory(
-    const uint8_t *data_ptr, uint64_t data_len,
-    const PeUfbxLoadOpts *opts,
-    PeUfbxSceneInfo *out
-);
-void pe_codec_ufbx_free_scene(uint64_t scene_handle);
-void pe_codec_ufbx_extract_scene(
-    const uint8_t *data_ptr, uint64_t data_len,
-    uint32_t fps,
-    PeUfbxExtractResult *out
-);
-int32_t pe_codec_ufbx_copy_buf(
-    uint64_t buf_ptr,
-    uint64_t src_len,
-    uint8_t *dst_ptr,
-    uint64_t dst_len
-);
-void pe_codec_ufbx_free_buf(uint64_t buf_ptr);
+/* FBX (pe_fbx.c). The block is the scene, or a sentence that says why there is none. `take` copies it out and frees it. */
+void pe_codec_fbx_read(const uint8_t *data_ptr, uint64_t data_len, const PeFbxSpec *spec, PeFbxResult *out);
+int32_t pe_codec_fbx_take(uint64_t block, uint64_t block_len, uint8_t *dst_ptr, uint64_t dst_len);
 
 /* miniaudio (MP3/FLAC/OGG/WAV -> f32 PCM) */
 void pe_codec_miniaudio_decode_memory(

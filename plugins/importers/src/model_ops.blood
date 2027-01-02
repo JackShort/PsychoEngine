@@ -46,9 +46,9 @@ pub fn import_model_asset_with_limits_parallel(
 
 /// Imports the file of a ZIP, the scene, the meshes and the clips that `settings` selects.
 pub fn import_selected_model(
-    file: str, bytes: [u8], settings_json: str, limits: ImportLimits,
+    file: str, bytes: [u8], settings_json: str, limits: ImportLimits, brought: Option<view pe_codec.SortedMap<Vec<u8>>> = .None,
 ) -> CookedModelOutput fails { ImportError } {
-    model_step<SeqExec>(SeqExec {}, file, bytes, settings_json, limits, .None, false)?.finished()?
+    model_step<SeqExec>(SeqExec {}, file, bytes, settings_json, limits, brought, false)?.finished()?
 }
 
 /// A model, or the files that it needs first.
@@ -56,11 +56,14 @@ pub enum ModelStep {
     Cooked(CookedModelOutput)
     /// By the names that the model or its settings have for them. `surface:` starts the name of a surface of the project.
     Wants(Vec<str>)
+    /// The host reads this FBX file and brings the answer under [[pe_plugin.fbx_scene_name]].
+    ReadFbx(Vec<u8>)
 }
 priv fn ModelStep.finished(move step: ModelStep) -> CookedModelOutput fails { ImportError } {
     match move step {
         .Cooked(model) => move model
         .Wants(names) => fail .InvalidData { reason: "this import needs files beside the model: ${std.text.join(names, ", ")}" }
+        .ReadFbx(file) => fail .UnreadFbx { bytes: move file }
     }
 }
 
@@ -81,7 +84,11 @@ pub fn import_model_with_files_parallel(
 priv fn model_step<E: ImpExec + Copy>(
     exec: E, file: str, bytes: [u8], settings_json: str, limits: ImportLimits, brought: Option<view pe_codec.SortedMap<Vec<u8>>>, asks: bool,
 ) -> ModelStep fails { ImportError } {
-    let scene = import_selected_scene(file, bytes, settings_json, limits, brought, asks)?
+    let scene = match try import_selected_scene(file, bytes, settings_json, limits, brought, asks) {
+        .Ok(ready) => move ready
+        .Err(.UnreadFbx { bytes: inside }) => return .ReadFbx(move inside)
+        .Err(e) => fail e
+    }
     if !scene.wants.is_empty() { return .Wants(move scene.wants) }
     .Cooked(cook_scene_to_model_file_with<E>(exec, move scene, settings_json)?)
 }

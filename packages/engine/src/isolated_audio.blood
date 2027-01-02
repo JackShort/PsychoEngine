@@ -1,5 +1,4 @@
-/// Keep the decoder in a short-lived copy of pe. Only bytes the caller
-/// already opened cross the pipe. Decoder failure cannot end a live session.
+/// Recordings are decoded in a copy of `pe`. See `isolated_decoder.blood`.
 namespace engine
 
 priv const AUDIO_HEADER_LIMIT: u64 = 4u64 * 1024u64 * 1024u64
@@ -54,37 +53,6 @@ priv fn recording_death(status: std.sys.Exit, stderr: str, hidden: world.Hidden)
     EngineFault.new("invalid_request","the recording stopped the audio decoder: it is damaged or uses a feature the decoder cannot read. Export it again as WAV.${detail}")
 }
 
-priv fn recording_reply(cmd: std.sys.Command, header: [u8], bytes: [u8]) -> Result<Vec<u8>,EngineFault>
-needs { std.sys.Process, std.sys.Env } {
-    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-        stdin: .Pipe, stdout: .Capture, stderr: .Capture,
-        own_group: true, reset_sigpipe: true, detached: false
-    }) catch { _ => return .Err(EngineFault.new("worker_start","the audio decoder could not start")) }
-    // A child that stops while we write may close its pipe early. Reap it
-    // before interpreting a partial frame so its exit and stderr survive.
-    if (try child.write_all(header)).is_ok() { let _ = try child.write_all(bytes) }
-    child.close_stdin()
-    let reply = Vec.new<u8>()
-    let buf = std.bytes.Bytes.with_capacity(65536u64)
-    loop {
-        buf.clear()
-        let got = child.read_stdout_some(mut buf) catch { _ => break }
-        if got == 0u64 { break }
-        if got > AUDIO_REPLY_LIMIT - reply.len() {
-            child.abort()
-            return .Err(EngineFault.new("oversized_response","the audio decoder exceeded its response budget"))
-        }
-        reply.push_bytes(buf.view_of())
-    }
-    let result = child.close() catch {
-        _ => return .Err(EngineFault.new("worker_stopped","the audio decoder could not finish"))
-    }
-    if !(result.status is .Code { code: 0u8 }) {
-        return .Err(recording_death(result.status,result.stderr,worker_hidden()))
-    }
-    .Ok(move reply)
-}
-
 /// Import a selected recording or cook an acquired Fab recording. Settings
 /// and bytes are bound to the original request.
 pub fn isolated_recording(id: str, name: str, bytes: [u8], settings: std.json.Value, fab: bool)
@@ -99,13 +67,10 @@ pub fn isolated_recording(id: str, name: str, bytes: [u8], settings: std.json.Va
         return .Err(EngineFault.new("invalid_request","oversized recording request"))
     }
     let frame = recording_header(.None,text,bytes.len())
-    let program = std.sys.Process.self_path() catch {
-        _ => return .Err(EngineFault.new("worker_start","cannot resolve the audio decoder executable"))
+    let reply = match decoder_reply(decoder_command("__audio",600u64)?,frame.view_of(),bytes,AUDIO_REPLY_LIMIT)? {
+        .Whole(said) => move said
+        .Died { status, stderr } => return .Err(recording_death(status,stderr,worker_hidden()))
     }
-    let cmd = std.sys.command(program)
-    std.sys.arg(mut cmd,"__audio")
-    std.sys.timeout(mut cmd,600_000_000_000u64)
-    let reply = recording_reply(cmd,frame.view_of(),bytes)?
     let (row,at) = recording_frame(reply.view_of(),true)?
     let .Some(config) = row.get_view("settings") else { return .Err(EngineFault.new("invalid_request","missing recording settings")) }
     let .Some(report) = row.get_view("report") else { return .Err(EngineFault.new("invalid_request","missing recording report")) }
@@ -123,19 +88,7 @@ pub fn isolated_recording(id: str, name: str, bytes: [u8], settings: std.json.Va
 priv fn read_audio_work(
     cook: |std.json.Value,[u8]| -> Result<AssetFile,EngineFault>,
 ) -> Result<AssetFile,EngineFault> needs { std.sys.Stdio } {
-    let raw = Vec.new<u8>()
-    let chunk = std.bytes.Bytes.with_capacity(65536u64)
-    loop {
-        chunk.clear()
-        let n = std.sys.Stdio.read_in(mut chunk) catch {
-            _ => return .Err(EngineFault.new("invalid_request","could not read recording"))
-        }
-        if n == 0u64 { break }
-        if raw.len()+n > 0xffff_ffffu64 + AUDIO_HEADER_LIMIT + 16u64 {
-            return .Err(EngineFault.new("invalid_request","recording request too large"))
-        }
-        raw.push_bytes(chunk.view_of())
-    }
+    let raw = decoder_work(0xffff_ffffu64 + AUDIO_HEADER_LIMIT + 16u64)?
     let (header,at) = recording_frame(raw.view_of(),false)?
     cook(header,raw.view_of()[at..raw.len()])
 }
@@ -184,27 +137,4 @@ test "recording_worker checks framing, exact status, metadata and bounded diagno
     assert stop.message.contains("signal: 11")
     assert stop.message.ends_with("useful diagnostic")
     assert !stop.message.contains("discarded line")
-}
-
-test "recording_worker reaps a decoder that exits during a request and keeps its error" {
-    provide { std.sys.SystemProcess, std.sys.Env.Snapshot } {
-        let cmd = if std.os.target() is .Windows {
-            let c = std.sys.command("powershell.exe")
-            for word in ["-NoProfile","-NonInteractive","-Command"] { std.sys.arg(mut c,word) }
-            std.sys.arg(mut c,"[Console]::Error.WriteLine('codec failed'); exit 23")
-            move c
-        } else {
-            let c = std.sys.command("/bin/sh")
-            std.sys.arg(mut c,"-c")
-            std.sys.arg(mut c,"printf 'codec failed\\n' >&2; exit 23")
-            move c
-        }
-        std.sys.timeout(mut cmd,10_000_000_000u64)
-        let frame = recording_header(.None,"{}",65536u64)
-        let data = Vec.new<u8>()
-        for _ in 0u32..65536u32 { data.push(0u8) }
-        let .Err(e) = recording_reply(cmd,frame.view_of(),data.view_of()) else { assert false; return }
-        assert e.message.contains("exit status: 23")
-        assert e.message.contains("codec failed")
-    }
 }

@@ -1,0 +1,81 @@
+/// The clips of an FBX file, which the library has sampled into plain keys.
+namespace pe_importers
+
+/// How far a key may be from the rest of its node and still say nothing
+priv const AT_REST: f32 = 0.000001f32
+
+fn read_fbx_clips(b: [u8], mut at: u64, places: [FbxPlace], meshes: [FbxMesh], mut scene: ImportedScene) fails { ImportError } {
+    for number in 0u64..block_count(b, mut at, 16u64)? {
+        let name = block_str(b, mut at)?
+        let clip = AnimationClip { name: if name.is_empty() { "clip_$number" } else { name }, duration: block_f32(b, mut at)?, channels: [], keys: [] }
+        for _i in 0u64..block_count(b, mut at, 12u64)? { clip.read_node_track(b, mut at, scene)? }
+        let sliders = pe_codec.SortedMap.new<Vec<(f32, f64)>>()
+        for _i in 0u64..block_count(b, mut at, 8u64)? {
+            let id = block_u32(b, mut at)?
+            let keys = Vec.new<(f32, f64)>()
+            // The file counts to 100
+            for _k in 0u64..block_count(b, mut at, 8u64)? { keys.push((block_f32(b, mut at)?, block_f32(b, mut at)?.to_f64() / 100.0)) }
+            let _ = sliders.insert("$id", move keys)
+        }
+        if sliders.len() > 0u64 { for n in 0u64..places.len() {
+            if places[n].mesh is .Some(m) && scene.nodes[n].mesh is .Some(_) { clip.read_face(n.to_u32(), meshes[m.to_u64()], sliders) }
+        } }
+        if !clip.channels.is_empty() { scene.animations.push(move clip) }
+    }
+}
+
+/// A track of a node. One that says all the time what the node does without it is left out.
+priv fn AnimationClip.read_node_track(mut clip: AnimationClip, b: [u8], mut at: u64, scene: ImportedScene) fails { ImportError } {
+    let node = block_u32(b, mut at)?
+    let kind = block_u32(b, mut at)?
+    if node.to_u64() >= scene.nodes.len() || kind > 2u32 { fail .InvalidData { reason: "the FBX file was not read whole" } }
+    let rest = scene.nodes[node.to_u64()].local
+    let still = if kind == 1u32 { rest.rotation } else { let v = if kind == 0u32 { rest.translation } else { rest.scale }; [v[0u64], v[1u64], v[2u64], 0.0f32] }
+    let first_key = clip.keys.len()
+    let moves = false
+    for _k in 0u64..block_count(b, mut at, 16u64)? {
+        let time = block_f32(b, mut at)?
+        let value = if kind == 1u32 { block_vec4(b, mut at)? } else { let v = block_vec3(b, mut at)?; [v[0u64], v[1u64], v[2u64], 0.0f32] }
+        // A turn and its opposite in all four numbers are the same turn
+        let same = if kind == 1u32 && value[0u64] * still[0u64] + value[1u64] * still[1u64] + value[2u64] * still[2u64] + value[3u64] * still[3u64] < 0.0f32 { -1.0f32 } else { 1.0f32 }
+        for lane in 0u64..4u64 { if std.f32.abs(value[lane] * same - still[lane]) > AT_REST { moves = true } }
+        clip.keys.push(AnimKey { time, value })
+        clip.duration = pe_math.f32_max(clip.duration, time)
+    }
+    if !moves { clip.keys.truncate(first_key); return }
+    clip.channels.push(AnimChannel {
+        node, path: [AnimPath.Translation, AnimPath.Rotation, AnimPath.Scale][kind.to_u64()], curve: .Linear
+        first_key: first_key.to_u32(), key_count: (clip.keys.len() - first_key).to_u32()
+    })
+}
+
+priv fn AnimationClip.read_face(mut clip: AnimationClip, node: u32, m: FbxMesh, sliders: pe_codec.SortedMap<Vec<(f32, f64)>>) {
+    let times = Vec.new<f32>()
+    for channel in m.channels { if sliders.get_view("${channel.id}") is .Some(keys) { for (time, _) in keys { times.push(time) } } }
+    if times.is_empty() { return }
+    times.sort_by(|a, b| if a < b { .Less } else if a > b { .Greater } else { .Equal })
+    let moments = Vec.new<f64>()
+    for time in times { if moments.is_empty() || moments[moments.len() - 1u64] != time.to_f64() { moments.push(time.to_f64()) } }
+    let (weights, steps) = (Vec.new<Vec<f64>>(), Vec.new<Vec<f64>>())
+    for channel in m.channels {
+        let row = Vec.with_capacity<f64>(moments.len())
+        match sliders.get_view("${channel.id}") {
+            .Some(keys) => { let next = 0u64; for time in moments { row.push(weight_at(keys.view_of(), time, mut next)) } }
+            .None => for _time in moments { row.push(channel.weight) }
+        }
+        weights.push(move row)
+        let whole = Vec.new<f64>()
+        for s in channel.shapes { whole.push(s.whole) }
+        steps.push(move whole)
+    }
+    clip.move_shapes(node, moments.view_of(), weights.view_of(), steps.view_of())
+}
+/// The weight between two keys. `next` is the key after the last time, as the times only grow.
+priv fn weight_at(keys: [(f32, f64)], time: f64, mut next: u64) -> f64 {
+    if keys.is_empty() { return 0.0 }
+    while next < keys.len() && keys[next].0.to_f64() <= time { next += 1u64 }
+    if next == 0u64 { return keys[0u64].1 }
+    if next == keys.len() { return keys[next - 1u64].1 }
+    let ((from, a), (to, b)) = (keys[next - 1u64], keys[next])
+    a + (b - a) * (time - from.to_f64()) / (to.to_f64() - from.to_f64())
+}

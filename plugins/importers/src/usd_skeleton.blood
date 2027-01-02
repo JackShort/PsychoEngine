@@ -194,7 +194,7 @@ fn usd_clips(stage: UsdStage, bones: [UsdBones], faces: [UsdFace], mut scene: Im
     }
 }
 
-priv fn UsdStage.seconds(s: UsdStage, time: f64) -> f32 { pe_math.f32_max(((time - (s.start_time_code ?? 0.0)) / s.time_codes_per_second).to_f32(), 0.0f32) }
+priv fn UsdStage.seconds(s: UsdStage, time: f64) -> f64 { std.f64.max((time - (s.start_time_code ?? 0.0)) / s.time_codes_per_second, 0.0) }
 
 priv fn UsdStage.move_bones(s: UsdStage, p: UsdPrim, b: UsdBones, mut clip: AnimationClip, mut scene: ImportedScene) {
     let joints = p.words_of("joints")
@@ -210,7 +210,7 @@ priv fn UsdStage.move_bones(s: UsdStage, p: UsdPrim, b: UsdBones, mut clip: Anim
             let first_key = clip.keys.len().to_u32()
             for sample in p.attrs[ai].time_samples {
                 let .Some(value) = usd_lane(sample.value, j) else { continue }
-                let time = s.seconds(sample.time)
+                let time = s.seconds(sample.time).to_f32()
                 clip.keys.push(AnimKey { time, value: if track == 1u64 { pe_math.Quat.from_array(value).normalize_or_identity().to_array() } else { value } })
                 clip.duration = pe_math.f32_max(clip.duration, time)
             }
@@ -232,61 +232,20 @@ priv fn usd_lane(v: UsdValue, at: u64) -> Option<[f32; 4]> {
     }
 }
 
-priv fn usd_in_order(mut list: Vec<f64>, x: f64) {
-    list.push(x)
-    let k = list.len() - 1u64
-    while k > 0u64 && list[k - 1u64] > x { list[k] = list[k - 1u64]; k -= 1u64 }
-    list[k] = x
-}
-
 priv fn UsdStage.move_face(s: UsdStage, p: UsdPrim, face: UsdFace, mut clip: AnimationClip) {
     let moved = p.words_of("blendShapes")
     let .Some(ai) = p.find_attr_idx("blendShapeWeights") else { return }
     let samples: view Vec<UsdTimeSample> = p.attrs[ai].time_samples
-    if samples.is_empty() { return }
-    let weight = |k: u64, lane: u64| -> f64 { match samples[k].value { .FloatList { items } => if lane < items.len() { items[lane].to_f64() } else { 0.0 }, _ => 0.0 } }
-    // Which weight each form follows, and the moments: those of the file, and where a weight passes a step of its form
-    let lanes = Vec.new<u64>()
-    for form in face.forms { lanes.push(for k in 0u64..moved.len() { if moved[k] == form.name { break k } } else { u64.MAX }) }
-    let times: Vec<(u64, f64)> = []
-    for k in 0u64..samples.len() {
-        times.push((k, 0.0))
-        if k + 1u64 >= samples.len() { break }
-        let between: Vec<f64> = []
-        for i in 0u64..lanes.len() {
-            if face.forms[i].steps.len() < 2u64 || lanes[i] == u64.MAX { continue }
-            let (a, b) = (weight(k, lanes[i]), weight(k + 1u64, lanes[i]))
-            for step in face.forms[i].steps { if (step - a) * (step - b) < 0.0 { usd_in_order(mut between, (step - a) / (b - a)) } }
-            if a * b < 0.0 { usd_in_order(mut between, a / (a - b)) }
-        }
-        for part in between { times.push((k, part)) }
+    let times = Vec.new<f64>()
+    for sample in samples { times.push(s.seconds(sample.time)) }
+    let (weights, steps) = (Vec.new<Vec<f64>>(), Vec.new<Vec<f64>>())
+    for form in face.forms {
+        // Which of the weights this form follows, if any
+        let lane = for k in 0u64..moved.len() { if moved[k] == form.name { break k } } else { u64.MAX }
+        let row = Vec.with_capacity<f64>(samples.len())
+        for sample in samples { row.push(match sample.value { .FloatList { items } => if lane < items.len() { items[lane].to_f64() } else { 0.0 }, _ => 0.0 }) }
+        weights.push(move row)
+        steps.push(form.steps.clone())
     }
-    let rows = Vec.new<Vec<f32>>()
-    for (k, part) in times {
-        let row = Vec.new<f32>()
-        for i in 0u64..lanes.len() {
-            let a = if lanes[i] == u64.MAX { 0.0 } else { weight(k, lanes[i]) }
-            if part > 0.0 && lanes[i] != u64.MAX { a += (weight(k + 1u64, lanes[i]) - a) * part }
-            let out = Vec.filled<f32>(face.forms[i].steps.len(), 0.0f32)
-            fbx_morph_effective(face.forms[i].steps.view_of(), a, mut out)
-            for x in out { row.push(x) }
-        }
-        rows.push(move row)
-    }
-    let count = rows[0u64].len()
-    // Four targets share a track
-    for group in 0u64..(count + 3u64) / 4u64 {
-        let first_key = clip.keys.len().to_u32()
-        for i in 0u64..rows.len() {
-            let (k, part) = times[i]
-            let at = samples[k].time
-            if part > 0.0 { at += (samples[k + 1u64].time - at) * part }
-            let value = [0.0f32; 4]
-            for lane in 0u64..4u64 { if group * 4u64 + lane < count { value[lane] = rows[i][group * 4u64 + lane] } }
-            let time = s.seconds(at)
-            clip.keys.push(AnimKey { time, value })
-            clip.duration = pe_math.f32_max(clip.duration, time)
-        }
-        clip.channels.push(AnimChannel { node: face.node, path: .Weights { first_target: (group * 4u64).to_u16() }, curve: .Linear, first_key, key_count: clip.keys.len().to_u32() - first_key })
-    }
+    clip.move_shapes(face.node, times.view_of(), weights.view_of(), steps.view_of())
 }

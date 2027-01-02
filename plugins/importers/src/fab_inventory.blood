@@ -134,13 +134,13 @@ priv fn fab_member(file: str,data: [u8]) -> std.json.Value {
     row.finish()
 }
 
-priv fn fab_details(file: str,data: [u8],selected: bool,mut rows: Vec<std.json.Value>)
+priv fn fab_details(mut ctx: pe_plugin.AuthorCtx,file: str,data: [u8],selected: bool,mut rows: Vec<std.json.Value>)
     fails { pe_plugin.PluginError } {
     let name=ascii_lower(file)
     if selected && (name.ends_with(".glb") || name.ends_with(".gltf")) {
         fab_gltf_rows(data,mut rows)?
     } else if selected && name.ends_with(".fbx") {
-        fab_fbx_rows(file,data,mut rows)?
+        fab_fbx_rows(mut ctx,file,data,mut rows)?
     } else { rows.push(fab_member(file,data)) }
 }
 
@@ -171,7 +171,7 @@ priv fn fab_contents(mut ctx: pe_plugin.AuthorCtx,args: std.json.Value) -> str f
                 .Ok(decoded) => move decoded
                 .Err(reason) => fail pe_plugin.refused("invalid_data",reason,"{}")
             }
-            fab_details(entry.name,data.view_of(),!chosen.is_empty(),mut rows)?
+            fab_details(mut ctx,entry.name,data.view_of(),!chosen.is_empty(),mut rows)?
         }
         if !chosen.is_empty() && rows.is_empty() { fail pe_plugin.refused("not_found","Missing Fab source member","{}") }
     } else {
@@ -181,8 +181,9 @@ priv fn fab_contents(mut ctx: pe_plugin.AuthorCtx,args: std.json.Value) -> str f
             // A folderless author host can supply one private, unlisted
             // model. Preserve the single-file summary for that use case.
             let file=if name.is_empty() { "source.glb" } else { name }
-            let scene=import_scene_auto(file,raw.view_of(),.None,ImportLimits.default(),PureFallbackCodecSeam {}) catch {
-                e => fail pe_plugin.refused("invalid_data",e.message(),"{}")
+            let scene=match with_fbx_scenes(mut ctx,|read| try import_scene_auto(file,raw.view_of(),.None,ImportLimits.default(),PureFallbackCodecSeam {},read))? {
+                .Ok(found) => move found
+                .Err(e) => fail pe_plugin.refused("invalid_data",e.message(),"{}")
             }
             let row=std.json.object()
             row.push("file",j_str(file))
@@ -194,7 +195,7 @@ priv fn fab_contents(mut ctx: pe_plugin.AuthorCtx,args: std.json.Value) -> str f
             row.push("clips",j_u64(scene.animations.len()))
             row.push("morphTargets",j_u64(scene.total_morph_targets()))
             rows.push(row.finish())
-        } else { fab_details(name,raw.view_of(),!chosen.is_empty(),mut rows)? }
+        } else { fab_details(mut ctx,name,raw.view_of(),!chosen.is_empty(),mut rows)? }
     }
     let member=if chosen.is_empty() {std.json.Value.Null} else {j_str(chosen)}
     let bind=pe_codec.fingerprint(j_list([j_str(digest),member]))

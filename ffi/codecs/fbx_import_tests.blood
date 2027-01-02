@@ -1,0 +1,383 @@
+/// FBX files as an import takes them: read by the library, and turned into a scene by `plugins/importers`. They are
+/// tested here, since no plugin calls a library in C.
+namespace pe.ffi.codecs
+
+priv fn near(a: f32, b: f32, by: f32) -> bool { std.f32.abs(a - b) <= by }
+priv fn bytes_of(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+/// A picture of one color, 8 texels wide.
+priv fn plain(c: [u8; 4]) -> Vec<u8> { picture(8u64, |_: u64, _: u64| -> [u8; 4] { c }) }
+priv fn picture(edge: u64, texel: |u64, u64| -> [u8; 4]) -> Vec<u8> {
+    let rgba = Vec.with_capacity<u8>(edge * edge * 4u64)
+    for y in 0u64..edge { for x in 0u64..edge { let t = texel(x, y); for k in 0u64..4u64 { rgba.push(t[k]) } } }
+    art.png_encode_rgba(rgba.view_of(), edge.to_u32(), edge.to_u32()) catch { _ => Vec.new<u8>() }
+}
+
+/// Imports as the host does, which reads each FBX file that the importer meets and brings `files` by their names.
+/// `asked` gets the names of those that it was asked for.
+fn imported_scene(
+    file: str, bytes: [u8], files: [(str, Vec<u8>)], settings: str, mut asked: Vec<str>,
+) -> pe_importers.ImportedScene needs { CodecsRaw } fails { pe_importers.ImportError } {
+    let brought = pe_codec.SortedMap.new<Vec<u8>>()
+    for _round in 0u64..8u64 {
+        let given: Option<view pe_codec.SortedMap<Vec<u8>>> = if brought.is_empty() { .None } else { .Some(brought) }
+        match try pe_importers.import_selected_scene(file, bytes, settings, pe_importers.ImportLimits.default(), given, true) {
+            .Ok(scene) => {
+                if scene.wants.is_empty() { return move scene }
+                for want in scene.wants {
+                    asked.push(want.clone())
+                    let found = Vec.new<u8>()
+                    for (name, raw) in files { if name == want { found = raw.clone() } }
+                    let _ = brought.insert(want.clone(), move found)
+                }
+            }
+            .Err(.UnreadFbx { bytes: inside }) => { let _ = brought.insert(pe_plugin.fbx_scene_name(inside.view_of()), read_fbx(inside.view_of())) }
+            .Err(e) => fail e
+        }
+    }
+    fail .InvalidData { reason: "asks for ever" }
+}
+/// What the host brings of an FBX file.
+priv fn brought_of(file: Vec<u8>) -> pe_codec.SortedMap<Vec<u8>> needs { CodecsRaw } {
+    let brought = pe_codec.SortedMap.new<Vec<u8>>()
+    let _ = brought.insert(pe_plugin.fbx_scene_name(file.view_of()), read_fbx(file.view_of()))
+    move brought
+}
+fn scene_of(text: str) -> pe_importers.ImportedScene needs { CodecsRaw } fails { pe_importers.ImportError } {
+    let asked = Vec.new<str>()
+    imported_scene("a.fbx", text, [], "{}", mut asked)?
+}
+
+/// What a material shows, as `slot:picture` with the channel where it is not the first.
+priv fn shown(s: pe_importers.ImportedScene, name: str) -> str {
+    let .Some(m) = (for i in 0u64..s.materials.len() { if s.materials[i].name == name { break Option<u64>.Some(i) } } else { Option<u64>.None }) else { return "no $name" }
+    let out = Vec.new<str>()
+    let all: Vec<(str, Option<pe_importers.TextureRef>)> = [
+        ("color", s.materials[m].base_color_tex), ("normal", s.materials[m].normal_tex), ("orm", s.materials[m].metallic_roughness_tex),
+        ("roughness", s.materials[m].roughness_tex), ("metallic", s.materials[m].metallic_tex), ("occlusion", s.materials[m].occlusion_tex),
+        ("emissive", s.materials[m].emissive_tex), ("alpha", s.materials[m].alpha_tex),
+    ]
+    for (slot, tex) in all {
+        let .Some(t) = tex else { continue }
+        out.push("$slot:${s.images[t.image_index.to_u64()].name}${if t.channel > 0u32 { ".${t.channel}" } else { "" }}${if t.invert { "-" } else { "" }}")
+    }
+    std.text.join(out, " ")
+}
+priv fn warned(s: pe_importers.ImportedScene, words: str) -> bool { for w in s.warnings { if w.contains(words) { break true } } else { false } }
+
+/// A square of two triangles that have a material each, written as FBX text. `more` adds objects, `links` connections.
+priv fn square(materials: str, more: str, links: str, creator: str = "Tool") -> Vec<u8> {
+    bytes_of("; FBX 7.4.0 project file\nFBXHeaderExtension: {\n FBXVersion: 7400\n Creator: \"$creator\"\n}\nGlobalSettings: {\n Properties70: {\n  P: \"UnitScaleFactor\", \"double\", \"Number\", \"\",1\n }\n}\nObjects: {\n Geometry: 100, \"Geometry::Panel\", \"Mesh\" {\n  Vertices: *12 { a: 0,0,0,100,0,0,100,100,0,0,100,0 }\n  PolygonVertexIndex: *6 { a: 0,1,-3,0,2,-4 }\n  LayerElementUV: 0 {\n   MappingInformationType: \"ByPolygonVertex\"\n   ReferenceInformationType: \"IndexToDirect\"\n   UV: *8 { a: 0,0,1,0,1,1,0,1 }\n   UVIndex: *6 { a: 0,1,2,0,2,3 }\n  }\n  LayerElementMaterial: 0 {\n   MappingInformationType: \"ByPolygon\"\n   ReferenceInformationType: \"IndexToDirect\"\n   Materials: *2 { a: 0,1 }\n  }\n }\n Model: 200, \"Model::Panel\", \"Mesh\" { Version: 232 }\n$materials\n$more\n}\nConnections: {\n C: \"OO\",100,200\n C: \"OO\",200,0\n C: \"OO\",300,200\n C: \"OO\",301,200\n$links\n}\n")
+}
+priv const TWO_MATERIALS: str = " Material: 300, \"Material::wood\", \"\" {\n  ShadingModel: \"phong\"\n  Properties70: {\n   P: \"DiffuseColor\", \"Color\", \"\", \"A\",0.5,0.25,1\n   P: \"DiffuseFactor\", \"Number\", \"\", \"A\",0.5\n   P: \"ShininessExponent\", \"Number\", \"\", \"A\",25\n  }\n }\n Material: 301, \"Material::iron\", \"\" { ShadingModel: \"phong\" }"
+
+priv const PANEL: str = "; FBX 7.4.0 project file\nFBXHeaderExtension: {\n    FBXHeaderVersion: 1003\n    FBXVersion: 7400\n}\nGlobalSettings: {\n    Version: 1000\n    Properties70: {\n        P: \"UpAxis\", \"int\", \"Integer\", \"\",1\n        P: \"UpAxisSign\", \"int\", \"Integer\", \"\",1\n        P: \"FrontAxis\", \"int\", \"Integer\", \"\",2\n        P: \"FrontAxisSign\", \"int\", \"Integer\", \"\",-1\n        P: \"CoordAxis\", \"int\", \"Integer\", \"\",0\n        P: \"CoordAxisSign\", \"int\", \"Integer\", \"\",1\n        P: \"UnitScaleFactor\", \"double\", \"Number\", \"\",1\n    }\n}\nObjects: {\n    Geometry: 100, \"Geometry::Panel\", \"Mesh\" {\n        Vertices: *12 { a: 0,0,0,100,0,0,100,100,0,0,100,0 }\n        PolygonVertexIndex: *4 { a: 0,1,2,-4 }\n        LayerElementUV: 0 {\n            Version: 101\n            Name: \"uv\"\n            MappingInformationType: \"ByPolygonVertex\"\n            ReferenceInformationType: \"IndexToDirect\"\n            UV: *8 { a: 0,0,1,0,1,1,0,1 }\n            UVIndex: *4 { a: 0,1,2,3 }\n        }\n    }\n    Model: 200, \"Model::Panel\", \"Mesh\" {\n        Version: 232\n        Properties70: {\n            P: \"Lcl Translation\", \"Lcl Translation\", \"\", \"A\",0,0,0\n        }\n    }\n    AnimationStack: 300, \"AnimStack::Slide\", \"\" {\n        Properties70: {\n            P: \"LocalStart\", \"KTime\", \"Time\", \"\",0\n            P: \"LocalStop\", \"KTime\", \"Time\", \"\",46186158000\n        }\n    }\n    AnimationLayer: 301, \"AnimLayer::Layer\", \"\" {}\n    AnimationCurveNode: 302, \"AnimCurveNode::T\", \"\" {\n        Properties70: {\n            P: \"d|X\", \"Number\", \"\", \"A\",0\n            P: \"d|Y\", \"Number\", \"\", \"A\",0\n            P: \"d|Z\", \"Number\", \"\", \"A\",0\n        }\n    }\n    AnimationCurve: 303, \"AnimCurve::X\", \"\" {\n        KeyTime: *2 { a: 0,46186158000 }\n        KeyValueFloat: *2 { a: 0,200 }\n    }\n}\nConnections: {\n    C: \"OO\",100,200\n    C: \"OO\",200,0\n    C: \"OO\",301,300\n    C: \"OO\",302,301\n    C: \"OP\",302,200,\"Lcl Translation\"\n    C: \"OP\",303,302,\"d|X\"\n}\n"
+
+priv const MORPH_PANEL: str = "; FBX 7.4.0 project file\nFBXHeaderExtension: {\n    FBXHeaderVersion: 1003\n    FBXVersion: 7400\n}\nGlobalSettings: {\n    Version: 1000\n    Properties70: {\n        P: \"UpAxis\", \"int\", \"Integer\", \"\",1\n        P: \"UpAxisSign\", \"int\", \"Integer\", \"\",1\n        P: \"UnitScaleFactor\", \"double\", \"Number\", \"\",1\n    }\n}\nObjects: {\n    Deformer: 420, \"Deformer::Expressions\", \"BlendShape\" { Version: 100 }\n    Deformer: 421, \"SubDeformer::Lift\", \"BlendShapeChannel\" {\n        Version: 100\n        Properties70: {\n            P: \"DeformPercent\", \"Number\", \"\", \"A\",25\n        }\n        DeformPercent: 25\n        FullWeights: *1 { a: 100 }\n    }\n    Geometry: 422, \"Geometry::Lift\", \"Shape\" {\n        Version: 100\n        Indexes: *2 { a: 2,3 }\n        Vertices: *6 { a: 0,0,100,0,0,100 }\n    }\n    AnimationCurveNode: 430, \"AnimCurveNode::DeformPercent\", \"\" {\n        Properties70: { P: \"d|DeformPercent\", \"Number\", \"\", \"A\",0 }\n    }\n    AnimationCurve: 431, \"AnimCurve::DeformPercent\", \"\" {\n        KeyTime: *2 { a: 0,46186158000 }\n        KeyValueFloat: *2 { a: 0,100 }\n    }\n    Geometry: 100, \"Geometry::Panel\", \"Mesh\" {\n        Vertices: *12 { a: 0,0,0,100,0,0,100,100,0,0,100,0 }\n        PolygonVertexIndex: *4 { a: 0,1,2,-4 }\n    }\n    Model: 200, \"Model::Panel\", \"Mesh\" { Version: 232 }\n    AnimationStack: 300, \"AnimStack::Slide\", \"\" {\n        Properties70: {\n            P: \"LocalStart\", \"KTime\", \"Time\", \"\",0\n            P: \"LocalStop\", \"KTime\", \"Time\", \"\",46186158000\n        }\n    }\n    AnimationLayer: 301, \"AnimLayer::Layer\", \"\" {}\n}\nConnections: {\n    C: \"OO\",420,100\n    C: \"OO\",421,420\n    C: \"OO\",422,421\n    C: \"OO\",430,301\n    C: \"OP\",430,421,\"DeformPercent\"\n    C: \"OP\",431,430,\"d|DeformPercent\"\n    C: \"OO\",100,200\n    C: \"OO\",200,0\n    C: \"OO\",301,300\n}\n"
+
+// ============================================================================
+// 1. FBX Quad Triangulation, Unit Conversion, Baked Animation & Morphs
+// ============================================================================
+
+test "the host reads an FBX file first, and the start of one is refused with a sentence" {
+    assert (try pe_importers.import_scene_auto("bad.fbx", "Kaydara FBX Binary  \0\x1a\0", .None, pe_importers.ImportLimits.default(), pe_importers.PureFallbackCodecSeam {})) is .Err(.UnreadFbx { .. })
+    let refused = provide { CodecsRaw } { try scene_of("Kaydara FBX Binary  \0\x1a\0") }
+    let .Err(why) = refused else { assert false; return }
+    std.test.assert_eq("why", why.message(), "the FBX file ends too early. It was not saved or copied whole")
+}
+
+test "a level of an FBX that stands alone stays" {
+    let asked = Vec.new<str>()
+    let scene = provide { CodecsRaw } { imported_scene("a.fbx", std.text.replace(PANEL, "Model::Panel", "Model::Panel_LOD2"), [], "{\"clips\":[]}", mut asked)? }
+    assert scene.meshes.len() == 1u64 && scene.animations.is_empty()
+    assert scene.meshes[0u64].node_index is .Some(n) && scene.nodes[n.to_u64()].name == "Panel_LOD2"
+}
+
+test "an FBX brings a quad in metres and the clip that moves it" {
+    let sc = provide { CodecsRaw } { scene_of(PANEL)? }
+    assert sc.format == .FbxAscii
+    assert sc.total_triangles() == 2u64
+    assert sc.meshes.len() == 1u64
+    let m = sc.meshes[0u64]
+    assert m.positions.len() == 4u64
+    assert m.indices.len() == 6u64
+    // 100 cm * 0.01 = 1.0 m span
+    assert near(sc.bounds_max[0u64] - sc.bounds_min[0u64], 1.0f32, 1.0e-5f32)
+    assert near(sc.bounds_max[1u64] - sc.bounds_min[1u64], 1.0f32, 1.0e-5f32)
+    // UV V-flip check: FBX (1,0) -> engine (1,1)
+    let has_11 = false
+    for i in 0u64..m.uv0.len() {
+        if near(m.uv0[i][0u64], 1.0f32, 1.0e-5f32) && near(m.uv0[i][1u64], 1.0f32, 1.0e-5f32) {
+            has_11 = true
+        }
+    }
+    assert has_11
+    // AnimationStack "Slide" duration 1.0s, X moves 0 -> 2.0m (200cm)
+    assert sc.animations.len() == 1u64
+    let clip = sc.animations[0u64]
+    assert clip.name == "Slide"
+    assert near(clip.duration, 1.0f32, 1.0e-5f32)
+    assert clip.channels.len() == 1u64
+    assert clip.keys.len() == 2u64
+    assert near(clip.keys[0u64].value[0u64], 0.0f32, 1.0e-5f32)
+    assert near(clip.keys[1u64].value[0u64], 2.0f32, 1.0e-5f32)
+}
+
+test "an FBX brings a blend shape and the clip that moves it" {
+    // Exact ported sparse BlendShape + DeformPercent animation test from `morph_tests.rs`
+    let sc = provide { CodecsRaw } { scene_of(MORPH_PANEL)? }
+    assert sc.meshes.len() == 1u64
+    let m = sc.meshes[0u64]
+    assert m.morph_targets.len() == 1u64
+    let mt = m.morph_targets[0u64]
+    assert mt.name == "Lift"
+    assert near(mt.rest_weight, 0.25f32, 1.0e-5f32)
+    // Vertices 0,1 unmoved; vertices 2,3 displaced by +1.0m Z (100cm * 0.01)
+    assert near(mt.deltas[0u64].position[2u64], 0.0f32, 1.0e-5f32)
+    assert near(mt.deltas[1u64].position[2u64], 0.0f32, 1.0e-5f32)
+    assert near(mt.deltas[2u64].position[2u64], 1.0f32, 1.0e-5f32)
+    assert near(mt.deltas[3u64].position[2u64], 1.0f32, 1.0e-5f32)
+    // DeformPercent animation curve 0% -> 100% => 0.0 -> 1.0 weight
+    assert sc.animations.len() == 1u64
+    let clip = sc.animations[0u64]
+    assert clip.channels.len() == 1u64
+    assert clip.keys.len() == 2u64
+    assert near(clip.keys[0u64].value[0u64], 0.0f32, 1.0e-5f32)
+    assert near(clip.keys[1u64].value[0u64], 1.0f32, 1.0e-5f32)
+}
+
+priv fn bin_push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn bin_push_u64(mut out: Vec<u8>, v: u64) {
+    bin_push_u32(mut out, (v & 0xFFFFFFFFu64).to_u32())
+    bin_push_u32(mut out, (v >> 32u64).to_u32())
+}
+
+priv fn bin_push_str_prop(mut out: Vec<u8>, s: str) {
+    let sb: [u8] = s
+    out.push(83u8) // 'S'
+    bin_push_u32(mut out, sb.len().to_u32())
+    pe_importers.push_bytes(mut out, sb)
+}
+
+priv fn bin_push_i64_prop(mut out: Vec<u8>, v: i64) {
+    out.push(76u8) // 'L'
+    bin_push_u64(mut out, v.to_u64())
+}
+
+priv fn bin_build_node(name: str, props_bytes: [u8], num_props: u32, children_bytes: [u8], base_off: u32) -> Vec<u8> {
+    let nb: [u8] = name
+    let has_ch = !children_bytes.is_empty()
+    let total_len = 13u32 + nb.len().to_u32() + props_bytes.len().to_u32() + children_bytes.len().to_u32() + (if has_ch { 13u32 } else { 0u32 })
+    let out = Vec.with_capacity<u8>(total_len.to_u64())
+    bin_push_u32(mut out, base_off + total_len)
+    bin_push_u32(mut out, num_props)
+    bin_push_u32(mut out, props_bytes.len().to_u32())
+    out.push(nb.len().to_u8())
+    pe_importers.push_bytes(mut out, nb)
+    pe_importers.push_bytes(mut out, props_bytes)
+    if has_ch {
+        pe_importers.push_bytes(mut out, children_bytes)
+        for _z in 0u64..13u64 { out.push(0u8) }
+    }
+    out
+}
+
+test "a binary FBX with a packed array" {
+    let asked = Vec.new<str>()
+    // 2a. Build a real binary FBX v7400 file containing a triangle mesh with raw & zlib-compressed arrays
+    let doc = Vec.new<u8>()
+    let hdr = "Kaydara FBX Binary  "
+    pe_importers.push_bytes(mut doc, hdr)
+    doc.push(0u8); doc.push(0x1Au8); doc.push(0u8)
+    bin_push_u32(mut doc, 7400u32)
+
+    // Build Objects { Geometry(100, Vertices[zlib], PolygonVertexIndex[raw]), Model(200) }
+    let obj_base = doc.len().to_u32()
+    // Offset of first child inside Objects: obj_base + 13 + 7 ("Objects") = obj_base + 20
+    let g_base = obj_base + 20u32
+    let g_props = Vec.new<u8>()
+    bin_push_i64_prop(mut g_props, 100i64)
+    bin_push_str_prop(mut g_props, "Tri")
+    bin_push_str_prop(mut g_props, "Mesh")
+    let g_child_base = g_base + 13u32 + 8u32 + g_props.len().to_u32()
+
+    // Vertices: 9 f64s (triangle (0,0,0), (200,0,0), (0,300,0) cm -> (0,0,0),(2,0,0),(0,3,0) m) compressed with zlib!
+    let v_raw = Vec.new<u8>()
+    let vcoords: [f64; 9] = [0.0f64, 0.0f64, 0.0f64, 200.0f64, 0.0f64, 0.0f64, 0.0f64, 300.0f64, 0.0f64]
+    for i in 0u64..9u64 { bin_push_u64(mut v_raw, vcoords[i].to_bits()) }
+    let v_zlib = std.compress.deflate.deflate_zlib(v_raw.view_of())
+    let vp = Vec.new<u8>()
+    vp.push(100u8) // 'd' f64 array
+    bin_push_u32(mut vp, 9u32)
+    bin_push_u32(mut vp, 1u32) // encoding=1 (zlib!)
+    bin_push_u32(mut vp, v_zlib.len().to_u32())
+    pe_importers.push_bytes(mut vp, v_zlib.view_of())
+    let empty_b: [u8; 0] = []
+    let n_verts = bin_build_node("Vertices", vp.view_of(), 1u32, empty_b, g_child_base)
+
+    let p_child_base = g_child_base + n_verts.len().to_u32()
+    let ip = Vec.new<u8>()
+    ip.push(105u8) // 'i' i32 array
+    bin_push_u32(mut ip, 3u32)
+    bin_push_u32(mut ip, 0u32) // uncompressed
+    bin_push_u32(mut ip, 12u32)
+    bin_push_u32(mut ip, 0u32)
+    bin_push_u32(mut ip, 1u32)
+    bin_push_u32(mut ip, (-3i32).to_u32()) // ~2 = -3 marks end of triangle!
+    let n_pvi = bin_build_node("PolygonVertexIndex", ip.view_of(), 1u32, empty_b, p_child_base)
+
+    let g_children = Vec.new<u8>()
+    pe_importers.push_bytes(mut g_children, n_verts.view_of())
+    pe_importers.push_bytes(mut g_children, n_pvi.view_of())
+    let n_geom = bin_build_node("Geometry", g_props.view_of(), 3u32, g_children.view_of(), g_base)
+
+    let m_base = g_base + n_geom.len().to_u32()
+    let m_props = Vec.new<u8>()
+    bin_push_i64_prop(mut m_props, 200i64)
+    bin_push_str_prop(mut m_props, "Hero")
+    bin_push_str_prop(mut m_props, "Mesh")
+    let n_model = bin_build_node("Model", m_props.view_of(), 3u32, empty_b, m_base)
+
+    let obj_children = Vec.new<u8>()
+    pe_importers.push_bytes(mut obj_children, n_geom.view_of())
+    pe_importers.push_bytes(mut obj_children, n_model.view_of())
+    let n_objects = bin_build_node("Objects", empty_b, 0u32, obj_children.view_of(), obj_base)
+    pe_importers.push_bytes(mut doc, n_objects.view_of())
+
+    // Connections { C("OO", 100, 200) }
+    let c_base = doc.len().to_u32()
+    let c_child_base = c_base + 13u32 + 11u32
+    let cp = Vec.new<u8>()
+    bin_push_str_prop(mut cp, "OO")
+    bin_push_i64_prop(mut cp, 100i64)
+    bin_push_i64_prop(mut cp, 200i64)
+    let n_c = bin_build_node("C", cp.view_of(), 3u32, empty_b, c_child_base)
+    let n_conns = bin_build_node("Connections", empty_b, 0u32, n_c.view_of(), c_base)
+    pe_importers.push_bytes(mut doc, n_conns.view_of())
+    for _z in 0u64..13u64 { doc.push(0u8) }
+
+    let sc = provide { CodecsRaw } { imported_scene("hero.fbx", doc.view_of(), [], "{}", mut asked)? }
+    assert sc.format == .FbxBinary
+    assert sc.total_triangles() == 1u64
+    assert near(sc.bounds_max[0u64], 2.0f32, 1.0e-5f32)
+    assert near(sc.bounds_max[1u64], 3.0f32, 1.0e-5f32)
+}
+
+test "an FBX keeps both materials of a mesh, and none of them is metal by itself" {
+    let asked = Vec.new<str>()
+    let s = provide { CodecsRaw } { imported_scene("panel.fbx", square(TWO_MATERIALS, "", "").view_of(), [], "{}", mut asked)? }
+    std.test.assert_eq("nothing asked", asked.len(), 0u64)
+    std.test.assert_eq("parts", s.meshes.len(), 2u64)
+    for i in 0u64..2u64 {
+        std.test.assert_eq("triangles of part $i", s.meshes[i].indices.len(), 3u64)
+        std.test.assert_eq("corners of part $i", s.meshes[i].positions.len(), 3u64)
+        assert s.meshes[i].material_index == .Some(i.to_u32())
+        assert s.meshes[i].node_index == .Some(0u32)
+    }
+    let wood = s.materials[0u64]
+    assert wood.metallic == 0.0f32 && s.materials[1u64].metallic == 0.0f32
+    assert near(wood.base_color[0u64], 0.25f32, 1.0e-6f32) && near(wood.base_color[2u64], 0.5f32, 1.0e-6f32)
+    assert near(wood.roughness, 0.5f32, 1.0e-6f32)
+}
+
+test "an FBX brings pictures that lie in it and beside it, and names the one that is missing" {
+    let inside = plain([10u8, 200u8, 30u8, 255u8])
+    let text = pe_codec.base64_encode(inside.view_of())
+    let more = " Texture: 400, \"Texture::a\", \"\" {\n  FileName: \"C:\\work\\wood_color.png\"\n  RelativeFilename: \"..\\maps\\wood_color.png\"\n  ModelUVTranslation: 0.25,0\n  ModelUVScaling: 2,3\n }\n Video: 500, \"Video::a\", \"Clip\" {\n  RelativeFilename: \"..\\maps\\wood_color.png\"\n  Content: ,\n  \"$text\"\n }\n Texture: 401, \"Texture::b\", \"\" {\n  FileName: \"D:\\x\\wood_n.png\"\n  RelativeFilename: \"wood_n.png\"\n }\n Texture: 402, \"Texture::c\", \"\" {\n  FileName: \"D:\\x\\gone.png\"\n  RelativeFilename: \"gone.png\"\n }\n Texture: 403, \"Texture::d\", \"\" { RelativeFilename: \"tex\\iron_ORM.png\" }\n Texture: 404, \"Texture::e\", \"\" { RelativeFilename: \"iron_gloss.png\" }"
+    let links = " C: \"OO\",500,400\n C: \"OP\",400,300,\"DiffuseColor\"\n C: \"OP\",401,300,\"NormalMap\"\n C: \"OP\",402,300,\"EmissiveColor\"\n C: \"OP\",403,301,\"Maya|TEX_roughness_map\"\n C: \"OP\",404,300,\"ShininessExponent\""
+    let model = square(TWO_MATERIALS, more, links)
+    let files: Vec<(str, Vec<u8>)> = [("wood_n.png", plain([128u8, 128u8, 255u8, 255u8])), ("textures/iron_ORM.png", plain([200u8, 90u8, 255u8, 255u8])), ("iron_gloss.png", plain([40u8, 40u8, 40u8, 255u8]))]
+    let asked = Vec.new<str>()
+    let s = provide { CodecsRaw } { imported_scene("panel.fbx", model.view_of(), files.view_of(), "{}", mut asked)? }
+    std.test.assert_eq("wood", shown(s, "wood"), "color:..\\maps\\wood_color.png normal:wood_n.png roughness:iron_gloss.png-")
+    std.test.assert_eq("iron", shown(s, "iron"), "roughness:tex\\iron_ORM.png.1 metallic:tex\\iron_ORM.png.2 occlusion:tex\\iron_ORM.png")
+    for name in asked { assert !name.contains(":") && !name.contains("wood_color") }
+    assert warned(s, "wood names the emissive picture gone.png") && warned(s, "settings.materials.wood.emissive")
+    assert warned(s, "The pictures of wood lie on it in different ways")
+    std.test.assert_eq("warnings", s.warnings.len(), 2u64)
+    // The picture shows as it is, and the metal map decides about metal
+    assert s.materials[0u64].base_color == [1.0f32; 4] && s.materials[1u64].metallic == 1.0f32 && s.materials[1u64].roughness == 1.0f32
+    assert s.materials[0u64].emissive == [0.0f32; 3]
+    // Two times across and three times up, from a quarter on. The lower left corner is (0, 1) here.
+    let corner = s.meshes[0u64].uv0[0u64]
+    let right = s.meshes[0u64].uv0[1u64]
+    let top = s.meshes[0u64].uv0[2u64]
+    assert near(corner[0u64], 0.25f32, 1.0e-6f32) && near(corner[1u64], 1.0f32, 1.0e-6f32)
+    assert near(right[0u64], 2.25f32, 1.0e-6f32) && near(top[1u64], -2.0f32, 1.0e-6f32)
+    // The settings say more than the file: nobody asks for what they give
+    let second = Vec.new<str>()
+    let own = provide { CodecsRaw } { imported_scene("panel.fbx", model.view_of(), files.view_of(), "{\"materials\":{\"wood\":{\"normal\":null,\"emissive\":null,\"roughness\":0.3},\"iron\":{\"orm\":\"wood_n.png\"}}}", mut second)? }
+    std.test.assert_eq("wood by the settings", shown(own, "wood"), "color:..\\maps\\wood_color.png roughness:iron_gloss.png-")
+    std.test.assert_eq("iron by the settings", shown(own, "iron"), "orm:wood_n.png occlusion:wood_n.png")
+    assert own.warnings.len() == 1u64 && warned(own, "different ways")
+}
+
+test "what a host cannot bring is a warning for the model and an error for the settings" {
+    let more = " Texture: 400, \"Texture::a\", \"\" { RelativeFilename: \"wood_color.png\" }"
+    let model = square(TWO_MATERIALS, more, " C: \"OP\",400,300,\"DiffuseColor\"")
+    let read = provide { CodecsRaw } { brought_of(model) }
+    let out = pe_importers.import_selected_model("panel.fbx", model.view_of(), "{}", pe_importers.ImportLimits.default(), .Some(read))?
+    assert out.report_json.contains("wood names the color picture wood_color.png")
+    match try pe_importers.import_selected_model("panel.fbx", model.view_of(), "{\"materials\":{\"wood\":{\"color\":\"other.png\"}}}", pe_importers.ImportLimits.default(), .Some(read)) {
+        .Ok(_) => { assert false }
+        .Err(e) => { assert e.message().contains("names other.png, which is neither beside the model nor in it") }
+    }
+}
+
+test "the report has the size of the pictures in the file and as they are kept" {
+    let more = " Texture: 400, \"Texture::a\", \"\" { RelativeFilename: \"wood_color.png\" }"
+    let model = square(TWO_MATERIALS, more, " C: \"OP\",400,300,\"DiffuseColor\"")
+    let files = provide { CodecsRaw } { brought_of(model) }
+    let _ = files.insert("wood_color.png", picture(600u64, |x: u64, y: u64| -> [u8; 4] { [(x % 256u64).to_u8(), (y % 256u64).to_u8(), 90u8, 255u8] }))
+    for (settings, kept, told) in [
+        ("{}", "\"pictures\":{\"wood\":{\"sourceSize\":600,\"kept\":512,\"setting\":\"textureEdge\"}}", true),
+        ("{\"textureEdge\":512}", "\"kept\":512,\"setting\":\"textureEdge\"", false),
+        ("{\"materials\":{\"wood\":{\"textureEdge\":1024}}}", "\"pictures\":{\"wood\":{\"sourceSize\":600,\"kept\":600}}", false),
+    ] {
+        let .Cooked(out) = pe_importers.import_model_with_files("panel.fbx", model.view_of(), settings, pe_importers.ImportLimits.default(), .Some(files))? else { assert false; return }
+        if !out.report_json.contains(kept) { std.test.assert_eq("$settings gives ${out.report_json}", "", kept) }
+        assert out.report_json.contains("the pictures of wood are 600 wide and kept at 512. textureEdge keeps more") == told
+    }
+}
+
+test "Blender's entries and an opacity in an FBX" {
+    let materials = " Material: 300, \"Material::leaf\", \"\" {\n  Properties70: {\n   P: \"EmissiveColor\", \"Color\", \"\", \"A\",1,1,1\n   P: \"EmissiveFactor\", \"Number\", \"\", \"A\",0\n   P: \"Shininess\", \"Number\", \"\", \"A\",36\n   P: \"ReflectionFactor\", \"Number\", \"\", \"A\",0.75\n  }\n }\n Material: 301, \"Material::iron\", \"\" {}"
+    let more = " Texture: 400, \"Texture::a\", \"\" { RelativeFilename: \"leaf.png\" }\n Texture: 401, \"Texture::b\", \"\" { RelativeFilename: \"leaf2.png\" }"
+    let links = " C: \"OP\",400,300,\"DiffuseColor\"\n C: \"OP\",400,300,\"TransparencyFactor\"\n C: \"OP\",401,301,\"DiffuseColor\""
+    // Clear on the left half
+    let leaf = picture(8u64, |x: u64, _: u64| -> [u8; 4] { [60u8, 120u8, 30u8, if x < 4u64 { 0u8 } else { 255u8 }] })
+    let files: Vec<(str, Vec<u8>)> = [("leaf.png", leaf.clone()), ("leaf2.png", leaf.clone())]
+    let asked = Vec.new<str>()
+    let s = provide { CodecsRaw } { imported_scene("leaf.fbx", square(materials, more, links, "Blender (stable FBX IO)").view_of(), files.view_of(), "{}", mut asked)? }
+    let m = s.materials[0u64]
+    // It does not glow, its roughness is 1 - 0.6, and the alpha of its own color cuts it
+    assert m.emissive == [0.0f32; 3] && near(m.roughness, 0.4f32, 1.0e-6f32) && near(m.metallic, 0.75f32, 1.0e-6f32)
+    assert m.alpha_mode is .Mask && m.alpha_cutoff == 0.5f32 && m.alpha_tex is .None
+    // Nothing says that the second one has holes, but its picture does
+    assert s.materials[1u64].alpha_mode is .Mask
+}
+
+test "pictures whose links are lost are found by their names, and never for another material" {
+    let model = square(TWO_MATERIALS, "", "")
+    let dot = plain([1u8, 2u8, 3u8, 255u8])
+    let zip = pe_importers.build_stored_zip([
+        ("s/panel.fbx", model.clone()), ("t/T_Wood_BaseColor_2k.png", dot.clone()), ("t/T_Wood_NormalDX.png", plain([128u8, 100u8, 255u8, 255u8])), ("t/T_Wood_NormalGL.png", dot.clone()),
+        ("t/T_Wood_ORM.png", dot.clone()), ("t/iron_albedo.jpg", dot.clone()), ("t/glass_opacity.png", dot.clone()), ("t/readme_n.txt", dot.clone()),
+    ])
+    let asked = Vec.new<str>()
+    let s = provide { CodecsRaw } { imported_scene("kit.zip", zip.view_of(), [], "{}", mut asked)? }
+    std.test.assert_eq("wood", shown(s, "wood"), "color:t/T_Wood_BaseColor_2k.png normal:t/T_Wood_NormalGL.png orm:t/T_Wood_ORM.png occlusion:t/T_Wood_ORM.png")
+    std.test.assert_eq("iron", shown(s, "iron"), "color:t/iron_albedo.jpg")
+    // A map whose name says that its green points down is turned round
+    let down = pe_importers.build_stored_zip([("panel.fbx", model.clone()), ("wood_NormalDX.png", plain([128u8, 100u8, 255u8, 255u8]))])
+    let turned = provide { CodecsRaw } { imported_scene("kit.zip", down.view_of(), [], "{}", mut asked)? }
+    let .Some(t) = turned.materials[0u64].normal_tex else { assert false; return }
+    std.test.assert_eq("green", turned.images[t.image_index.to_u64()].rgba_pixels[1u64], 155u8)
+    std.test.assert_eq("nothing asked", asked.len(), 0u64)
+}
+

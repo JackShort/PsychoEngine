@@ -13,6 +13,7 @@ pub fn import_scene_auto<C: ImporterCodecSeam>(
     archive: Option<view ArchiveMap>,
     limits: ImportLimits,
     seam: C,
+    brought: Option<view pe_codec.SortedMap<Vec<u8>>> = .None,
 ) -> ImportedScene fails { ImportError } {
     if bytes.len() > limits.max_file_bytes {
         fail .LimitExceeded { reason: "input asset exceeds max_file_bytes" }
@@ -34,7 +35,7 @@ pub fn import_scene_auto<C: ImporterCodecSeam>(
         .Obj => parse_obj_scene(file, bytes, archive, limits)?
         .StlBinary | .StlAscii => parse_stl(file, bytes, limits)?
         .PlyAscii | .PlyBinaryLe | .PlyBinaryBe => parse_ply(file, bytes, limits)?
-        .FbxBinary | .FbxAscii => ImporterCodecSeam.decode_fbx(seam, file, bytes)?
+        .FbxBinary | .FbxAscii => read_fbx_scene(file, bytes, limits, brought)?
         .Zip => {
             let arch = parse_zip_archive(bytes, limits.max_file_bytes)?
             // Select primary model in archive (tier priority: glb/gltf/fbx -> obj -> usd/usda/usdc/abc -> stl/ply)
@@ -56,7 +57,7 @@ pub fn import_scene_auto<C: ImporterCodecSeam>(
             let .Some(mbytes) = arch.files.get_view(member) else {
                 fail .InvalidData { reason: "missing selected archive member" }
             }
-            import_scene_auto(member, mbytes.view_of(), .Some(arch), limits, seam)?
+            import_scene_auto(member, mbytes.view_of(), .Some(arch), limits, seam, brought)?
         }
         _ => fail .Unsupported { reason: "unsupported model format: ${fmt.name()}" }
     }
@@ -227,6 +228,7 @@ pub fn import_and_cook_metered<C: ImporterCodecSeam>(
     settings: CookSettings,
     limits: ImportLimits,
     seam: C,
+    brought: Option<view pe_codec.SortedMap<Vec<u8>>> = .None,
 ) -> MeteredImportOutcome fails { ImportError } {
     let mem = std.fuel.MemoryBudget.new(limits.memory_budget)
     let est_bytes = bytes.len() * 4u64 + 4096u64
@@ -236,7 +238,7 @@ pub fn import_and_cook_metered<C: ImporterCodecSeam>(
     }
     let err_msg: Option<ImportError> = .None
     let metered = std.fuel.run_metered<Option<CookedModelPackage>>(limits.fuel_budget, || {
-        match try import_scene_auto(file, bytes, .None, limits, seam) {
+        match try import_scene_auto(file, bytes, .None, limits, seam, brought) {
             .Ok(sc) => match try cook_scene(mut sc, settings, limits, seam) {
                 .Ok(pkg) => .Some(move pkg)
                 .Err(e) => { err_msg = .Some(move e); .None }
@@ -285,6 +287,7 @@ pub fn cook_batch_parallel(
     items: [BatchImportItem],
     settings: CookSettings,
     limits: ImportLimits,
+    brought: Option<view pe_codec.SortedMap<Vec<u8>>> = .None,
 ) -> Vec<BatchCookResult> {
     let n = items.len()
     let out = Vec.with_capacity<BatchCookResult>(n)
@@ -304,7 +307,7 @@ pub fn cook_batch_parallel(
     std.sync.SimPool.par_chunks_mut<BatchCookResult>(mut out.items.slice_mut(0u64, n), 1u64, |chunk_idx, mut dst| {
         let item = items[chunk_idx]
         let seam = PureFallbackCodecSeam {}
-        match try import_scene_auto(item.file, item.bytes.view_of(), .None, limits, seam) {
+        match try import_scene_auto(item.file, item.bytes.view_of(), .None, limits, seam, brought) {
             .Ok(sc) => {
                 let fmt = sc.format
                 match try cook_scene(mut sc, settings, limits, seam) {

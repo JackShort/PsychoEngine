@@ -1,0 +1,131 @@
+/// Takes apart the block that `ffi/codecs/c/pe_fbx.c` writes about an FBX file. It is little-endian. A count comes
+/// before what it counts, and an index of -1 stands for none.
+namespace pe_importers
+
+priv const BLOCK_FORM: u32 = 2u32
+
+fn block_u32(b: [u8], mut at: u64) -> u32 fails { ImportError } {
+    let v = read_u32_le(b, at)?
+    at += 4u64
+    v
+}
+fn block_index(b: [u8], mut at: u64) -> Option<u32> fails { ImportError } {
+    let v = block_u32(b, mut at)?
+    if v >= 0x8000_0000u32 { .None } else { .Some(v) }
+}
+fn block_f32(b: [u8], mut at: u64) -> f32 fails { ImportError } { f32.from_bits(block_u32(b, mut at)?) }
+fn block_vec3(b: [u8], mut at: u64) -> [f32; 3] fails { ImportError } {
+    [block_f32(b, mut at)?, block_f32(b, mut at)?, block_f32(b, mut at)?]
+}
+fn block_vec4(b: [u8], mut at: u64) -> [f32; 4] fails { ImportError } {
+    [block_f32(b, mut at)?, block_f32(b, mut at)?, block_f32(b, mut at)?, block_f32(b, mut at)?]
+}
+fn block_matrix(b: [u8], mut at: u64) -> pe_math.Mat4 fails { ImportError } {
+    let m = [0.0f32; 16]
+    for k in 0u64..16u64 { m[k] = block_f32(b, mut at)? }
+    pe_math.Mat4.from_cols_array(m)
+}
+/// Goes past `bytes` and says where they begin.
+fn block_past(b: [u8], mut at: u64, bytes: u64) -> u64 fails { ImportError } {
+    if at > b.len() || bytes > b.len() - at { fail .Truncated { reason: "the FBX file was not read whole" } }
+    let from = at
+    at += bytes
+    from
+}
+fn block_str(b: [u8], mut at: u64) -> str fails { ImportError } {
+    let n = block_u32(b, mut at)?.to_u64()
+    let from = block_past(b, mut at, n)?
+    std.text.from_utf8_lossy(b[from..from + n])
+}
+/// How many things of at least `least` bytes follow.
+fn block_count(b: [u8], mut at: u64, least: u64) -> u64 fails { ImportError } {
+    let n = block_u32(b, mut at)?.to_u64()
+    if n > (b.len() - at) / least { fail .Truncated { reason: "the FBX file was not read whole" } }
+    n
+}
+
+/// A word of a part that `block_past` went past.
+@inline
+fn block_word(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1u64].to_u32() << 8u32) | (b[at + 2u64].to_u32() << 16u32) | (b[at + 3u64].to_u32() << 24u32)
+}
+@inline
+fn block_real(b: [u8], at: u64) -> f32 { f32.from_bits(block_word(b, at)) }
+
+/// What a mesh has in the block: its names, and where its parts lie.
+struct FbxMesh {
+    name: str
+    uv_sets: Vec<str>
+    has_uv: bool
+    has_second_uv: bool
+    has_colors: bool
+    vertices: u64
+    /// The control point of each vertex, then its place, normal, UV, second UV and color
+    points: u64
+    triangles: u64
+    /// Three corners of each triangle, then the slot of the material of each
+    indices: u64
+    bones: Vec<(Option<u32>, pe_math.Mat4)>
+    /// The joints and weights of each control point
+    weights: Vec<([u16; 4], [u8; 4])>
+    channels: Vec<FbxChannel>
+}
+/// A slider of a face, with the shapes that it goes through.
+struct FbxChannel {
+    name: str
+    id: u32
+    weight: f64
+    shapes: Vec<FbxShape>
+}
+struct FbxShape {
+    name: str
+    /// The weight at which the shape is whole
+    whole: f64
+    has_normals: bool
+    /// Seven words each: a control point, the way that it goes, and the change of its normal
+    moved: u64
+    rows: u64
+}
+
+fn FbxMesh.read(b: [u8], mut at: u64) -> FbxMesh fails { ImportError } {
+    let name = block_str(b, mut at)?
+    let uv_sets = Vec.new<str>()
+    for _i in 0u64..block_count(b, mut at, 4u64)? { uv_sets.push(block_str(b, mut at)?) }
+    let flags = block_u32(b, mut at)?
+    let vertices = block_count(b, mut at, 48u64)?
+    let points = block_past(b, mut at, vertices * 48u64)?
+    let triangles = block_count(b, mut at, 16u64)?
+    let indices = block_past(b, mut at, triangles * 16u64)?
+    let bones = Vec.new<(Option<u32>, pe_math.Mat4)>()
+    for _i in 0u64..block_count(b, mut at, 68u64)? { bones.push((block_index(b, mut at)?, block_matrix(b, mut at)?)) }
+    let weights = Vec.new<([u16; 4], [u8; 4])>()
+    if bones.len() > 65_535u64 { fail .LimitExceeded { reason: "${name} hangs on ${bones.len()} bones, and 65535 is the most" } }
+    if !bones.is_empty() {
+        for _i in 0u64..block_count(b, mut at, 4u64)? {
+            let (joints, amounts) = (Vec.new<u16>(), Vec.new<f32>())
+            for _k in 0u64..block_count(b, mut at, 8u64)? { joints.push(block_u32(b, mut at)?.to_u16()); amounts.push(block_f32(b, mut at)?) }
+            weights.push(pack_skin_weights(joints.view_of(), amounts.view_of(), bones.len())?)
+        }
+    }
+    let channels = Vec.new<FbxChannel>()
+    for _i in 0u64..block_count(b, mut at, 16u64)? {
+        let channel = FbxChannel { name: block_str(b, mut at)?, id: block_u32(b, mut at)?, weight: block_f32(b, mut at)?.to_f64(), shapes: [] }
+        for _k in 0u64..block_count(b, mut at, 16u64)? {
+            let (called, whole) = (block_str(b, mut at)?, block_f32(b, mut at)?.to_f64())
+            let has_normals = block_u32(b, mut at)? != 0u32
+            let moved = block_count(b, mut at, 28u64)?
+            channel.shapes.push(FbxShape { name: called, whole, has_normals, moved, rows: block_past(b, mut at, moved * 28u64)? })
+        }
+        channels.push(move channel)
+    }
+    FbxMesh {
+        name, uv_sets: move uv_sets, has_uv: (flags & 2u32) != 0u32, has_second_uv: (flags & 4u32) != 0u32, has_colors: (flags & 8u32) != 0u32
+        vertices, points, triangles, indices, bones: move bones, weights: move weights, channels: move channels
+    }
+}
+
+/// Whether this is such a block, and not one of another version of the engine.
+fn block_begins(b: [u8], mut at: u64) fails { ImportError } {
+    if !bytes_starts_with_str(b, "PFBX") || read_u32_le(b, 4u64)? != BLOCK_FORM { fail .InvalidFormat { reason: "the FBX file was read by another version of pe" } }
+    at = 8u64
+}
